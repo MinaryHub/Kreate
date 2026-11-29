@@ -10,6 +10,28 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **3D Print Bed wireframe guide & Tablet floating shortcut bar**: toggleable
+  3D build-volume wireframe box (`Overlays` and `Print Check` panels) and a
+  floating bottom-center touch toolbar (Undo, Redo, Move, Rotate, Scale, Mode)
+  for tablets and touchscreens.
+- **Drawing Sheet UI upgrades & exact 2D DXF**: Drawing Sheet dialog options for
+  **Multi-Page PDF** (Page 1 assembly overview + BOM, Pages 2+ per-part detail
+  sheets) and **ISO 1101 GD&T Feature Control Frames**, hierarchical indented
+  BOM CSV output for multi-level assemblies, and exact analytic OCCT HLR curve
+  projection (`Line`, `Circle`, `Arc`) when exporting 2D DXF drawings.
+- **Persistent face-attached sketches**: sketches created on a solid face store
+  a stable `FaceRef` (persisted in `.kreate` files) and automatically follow
+  upstream body edits such as extrude height changes.
+- **Android Korean/CJK IME, system clipboard & SAF save reuse**: full Java
+  bridge in `KreateActivity` for system clipboard read/write, hidden `EditText`
+  `InputConnection` host for Korean/CJK IME composition & commit, and
+  persistent SAF URI reuse when re-saving to the same file.
+- **OpenCASCADE exact B-rep kernel bundled in releases**: Linux (`x86_64`) and
+  macOS (`arm64`) release builds now ship with `--features occt` enabled and
+  dynamically-linked OpenCASCADE libraries bundled beside the binary.
+
 ## [0.17.0] - 2026-11-28
 
 ### Added
