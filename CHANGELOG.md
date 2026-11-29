@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-11-29
+
 ### Added
 
 - **LG AI Research EXAONE API integration**: direct HTTPS API support for
@@ -1332,7 +1334,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.19.0
 [0.18.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.18.0
 [0.17.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.17.0
 [0.16.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.16.0
