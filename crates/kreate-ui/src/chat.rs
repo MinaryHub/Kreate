@@ -188,6 +188,7 @@ pub fn chat(
 ) -> bool {
     let theme = crate::theme::from_ui(ui);
     let input_id = egui::Id::new("kreate-chat-input");
+    let keys_open_id = ui.id().with("chat-keys-open");
     // How long the answer in progress has been coming, for the line that
     // says it is: a spinner alone says nothing of a long think.
     let since_id = egui::Id::new("kreate-chat-busy-since");
@@ -322,13 +323,12 @@ pub fn chat(
             if ui.add(egui::Button::new(&text.history).frame(false)).clicked() {
                 queue.push(Command::ChatHistory);
             }
-            let open_id = ui.id().with("chat-keys-open");
-            let open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(false);
+            let open: bool = ui.data(|d| d.get_temp(keys_open_id)).unwrap_or(false);
             if ui
-                .add(egui::Button::new(&text.keys).frame(false).selected(open))
+                .add(egui::Button::new(&text.keys).selected(open))
                 .clicked()
             {
-                ui.data_mut(|d| d.insert_temp(open_id, !open));
+                ui.data_mut(|d| d.insert_temp(keys_open_id, !open));
             }
         };
         // As wide as their words, measured, not guessed: a fixed figure was
@@ -355,9 +355,20 @@ pub fn chat(
             buttons(ui);
         }
     });
-    draw_account(ui, &theme, text, account, providers.leaves, code, queue);
-    let open_id = ui.id().with("chat-keys-open");
-    if ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) {
+    draw_account(
+        ui,
+        &theme,
+        text,
+        account,
+        providers.leaves,
+        keys_open_id,
+        code,
+        queue,
+    );
+    if ui
+        .data(|d| d.get_temp::<bool>(keys_open_id))
+        .unwrap_or(false)
+    {
         draw_keys(ui, &theme, text, keys, queue);
     }
     ui.separator();
@@ -604,12 +615,14 @@ fn draw_tools(
 }
 
 /// The account line, and signing in when there is no account.
+#[allow(clippy::too_many_arguments)]
 fn draw_account(
     ui: &mut Ui,
     theme: &crate::Theme,
     text: &ChatText,
     account: &ChatAccount,
     leaves: bool,
+    keys_open_id: egui::Id,
     code: &mut String,
     queue: &mut CommandQueue,
 ) {
@@ -667,6 +680,13 @@ fn draw_account(
                     if ui.button(&text.sign_in).clicked() {
                         queue.push(Command::ChatSignIn);
                     }
+                    let open: bool = ui.data(|d| d.get_temp(keys_open_id)).unwrap_or(false);
+                    if ui
+                        .add(egui::Button::new(&text.keys).selected(open))
+                        .clicked()
+                    {
+                        ui.data_mut(|d| d.insert_temp(keys_open_id, !open));
+                    }
                 });
             });
         }
@@ -716,8 +736,17 @@ fn draw_account(
             });
         }
         ChatAccount::Unavailable(why) => {
-            // i18n-exempt: the CLI's own explanation
-            ui.add(egui::Label::new(egui::RichText::new(why).color(theme.accent)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                // i18n-exempt: the CLI's own explanation
+                ui.add(egui::Label::new(egui::RichText::new(why).color(theme.accent)).wrap());
+                let open: bool = ui.data(|d| d.get_temp(keys_open_id)).unwrap_or(false);
+                if ui
+                    .add(egui::Button::new(&text.keys).selected(open))
+                    .clicked()
+                {
+                    ui.data_mut(|d| d.insert_temp(keys_open_id, !open));
+                }
+            });
         }
     }
 }
@@ -822,67 +851,217 @@ fn copy_menu(response: &egui::Response, text: &ChatText, message: &str) {
     });
 }
 
+/// Labels for the reusable API keys editor shown in both the Chat panel and Preferences.
+pub struct ApiKeysText<'a> {
+    pub key_held: &'a str,
+    pub key_none: &'a str,
+    pub key_placeholder: &'a str,
+    pub key_save: &'a str,
+    pub key_forget: &'a str,
+    pub key_get: &'a str,
+    pub key_note: &'a str,
+}
+
+/// Renders one row per AI service with its saved status, console link,
+/// password-masked key input, Save, and Forget buttons.
+pub fn api_keys_editor(
+    ui: &mut Ui,
+    text: &ApiKeysText<'_>,
+    keys: &[ChatKey],
+    queue: &mut CommandQueue,
+) {
+    let theme = crate::theme::from_ui(ui);
+    for (service, key) in keys.iter().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(&key.label).strong());
+            let said = match &key.held {
+                Some(tail) => text.key_held.replace("{tail}", tail),
+                None => text.key_none.to_string(),
+            };
+            let colour = if key.held.is_some() {
+                theme.accent
+            } else {
+                theme.text_dim
+            };
+            ui.label(egui::RichText::new(said).color(colour));
+            ui.hyperlink_to(text.key_get, &key.console);
+        });
+        let typed_id = ui.id().with(("chat-key", service));
+        let mut typed: String = ui.data_mut(|d| d.get_temp(typed_id)).unwrap_or_default();
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 120.0).clamp(120.0, 260.0);
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut typed)
+                    .password(true)
+                    .hint_text(text.key_placeholder)
+                    .desired_width(width),
+            );
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let save = ui
+                .add_enabled(!typed.trim().is_empty(), egui::Button::new(text.key_save))
+                .clicked();
+            if (save || entered) && !typed.trim().is_empty() {
+                queue.push(Command::ChatApiKey {
+                    service,
+                    key: typed.trim().to_string(),
+                });
+                typed.clear();
+            }
+            if key.held.is_some() && ui.button(text.key_forget).clicked() {
+                queue.push(Command::ChatApiKey {
+                    service,
+                    key: String::new(),
+                });
+            }
+        });
+        // Kept only while it is being typed, never past the save.
+        ui.data_mut(|d| d.insert_temp(typed_id, typed));
+        ui.add_space(4.0);
+    }
+    ui.label(
+        egui::RichText::new(text.key_note)
+            .small()
+            .color(theme.text_dim),
+    );
+}
+
 /// The API keys, one row each: whether one is held, a field to give one —
 /// hidden as it is typed — and the buttons to keep it or forget it.
 fn draw_keys(
     ui: &mut Ui,
-    theme: &crate::theme::Theme,
+    _theme: &crate::Theme,
     text: &ChatText,
     keys: &[ChatKey],
     queue: &mut CommandQueue,
 ) {
+    let labels = ApiKeysText {
+        key_held: &text.key_held,
+        key_none: &text.key_none,
+        key_placeholder: &text.key_placeholder,
+        key_save: &text.key_save,
+        key_forget: &text.key_forget,
+        key_get: &text.key_get,
+        key_note: &text.key_note,
+    };
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        for (service, key) in keys.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&key.label).strong());
-                let said = match &key.held {
-                    Some(tail) => text.key_held.replace("{tail}", tail),
-                    None => text.key_none.clone(),
-                };
-                let colour = if key.held.is_some() {
-                    theme.accent
-                } else {
-                    theme.text_dim
-                };
-                ui.label(egui::RichText::new(said).color(colour));
-                ui.hyperlink_to(&text.key_get, &key.console);
+        egui::ScrollArea::vertical()
+            .id_salt("chat-keys-scroll")
+            .max_height(260.0)
+            .show(ui, |ui| {
+                api_keys_editor(ui, &labels, keys, queue);
             });
-            let typed_id = ui.id().with(("chat-key", service));
-            let mut typed: String = ui.data_mut(|d| d.get_temp(typed_id)).unwrap_or_default();
-            ui.horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut typed)
-                        .password(true)
-                        .hint_text(&text.key_placeholder)
-                        .desired_width(220.0),
-                );
-                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let save = ui
-                    .add_enabled(!typed.trim().is_empty(), egui::Button::new(&text.key_save))
-                    .clicked();
-                if (save || entered) && !typed.trim().is_empty() {
-                    queue.push(Command::ChatApiKey {
-                        service,
-                        key: typed.trim().to_string(),
-                    });
-                    typed.clear();
-                }
-                if key.held.is_some() && ui.button(&text.key_forget).clicked() {
-                    queue.push(Command::ChatApiKey {
-                        service,
-                        key: String::new(),
-                    });
-                }
-            });
-            // Kept only while it is being typed, never past the save.
-            ui.data_mut(|d| d.insert_temp(typed_id, typed));
-            ui.add_space(4.0);
-        }
-        ui.label(
-            egui::RichText::new(&text.key_note)
-                .small()
-                .color(theme.text_dim),
-        );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_keys_button_toggles_drawer_with_shared_id() {
+        let ctx = egui::Context::default();
+        let text = ChatText {
+            empty: "empty".into(),
+            placeholder: "ask".into(),
+            send: "Send".into(),
+            stop: "Stop".into(),
+            new_chat: "New".into(),
+            export: "Export".into(),
+            history: "History".into(),
+            working: "Working".into(),
+            checking: "Checking".into(),
+            signed_out: "Signed out".into(),
+            sign_in: "Sign in".into(),
+            signing_in: "Signing in".into(),
+            signing_in_terminal: "Terminal".into(),
+            open_sign_in: "Open".into(),
+            code_hint: "Code".into(),
+            code_submit: "Submit".into(),
+            cancel: "Cancel".into(),
+            sign_out: "Sign out".into(),
+            attach: "Attach".into(),
+            attach_hint: "Attach".into(),
+            attach_selection: "@Selection".into(),
+            attach_selection_hint: "Selection".into(),
+            remove: "Remove".into(),
+            copy: "Copy".into(),
+            tools: "{count} steps".into(),
+            suggestions: Vec::new(),
+            revert: "Undo".into(),
+            revert_hint: "Undo".into(),
+            model_default: "Default".into(),
+            model_other: "Other".into(),
+            model_hint: "Model".into(),
+            effort: "Effort".into(),
+            effort_hint: "Effort".into(),
+            keys: "API keys".into(),
+            key_held: "Saved (…{tail})".into(),
+            key_none: "None".into(),
+            key_placeholder: "Paste an API key".into(),
+            key_save: "Save".into(),
+            key_forget: "Forget".into(),
+            key_get: "Get a key".into(),
+            key_note: "Stored locally.".into(),
+        };
+        let providers = ChatProviders {
+            names: &["Claude", "EXAONE"],
+            current: 1,
+            models: &["".into(), "k-exaone_v2.5".into()],
+            model: 0,
+            efforts: &["Default".into(), "Low".into()],
+            effort: 0,
+            leaves: true,
+            other: true,
+        };
+        let keys = vec![ChatKey {
+            label: "EXAONE (LG AI Research)".into(),
+            held: None,
+            console: "https://docs.exaone.ai".into(),
+        }];
+        let mut input = String::new();
+        let mut code = String::new();
+        let mut queue = CommandQueue::default();
+
+        // First frame: record the shared `keys_open_id` and toggle it on.
+        let mut captured_id = None;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            captured_id = Some(ui.id().with("chat-keys-open"));
+            let _ = chat(
+                ui,
+                &text,
+                &providers,
+                &keys,
+                &ChatAccount::Unavailable("Need EXAONE key".into()),
+                &[],
+                &[],
+                &mut input,
+                &mut code,
+                false,
+                &mut queue,
+            );
+        });
+        let open_id = captured_id.expect("id captured");
+        assert!(!ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)));
+        ctx.data_mut(|d| d.insert_temp(open_id, true));
+
+        // Second frame: drawer renders the EXAONE key row without panicking.
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = chat(
+                ui,
+                &text,
+                &providers,
+                &keys,
+                &ChatAccount::Unavailable("Need EXAONE key".into()),
+                &[],
+                &[],
+                &mut input,
+                &mut code,
+                false,
+                &mut queue,
+            );
+        });
+        assert!(!out.shapes.is_empty());
+        assert!(ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)));
+    }
 }

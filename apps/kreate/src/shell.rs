@@ -19841,6 +19841,51 @@ fn draw_preferences_contents(
         }
     }
     ui.separator();
+    egui::CollapsingHeader::new(state.catalog.get("chat-keys"))
+        .id_salt("prefs-api-keys")
+        .default_open(true)
+        .show(ui, |ui| {
+            let tails = state
+                .chat_key_tails
+                .get_or_insert_with(|| {
+                    crate::ai_keys::Service::ALL
+                        .iter()
+                        .map(|s| crate::ai_keys::tail(*s))
+                        .collect()
+                })
+                .clone();
+            let keys: Vec<kreate_ui::chat::ChatKey> = crate::ai_keys::Service::ALL
+                .iter()
+                .zip(tails)
+                .map(|(s, held)| kreate_ui::chat::ChatKey {
+                    label: s.label().to_string(),
+                    held,
+                    console: s.console().to_string(),
+                })
+                .collect();
+            let key_held = state.catalog.format(
+                "chat-key-held",
+                kreate_i18n::TextKind::Ui,
+                &[("tail", "{tail}")],
+            );
+            let key_none = state.catalog.get("chat-key-none");
+            let key_placeholder = state.catalog.get("chat-key-placeholder");
+            let key_save = state.catalog.get("chat-key-save");
+            let key_forget = state.catalog.get("chat-key-forget");
+            let key_get = state.catalog.get("chat-key-get");
+            let key_note = state.catalog.get("chat-key-note");
+            let labels = kreate_ui::chat::ApiKeysText {
+                key_held: &key_held,
+                key_none: &key_none,
+                key_placeholder: &key_placeholder,
+                key_save: &key_save,
+                key_forget: &key_forget,
+                key_get: &key_get,
+                key_note: &key_note,
+            };
+            kreate_ui::chat::api_keys_editor(ui, &labels, &keys, &mut state.queue);
+        });
+    ui.separator();
     let conflicts = keymap.conflicts();
     let text = keymap_text(
         &state.catalog,

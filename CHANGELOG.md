@@ -10,6 +10,14 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **API keys UI drawer & Preferences section**: fixed an `egui::Id` scope
+  mismatch in the Chat panel where clicking the **API keys** button did not
+  open the key input drawer, added a quick-open **API keys** button directly
+  beside account / missing-key notices, and added an **API keys** section
+  (Claude, Gemini, ChatGPT, EXAONE) directly inside **Preferences**.
+
 ## [0.19.0] - 2026-11-29
 
 ### Added
