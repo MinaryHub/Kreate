@@ -4579,6 +4579,12 @@ impl App {
     /// sharing a mesh are one part used more than once), its size, volume and
     /// mass by what each is made of — as CSV, in the scene's unit.
     fn parts_list(&self) -> String {
+        if self.doc.objects().any(|(_, o)| o.parent.is_some()) {
+            let bom = kreate_scene::assembly::build_bom(&self.doc);
+            if !bom.is_empty() {
+                return kreate_scene::assembly::format_bom_csv(&bom);
+            }
+        }
         let unit = self.doc.design.length_unit;
         let symbol = unit.symbol();
         /// One part of the list.
@@ -4641,8 +4647,7 @@ impl App {
         }
         let per = unit.metres();
         let mut out = format!(
-            "Part,Quantity,Material,Size X ({symbol}),Size Y ({symbol}),Size Z ({symbol}),Volume ({symbol}3),Mass each (kg),Faces
-"
+            "Part,Quantity,Material,Size X ({symbol}),Size Y ({symbol}),Size Z ({symbol}),Volume ({symbol}3),Mass each (kg),Faces\n"
         );
         let quote = |text: String| {
             if text.contains([',', '"']) {
@@ -4664,8 +4669,7 @@ impl App {
             let name = quote(name);
             let material = quote(material);
             out.push_str(&format!(
-                "{name},{count},{material},{:.4},{:.4},{:.4},{:.4},{:.6},{faces}
-",
+                "{name},{count},{material},{:.4},{:.4},{:.4},{:.4},{:.6},{faces}\n",
                 size[0] / per,
                 size[1] / per,
                 size[2] / per,
@@ -4710,7 +4714,10 @@ impl App {
     /// the sheet's dialog says — views, sizes, title block, parts list —
     /// as a PDF or a DXF. Composed from the parts as they are now.
     fn export_sheet(&mut self, pdf: bool) {
-        use kreate_io::sheet::{compose, Labels, Paper, PartRow, Projection, SheetSpec, SCALES};
+        use kreate_io::sheet::{
+            add_gdt_frame, compose, GdtFrame, GdtSymbol, Labels, Paper, PartRow, Projection,
+            SheetSpec, SCALES,
+        };
         let parts = self.printable_parts();
         if parts.is_empty() {
             self.status(&self.ui.catalog.get("sheet-nothing"));
@@ -4718,7 +4725,8 @@ impl App {
         }
         // The parts list: a part once, however many objects show its mesh.
         let mut rows: Vec<(usize, PartRow)> = Vec::new();
-        for (name, mesh, _) in &parts {
+        let mut unique_indices: Vec<usize> = Vec::new();
+        for (idx, (name, mesh, _)) in parts.iter().enumerate() {
             let key = Arc::as_ptr(mesh) as usize;
             if let Some((_, row)) = rows.iter_mut().find(|(k, _)| *k == key) {
                 row.count += 1;
@@ -4733,6 +4741,7 @@ impl App {
                 .and_then(|m| self.doc.material(m))
                 .map(|m| m.name.clone())
                 .unwrap_or_default();
+            unique_indices.push(idx);
             rows.push((
                 key,
                 PartRow {
@@ -4761,7 +4770,7 @@ impl App {
             more: c.format("sheet-l-more", kreate_i18n::TextKind::Ui, &[("n", "{n}")]),
             section: t("sheet-l-section"),
         };
-        let d = &self.ui.sheet;
+        let d = self.ui.sheet.clone();
         let unit = self.doc.design.length_unit;
         let spec = SheetSpec {
             paper: Paper::ALL[d.paper.min(Paper::ALL.len() - 1)],
@@ -4806,13 +4815,79 @@ impl App {
         else {
             return;
         };
-        let sheet = compose(&refs, &spec);
+        let gdt_frame = match d.gdt_symbol {
+            1 => Some(GdtSymbol::Flatness),
+            2 => Some(GdtSymbol::Perpendicularity),
+            3 => Some(GdtSymbol::Parallelism),
+            4 => Some(GdtSymbol::Cylindricity),
+            5 => Some(GdtSymbol::Concentricity),
+            6 => Some(GdtSymbol::Position),
+            _ => None,
+        }
+        .map(|symbol| {
+            let datums = if d.gdt_datum.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![d.gdt_datum.trim().to_string()]
+            };
+            GdtFrame {
+                symbol,
+                tolerance: d.gdt_tolerance_mm,
+                diameter: matches!(symbol, GdtSymbol::Position | GdtSymbol::Concentricity),
+                datums,
+                at_mm: [18.0, 18.0],
+                leader_to_mm: None,
+            }
+        });
+        let mut sheet = compose(&refs, &spec);
+        if let Some(frame) = &gdt_frame {
+            add_gdt_frame(&mut sheet.drawing, frame);
+        }
         let bytes = if pdf {
-            kreate_io::pdf::write(
-                &sheet.drawing,
-                sheet.width_mm * 1e-3,
-                sheet.height_mm * 1e-3,
-            )
+            if d.multi_page && unique_indices.len() > 1 {
+                let mut detail_sheets = Vec::with_capacity(unique_indices.len());
+                for (page_no, &part_idx) in unique_indices.iter().enumerate() {
+                    let (part_name, mesh, world) = &parts[part_idx];
+                    let mut part_spec = spec.clone();
+                    part_spec.title = if spec.title.trim().is_empty() {
+                        part_name.clone()
+                    } else {
+                        format!("{} — {part_name}", spec.title.trim())
+                    };
+                    part_spec.number = if spec.number.trim().is_empty() {
+                        format!("P{}", page_no + 2)
+                    } else {
+                        format!("{}-{}", spec.number.trim(), page_no + 2)
+                    };
+                    part_spec.parts.clear();
+                    let mut detail = compose(&[(&**mesh, *world)], &part_spec);
+                    if let Some(frame) = &gdt_frame {
+                        add_gdt_frame(&mut detail.drawing, frame);
+                    }
+                    detail_sheets.push(detail);
+                }
+                let mut page_refs: Vec<(&kreate_scene::drawing::Drawing, f64, f64)> =
+                    Vec::with_capacity(1 + detail_sheets.len());
+                page_refs.push((
+                    &sheet.drawing,
+                    sheet.width_mm * 1e-3,
+                    sheet.height_mm * 1e-3,
+                ));
+                for detail in &detail_sheets {
+                    page_refs.push((
+                        &detail.drawing,
+                        detail.width_mm * 1e-3,
+                        detail.height_mm * 1e-3,
+                    ));
+                }
+                kreate_io::pdf::write_pages(&page_refs)
+            } else {
+                kreate_io::pdf::write(
+                    &sheet.drawing,
+                    sheet.width_mm * 1e-3,
+                    sheet.height_mm * 1e-3,
+                )
+            }
         } else {
             kreate_io::dxf_write::write(&sheet.drawing, 1e-3).into_bytes()
         };
@@ -4925,18 +5000,108 @@ impl App {
         path: &std::path::Path,
         view: kreate_io::drawing::View,
     ) -> Result<(), String> {
+        let unit = self.doc.design.length_unit;
+        let svg = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
+
+        // When exact OCCT B-reps exist for all shown bodies and we are writing DXF,
+        // project exact analytic curves (true CIRCLE / ARC / LINE entities) via HLRBRep_Algo.
+        if !svg && kreate_scene::feature::exact::enabled() {
+            let shown_ids: Vec<ObjectId> = self
+                .evaluated
+                .iter()
+                .filter(|(id, mesh)| self.doc.is_shown(*id) && !mesh.is_empty())
+                .map(|(id, _)| *id)
+                .collect();
+            let exact_solids: Option<Vec<kreate_occt::Shape>> = (!shown_ids.is_empty())
+                .then(|| {
+                    shown_ids
+                        .iter()
+                        .map(|id| kreate_scene::feature::exact::world_solid(&self.doc, *id))
+                        .collect()
+                })
+                .flatten();
+            if let Some(solids) = exact_solids {
+                let mut d = kreate_scene::drawing::Drawing::new();
+                let visible_layer = d.add_layer("VISIBLE");
+                let hidden_layer = d.add_layer("HIDDEN");
+                let mut count = 0usize;
+                for solid in &solids {
+                    if let Some(edges) = kreate_io::drawing::project_solid_hlr(solid, view) {
+                        for e in edges {
+                            d.current_layer = if e.hidden {
+                                hidden_layer
+                            } else {
+                                visible_layer
+                            };
+                            match e.curve {
+                                kreate_occt::HlrCurve::Line { a, b } => {
+                                    d.add_curve(kreate_geom2d::Curve2D::Line {
+                                        a: kreate_math::DVec2::from_array(a),
+                                        b: kreate_math::DVec2::from_array(b),
+                                    });
+                                    count += 1;
+                                }
+                                kreate_occt::HlrCurve::Arc {
+                                    centre,
+                                    radius,
+                                    start,
+                                    sweep,
+                                } => {
+                                    if sweep.abs() >= std::f64::consts::TAU - 1e-4 {
+                                        d.add_curve(kreate_geom2d::Curve2D::Circle {
+                                            c: kreate_math::DVec2::from_array(centre),
+                                            r: radius,
+                                        });
+                                    } else {
+                                        d.add_curve(kreate_geom2d::Curve2D::Arc {
+                                            c: kreate_math::DVec2::from_array(centre),
+                                            r: radius,
+                                            start,
+                                            sweep,
+                                        });
+                                    }
+                                    count += 1;
+                                }
+                                kreate_occt::HlrCurve::Polyline(pts) => {
+                                    for w in pts.windows(2) {
+                                        d.add_curve(kreate_geom2d::Curve2D::Line {
+                                            a: kreate_math::DVec2::from_array(w[0]),
+                                            b: kreate_math::DVec2::from_array(w[1]),
+                                        });
+                                        count += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if count > 0 {
+                    let text = kreate_io::dxf_write::write(&d, unit.metres());
+                    return match std::fs::write(path, text) {
+                        Ok(()) => {
+                            self.status(&format!("drawing written: {count} analytic curves"));
+                            Ok(())
+                        }
+                        Err(e) => {
+                            let message = format!("cannot write the drawing: {e}");
+                            self.status(&message);
+                            Err(message)
+                        }
+                    };
+                }
+            }
+        }
+
         let parts = self.printable_parts();
         let refs: Vec<(&MeshData, glam::DAffine3)> = parts
             .iter()
             .map(|(_, mesh, world)| (&**mesh, *world))
             .collect();
         let lines = kreate_io::drawing::project_drawing(&refs, view, 30f64.to_radians());
-        let unit = self.doc.design.length_unit;
         // The overall width and height, written as the scene writes lengths.
         let dims = kreate_io::drawing::overall_dimensions(&lines, kreate_reflect::format_length);
-        let svg = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("svg"));
         let text = if svg {
             let suffix = match unit.symbol() {
                 "m" | "ft" => "",
@@ -12097,6 +12262,25 @@ impl App {
 
     fn evaluate_scene(&mut self) {
         self.evaluated = self.modifiers.evaluate_scene(&self.doc, &self.eval_ctx());
+        let mut moved_any = false;
+        let eval_snapshot: Vec<(ObjectId, Arc<MeshData>)> = self
+            .evaluated
+            .iter()
+            .filter(|(id, _)| {
+                self.doc
+                    .objects()
+                    .any(|(_, o)| o.parent == Some(*id) && o.host_face.is_some())
+            })
+            .map(|(id, m)| (*id, m.clone()))
+            .collect();
+        for (id, mesh) in eval_snapshot {
+            if kreate_scene::topo::sync_face_attached_sketches(&mut self.doc, id, &mesh) > 0 {
+                moved_any = true;
+            }
+        }
+        if moved_any {
+            self.evaluated = self.modifiers.evaluate_scene(&self.doc, &self.eval_ctx());
+        }
         // A boolean too big to finish leaves its input as it was; said once.
         if kreate_scene::modifier::take_boolean_gave_up() {
             let message = self.ui.catalog.get("boolean-too-complex");
@@ -15532,6 +15716,19 @@ impl App {
             // the line that refreshed the copy: nothing failed, and the header
             // would have gone on naming the mode the user had left.
             let mode = self.op_ctx.mode;
+            let mut raw_input = raw_input;
+            for committed in kreate::android::take_ime_commits() {
+                raw_input.events.push(egui::Event::Text(committed));
+            }
+            let preedit = kreate::android::ime_preedit();
+            if !preedit.is_empty() {
+                raw_input
+                    .events
+                    .push(egui::Event::Ime(egui::ImeEvent::Preedit {
+                        text: preedit,
+                        active_range_chars: None,
+                    }));
+            }
             self.egui_ctx.run_ui(raw_input, |ui| {
                 viewport_rect = shell::draw(
                     ui, ui_state, doc, registry, history, keymap, preset, overrides, mode, image,

@@ -47,21 +47,25 @@ jobs:
             target: x86_64-unknown-linux-gnu
             exe: kreate
             mcp: kreate-mcp
+            occt: true
           - name: macos-arm64
             os: macos-latest
             target: aarch64-apple-darwin
             exe: kreate
             mcp: kreate-mcp
+            occt: true
           - name: macos-x86_64
             os: macos-latest
             target: x86_64-apple-darwin
             exe: kreate
             mcp: kreate-mcp
+            occt: false
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             exe: kreate.exe
             mcp: kreate-mcp.exe
+            occt: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -70,7 +74,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.target }}-occt-${{ matrix.occt }}
 
       - name: Linux libraries
         if: runner.os == 'Linux'
@@ -79,8 +83,40 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
             libxrandr-dev libxi-dev libgl1-mesa-dev libudev-dev libdbus-1-dev patchelf
 
+      # OpenCASCADE Technology (LGPL-2.1) for the exact B-rep CAD kernel (`--features occt`).
+      # Linked dynamically so the shared libraries stay replaceable files beside the binary.
+      # A setup failure falls back to the built-in mesh kernel rather than breaking the release.
+      - name: OpenCASCADE
+        id: occt
+        shell: bash
+        run: |
+          enabled=false
+          if [ "${{ matrix.occt }}" = "true" ]; then
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              if sudo apt-get install -y libocct-modeling-algorithms-dev libocct-data-exchange-dev; then
+                enabled=true
+              else
+                echo "::warning::could not install OpenCASCADE apt packages; building without exact OCCT kernel"
+              fi
+            elif [ "$RUNNER_OS" = "macOS" ]; then
+              if brew install opencascade && [ -d /opt/homebrew/opt/opencascade/lib ]; then
+                enabled=true
+              else
+                echo "::warning::could not install OpenCASCADE via Homebrew; building without exact OCCT kernel"
+              fi
+            fi
+          fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+
       - name: Build
-        run: cargo build --release -p kreate -p kreate-mcp --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          if [ "${{ steps.occt.outputs.enabled }}" = "true" ]; then
+            cargo build --release -p kreate --features occt --target ${{ matrix.target }}
+          else
+            cargo build --release -p kreate --target ${{ matrix.target }}
+          fi
+          cargo build --release -p kreate-mcp --target ${{ matrix.target }}
 
       # Open Image Denoise beside the program, which loads it at run time to
       # denoise finished renders (`kreate_render::oidn`); without it a render
@@ -146,10 +182,68 @@ jobs:
           mkdir -p dist
           cp target/${{ matrix.target }}/release/${{ matrix.exe }} dist/
           cp target/${{ matrix.target }}/release/${{ matrix.mcp }} dist/
-          # Third-party licence notices (OIDN Apache-2.0, optional OCCT LGPL-2.1).
-          # To build with the exact B-rep CAD kernel enabled, install OpenCASCADE
-          # dynamic libraries and pass `--features occt` to `cargo build`.
+          # Third-party licence notices (OIDN Apache-2.0, OCCT LGPL-2.1).
           [ -f THIRD_PARTY.md ] && cp THIRD_PARTY.md dist/
+          # Bundle dynamically-linked OpenCASCADE libraries beside the executable
+          # (LGPL-2.1 compliance + self-contained runtime lookup via $ORIGIN / @loader_path).
+          if [ "${{ steps.occt.outputs.enabled }}" = "true" ]; then
+            if [ "$RUNNER_OS" = "Linux" ]; then
+              ldd "dist/${{ matrix.exe }}" | awk '/lib(TK|tbb)/ && $3 ~ /^\// { print $1, $3 }' | while read -r soname path; do
+                if [ ! -e "dist/$soname" ] && [ -e "$path" ]; then
+                  cp -L "$path" "dist/$soname"
+                  patchelf --set-rpath '$ORIGIN' "dist/$soname" || echo "::warning::patchelf $soname"
+                fi
+              done
+              patchelf --set-rpath '$ORIGIN' "dist/${{ matrix.exe }}" || echo "::warning::patchelf ${{ matrix.exe }}"
+            elif [ "$RUNNER_OS" = "macOS" ]; then
+              # Recursively copy Homebrew OCCT and TBB dylibs referenced by kreate.
+              changed=1
+              while [ "$changed" -eq 1 ]; do
+                changed=0
+                for bin in "dist/${{ matrix.exe }}" dist/*.dylib; do
+                  [ -e "$bin" ] || continue
+                  for dep in $(otool -L "$bin" | tail -n +2 | awk '{print $1}'); do
+                    case "$dep" in
+                      /opt/homebrew/*|@rpath/libTK*|@rpath/libtbb*)
+                        base=$(basename "$dep")
+                        if [ ! -e "dist/$base" ]; then
+                          src="$dep"
+                          case "$dep" in
+                            @rpath/*)
+                              for dir in /opt/homebrew/opt/opencascade/lib /opt/homebrew/lib; do
+                                if [ -e "$dir/$base" ]; then src="$dir/$base"; break; fi
+                              done ;;
+                          esac
+                          if [ -e "$src" ]; then
+                            cp -L "$src" "dist/$base"
+                            chmod u+w "dist/$base"
+                            changed=1
+                          fi
+                        fi ;;
+                    esac
+                  done
+                done
+              done
+              install_name_tool -add_rpath @loader_path "dist/${{ matrix.exe }}" 2>/dev/null || true
+              for bin in "dist/${{ matrix.exe }}" dist/*.dylib; do
+                [ -e "$bin" ] || continue
+                chmod u+w "$bin"
+                case "$bin" in
+                  *.dylib) install_name_tool -id "@loader_path/$(basename "$bin")" "$bin" 2>/dev/null || true ;;
+                esac
+                for dep in $(otool -L "$bin" | tail -n +2 | awk '{print $1}'); do
+                  case "$dep" in
+                    /opt/homebrew/*)
+                      base=$(basename "$dep")
+                      if [ -e "dist/$base" ]; then
+                        install_name_tool -change "$dep" "@loader_path/$base" "$bin" 2>/dev/null || true
+                      fi ;;
+                  esac
+                done
+                codesign --force --sign - "$bin" || echo "::warning::codesign $bin"
+              done
+            fi
+          fi
           # Windows: DirectX's shader compiler beside the program, from the
           # runner's newest Windows SDK. wgpu uses it when it is there; the
           # old compiler it falls back on takes most of a minute over the

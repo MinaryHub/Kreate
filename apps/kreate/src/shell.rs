@@ -518,6 +518,10 @@ pub struct ShellState {
     pub mesh_check: Option<(ObjectId, [usize; 8])>,
     /// Selected 3D printer build-volume preset (0=220x220x250, 1=256x256x256, 2=300x300x300 mm).
     pub print_bed_preset: u32,
+    /// Draw the selected 3D printer build-volume wireframe box in the 3D viewport.
+    pub show_print_bed: bool,
+    /// Show the compact floating tablet/touch shortcut bar at the bottom of the 3D viewport.
+    pub show_touch_bar: bool,
     /// Most recent autosave failure message to show in a warning badge.
     pub autosave_error: Option<String>,
     /// Circle select's brush radius in interface points, while `C` is on.
@@ -1086,6 +1090,8 @@ impl Default for ShellState {
             sketch_slice: false,
             mesh_check: None,
             print_bed_preset: 0,
+            show_print_bed: false,
+            show_touch_bar: cfg!(target_os = "android"),
             autosave_error: None,
             circle_select: None,
             snap_target: None,
@@ -3923,6 +3929,9 @@ fn draw_area(
                         if state.tools.orientation == 2 {
                             draw_work_plane(&painter, &projector, doc.cursor, doc.cursor_rotation);
                         }
+                        if state.show_print_bed {
+                            draw_print_bed(&painter, &projector, state.print_bed_preset);
+                        }
                         if let (Some((pivot, basis)), Some(kind)) = (
                             state.gizmo_target,
                             kreate_ui::transform_gizmo::GizmoKind::from_setting(
@@ -3988,6 +3997,9 @@ fn draw_area(
                     }
                     draw_adjust_float(ui, state, registry, history, inner);
                     draw_fillet_float(ui, state, inner);
+                    if !state.phone && state.show_touch_bar {
+                        draw_tablet_shortcut_bar(ui, state, history, inner, mode);
+                    }
                     if mode.acts_on() == kreate_ops::mode::ActsOn::Sculpt {
                         draw_sculpt_symmetry_dots(ui, doc, state, inner);
                     }
@@ -6419,6 +6431,15 @@ fn draw_overlays_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
                 state.queue.dispatch(op, PropertyMap::new());
             }
         }
+        ui.separator();
+        ui.checkbox(
+            &mut state.show_print_bed,
+            state.catalog.get("print-bed-show"),
+        );
+        ui.checkbox(
+            &mut state.show_touch_bar,
+            state.catalog.get("touch-bar-toggle"),
+        );
     });
 }
 
@@ -7632,23 +7653,22 @@ fn draw_mesh_check_panel(ui: &mut Ui, state: &mut ShellState, doc: &Document, ob
             }
         });
         // 3D printer build-volume check (in mm).
-        const BEDS: [(&str, [f64; 3]); 3] = [
-            ("220 × 220 × 250 mm", [220.0, 220.0, 250.0]),
-            ("256 × 256 × 256 mm", [256.0, 256.0, 256.0]),
-            ("300 × 300 × 300 mm", [300.0, 300.0, 300.0]),
-        ];
-        let preset_idx = (state.print_bed_preset as usize).min(BEDS.len() - 1);
+        let preset_idx = (state.print_bed_preset as usize).min(PRINT_BED_PRESETS.len() - 1);
         ui.horizontal(|ui| {
             ui.label(state.catalog.get("print-bed-label"));
             // i18n-exempt: numeric bed dimensions in mm
             egui::ComboBox::from_id_salt("print-bed-preset")
-                .selected_text(BEDS[preset_idx].0)
+                .selected_text(PRINT_BED_PRESETS[preset_idx].0)
                 .show_ui(ui, |ui| {
-                    for (i, (label, _)) in BEDS.iter().enumerate() {
+                    for (i, (label, _)) in PRINT_BED_PRESETS.iter().enumerate() {
                         // i18n-exempt: numeric bed dimensions in mm
                         ui.selectable_value(&mut state.print_bed_preset, i as u32, *label);
                     }
                 });
+            ui.checkbox(
+                &mut state.show_print_bed,
+                state.catalog.get("print-bed-show"),
+            );
         });
         if let Some(mesh_id) = doc.object(object).and_then(|o| o.mesh()) {
             if let Some(mesh) = doc.mesh(mesh_id) {
@@ -7664,7 +7684,7 @@ fn draw_mesh_check_panel(ui: &mut Ui, state: &mut ShellState, doc: &Document, ob
                 }
                 if lo.x.is_finite() {
                     let size_mm = (hi - lo) * 1000.0;
-                    let bed = BEDS[preset_idx].1;
+                    let bed = PRINT_BED_PRESETS[preset_idx].1;
                     let fits = size_mm.x <= bed[0] && size_mm.y <= bed[1] && size_mm.z <= bed[2];
                     let key = if fits {
                         "print-bed-fits"
@@ -7721,6 +7741,135 @@ fn draw_mesh_check_panel(ui: &mut Ui, state: &mut ShellState, doc: &Document, ob
             }
         });
     });
+}
+
+/// Standard 3D printer build-volume presets (dimensions in millimetres).
+const PRINT_BED_PRESETS: [(&str, [f64; 3]); 3] = [
+    ("220 × 220 × 250 mm", [220.0, 220.0, 250.0]),
+    ("256 × 256 × 256 mm", [256.0, 256.0, 256.0]),
+    ("300 × 300 × 300 mm", [300.0, 300.0, 300.0]),
+];
+
+/// Draws the selected 3D printer build-volume wireframe guide box centered on
+/// XY with its base plate on Z = 0.
+fn draw_print_bed(
+    painter: &egui::Painter,
+    projector: &kreate_ui::object_glyph::Projector,
+    preset: u32,
+) {
+    let idx = (preset as usize).min(PRINT_BED_PRESETS.len() - 1);
+    let [w_mm, d_mm, h_mm] = PRINT_BED_PRESETS[idx].1;
+    let hx = w_mm * 0.5e-3;
+    let hy = d_mm * 0.5e-3;
+    let hz = h_mm * 1e-3;
+    let corners = [
+        kreate_math::DVec3::new(-hx, -hy, 0.0),
+        kreate_math::DVec3::new(hx, -hy, 0.0),
+        kreate_math::DVec3::new(hx, hy, 0.0),
+        kreate_math::DVec3::new(-hx, hy, 0.0),
+        kreate_math::DVec3::new(-hx, -hy, hz),
+        kreate_math::DVec3::new(hx, -hy, hz),
+        kreate_math::DVec3::new(hx, hy, hz),
+        kreate_math::DVec3::new(-hx, hy, hz),
+    ];
+    let base_color = egui::Color32::from_rgba_unmultiplied(90, 190, 240, 200);
+    let wall_color = egui::Color32::from_rgba_unmultiplied(90, 190, 240, 110);
+    let draw_edge = |a: usize, b: usize, col: egui::Color32, width: f32| {
+        if let (Some(pa), Some(pb)) = (projector.project(corners[a]), projector.project(corners[b]))
+        {
+            painter.line_segment([pa, pb], egui::Stroke::new(width, col));
+        }
+    };
+    for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+        draw_edge(a, b, base_color, 1.8);
+    }
+    for (a, b) in [
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ] {
+        draw_edge(a, b, wall_color, 1.1);
+    }
+}
+
+/// Compact floating tablet/touch shortcut bar at the bottom-center of the 3D
+/// viewport (Undo, Redo, Move/Rotate/Scale gizmo toggles, and Object/Edit mode).
+fn draw_tablet_shortcut_bar(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    history: &kreate_ops::History,
+    viewport_rect: egui::Rect,
+    mode: kreate_ops::Mode,
+) {
+    let t = |key: &str| state.catalog.get(key);
+    let pos = egui::pos2(viewport_rect.center().x, viewport_rect.bottom() - 12.0);
+    egui::Area::new(egui::Id::new("tablet-shortcut-bar"))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, 0.0))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .corner_radius(8.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add_enabled(
+                                history.can_undo(),
+                                egui::Button::new(t("touch-undo")).min_size(egui::vec2(48.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            state.queue.push(Command::Undo);
+                        }
+                        if ui
+                            .add_enabled(
+                                history.can_redo(),
+                                egui::Button::new(t("touch-redo")).min_size(egui::vec2(48.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            state.queue.push(Command::Redo);
+                        }
+                        ui.separator();
+                        for (gizmo_id, label_key) in [
+                            (1u32, "phone-move"),
+                            (2u32, "phone-rotate"),
+                            (3u32, "phone-scale"),
+                        ] {
+                            let active = state.tools.transform_gizmo == gizmo_id;
+                            if ui
+                                .add(
+                                    egui::Button::new(t(label_key))
+                                        .selected(active)
+                                        .min_size(egui::vec2(48.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                state.tools.transform_gizmo = if active { 0 } else { gizmo_id };
+                            }
+                        }
+                        ui.separator();
+                        let in_edit = mode.acts_on() != kreate_ops::mode::ActsOn::Objects;
+                        if ui
+                            .add(
+                                egui::Button::new(t("touch-mode"))
+                                    .selected(in_edit)
+                                    .min_size(egui::vec2(52.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            state.queue.push(Command::ToggleEditMode);
+                        }
+                    });
+                });
+        });
 }
 
 /// The work plane: a grid around the 3D cursor in the plane it is turned to,
@@ -8171,6 +8320,14 @@ pub struct SheetDialog {
     pub iso: bool,
     /// A section A-A in the isometric view's place.
     pub section: bool,
+    /// Emit one overview sheet + one detail page per distinct part in PDF export.
+    pub multi_page: bool,
+    /// Optional GD&T Feature Control Frame callout (0 = None, 1..=6 = ISO 1101 symbol).
+    pub gdt_symbol: usize,
+    /// GD&T tolerance value in millimetres.
+    pub gdt_tolerance_mm: f64,
+    /// Optional GD&T primary datum letter (e.g. "A").
+    pub gdt_datum: String,
     pub title: String,
     pub number: String,
     pub material: String,
@@ -8189,6 +8346,10 @@ impl Default for SheetDialog {
             third_angle: true,
             iso: true,
             section: false,
+            multi_page: true,
+            gdt_symbol: 0,
+            gdt_tolerance_mm: 0.05,
+            gdt_datum: "A".to_string(),
             title: String::new(),
             number: String::new(),
             material: String::new(),
@@ -8209,6 +8370,15 @@ fn draw_sheet(ctx: &egui::Context, state: &mut ShellState) {
     let mut open = true;
     let t = |key: &str| state.catalog.get(key);
     let mut export = None;
+    let gdt_labels = [
+        t("sheet-gdt-none"),
+        t("sheet-gdt-flatness"),
+        t("sheet-gdt-perp"),
+        t("sheet-gdt-parallel"),
+        t("sheet-gdt-circular"),
+        t("sheet-gdt-concentric"),
+        t("sheet-gdt-position"),
+    ];
     egui::Window::new(t("sheet-window"))
         .id(egui::Id::new("drawing-sheet"))
         .open(&mut open)
@@ -8258,6 +8428,29 @@ fn draw_sheet(ctx: &egui::Context, state: &mut ShellState) {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut d.iso, t("sheet-iso"));
                     ui.checkbox(&mut d.section, t("sheet-section"));
+                    ui.checkbox(&mut d.multi_page, t("sheet-multi-page"));
+                });
+                ui.end_row();
+                ui.label(t("sheet-gdt-label"));
+                ui.horizontal(|ui| {
+                    let cur = d.gdt_symbol.min(gdt_labels.len() - 1);
+                    egui::ComboBox::from_id_salt("sheet-gdt-sym")
+                        .width(105.0)
+                        .selected_text(&gdt_labels[cur])
+                        .show_ui(ui, |ui| {
+                            for (i, lbl) in gdt_labels.iter().enumerate() {
+                                ui.selectable_value(&mut d.gdt_symbol, i, lbl);
+                            }
+                        });
+                    if d.gdt_symbol > 0 {
+                        ui.add(
+                            egui::DragValue::new(&mut d.gdt_tolerance_mm)
+                                .range(0.001..=10.0)
+                                .speed(0.005)
+                                .suffix(" mm"),
+                        );
+                        ui.add(egui::TextEdit::singleline(&mut d.gdt_datum).desired_width(32.0));
+                    }
                 });
                 ui.end_row();
                 for (key, value) in [

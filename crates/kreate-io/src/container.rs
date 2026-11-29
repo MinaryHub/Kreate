@@ -406,6 +406,9 @@ pub struct ObjectRecord {
     /// after. See `Object::generator`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generator: Option<String>,
+    /// Persistent toponaming reference to the host body face this sketch or datum rides on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_face: Option<FaceRefRecord>,
     /// Per-slot materials that win over the mesh's, as indices into
     /// [`SceneFile::materials`].
     ///
@@ -450,6 +453,19 @@ pub struct ObjectRecord {
     pub linked: Option<[String; 2]>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Persistent toponaming reference to a host face (`kreate_scene::topo::FaceRef`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FaceRefRecord {
+    #[serde(default)]
+    pub feature_order: u64,
+    pub normal: [f64; 3],
+    pub center: [f64; 3],
+    #[serde(default)]
+    pub area: f64,
+    #[serde(default)]
+    pub surface_kind: u8,
 }
 
 /// An armature: its bones at rest.
@@ -2576,6 +2592,13 @@ pub fn write_to<W: Write + Seek>(
                     angle: m.angle,
                 }),
                 generator: object.generator.clone(),
+                host_face: object.host_face.map(|hf| FaceRefRecord {
+                    feature_order: hf.feature_order,
+                    normal: hf.normal,
+                    center: hf.center,
+                    area: hf.area,
+                    surface_kind: hf.surface_kind,
+                }),
                 material_overrides: object
                     .material_overrides
                     .iter()
@@ -3496,6 +3519,16 @@ fn read_as_written_inner<R: Read + Seek>(
         }
         object.robot = record.robot.as_ref().map(RobotRecord::read);
         object.generator = record.generator.clone();
+        object.host_face = record
+            .host_face
+            .as_ref()
+            .map(|hf| kreate_scene::topo::FaceRef {
+                feature_order: hf.feature_order,
+                normal: hf.normal,
+                center: hf.center,
+                area: hf.area,
+                surface_kind: hf.surface_kind,
+            });
         object.curve = record.curve.as_ref().map(CurveObjectRecord::read);
         object.path = record
             .path

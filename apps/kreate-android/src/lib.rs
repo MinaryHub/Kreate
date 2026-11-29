@@ -55,6 +55,7 @@ fn android_main(android: AndroidApp) {
     );
     let keys = android.clone();
     kreate::android::set_keyboard(move |show| {
+        picker::set_ime_visible(&keys, show);
         // Forced, not implicit: an implicit request is ignored with no
         // keyboard attached, which is when one is wanted.
         if show {
@@ -186,6 +187,35 @@ mod picker {
                     l: string(env, text),
                 }]
             });
+        }
+    }
+
+    pub fn set_ime_visible(app: &AndroidApp, show: bool) {
+        unsafe {
+            let vm = app.vm_as_ptr() as *mut JavaVM;
+            let Some(env) = env(vm) else {
+                return;
+            };
+            let f = &**env;
+            let activity = app.activity_as_ptr() as jobject;
+            let class = (f.GetObjectClass.expect("GetObjectClass"))(env, activity);
+            let method = (f.GetMethodID.expect("GetMethodID"))(
+                env,
+                class,
+                c"setImeVisible".as_ptr(),
+                c"(Z)V".as_ptr(),
+            );
+            if method.is_null() {
+                (f.ExceptionClear.expect("ExceptionClear"))(env);
+            } else {
+                let arg = jvalue { z: u8::from(show) };
+                (f.CallVoidMethodA.expect("CallVoidMethodA"))(env, activity, method, &arg);
+            }
+            if (f.ExceptionCheck.expect("ExceptionCheck"))(env) != 0 {
+                (f.ExceptionDescribe.expect("ExceptionDescribe"))(env);
+                (f.ExceptionClear.expect("ExceptionClear"))(env);
+            }
+            (f.DeleteLocalRef.expect("DeleteLocalRef"))(env, class);
         }
     }
 

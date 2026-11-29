@@ -1,11 +1,24 @@
 package com.minaryhub.kreate;
 
 import android.app.NativeActivity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.view.KeyEvent;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import java.io.File;
@@ -13,19 +26,19 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Kreate's activity: the NativeActivity the program runs in, and the system's
- * file picker, which a NativeActivity alone cannot open or hear back from.
+ * Kreate's activity: the NativeActivity the program runs in, plus the system
+ * services a NativeActivity alone cannot reach directly:
  *
- * The program (libkreate_android.so) calls {@link #openDocument} and
- * {@link #createDocument} through JNI and goes on; the picker answers here,
- * and the copying is done on a thread of its own:
- *
- * - A file opened is copied into the app's Documents folder, and the program
- *   is told where through {@link #nativeFileArrived}.
- * - A file saved is already in Documents; it is copied to where the person
- *   chose.
+ * - SAF file picker ({@link #openDocument}, {@link #createDocument}) with
+ *   persistent URI reuse for subsequent saves to the same document.
+ * - System clipboard ({@link #getClipboardText}, {@link #setClipboardText}).
+ * - Korean/CJK IME composition bridge ({@link #nativeImePreedit},
+ *   {@link #nativeImeCommit}) via an invisible {@link EditText} host.
  */
 public class KreateActivity extends NativeActivity {
     private static final int OPEN = 1;
@@ -33,27 +46,178 @@ public class KreateActivity extends NativeActivity {
 
     static {
         // Loaded by NativeActivity as well; loading it here is what lets
-        // the VM find nativeFileArrived in it.
+        // the VM find native callbacks in it.
         System.loadLibrary("kreate_android");
     }
 
     /** What is being saved, while the person chooses where. */
     private String saving;
+    /** Last SAF URI granted for direct re-saving of the same filename. */
+    private Uri lastSavedUri;
+    private String lastSavedName;
+    /** Hidden EditText hosting Android's InputConnection for CJK/Korean IME. */
+    private EditText imeHost;
+    private boolean imeSuppressWatcher;
 
     private static native void nativeFileArrived(String path);
+    private static native void nativeImeCommit(String text);
+    private static native void nativeImePreedit(String text);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         if (savedInstanceState != null) {
             saving = savedInstanceState.getString("saving");
+            lastSavedName = savedInstanceState.getString("lastSavedName");
+            String uriStr = savedInstanceState.getString("lastSavedUri");
+            if (uriStr != null) {
+                lastSavedUri = Uri.parse(uriStr);
+            }
         }
+        installImeHost();
     }
 
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putString("saving", saving);
+        outState.putString("lastSavedName", lastSavedName);
+        if (lastSavedUri != null) {
+            outState.putString("lastSavedUri", lastSavedUri.toString());
+        }
+    }
+
+    private void installImeHost() {
+        imeHost = new EditText(this);
+        imeHost.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        imeHost.setImeOptions(EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_ACTION_DONE);
+        imeHost.setAlpha(0.0f);
+        imeHost.setFocusable(true);
+        imeHost.setFocusableInTouchMode(true);
+        imeHost.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (imeSuppressWatcher) {
+                    return;
+                }
+                int cs = BaseInputConnection.getComposingSpanStart(s);
+                int ce = BaseInputConnection.getComposingSpanEnd(s);
+                if (cs >= 0 && ce > cs && ce <= s.length()) {
+                    // Commit any finalised prefix before the composing span.
+                    if (cs > 0) {
+                        String committed = s.subSequence(0, cs).toString();
+                        imeSuppressWatcher = true;
+                        s.delete(0, cs);
+                        imeSuppressWatcher = false;
+                        nativeImeCommit(committed);
+                    }
+                    int ncs = BaseInputConnection.getComposingSpanStart(s);
+                    int nce = BaseInputConnection.getComposingSpanEnd(s);
+                    if (ncs >= 0 && nce > ncs && nce <= s.length()) {
+                        nativeImePreedit(s.subSequence(ncs, nce).toString());
+                    }
+                } else if (s.length() > 0) {
+                    String committed = s.toString();
+                    imeSuppressWatcher = true;
+                    s.clear();
+                    imeSuppressWatcher = false;
+                    nativeImePreedit("");
+                    nativeImeCommit(committed);
+                } else {
+                    nativeImePreedit("");
+                }
+            }
+        });
+        imeHost.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE
+                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER)) {
+                Editable text = imeHost.getText();
+                if (text != null && text.length() > 0) {
+                    String committed = text.toString();
+                    imeSuppressWatcher = true;
+                    text.clear();
+                    imeSuppressWatcher = false;
+                    nativeImePreedit("");
+                    nativeImeCommit(committed);
+                }
+                return true;
+            }
+            return false;
+        });
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(1, 1);
+        addContentView(imeHost, lp);
+    }
+
+    /** Shows or hides Android's soft keyboard anchored to the CJK IME host. */
+    public void setImeVisible(boolean show) {
+        runOnUiThread(() -> {
+            InputMethodManager imm =
+                    (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm == null || imeHost == null) {
+                return;
+            }
+            if (show) {
+                imeHost.requestFocus();
+                imm.showSoftInput(imeHost, InputMethodManager.SHOW_IMPLICIT);
+            } else {
+                imm.hideSoftInputFromWindow(imeHost.getWindowToken(), 0);
+                imeHost.clearFocus();
+                nativeImePreedit("");
+            }
+        });
+    }
+
+    /** Reads plain text from Android's system clipboard (safe from native threads). */
+    public String getClipboardText() {
+        final AtomicReference<String> out = new AtomicReference<>(null);
+        Runnable read = () -> {
+            ClipboardManager cm =
+                    (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()) {
+                ClipData clip = cm.getPrimaryClip();
+                if (clip != null && clip.getItemCount() > 0) {
+                    CharSequence text = clip.getItemAt(0).coerceToText(this);
+                    if (text != null) {
+                        out.set(text.toString());
+                    }
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            read.run();
+        } else {
+            CountDownLatch latch = new CountDownLatch(1);
+            runOnUiThread(() -> {
+                try {
+                    read.run();
+                } finally {
+                    latch.countDown();
+                }
+            });
+            try {
+                latch.await(1000, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        return out.get();
+    }
+
+    /** Writes plain text to Android's system clipboard. */
+    public void setClipboardText(String text) {
+        runOnUiThread(() -> {
+            ClipboardManager cm =
+                    (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("Kreate", text == null ? "" : text));
+            }
+        });
     }
 
     private File documents() {
@@ -72,10 +236,20 @@ public class KreateActivity extends NativeActivity {
         });
     }
 
-    /** The system's save screen, for a copy of {@code path} under {@code name}. */
+    /**
+     * The system's save screen, for a copy of {@code path} under {@code name}.
+     * If the same filename was already saved to a persistent SAF URI, writes
+     * directly without re-opening the system picker.
+     */
     public void createDocument(String path, String name) {
+        if (lastSavedUri != null && name != null && name.equals(lastSavedName)) {
+            final Uri target = lastSavedUri;
+            new Thread(() -> takeOut(path, target)).start();
+            return;
+        }
         runOnUiThread(() -> {
             saving = path;
+            lastSavedName = name;
             Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType("application/octet-stream");
@@ -91,11 +265,20 @@ public class KreateActivity extends NativeActivity {
             return;
         }
         final Uri uri = data.getData();
+        try {
+            int flags = data.getFlags()
+                    & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            if (flags != 0) {
+                getContentResolver().takePersistableUriPermission(uri, flags);
+            }
+        } catch (Exception ignored) {
+        }
         if (request == OPEN) {
             new Thread(() -> bringIn(uri)).start();
         } else if (request == SAVE && saving != null) {
             final String from = saving;
             saving = null;
+            lastSavedUri = uri;
             new Thread(() -> takeOut(from, uri)).start();
         }
     }
@@ -142,13 +325,23 @@ public class KreateActivity extends NativeActivity {
     }
 
     private void takeOut(String from, Uri uri) {
-        try (InputStream in = new FileInputStream(from);
+        // Wait briefly if the native writer is still finishing the atomic file write.
+        File src = new File(from);
+        for (int attempt = 0; attempt < 20 && (!src.exists() || src.length() == 0); attempt++) {
+            try {
+                Thread.sleep(25);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        try (InputStream in = new FileInputStream(src);
              OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
             if (out == null) {
                 return;
             }
             copy(in, out);
-            say("Saved " + new File(from).getName());
+            say("Saved " + src.getName());
         } catch (Exception e) {
             say("Could not save the copy: " + e.getMessage());
         }

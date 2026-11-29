@@ -212,6 +212,57 @@ pub fn edge_signatures_from_mesh(mesh: &MeshData) -> Vec<EdgeSignature> {
         .collect()
 }
 
+/// Updates any child sketch/datum attached to a face of `host` via
+/// [`crate::Object::host_face`] after `host`'s evaluated mesh changes (e.g. an
+/// upstream extrude depth edit). Returns how many attachments moved.
+pub fn sync_face_attached_sketches(
+    doc: &mut crate::Document,
+    host: crate::ObjectId,
+    host_mesh: &MeshData,
+) -> usize {
+    let attached: Vec<(crate::ObjectId, FaceRef)> = doc
+        .objects()
+        .filter_map(|(id, o)| (o.parent == Some(host)).then_some((id, o.host_face?)))
+        .collect();
+    if attached.is_empty() {
+        return 0;
+    }
+    let sigs = face_signatures_from_mesh(host_mesh);
+    if sigs.is_empty() {
+        return 0;
+    }
+    let host_world = doc.world_transform(host);
+    let mut moved = 0usize;
+    for (child_id, face_ref) in attached {
+        let Some(resolved) = face_ref.resolve(&sigs) else {
+            continue;
+        };
+        let n = DVec3::from_array(resolved.normal).normalize_or_zero();
+        let old_c = DVec3::from_array(face_ref.center);
+        let new_c = DVec3::from_array(resolved.center);
+        // Shift strictly along the resolved face normal so planar sketch X/Y coordinates stay intact.
+        let delta_local = n * (new_c - old_c).dot(n);
+        if delta_local.length_squared() < 1e-18 {
+            continue;
+        }
+        let Some(child) = doc.object_mut(child_id) else {
+            continue;
+        };
+        // Convert host-local delta into child's transform space (accounting for parent_inverse).
+        let world_delta = host_world.transform_vector3(delta_local);
+        let child_parent_mat = host_world * child.parent_inverse;
+        let local_delta = child_parent_mat.inverse().transform_vector3(world_delta);
+        child.transform.translation += local_delta;
+        if let Some(hf) = &mut child.host_face {
+            hf.center = resolved.center;
+            hf.normal = resolved.normal;
+            hf.area = resolved.area;
+        }
+        moved += 1;
+    }
+    moved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +302,46 @@ mod tests {
         shuffled.reverse();
         let resolved = eref.resolve(&shuffled).expect("resolved");
         assert_eq!(resolved.index, picked.index);
+    }
+
+    #[test]
+    fn face_attached_sketch_follows_extrude_height_change() {
+        let mut doc = crate::Document::new();
+        // Host block extruded 10 mm high: z in [0, 0.01].
+        let mut mesh_10 = kreate_mesh::primitives::cube(1.0);
+        for p in mesh_10.positions_mut() {
+            p.x *= 0.04;
+            p.y *= 0.02;
+            p.z = (p.z + 0.5) * 0.01;
+        }
+        let host = doc.add_mesh_object("Plate", mesh_10);
+
+        // Sketch attached to the top face (+Z at z = 0.01).
+        let mut sketch = crate::Object::new("TopSketch", crate::ObjectData::Empty);
+        sketch.transform.translation = DVec3::new(0.0, 0.0, 0.01);
+        sketch.host_face = Some(FaceRef {
+            feature_order: 1,
+            normal: [0.0, 0.0, 1.0],
+            center: [0.0, 0.0, 0.01],
+            area: 0.04 * 0.02,
+            surface_kind: 0,
+        });
+        let sketch_id = doc.add_object(sketch);
+        doc.set_parent(sketch_id, Some(host)).unwrap();
+
+        // Extrude height changes from 10 mm to 25 mm.
+        let mut mesh_25 = kreate_mesh::primitives::cube(1.0);
+        for p in mesh_25.positions_mut() {
+            p.x *= 0.04;
+            p.y *= 0.02;
+            p.z = (p.z + 0.5) * 0.025;
+        }
+        let moved = sync_face_attached_sketches(&mut doc, host, &mesh_25);
+        assert_eq!(moved, 1);
+        let z = doc.world_transform(sketch_id).translation.z;
+        assert!(
+            (z - 0.025).abs() < 1e-5,
+            "top-face sketch did not follow extrude height to 0.025: got {z}"
+        );
     }
 }

@@ -271,6 +271,9 @@ pub struct Object {
     /// editor's Architecture panel), which makes the mesh again. Where it
     /// stands is not in it: that is the object's transform.
     pub generator: Option<String>,
+    /// Persistent reference to the host body face this sketch or datum is
+    /// attached to, so editing an upstream extrude/feature moves it automatically.
+    pub host_face: Option<crate::topo::FaceRef>,
 }
 
 impl Object {
@@ -311,6 +314,7 @@ impl Object {
             path: None,
             mate: None,
             generator: None,
+            host_face: None,
         }
     }
 

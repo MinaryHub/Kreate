@@ -3060,9 +3060,23 @@ param-fill-holes = 구멍 메우기
 param-remove-loose = 고립 꼭짓점 제거
 param-fix-normals = 면 방향 정렬
 print-bed-label = 프린터 베드
+print-bed-show = 3D 박스 표시
 print-bed-fits = 베드 안에 들어감 ({ $x } × { $y } × { $z } mm)
 print-bed-exceeds = 베드 크기 초과 ({ $x } × { $y } × { $z } mm)
 autosave-failed-badge = 자동 저장 실패
+touch-bar-toggle = 터치 단축키 바
+touch-undo = 실행 취소
+touch-redo = 다시 실행
+touch-mode = 모드 전환
+sheet-multi-page = 다중 페이지 PDF
+sheet-gdt-label = 기하공차 (GD&T)
+sheet-gdt-none = 없음
+sheet-gdt-flatness = 평면도
+sheet-gdt-perp = 직각도
+sheet-gdt-parallel = 평행도
+sheet-gdt-circular = 진원도
+sheet-gdt-concentric = 동심도
+sheet-gdt-position = 위치도
 
 
 

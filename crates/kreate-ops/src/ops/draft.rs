@@ -432,12 +432,33 @@ impl Operator for NewDrawing {
         if !reference.is_empty() {
             project::put(&mut drawing, reference);
         }
+        let host_face = host.map(|h| {
+            let to_host = doc.document().world_transform(h).inverse();
+            let center = to_host.transform_point3(location).to_array();
+            let normal = to_host
+                .transform_vector3(rotation * DVec3::Z)
+                .normalize_or_zero()
+                .to_array();
+            let feature_order = doc
+                .document()
+                .object(h)
+                .and_then(|o| o.features.iter().map(|f| f.order).max())
+                .unwrap_or(0);
+            kreate_scene::topo::FaceRef {
+                feature_order,
+                normal,
+                center,
+                area: 0.0,
+                surface_kind: 0,
+            }
+        });
         let d = doc.document_mut();
         let name = d.unique_object_name("Drawing");
         let mut object = Object::new(name, ObjectData::Empty);
         object.transform.translation = location;
         object.transform.rotation = rotation;
         object.drawing = Some(Box::new(drawing));
+        object.host_face = host_face;
         let id = d.add_object(object);
         if let Some(h) = host {
             let _ = d.set_parent(id, Some(h));

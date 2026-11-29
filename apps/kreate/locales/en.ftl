@@ -2689,9 +2689,23 @@ param-fill-holes = Fill Holes
 param-remove-loose = Remove Loose
 param-fix-normals = Fix Normals
 print-bed-label = Print Bed
+print-bed-show = Show 3D Box
 print-bed-fits = Fits bed ({ $x } × { $y } × { $z } mm)
 print-bed-exceeds = Exceeds bed ({ $x } × { $y } × { $z } mm)
 autosave-failed-badge = Autosave Failed
+touch-bar-toggle = Touch Shortcut Bar
+touch-undo = Undo
+touch-redo = Redo
+touch-mode = Mode
+sheet-multi-page = Multi-Page PDF
+sheet-gdt-label = GD&T Callout
+sheet-gdt-none = None
+sheet-gdt-flatness = Flatness
+sheet-gdt-perp = Perpendicularity
+sheet-gdt-parallel = Parallelism
+sheet-gdt-circular = Circularity
+sheet-gdt-concentric = Concentricity
+sheet-gdt-position = Position
 
 
 
