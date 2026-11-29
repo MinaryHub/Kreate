@@ -71,16 +71,19 @@ pub enum Provider {
     Gemini,
     /// ChatGPT, through OpenAI's Codex CLI.
     ChatGpt,
+    /// LG AI Research's EXAONE (K-EXAONE 2.5), directly over its HTTPS API.
+    Exaone,
     /// A model on this computer, through Ollama: no account, nothing sent
     /// away. Kreate runs the conversation itself; see [`crate::ollama`].
     Ollama,
 }
 
 impl Provider {
-    pub const ALL: [Provider; 4] = [
+    pub const ALL: [Provider; 5] = [
         Provider::Claude,
         Provider::Gemini,
         Provider::ChatGpt,
+        Provider::Exaone,
         Provider::Ollama,
     ];
 
@@ -90,6 +93,7 @@ impl Provider {
             Provider::Claude => "Claude",
             Provider::Gemini => "Gemini",
             Provider::ChatGpt => "ChatGPT",
+            Provider::Exaone => "EXAONE",
             Provider::Ollama => "Ollama",
         }
     }
@@ -101,6 +105,7 @@ impl Provider {
             Provider::Claude => Some(crate::ai_keys::Service::Anthropic),
             Provider::Gemini => Some(crate::ai_keys::Service::Google),
             Provider::ChatGpt => Some(crate::ai_keys::Service::OpenAi),
+            Provider::Exaone => Some(crate::ai_keys::Service::Exaone),
             Provider::Ollama => None,
         }
     }
@@ -111,12 +116,17 @@ impl Provider {
             Provider::Claude => ("claude", "KREATE_CLAUDE"),
             Provider::Gemini => ("gemini", "KREATE_GEMINI"),
             Provider::ChatGpt => ("codex", "KREATE_CODEX"),
+            Provider::Exaone => ("exaone", "KREATE_EXAONE"),
             Provider::Ollama => ("ollama", "KREATE_OLLAMA"),
         }
     }
 
     /// What to say when the tool is not installed.
     fn not_installed(self) -> String {
+        if self == Provider::Exaone {
+            return "EXAONE uses an API key directly — get one at https://docs.exaone.ai and save it under API keys, or set EXAONE_API_KEY."
+                .into();
+        }
         let (name, var) = self.command();
         let how = match self {
             Provider::Claude => "install Claude Code from https://claude.com/claude-code",
@@ -124,6 +134,7 @@ impl Provider {
                 "install the Antigravity CLI — in PowerShell: irm https://antigravity.google/cli/install.ps1 | iex — then run `agy` once to sign in with Google"
             }
             Provider::ChatGpt => "install the Codex CLI: npm install -g @openai/codex",
+            Provider::Exaone => unreachable!(),
             Provider::Ollama => "install Ollama from https://ollama.com",
         };
         format!(
@@ -143,6 +154,7 @@ impl Provider {
             // default, or one typed.
             Provider::Gemini => &[],
             Provider::ChatGpt => &["gpt-5", "gpt-5-codex"],
+            Provider::Exaone => &["k-exaone_v2.5"],
             Provider::Ollama => &[],
         }
     }
@@ -153,6 +165,7 @@ impl Provider {
             Provider::Claude => "claude",
             Provider::Gemini => "gemini",
             Provider::ChatGpt => "codex",
+            Provider::Exaone => "exaone",
             Provider::Ollama => "ollama",
         }
     }
@@ -189,6 +202,8 @@ impl Provider {
             // `agy --effort`; the Gemini CLI, kept for an API key, takes
             // none and is not given it.
             Provider::Gemini => &["low", "medium", "high", "xhigh", "max"],
+            // K-EXAONE 2.5 `reasoning_effort` levels.
+            Provider::Exaone => &["low", "high", "max"],
             // A model that thinks is let think, or told not to.
             Provider::Ollama => &["low", "high"],
         }
@@ -244,7 +259,7 @@ impl Provider {
             Provider::Claude => "claude",
             Provider::Gemini => "gemini",
             Provider::ChatGpt => "codex",
-            Provider::Ollama => return None,
+            Provider::Exaone | Provider::Ollama => return None,
         };
         let dir = crate::prefs::config_dir()?.join("agents").join(id);
         std::fs::create_dir_all(&dir).ok()?;
@@ -727,6 +742,9 @@ impl Chat {
         if provider == Provider::Ollama {
             return Err("Ollama runs on this computer and needs no sign-in.".into());
         }
+        if provider == Provider::Exaone {
+            return Err(provider.not_installed());
+        }
         let tool = find_cli(provider).ok_or_else(|| provider.not_installed())?;
         // The Gemini CLI signs in only where it can ask: in a terminal.
         if provider == Provider::Gemini {
@@ -735,7 +753,7 @@ impl Chat {
         let mut command = quiet_command(tool);
         match provider {
             // Turned away above: nothing to sign in to, or signed in apart.
-            Provider::Ollama | Provider::Gemini => {}
+            Provider::Ollama | Provider::Gemini | Provider::Exaone => {}
             Provider::Claude => {
                 command.args(["auth", "login"]);
             }
@@ -944,6 +962,9 @@ impl Chat {
         if provider == Provider::Ollama {
             return Err("Ollama runs on this computer and has no account to sign out of.".into());
         }
+        if provider == Provider::Exaone {
+            return Err("EXAONE uses an API key — forget it under API keys to disconnect.".into());
+        }
         self.reset();
         self.cancel_sign_in();
         let (tx, wake) = (self.side.0.clone(), Arc::clone(&self.wake));
@@ -1043,6 +1064,12 @@ impl Chat {
                         .into(),
                 )
             }
+            Provider::Exaone if has_pictures || has_pdfs => {
+                return Err(
+                    "EXAONE takes text files only. Pictures and PDFs: Claude, or ChatGPT for pictures."
+                        .into(),
+                )
+            }
             Provider::ChatGpt if has_pdfs => {
                 return Err("ChatGPT here cannot take PDFs. Claude can.".into())
             }
@@ -1053,13 +1080,18 @@ impl Chat {
             return self.send_local(words, attachments);
         }
         // When an API key is configured (in Kreate's key store or environment),
-        // talk directly to Anthropic / OpenAI / Gemini over HTTPS + kreate-mcp
-        // with no external CLI binary required. Set `KREATE_USE_CLI=1` to force
-        // the external CLI even when a key is present.
+        // talk directly to Anthropic / OpenAI / Gemini / EXAONE over HTTPS +
+        // kreate-mcp with no external CLI binary required. Set
+        // `KREATE_USE_CLI=1` to force an external CLI for CLI-backed providers.
         if let Some(api_key) = crate::ai_api::api_key_for(provider) {
-            if std::env::var_os("KREATE_USE_CLI").is_none() || find_cli(provider).is_none() {
+            if provider == Provider::Exaone
+                || std::env::var_os("KREATE_USE_CLI").is_none()
+                || find_cli(provider).is_none()
+            {
                 return self.send_direct_api(provider, api_key, words);
             }
+        } else if provider == Provider::Exaone {
+            return Err(provider.not_installed());
         }
         // Claude Code's turn, as JSON on its input, when it carries more than
         // words.
@@ -1074,7 +1106,9 @@ impl Chat {
         let mut command = quiet_command(&tool);
         let parse: fn(&str) -> Vec<Event> = match provider {
             // Sent by Kreate itself, above.
-            Provider::Ollama => return Err("Ollama is not a program to start".into()),
+            Provider::Ollama | Provider::Exaone => {
+                return Err(format!("{} is not a CLI program to start", provider.name()))
+            }
             Provider::Claude => {
                 let config = serde_json::json!({
                     "mcpServers": { "kreate": { "command": connector, "args": [] } }
@@ -1316,8 +1350,8 @@ impl Chat {
         Ok(())
     }
 
-    /// Runs a turn directly against Anthropic, OpenAI, or Gemini HTTPS APIs
-    /// using Kreate's own MCP tool loop — no external CLI binary required.
+    /// Runs a turn directly against Anthropic, OpenAI, Gemini, or EXAONE HTTPS
+    /// APIs using Kreate's own MCP tool loop — no external CLI binary required.
     fn send_direct_api(
         &mut self,
         provider: Provider,
@@ -1328,6 +1362,7 @@ impl Chat {
             "kreate-mcp was not found next to Kreate. Build it with `cargo build -p kreate-mcp`.",
         )?;
         let model = crate::ai_api::default_model(provider, self.cli_model.as_deref());
+        let effort = self.effort.clone();
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(crate::ollama::Stop::default());
         let (history, wake, halt) = (
@@ -1340,6 +1375,7 @@ impl Chat {
                 provider,
                 api_key,
                 model,
+                effort,
                 history,
                 words,
                 connector,
@@ -1505,10 +1541,8 @@ fn wants_sign_in(why: &str) -> bool {
 
 /// Who the provider's tool is signed in as.
 fn ask_account(provider: Provider) -> Account {
-    let Some(tool) = find_cli(provider) else {
-        return Account::Unavailable(provider.not_installed());
-    };
-    // A key kept in the settings answers before any account.
+    // A key kept in the settings (or environment) answers directly over HTTPS,
+    // even when no external CLI is installed.
     if let Some(tail) = provider.service().and_then(crate::ai_keys::tail) {
         return Account::SignedIn {
             // i18n-exempt: the key's last characters
@@ -1517,6 +1551,20 @@ fn ask_account(provider: Provider) -> Account {
             plan: None,
         };
     }
+    if crate::ai_api::api_key_for(provider).is_some() {
+        return Account::SignedIn {
+            // i18n-exempt: provider name + API key
+            email: format!("{} API key", provider.name()),
+            organisation: None,
+            plan: None,
+        };
+    }
+    if provider == Provider::Exaone {
+        return Account::Unavailable(provider.not_installed());
+    }
+    let Some(tool) = find_cli(provider) else {
+        return Account::Unavailable(provider.not_installed());
+    };
     match provider {
         Provider::Claude => {
             // Not logged in exits with 1 and still prints the answer, so the
@@ -1545,8 +1593,8 @@ fn ask_account(provider: Provider) -> Account {
             plan: None,
         },
         Provider::Gemini => gemini_account(),
-        // Asked through its endpoint, by `check_account`.
-        Provider::Ollama => Account::Checking,
+        // Asked through its endpoint, by `check_account`, or handled above.
+        Provider::Ollama | Provider::Exaone => Account::Checking,
         Provider::ChatGpt => match quiet_command(tool)
             .args(["login", "status"])
             .stdin(Stdio::null())
@@ -3030,5 +3078,41 @@ mod tests {
             parse_gemini_line(r#"{"type":"result","status":"success","stats":{}}"#),
             vec![Event::Done(None)]
         );
+    }
+
+    #[test]
+    fn exaone_provider_config_and_key_account_check() {
+        let _turn = CHOICES.lock();
+        crate::prefs::keep_to_a_test_folder();
+        assert_eq!(Provider::Exaone.name(), "EXAONE");
+        assert_eq!(
+            Provider::Exaone.service(),
+            Some(crate::ai_keys::Service::Exaone)
+        );
+        assert_eq!(Provider::Exaone.suggested_models(), &["k-exaone_v2.5"]);
+        assert_eq!(Provider::Exaone.efforts(), &["low", "high", "max"]);
+
+        crate::ai_keys::save(crate::ai_keys::Service::Exaone, "").unwrap();
+        if std::env::var_os("EXAONE_API_KEY").is_none() {
+            assert!(matches!(
+                ask_account(Provider::Exaone),
+                Account::Unavailable(ref msg) if msg.contains("docs.exaone.ai")
+            ));
+        }
+
+        crate::ai_keys::save(
+            crate::ai_keys::Service::Exaone,
+            "exaone-test-key-0123456789EXAO",
+        )
+        .unwrap();
+        assert_eq!(
+            ask_account(Provider::Exaone),
+            Account::SignedIn {
+                email: "API key …EXAO".into(),
+                organisation: None,
+                plan: None,
+            }
+        );
+        crate::ai_keys::save(crate::ai_keys::Service::Exaone, "").unwrap();
     }
 }

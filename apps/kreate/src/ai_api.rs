@@ -1,7 +1,8 @@
-//! Direct HTTPS AI API clients for Anthropic (Claude), OpenAI (ChatGPT), and
-//! Google (Gemini), running Kreate's MCP tool loop in-process over `ureq` +
-//! `rustls` with no external CLI binary (Claude Code, Codex, Gemini CLI, or
-//! Node.js) required whenever an API key is configured.
+//! Direct HTTPS AI API clients for Anthropic (Claude), OpenAI (ChatGPT),
+//! Google (Gemini), and LG AI Research (EXAONE), running Kreate's MCP tool
+//! loop in-process over `ureq` + `rustls` with no external CLI binary
+//! (Claude Code, Codex, Gemini CLI, or Node.js) required whenever an API key
+//! is configured.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -18,10 +19,11 @@ const MAX_RESULT_CHARS: usize = 24_000;
 const MAX_HISTORY_CHARS: usize = 160_000;
 const API_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const EXAONE_DEFAULT_MAX_TOKENS: u32 = 16_384;
 
 /// Resolves an API key for `provider` from Kreate's key store first, then from
 /// standard environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-/// `GEMINI_API_KEY`).
+/// `GEMINI_API_KEY`, `EXAONE_API_KEY`).
 pub fn api_key_for(provider: Provider) -> Option<String> {
     let service = provider.service()?;
     if let Some(k) = crate::ai_keys::key(service) {
@@ -50,12 +52,22 @@ pub fn default_model(provider: Provider, requested: Option<&str>) -> String {
                 other => other.to_string(),
             };
         }
+        // Normalise common K-EXAONE 2.5 spellings to the exact API model ID.
+        if provider == Provider::Exaone {
+            return match m.to_ascii_lowercase().as_str() {
+                "exaone" | "k-exaone" | "k-exaone-2.5" | "k-exaone-v2.5" | "k-exaone_v2.5" => {
+                    "k-exaone_v2.5".to_string()
+                }
+                _ => m.to_string(),
+            };
+        }
         return m.to_string();
     }
     match provider {
         Provider::Claude => "claude-sonnet-4-6".to_string(),
         Provider::ChatGpt => "gpt-4.1".to_string(),
         Provider::Gemini => "gemini-2.5-flash".to_string(),
+        Provider::Exaone => "k-exaone_v2.5".to_string(),
         Provider::Ollama => String::new(),
     }
 }
@@ -92,13 +104,28 @@ fn truncate_result(text: String) -> String {
     )
 }
 
-/// Runs one assistant turn against Anthropic, OpenAI, or Gemini directly over
-/// HTTPS, calling `kreate-mcp` tools until the model finishes answering.
+/// Builds an OpenAI-compatible `/chat/completions` URL from a base URL such as
+/// `https://api.exaone.ai`, `https://api.exaone.ai/v1`, or a full endpoint URL.
+fn chat_completions_url(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/chat/completions")
+    } else {
+        format!("{trimmed}/v1/chat/completions")
+    }
+}
+
+/// Runs one assistant turn against Anthropic, OpenAI, Gemini, or EXAONE
+/// directly over HTTPS, calling `kreate-mcp` tools until the model finishes
+/// answering.
 #[allow(clippy::too_many_arguments)]
 pub fn turn(
     provider: Provider,
     api_key: String,
     model: String,
+    effort: Option<String>,
     history: Arc<Mutex<Vec<Value>>>,
     words: String,
     connector: PathBuf,
@@ -112,7 +139,16 @@ pub fn turn(
         wake();
     };
     let end = run(
-        provider, &api_key, &model, &history, words, &connector, system, &stop, &say,
+        provider,
+        &api_key,
+        &model,
+        effort.as_deref(),
+        &history,
+        words,
+        &connector,
+        system,
+        &stop,
+        &say,
     )
     .err();
     say(Event::Done(end));
@@ -123,6 +159,7 @@ fn run(
     provider: Provider,
     api_key: &str,
     model: &str,
+    effort: Option<&str>,
     history: &Mutex<Vec<Value>>,
     words: String,
     connector: &Path,
@@ -169,17 +206,46 @@ fn run(
             stop,
             say,
         ),
-        Provider::ChatGpt => run_openai(
-            api_key,
-            model,
-            &full_system,
-            &mcp_tools,
-            &mut mcp,
-            history,
-            words,
-            stop,
-            say,
-        ),
+        Provider::ChatGpt => {
+            let endpoint = std::env::var("OPENAI_BASE_URL")
+                .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
+            let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
+            run_openai_compatible(
+                "OpenAI",
+                &url,
+                api_key,
+                model,
+                None,
+                None,
+                &full_system,
+                &mcp_tools,
+                &mut mcp,
+                history,
+                words,
+                stop,
+                say,
+            )
+        }
+        Provider::Exaone => {
+            let endpoint = std::env::var("EXAONE_BASE_URL")
+                .unwrap_or_else(|_| "https://api.exaone.ai/v1".to_string());
+            let url = chat_completions_url(&endpoint);
+            run_openai_compatible(
+                "EXAONE",
+                &url,
+                api_key,
+                model,
+                effort,
+                Some(EXAONE_DEFAULT_MAX_TOKENS),
+                &full_system,
+                &mcp_tools,
+                &mut mcp,
+                history,
+                words,
+                stop,
+                say,
+            )
+        }
         Provider::Gemini => run_gemini(
             api_key,
             model,
@@ -340,10 +406,48 @@ fn run_anthropic(
     Ok(())
 }
 
+/// Drops verbose `reasoning_content` / `reasoning` fields before storing an
+/// assistant message in conversation history so subsequent rounds stay compact.
+fn strip_reasoning_for_history(mut message: Value) -> Value {
+    if let Some(map) = message.as_object_mut() {
+        map.remove("reasoning_content");
+        map.remove("reasoning");
+    }
+    message
+}
+
+fn build_openai_request(
+    model: &str,
+    messages: &[Value],
+    tools: &[Value],
+    include_tools: bool,
+    reasoning_effort: Option<&str>,
+    max_tokens: Option<u32>,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+    });
+    if let Some(limit) = max_tokens {
+        body["max_tokens"] = json!(limit);
+    }
+    if let Some(effort) = reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
+        body["reasoning_effort"] = json!(effort);
+    }
+    if include_tools && !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
+    body
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_openai(
+fn run_openai_compatible(
+    label: &str,
+    url: &str,
     api_key: &str,
     model: &str,
+    reasoning_effort: Option<&str>,
+    max_tokens: Option<u32>,
     system: &str,
     mcp_tools: &[Value],
     mcp: &mut Connector,
@@ -376,9 +480,6 @@ fn run_openai(
         prune_history(&mut h, MAX_HISTORY_CHARS);
     }
 
-    let endpoint = std::env::var("OPENAI_BASE_URL")
-        .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-    let url = format!("{}/chat/completions", endpoint.trim_end_matches('/'));
     let auth = format!("Bearer {api_key}");
 
     for round in 0..=MAX_ROUNDS {
@@ -390,15 +491,16 @@ fn run_openai(
             prune_history(&mut h, MAX_HISTORY_CHARS);
             h.clone()
         };
-        let mut body = json!({
-            "model": model,
-            "messages": messages,
-        });
-        if round < MAX_ROUNDS && !tools.is_empty() {
-            body["tools"] = json!(tools);
-        }
+        let body = build_openai_request(
+            model,
+            &messages,
+            &tools,
+            round < MAX_ROUNDS,
+            reasoning_effort,
+            max_tokens,
+        );
         let resp_text = crate::http::post_text(
-            &url,
+            url,
             &[
                 ("Content-Type", "application/json"),
                 ("Authorization", &auth),
@@ -408,13 +510,13 @@ fn run_openai(
             MAX_RESPONSE_BYTES,
         )?;
         let resp: Value =
-            serde_json::from_str(&resp_text).map_err(|e| format!("OpenAI invalid JSON: {e}"))?;
+            serde_json::from_str(&resp_text).map_err(|e| format!("{label} invalid JSON: {e}"))?;
         if let Some(err) = resp
             .get("error")
-            .and_then(|e| e.get("message"))
+            .and_then(|e| e.get("message").or(Some(e)))
             .and_then(Value::as_str)
         {
-            return Err(format!("OpenAI: {err}"));
+            return Err(format!("{label}: {err}"));
         }
         let message = resp
             .get("choices")
@@ -422,21 +524,33 @@ fn run_openai(
             .and_then(|c| c.first())
             .and_then(|c| c.get("message"))
             .cloned()
-            .ok_or("OpenAI returned no message")?;
-        if let Some(text) = message.get("content").and_then(Value::as_str) {
-            if !text.is_empty() {
-                say(Event::TextPart(text.to_string()));
-            }
-        }
+            .ok_or_else(|| format!("{label} returned no message"))?;
         let tool_calls = message
             .get("tool_calls")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let content_text = message
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(text) = content_text {
+            say(Event::TextPart(text.to_string()));
+        } else if tool_calls.is_empty() {
+            // If a reasoning model exhausted max_tokens before emitting `content`,
+            // surface `reasoning_content` instead of showing a blank reply.
+            if let Some(reasoning) = message
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                say(Event::TextPart(reasoning.to_string()));
+            }
+        }
         history
             .lock()
             .map_err(|_| "conversation lock poisoned")?
-            .push(message);
+            .push(strip_reasoning_for_history(message));
         if tool_calls.is_empty() {
             return Ok(());
         }
@@ -637,6 +751,53 @@ mod tests {
         );
         assert_eq!(default_model(Provider::ChatGpt, None), "gpt-4.1");
         assert_eq!(default_model(Provider::Gemini, None), "gemini-2.5-flash");
+        assert_eq!(default_model(Provider::Exaone, None), "k-exaone_v2.5");
+        assert_eq!(
+            default_model(Provider::Exaone, Some("k-exaone-2.5")),
+            "k-exaone_v2.5"
+        );
+        assert_eq!(
+            default_model(Provider::Exaone, Some("exaone-v4.5_33b")),
+            "exaone-v4.5_33b"
+        );
+    }
+
+    #[test]
+    fn exaone_url_and_request_builder_handle_base_url_and_reasoning() {
+        assert_eq!(
+            chat_completions_url("https://api.exaone.ai"),
+            "https://api.exaone.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://api.exaone.ai/v1/"),
+            "https://api.exaone.ai/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_completions_url("https://api.exaone.ai/v1/chat/completions"),
+            "https://api.exaone.ai/v1/chat/completions"
+        );
+        let req = build_openai_request(
+            "k-exaone_v2.5",
+            &[json!({"role": "user", "content": "hi"})],
+            &[json!({"type": "function", "function": {"name": "ping"}})],
+            true,
+            Some("low"),
+            Some(16_384),
+        );
+        assert_eq!(req["model"], "k-exaone_v2.5");
+        assert_eq!(req["reasoning_effort"], "low");
+        assert_eq!(req["max_tokens"], 16_384);
+        assert!(req["tools"].is_array());
+
+        let cleaned = strip_reasoning_for_history(json!({
+            "role": "assistant",
+            "content": "done",
+            "reasoning_content": "long internal chain of thought",
+            "tool_calls": [{"id": "1"}]
+        }));
+        assert!(cleaned.get("reasoning_content").is_none());
+        assert_eq!(cleaned["content"], "done");
+        assert!(cleaned["tool_calls"].is_array());
     }
 
     #[test]

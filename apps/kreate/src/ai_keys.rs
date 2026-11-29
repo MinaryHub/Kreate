@@ -18,16 +18,23 @@ pub enum Service {
     Anthropic,
     Google,
     OpenAi,
+    Exaone,
 }
 
 impl Service {
-    pub const ALL: [Service; 3] = [Service::Anthropic, Service::Google, Service::OpenAi];
+    pub const ALL: [Service; 4] = [
+        Service::Anthropic,
+        Service::Google,
+        Service::OpenAi,
+        Service::Exaone,
+    ];
 
     fn file(self) -> &'static str {
         match self {
             Service::Anthropic => "anthropic",
             Service::Google => "gemini",
             Service::OpenAi => "openai",
+            Service::Exaone => "exaone",
         }
     }
 
@@ -37,6 +44,7 @@ impl Service {
             Service::Anthropic => "Claude (Anthropic)",
             Service::Google => "Gemini (Google)",
             Service::OpenAi => "ChatGPT (OpenAI)",
+            Service::Exaone => "EXAONE (LG AI Research)",
         }
     }
 
@@ -46,6 +54,7 @@ impl Service {
             Service::Anthropic => "https://console.anthropic.com/settings/keys",
             Service::Google => "https://aistudio.google.com/apikey",
             Service::OpenAi => "https://platform.openai.com/api-keys",
+            Service::Exaone => "https://docs.exaone.ai",
         }
     }
 
@@ -56,6 +65,7 @@ impl Service {
             Service::Anthropic => &["ANTHROPIC_API_KEY"],
             Service::Google => &["GEMINI_API_KEY"],
             Service::OpenAi => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            Service::Exaone => &["EXAONE_API_KEY"],
         }
     }
 }

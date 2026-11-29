@@ -10,6 +10,15 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **LG AI Research EXAONE API integration**: direct HTTPS API support for
+  EXAONE (`K-EXAONE 2.5` / `k-exaone_v2.5`, OpenAI-compatible
+  `https://api.exaone.ai/v1/chat/completions`, `EXAONE_API_KEY` &
+  `EXAONE_BASE_URL` overrides) with in-process MCP tool calling, configurable
+  `reasoning_effort` (`low` / `high` / `max`), and API key storage in the Chat
+  panel (`EXAONE (LG AI Research)`).
+
 ## [0.18.0] - 2026-11-29
 
 ### Added
