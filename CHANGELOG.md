@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-11-30
+
 ### Fixed
 
 - **API keys UI drawer & Preferences section**: fixed an `egui::Id` scope
@@ -1342,7 +1344,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.19.1...HEAD
+[0.19.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.19.1
 [0.19.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.19.0
 [0.18.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.18.0
 [0.17.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.17.0
