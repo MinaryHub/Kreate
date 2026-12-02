@@ -1,21 +1,27 @@
-//! Generates repository screenshots (`screenshots/01..06.png`) and multi-frame
+//! Generates repository screenshots (`screenshots/01..08.png`) and multi-frame
 //! animation sequences (`target/gif-frames/{overview,gears,humanoid}/`) using
-//! the real application shell, operators, PBR/studio renderer, and overlays.
+//! the real application shell, operators, studio HDRI PBR/path-traced renderer,
+//! material preview orb, and overlays.
 //!
 //! Run manually when updating visual documentation:
-//! `cargo test -p kreate --test media -- --ignored --nocapture`
+//! `cargo test -j 1 -p kreate --test media -- --ignored --nocapture`
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use kreate::material_preview::MaterialPreview;
 use kreate::scenelights;
 use kreate_math::{DQuat, DVec3, Srgb, Vec3};
 use kreate_ops::operator::{Context, Mode};
 use kreate_ops::{History, OperatorRegistry, PropertyMap, PropertyValue as V};
+use kreate_render::studio::Preset as StudioPreset;
 use kreate_render::viewport::{Draw, ShadingMode, Viewport};
 use kreate_render::{Camera, GpuOptions, Projection, RenderMeshCpu};
 use kreate_scene::animation::{bone_path, Action, Interpolation};
 use kreate_scene::armature::{Armature, Bone};
 use kreate_scene::document::{Collection, Material, Object, ObjectData, ObjectId};
+use kreate_scene::material_library;
 use kreate_scene::Document;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -28,6 +34,12 @@ struct ShotSpec<'a> {
     mode: Mode,
     edit_mode: bool,
     shading: ShadingMode,
+    /// Enable GPU compute path tracing (requires `ShadingMode::Rendered`).
+    path_trace: bool,
+    /// Number of path-traced or temporal supersampling frames to accumulate.
+    samples: u32,
+    /// Studio HDRI room preset used for reflections in Material/Rendered modes.
+    studio_preset: Option<StudioPreset>,
     centre: DVec3,
     radius: f64,
     rotation: DQuat,
@@ -46,9 +58,11 @@ struct MediaRig {
     egui_renderer: egui_wgpu::Renderer,
     vp_id: egui::TextureId,
     viewport: Viewport,
+    material_preview: MaterialPreview,
     readback: wgpu::Buffer,
     registry: OperatorRegistry,
     keymap: kreate_input::Keymap,
+    loaded_env: Option<StudioPreset>,
 }
 
 impl MediaRig {
@@ -99,6 +113,7 @@ impl MediaRig {
             &vp_sampled,
             wgpu::FilterMode::Linear,
         );
+        let material_preview = MaterialPreview::new(&gpu.device, &mut egui_renderer);
 
         let viewport = Viewport::new(&gpu.device, FORMAT, w, h);
         let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -123,10 +138,35 @@ impl MediaRig {
             egui_renderer,
             vp_id,
             viewport,
+            material_preview,
             readback,
             registry,
             keymap,
+            loaded_env: None,
         })
+    }
+
+    fn sync_environment(&mut self, preset: Option<StudioPreset>) {
+        if self.loaded_env == preset {
+            return;
+        }
+        match preset {
+            Some(room) => {
+                let pixels = kreate_render::studio::equirect_of(room);
+                self.viewport.set_environment(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    kreate_render::studio::WIDTH,
+                    kreate_render::studio::HEIGHT,
+                    &pixels,
+                );
+            }
+            None => {
+                self.viewport
+                    .clear_environment(&self.gpu.device, &self.gpu.queue);
+            }
+        }
+        self.loaded_env = preset;
     }
 
     fn render_to_png(
@@ -148,6 +188,8 @@ impl MediaRig {
         state.length_unit = spec.doc.design.length_unit.metres();
         state.view_status.shading = spec.shading;
         state.view_status.orthographic = spec.ortho;
+        state.view_status.overlays.path_trace = spec.path_trace;
+        state.view_status.samples = if spec.path_trace { spec.samples } else { 0 };
         state.timeline = kreate_ui::timeline::TimelineView {
             frame: spec.doc.playback.frame,
             start: spec.doc.playback.start,
@@ -168,9 +210,15 @@ impl MediaRig {
 
         self.viewport.shading = spec.shading;
         self.viewport.path_trace = false;
+        self.viewport.path_trace_when_still = false;
+        self.viewport.path_trace_denoise = spec.path_trace;
+        self.viewport.path_trace_bounces = 4;
+        self.viewport.sample_cap = Some(spec.samples.max(1));
         self.viewport.show_grid = spec.shading != ShadingMode::Rendered;
         self.viewport.show_ground_shadow = spec.shading != ShadingMode::Rendered;
         self.viewport.show_elements = spec.edit_mode;
+        self.viewport.show_wireframe = spec.edit_mode;
+        self.viewport.show_feature_edges = !matches!(spec.mode, Mode::Sculpt | Mode::Pose);
 
         let raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -186,6 +234,9 @@ impl MediaRig {
         let mut texture_deltas: Vec<(egui::TextureId, egui::epaint::ImageDelta)> = Vec::new();
         let mut camera = Camera::default();
 
+        // Warm up egui layout, compute exact viewport size, and check if a
+        // Material Preview orb was requested so we can render it before the
+        // final UI pass.
         for pass in 0..4 {
             let mut input = raw_input.clone();
             input.time = Some(pass as f64 * 0.25);
@@ -228,14 +279,60 @@ impl MediaRig {
             );
             uv_extent = self.viewport.uv_extent();
             texture_deltas.extend(output.textures_delta.set.iter().cloned());
+
+            // Render the requested 256x256 material preview orb once layout settles.
+            if pass == 2 {
+                if let Some(of) = state.material_preview_wanted.take() {
+                    for _ in 0..8 {
+                        let mut enc = self.gpu.device.create_command_encoder(
+                            &wgpu::CommandEncoderDescriptor {
+                                label: Some("media-mat-preview"),
+                            },
+                        );
+                        let drew = self.material_preview.draw(
+                            &self.gpu.device,
+                            &self.gpu.queue,
+                            &mut enc,
+                            spec.doc,
+                            of,
+                            false,
+                        );
+                        self.gpu.queue.submit(Some(enc.finish()));
+                        self.gpu
+                            .device
+                            .poll(wgpu::PollType::wait_indefinitely())
+                            .expect("preview poll");
+                        if !drew || !self.material_preview.accumulating() {
+                            break;
+                        }
+                    }
+                    state.material_preview = Some(self.material_preview.id);
+                }
+            }
+
             last_output = Some(output);
         }
         let output = last_output.expect("egui passes ran");
 
         let materials = kreate::materials::Materials::compile(spec.doc);
         if matches!(spec.shading, ShadingMode::Material | ShadingMode::Rendered) {
-            let preview = spec.shading == ShadingMode::Material;
-            let light = preview.then(|| scenelights::material_preview(camera.rotation));
+            let preview_room = spec.studio_preset;
+            let use_preview_rig = spec.shading == ShadingMode::Material;
+            let light = use_preview_rig.then(|| {
+                scenelights::material_preview_in(
+                    camera.rotation,
+                    preview_room.unwrap_or(StudioPreset::Studio),
+                )
+            });
+
+            self.sync_environment(preview_room);
+            self.viewport.backdrop = if use_preview_rig {
+                Some([[0.09, 0.105, 0.135], [0.17, 0.19, 0.23]])
+            } else if preview_room.is_some() {
+                Some([[0.04, 0.05, 0.07], [0.09, 0.11, 0.14]])
+            } else {
+                None
+            };
             self.viewport.set_world(
                 light
                     .as_ref()
@@ -257,6 +354,13 @@ impl MediaRig {
             );
             self.viewport
                 .set_lights(&self.gpu.device, &self.gpu.queue, camera.eye(), &lights);
+
+            let transmissive: Vec<f32> = materials
+                .compiled
+                .iter()
+                .map(|c| c.transmission())
+                .collect();
+            self.viewport.set_transmissive(&transmissive);
 
             let tex_pixels: Vec<Vec<kreate::materials::TextureImage>> = materials
                 .compiled
@@ -286,11 +390,13 @@ impl MediaRig {
                 .and_then(|id| spec.doc.world(id))
                 .map(|w| (w.rotation as f32, w.strength as f32))
                 .unwrap_or((0.0, 1.0));
+            let (w_rot, w_str) = light.as_ref().map_or((w_rot, w_str), |p| (p.yaw, 1.0));
             self.viewport.set_world_shape(&self.gpu.queue, w_rot, w_str);
         }
 
         let mut cache = kreate_scene::modifier::ModifierCache::new();
         let eval_ctx = kreate_scene::modifier::EvalCtx::still();
+        let mut evaluated_meshes: Vec<(ObjectId, Arc<kreate_mesh::MeshData>)> = Vec::new();
         let uploaded: Vec<(ObjectId, kreate_render::GpuMesh, u32, Vec<u32>)> = spec
             .doc
             .objects()
@@ -306,6 +412,7 @@ impl MediaRig {
                 } else {
                     mesh
                 };
+                evaluated_meshes.push((id, Arc::clone(&mesh)));
                 let tint = spec
                     .doc
                     .material_at(id, 0)
@@ -329,13 +436,101 @@ impl MediaRig {
             })
             .collect();
 
+        // Upload full BVH & shader graph scene to the GPU compute path tracer when requested.
+        if spec.path_trace && spec.shading == ShadingMode::Rendered {
+            let traced_materials = materials.for_tracer(spec.doc);
+            let images = &traced_materials.images;
+            let surfaces = traced_materials.surfaces.clone();
+
+            type Shape = (
+                Vec<[f32; 3]>,
+                Vec<[f32; 2]>,
+                Vec<kreate_math::Vec3>,
+                Vec<u32>,
+                Vec<u32>,
+                Vec<kreate_render::mesh_gpu::Submesh>,
+            );
+            let mut shapes: HashMap<usize, Shape> = HashMap::new();
+            for (_, mesh) in &evaluated_meshes {
+                shapes.entry(Arc::as_ptr(mesh) as usize).or_insert_with(|| {
+                    let cpu = RenderMeshCpu::extract(mesh);
+                    (
+                        cpu.positions.iter().map(|p| p.0).collect(),
+                        cpu.uvs.clone(),
+                        cpu.normals
+                            .iter()
+                            .map(|n| kreate_render::mesh_gpu::oct_decode(*n))
+                            .collect(),
+                        cpu.indices,
+                        cpu.colors,
+                        cpu.submeshes,
+                    )
+                });
+            }
+            let placed: Vec<_> = evaluated_meshes
+                .iter()
+                .map(|(id, mesh)| {
+                    let key = Arc::as_ptr(mesh) as usize;
+                    let shape = &shapes[&key];
+                    (
+                        key,
+                        spec.doc.world_transform(*id),
+                        materials.index_of(spec.doc, *id),
+                        materials.runs_of(spec.doc, *id, &shape.5),
+                    )
+                })
+                .collect();
+            let pt_meshes: Vec<kreate_render::pathtrace::PtMesh<'_>> = placed
+                .iter()
+                .map(|(key, transform, surface, runs)| {
+                    let (positions, uvs, normals, indices, colors, _) = &shapes[key];
+                    kreate_render::pathtrace::PtMesh {
+                        positions,
+                        uvs,
+                        normals,
+                        colors,
+                        indices,
+                        transform: *transform,
+                        surface: *surface,
+                        runs,
+                    }
+                })
+                .collect();
+            let pt_images: Vec<kreate_render::pathtrace::PtImage<'_>> = images
+                .iter()
+                .map(|i| kreate_render::pathtrace::PtImage {
+                    width: i.width,
+                    height: i.height,
+                    pixels: &i.pixels,
+                    color: i.kind == kreate_render::material::TextureKind::Color,
+                })
+                .collect();
+
+            self.viewport.path_trace = true;
+            self.viewport.set_path_trace_scene(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &pt_meshes,
+                &surfaces,
+                &pt_images,
+                &traced_materials.materials(),
+            );
+        } else {
+            self.viewport.clear_path_trace(&self.gpu.device);
+            self.viewport.path_trace = false;
+        }
+
         let mut draws: Vec<Draw> = uploaded
             .iter()
             .map(|(id, m, mat_idx, slots)| {
+                let show_selected = !spec.edit_mode
+                    && spec.mode != Mode::Sculpt
+                    && spec.shading != ShadingMode::Rendered
+                    && spec.doc.selection.contains(*id);
                 Draw::new(m, spec.doc.world_transform(*id))
                     .with_material(*mat_idx)
                     .with_materials(slots)
-                    .selected(!spec.edit_mode && spec.doc.selection.contains(*id))
+                    .selected(show_selected)
             })
             .collect();
 
@@ -365,16 +560,35 @@ impl MediaRig {
             &marker_points,
         );
 
+        // Accumulate temporal supersampling or path-traced samples cleanly.
+        let total_passes = spec.samples.max(1);
+        for pass_i in 0..total_passes {
+            let mut vp_enc =
+                self.gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("media-viewport-pass"),
+                    });
+            self.viewport
+                .prepare(&self.gpu.device, &self.gpu.queue, &camera, &mut draws);
+            self.viewport.render(&mut vp_enc, &self.vp_view, &draws);
+            self.gpu.queue.submit(Some(vp_enc.finish()));
+            self.gpu
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("viewport poll");
+            if pass_i + 1 < total_passes && !self.viewport.accumulating() {
+                break;
+            }
+        }
+
+        // Composite final egui shell around the rendered viewport texture.
         let mut encoder = self
             .gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("media-frame"),
             });
-        self.viewport
-            .prepare(&self.gpu.device, &self.gpu.queue, &camera, &mut draws);
-        self.viewport.render(&mut encoder, &self.vp_view, &draws);
-
         let paint_jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
         for (id, delta) in &texture_deltas {
             self.egui_renderer
@@ -468,7 +682,12 @@ impl MediaRig {
         }
         image::save_buffer(out_path, &rgb, self.w, self.h, image::ColorType::Rgb8)
             .expect("write png");
-        eprintln!("wrote {}", out_path.display());
+        eprintln!(
+            "wrote {} (path_trace={}, samples={})",
+            out_path.display(),
+            self.viewport.path_tracing(),
+            self.viewport.path_trace_samples()
+        );
     }
 }
 
@@ -488,18 +707,43 @@ fn run_op(
         .unwrap_or_else(|e| panic!("{op} failed: {e}"));
 }
 
-fn assign_mat(doc: &mut Document, id: ObjectId, mat: Material) {
+fn assign_mat(
+    doc: &mut Document,
+    id: ObjectId,
+    mat: Material,
+) -> kreate_scene::document::MaterialId {
     let mid = doc.add_material(mat);
     if let Some(mesh_id) = doc.object(id).and_then(|o| o.mesh()) {
         doc.set_mesh_slot(mesh_id, 0, Some(mid));
     }
+    mid
+}
+
+fn physical_mat(id: &str, name: &str) -> Material {
+    material_library::find(id)
+        .unwrap_or_else(|| panic!("physical material {id} not found"))
+        .material(name)
+}
+
+fn smooth_shade(mesh: &mut kreate_mesh::MeshData) {
+    let nf = mesh.num_faces() as usize;
+    mesh.attributes_mut().insert(
+        kreate_mesh::attribute::names::SHADE_SMOOTH,
+        kreate_mesh::attribute::Domain::Face,
+        kreate_mesh::attribute::AttrData::Bool(Arc::new(vec![true; nf])),
+    );
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn world_basis() -> [Vec3; 3] {
     [Vec3::X, Vec3::Y, Vec3::Z]
 }
 
-// --- Scene 1: Mechanical Gearbox Assembly ( + Meshing Gear Train ) -----------
+// --- Scene 1: Precision Mechanical Gearbox Assembly (+ Fasteners & Spring) ---
 
 fn build_mechanical_scene(
     r: &OperatorRegistry,
@@ -508,7 +752,6 @@ fn build_mechanical_scene(
     let mut h = History::new();
     let mut doc = Document::new();
     kreate::startup::starting_scene(&mut doc);
-    // Remove default startup cube, keep Sun & Camera.
     let cube = doc
         .objects()
         .find(|(_, o)| o.mesh().is_some())
@@ -518,30 +761,24 @@ fn build_mechanical_scene(
     }
     doc.design.length_unit = kreate_reflect::LengthUnit::Millimetres;
 
-    // Baseplate: 196 x 116 x 10 mm anodized dark aluminium (`cube(2.0)` spans -1..+1)
+    // Anodized dark aluminium baseplate: 200 x 124 x 10 mm
     let plate_mesh = {
         let mut m = kreate_mesh::primitives::cube(2.0);
         for p in m.positions_mut() {
-            *p = Vec3::new(p.x * 0.098, p.y * 0.058, p.z * 0.005);
+            *p = Vec3::new(p.x * 0.100, p.y * 0.062, p.z * 0.005);
         }
         m
     };
-    let plate = doc.add_mesh_object("Baseplate 196x116", plate_mesh);
-    doc.object_mut(plate).unwrap().transform.translation = DVec3::new(0.030, 0.0, -0.005);
+    let plate = doc.add_mesh_object("Baseplate 200x124", plate_mesh);
+    doc.object_mut(plate).unwrap().transform.translation = DVec3::new(0.032, 0.0, -0.005);
     assign_mat(
         &mut doc,
         plate,
-        Material {
-            name: "Anodized Slate".into(),
-            base_color: Srgb::new(0.18, 0.20, 0.25).as_reflectance(),
-            metallic: 0.75,
-            roughness: 0.30,
-            ..Default::default()
-        },
+        physical_mat("anodized_aluminum_black", "Anodized Black Aluminium"),
     );
 
-    // Meshed Helical Gear Pair: module index 6 ("2" mm), z1 = 36, z2 = 24
-    // Centre distance = 2 * (36 + 24) / 2 = 60 mm = 0.060 m
+    // Meshed Helical Gear Pair: module index 6 (2 mm), z1 = 36, z2 = 24
+    // Centre distance = 2 * (36 + 24) / 2 = 60 mm
     run_op(
         r,
         &mut h,
@@ -560,12 +797,12 @@ fn build_mechanical_scene(
 
     let gear_main = doc
         .objects()
-        .find(|(_, o)| o.name.contains("36"))
+        .find(|(_, o)| o.name.contains("z36"))
         .map(|(id, _)| id)
         .expect("main gear");
     let gear_pinion = doc
         .objects()
-        .find(|(_, o)| o.name.contains("24"))
+        .find(|(_, o)| o.name.contains("z24"))
         .map(|(id, _)| id)
         .expect("pinion gear");
 
@@ -577,28 +814,42 @@ fn build_mechanical_scene(
     doc.object_mut(gear_pinion).unwrap().transform.rotation =
         DQuat::from_rotation_z(-angle_rad * (36.0 / 24.0)) * pinion_base_rot;
 
-    assign_mat(
-        &mut doc,
-        gear_main,
-        Material {
-            name: "Naval Brass".into(),
-            base_color: Srgb::new(0.90, 0.66, 0.24).as_reflectance(),
-            metallic: 0.88,
-            roughness: 0.24,
-            ..Default::default()
-        },
-    );
+    assign_mat(&mut doc, gear_main, physical_mat("brass", "Naval Brass"));
     assign_mat(
         &mut doc,
         gear_pinion,
-        Material {
-            name: "Hardened Steel".into(),
-            base_color: Srgb::new(0.76, 0.80, 0.86).as_reflectance(),
-            metallic: 0.82,
-            roughness: 0.26,
-            ..Default::default()
-        },
+        physical_mat("brushed_steel", "Hardened Brushed Steel"),
     );
+
+    // 4 corner ISO 4762 M6 stainless steel socket head cap screws seated flush on the baseplate
+    let bolt_mat = doc.add_material(physical_mat("stainless_steel", "Stainless Steel"));
+    for (bx, by) in [
+        (-0.056, -0.048),
+        (0.120, -0.048),
+        (-0.056, 0.048),
+        (0.120, 0.048),
+    ] {
+        run_op(
+            r,
+            &mut h,
+            &mut doc,
+            Mode::Object,
+            "object.add_fastener",
+            &[
+                ("kind", V::Enum(0)), // ISO 4762 cap screw
+                ("size", V::Enum(5)), // M6
+                ("length", V::Float(0.010)),
+                ("thread", V::Bool(true)),
+                ("at_cursor", V::Bool(false)),
+                ("location", V::Vec3([bx, by, 0.0])),
+            ],
+        );
+        if let Some(bid) = doc.selection.active {
+            if let Some(mid) = doc.object(bid).and_then(|o| o.mesh()) {
+                doc.set_mesh_slot(mid, 0, Some(bolt_mat));
+            }
+        }
+    }
 
     // Shafts & Bearings at x=0 and x=pinion_pos.x
     run_op(
@@ -659,14 +910,32 @@ fn build_mechanical_scene(
             ("location", V::Vec3([pinion_pos.x, pinion_pos.y, 0.002])),
         ],
     );
+    // Tensioner coil spring mounted beside the pinion
+    run_op(
+        r,
+        &mut h,
+        &mut doc,
+        Mode::Object,
+        "object.add_spring",
+        &[
+            ("kind", V::Enum(0)),
+            ("wire", V::Float(0.0024)),
+            ("diameter", V::Float(0.016)),
+            ("coils", V::Float(7.0)),
+            ("length", V::Float(0.036)),
+            ("at_cursor", V::Bool(false)),
+            ("location", V::Vec3([0.104, 0.024, 0.0])),
+        ],
+    );
+    if let Some(sid) = doc.selection.active {
+        assign_mat(
+            &mut doc,
+            sid,
+            physical_mat("copper", "Phosphor Bronze Spring"),
+        );
+    }
 
-    let steel = doc.add_material(Material {
-        name: "Chrome Steel".into(),
-        base_color: Srgb::new(0.72, 0.76, 0.82).as_reflectance(),
-        metallic: 0.82,
-        roughness: 0.22,
-        ..Default::default()
-    });
+    let chrome = doc.add_material(physical_mat("chrome", "Polished Chrome Steel"));
     let shaft_ids: Vec<ObjectId> = doc
         .objects()
         .filter(|(id, o)| {
@@ -680,7 +949,7 @@ fn build_mechanical_scene(
         .collect();
     for id in shaft_ids {
         if let Some(mid) = doc.object(id).and_then(|o| o.mesh()) {
-            doc.set_mesh_slot(mid, 0, Some(steel));
+            doc.set_mesh_slot(mid, 0, Some(chrome));
         }
     }
 
@@ -715,7 +984,7 @@ fn build_mechanical_scene(
     (doc, h, gear_main, gear_pinion)
 }
 
-// --- Scene 2: Rendered Still Life (Ceramic Vase, Mug, Glass Sphere) ----------
+// --- Scene 2: Path-Traced PBR Still Life & Procedural Shader Nodes -----------
 
 fn build_rendered_scene(r: &OperatorRegistry) -> (Document, History, ObjectId) {
     use kreate_scene::feature::AXIS_Y;
@@ -724,34 +993,24 @@ fn build_rendered_scene(r: &OperatorRegistry) -> (Document, History, ObjectId) {
     let mut doc = Document::new();
     doc.design.length_unit = kreate_reflect::LengthUnit::Millimetres;
 
-    // Wide studio table so no horizon seam cuts across behind the still life
+    // Procedural Walnut Wood Studio Tabletop (full shader graph wood grain!)
     let mut table_mesh = kreate_mesh::primitives::cube(1.0);
     for p in table_mesh.positions_mut() {
-        *p = Vec3::new(p.x * 3.5, p.y * 3.5, (p.z - 1.0) * 0.02);
+        *p = Vec3::new(p.x * 2.8, p.y * 2.8, (p.z - 1.0) * 0.025);
     }
-    let table = doc.add_mesh_object("Studio Table", table_mesh);
-    assign_mat(
-        &mut doc,
-        table,
-        Material {
-            name: "Warm Clay Table".into(),
-            base_color: Srgb::new(0.76, 0.53, 0.36).as_reflectance(),
-            metallic: 0.0,
-            roughness: 0.58,
-            ..Default::default()
-        },
-    );
+    let table = doc.add_mesh_object("Walnut Studio Table", table_mesh);
+    assign_mat(&mut doc, table, physical_mat("walnut", "American Walnut"));
 
-    // Smoothly curved Revolved Ceramic Vase via dense profile points
+    // Smoothly curved Revolved Glazed Ceramic Vase
     run_op(r, &mut h, &mut doc, Mode::Object, "sketch.new", &[]);
     let sketch = kreate_ops::ops::sketch_draw::active_sketch(&doc).unwrap();
     let mut profile_pts = vec![0.0, 0.0];
-    for step in 0..=24 {
-        let t = step as f64 / 24.0;
-        let y = t * 0.185;
-        let belly = (t * std::f64::consts::PI).sin().powf(0.85) * 0.026;
-        let neck = (-((t - 0.82).powi(2)) / 0.018).exp() * -0.018;
-        let lip = ((t - 0.88).max(0.0) / 0.12).powi(2) * 0.008;
+    for step in 0..=28 {
+        let t = step as f64 / 28.0;
+        let y = t * 0.195;
+        let belly = (t * std::f64::consts::PI).sin().powf(0.85) * 0.030;
+        let neck = (-((t - 0.80).powi(2)) / 0.016).exp() * -0.020;
+        let lip = ((t - 0.87).max(0.0) / 0.13).powi(2) * 0.009;
         let rad = 0.034 + belly + neck + lip;
         profile_pts.push(rad);
         profile_pts.push(y);
@@ -786,98 +1045,90 @@ fn build_rendered_scene(r: &OperatorRegistry) -> (Document, History, ObjectId) {
     doc.object_mut(vase).unwrap().name = "Glazed Ceramic Vase".into();
     doc.object_mut(vase).unwrap().transform.rotation =
         DQuat::from_rotation_x(std::f64::consts::FRAC_PI_2);
-    doc.object_mut(vase).unwrap().transform.translation = DVec3::new(-0.055, 0.035, 0.0);
+    doc.object_mut(vase).unwrap().transform.translation = DVec3::new(-0.055, 0.025, 0.0);
 
-    let mut vase_mat = Material {
-        name: "Teal Ceramic Glaze".into(),
-        base_color: Srgb::new(0.04, 0.42, 0.52).as_reflectance(),
-        metallic: 0.05,
-        roughness: 0.16,
-        layers: kreate_scene::shader::SurfaceLayers {
-            coat: 0.92,
-            coat_roughness: 0.06,
-            ..Default::default()
-        },
+    // Rich Procedural Glazed Teal Ceramic with multi-node Shader Graph!
+    let mut vase_mat = physical_mat("marble_white", "Teal Ceramic Glaze");
+    vase_mat.base_color = Srgb::new(0.04, 0.36, 0.48).as_reflectance();
+    vase_mat.metallic = 0.04;
+    vase_mat.roughness = 0.14;
+    vase_mat.layers = kreate_scene::shader::SurfaceLayers {
+        coat: 0.95,
+        coat_roughness: 0.04,
         ..Default::default()
     };
-    vase_mat.graph = Some(vase_mat.shading_graph());
+    if let Some(ref mut g) = vase_mat.graph {
+        // Tint ALL ColorRamp stops to rich deep ocean-teal ceramic glaze tones
+        let palette = [
+            Srgb::new(0.015, 0.16, 0.26).as_reflectance(),
+            Srgb::new(0.03, 0.32, 0.44).as_reflectance(),
+            Srgb::new(0.05, 0.44, 0.56).as_reflectance(),
+            Srgb::new(0.11, 0.58, 0.68).as_reflectance(),
+        ];
+        for node in &mut g.nodes {
+            if let kreate_scene::shader::NodeKind::ColorRamp { stops, count, .. } = &mut node.kind {
+                let n = (*count as usize).min(stops.len());
+                for (i, stop) in stops.iter_mut().take(n).enumerate() {
+                    stop.1 = palette[i.min(palette.len() - 1)];
+                }
+            }
+            if let kreate_scene::shader::NodeKind::Surface {
+                ref mut roughness,
+                ref mut coat,
+                ref mut coat_roughness,
+                ..
+            } = node.kind
+            {
+                *roughness = 0.14;
+                *coat = 0.95;
+                *coat_roughness = 0.04;
+            }
+        }
+    }
     let vase_mid = doc.add_material(vase_mat);
-    // Attach vase_mid to the vase's mesh slot 0 as well so the Material panel displays it!
     if let Some(mid) = doc.object(vase).and_then(|o| o.mesh()) {
         doc.set_mesh_slot(mid, 0, Some(vase_mid));
     }
     doc.object_mut(vase).unwrap().material_overrides = vec![Some(vase_mid)];
 
-    // Porcelain Mug (smooth-shaded cylinder + torus handle)
-    let mut mug_body = kreate_mesh::primitives::cylinder(0.038, 0.082, 64);
+    // Ivory Porcelain Mug (smooth cylinder + torus handle)
+    let mut mug_body = kreate_mesh::primitives::cylinder(0.038, 0.084, 64);
     for p in mug_body.positions_mut() {
-        p.z += 0.041;
+        p.z += 0.042;
     }
-    let mug_nf = mug_body.num_faces() as usize;
-    mug_body.attributes_mut().insert(
-        kreate_mesh::attribute::names::SHADE_SMOOTH,
-        kreate_mesh::attribute::Domain::Face,
-        kreate_mesh::attribute::AttrData::Bool(std::sync::Arc::new(vec![true; mug_nf])),
-    );
+    smooth_shade(&mut mug_body);
     let mug = doc.add_mesh_object("Porcelain Mug", mug_body);
-    doc.object_mut(mug).unwrap().transform.translation = DVec3::new(0.038, -0.015, 0.0);
-    let porcelain = Material {
-        name: "Ivory Porcelain".into(),
-        base_color: Srgb::new(0.92, 0.90, 0.87).as_reflectance(),
-        metallic: 0.0,
-        roughness: 0.18,
-        layers: kreate_scene::shader::SurfaceLayers {
-            coat: 0.65,
-            coat_roughness: 0.10,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    doc.object_mut(mug).unwrap().transform.translation = DVec3::new(0.048, -0.015, 0.0);
+    let porcelain = physical_mat("ceramic_white", "Ivory Porcelain");
     assign_mat(&mut doc, mug, porcelain.clone());
 
     let mut handle_mesh = kreate_mesh::primitives::torus(0.024, 0.0065, 36, 20);
-    let h_nf = handle_mesh.num_faces() as usize;
-    handle_mesh.attributes_mut().insert(
-        kreate_mesh::attribute::names::SHADE_SMOOTH,
-        kreate_mesh::attribute::Domain::Face,
-        kreate_mesh::attribute::AttrData::Bool(std::sync::Arc::new(vec![true; h_nf])),
-    );
+    smooth_shade(&mut handle_mesh);
     let handle = doc.add_mesh_object("Mug Handle", handle_mesh);
-    doc.object_mut(handle).unwrap().transform.translation = DVec3::new(0.074, -0.015, 0.041);
+    doc.object_mut(handle).unwrap().transform.translation = DVec3::new(0.084, -0.015, 0.042);
     doc.object_mut(handle).unwrap().transform.rotation =
         DQuat::from_rotation_x(std::f64::consts::FRAC_PI_2);
     assign_mat(&mut doc, handle, porcelain);
 
-    // Smooth Amber Glass Sphere
-    let mut glass_mesh = kreate_mesh::primitives::uv_sphere(0.028, 64, 48);
-    let g_nf = glass_mesh.num_faces() as usize;
-    glass_mesh.attributes_mut().insert(
-        kreate_mesh::attribute::names::SHADE_SMOOTH,
-        kreate_mesh::attribute::Domain::Face,
-        kreate_mesh::attribute::AttrData::Bool(std::sync::Arc::new(vec![true; g_nf])),
-    );
-    let glass = doc.add_mesh_object("Amber Glass Sphere", glass_mesh);
-    doc.object_mut(glass).unwrap().transform.translation = DVec3::new(-0.048, -0.032, 0.028);
+    // Refractive Clear Optical Glass Sphere
+    let mut glass_mesh = kreate_mesh::primitives::uv_sphere(0.032, 64, 48);
+    smooth_shade(&mut glass_mesh);
+    let glass = doc.add_mesh_object("Crystal Glass Orb", glass_mesh);
+    doc.object_mut(glass).unwrap().transform.translation = DVec3::new(-0.018, -0.048, 0.032);
     assign_mat(
         &mut doc,
         glass,
-        Material {
-            name: "Amber Glass".into(),
-            base_color: Srgb::new(0.92, 0.68, 0.42).as_reflectance(),
-            metallic: 0.0,
-            roughness: 0.08,
-            transmission: 0.88,
-            ior: 1.52,
-            layers: kreate_scene::shader::SurfaceLayers {
-                coat: 0.80,
-                coat_roughness: 0.04,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
+        physical_mat("glass_clear", "Optical Crystal"),
     );
 
-    // Warm Sun Light for crisp studio lighting & ground shadow
+    // Polished Gold Torus Accent resting on the table
+    let mut ring_mesh = kreate_mesh::primitives::torus(0.032, 0.009, 64, 32);
+    smooth_shade(&mut ring_mesh);
+    let ring = doc.add_mesh_object("Polished Gold Ring", ring_mesh);
+    doc.object_mut(ring).unwrap().transform.translation = DVec3::new(0.042, 0.056, 0.009);
+    assign_mat(&mut doc, ring, physical_mat("gold", "24K Brushed Gold"));
+
+    // Warm Key Sun Light for sculpted studio shadows & clearcoat highlights
     run_op(
         r,
         &mut h,
@@ -887,22 +1138,22 @@ fn build_rendered_scene(r: &OperatorRegistry) -> (Document, History, ObjectId) {
         &[("kind", V::Enum(1))], // Sun
     );
     let sun = doc.selection.active.unwrap();
-    doc.object_mut(sun).unwrap().name = "Key Sun".into();
+    doc.object_mut(sun).unwrap().name = "Key Studio Sun".into();
     doc.object_mut(sun).unwrap().transform.rotation =
-        DQuat::from_rotation_z(-0.65) * DQuat::from_rotation_x(0.72);
+        DQuat::from_rotation_z(-0.72) * DQuat::from_rotation_x(0.84);
     if let ObjectData::Light(lid) = doc.object(sun).unwrap().data {
         let l = doc.light_mut(lid).unwrap();
-        l.intensity = 3.2;
-        l.color = Srgb::new(1.0, 0.96, 0.90).as_reflectance();
+        l.intensity = 2.6;
+        l.color = Srgb::new(1.0, 0.94, 0.86).as_reflectance();
     }
 
     let world = doc.add_world(kreate_scene::World {
-        name: "Warm Studio".into(),
+        name: "Dark Studio".into(),
         linkage: kreate_scene::document::Linkage::Local,
         uid: kreate_scene::Uid::NONE,
-        background: kreate_scene::Background::Flat(Srgb::new(0.32, 0.36, 0.42).as_reflectance()),
-        strength: 0.85,
-        rotation: 0.0,
+        background: kreate_scene::Background::Flat(Srgb::new(0.08, 0.10, 0.14).as_reflectance()),
+        strength: 0.55,
+        rotation: 0.4,
     });
     doc.set_active_world(Some(world));
 
@@ -920,24 +1171,49 @@ fn build_rendered_scene(r: &OperatorRegistry) -> (Document, History, ObjectId) {
     (doc, h, vase)
 }
 
-// --- Scene 3: Hard-Surface Edit Mode + UV Unwrap & Checker Backdrop ----------
+// --- Scene 3: Hard-Surface Aerospace Sensor Housing (Edit Mode + UV) ---------
 
 fn build_edit_mode_scene(r: &OperatorRegistry) -> (Document, History, DVec3) {
     let mut h = History::new();
     let mut doc = Document::new();
     kreate::startup::starting_scene(&mut doc);
+    let old_cube = doc
+        .objects()
+        .find(|(_, o)| o.mesh().is_some())
+        .map(|(id, _)| id);
+    if let Some(old_cube) = old_cube {
+        doc.remove_object(old_cube);
+    }
     doc.design.length_unit = kreate_reflect::LengthUnit::Millimetres;
 
-    let mut base_cube = kreate_mesh::primitives::cube(0.20);
-    for p in base_cube.positions_mut() {
-        p.z += 0.10;
+    // Multi-tiered Aerospace Telemetry Module (220 x 170 x 110 mm)
+    let mut base_mesh = kreate_mesh::primitives::cube(2.0);
+    for p in base_mesh.positions_mut() {
+        *p = Vec3::new(p.x * 0.11, p.y * 0.085, (p.z + 1.0) * 0.055);
     }
-    let cube = doc.add_mesh_object("Sci-Fi Panel Block", base_cube);
+    let body = doc.add_mesh_object("Telemetry Housing", base_mesh);
     doc.selection.clear();
-    doc.selection.add(cube);
-    doc.selection.active = Some(cube);
+    doc.selection.add(body);
+    doc.selection.active = Some(body);
 
-    // Select all & subdivide twice -> 4x4 grid per face (16 pads per face)
+    // Bevel the outer chassis corners first for a sleek machined profile!
+    run_op(
+        r,
+        &mut h,
+        &mut doc,
+        Mode::EditMesh,
+        "mesh.select",
+        &[("action", V::Enum(0))],
+    );
+    run_op(
+        r,
+        &mut h,
+        &mut doc,
+        Mode::EditMesh,
+        "mesh.bevel",
+        &[("width", V::Float(0.012)), ("segments", V::Int(1))],
+    );
+    // Subdivide to create clean modular panel grid
     run_op(
         r,
         &mut h,
@@ -952,19 +1228,11 @@ fn build_edit_mode_scene(r: &OperatorRegistry) -> (Document, History, DVec3) {
         &mut doc,
         Mode::EditMesh,
         "mesh.subdivide",
-        &[("cuts", V::Int(1))],
-    );
-    run_op(
-        r,
-        &mut h,
-        &mut doc,
-        Mode::EditMesh,
-        "mesh.subdivide",
-        &[("cuts", V::Int(1))],
+        &[("cuts", V::Int(2))],
     );
 
-    // Select top (+Z) and right (+X) faces, inset individually, then extrude!
-    if let Some(mid) = doc.object(cube).and_then(|o| o.mesh()) {
+    // Select top horizontal panel faces (+Z) for recessed inset & extruded sensor deck
+    if let Some(mid) = doc.object(body).and_then(|o| o.mesh()) {
         let mut m = doc.mesh(mid).unwrap().clone();
         let mut sel_face = vec![false; m.num_faces() as usize];
         for f in 0..m.num_faces() {
@@ -979,14 +1247,14 @@ fn build_edit_mode_scene(r: &OperatorRegistry) -> (Document, History, DVec3) {
                 .map(|&v| m.positions()[v as usize].x)
                 .sum::<f32>()
                 / verts.len() as f32;
-            if avg_z > 0.195 || avg_x > 0.095 {
+            if avg_z > 0.106 && avg_x.abs() < 0.085 {
                 sel_face[f as usize] = true;
             }
         }
         m.attributes_mut().insert(
             kreate_mesh::attribute::names::SELECT_FACE,
             kreate_mesh::attribute::Domain::Face,
-            kreate_mesh::attribute::AttrData::Bool(std::sync::Arc::new(sel_face)),
+            kreate_mesh::attribute::AttrData::Bool(Arc::new(sel_face)),
         );
         *doc.mesh_mut(mid).unwrap() = m;
     }
@@ -998,7 +1266,7 @@ fn build_edit_mode_scene(r: &OperatorRegistry) -> (Document, History, DVec3) {
         Mode::EditMesh,
         "mesh.inset",
         &[
-            ("thickness", V::Float(0.004)),
+            ("thickness", V::Float(0.005)),
             ("individual", V::Bool(true)),
         ],
     );
@@ -1008,22 +1276,37 @@ fn build_edit_mode_scene(r: &OperatorRegistry) -> (Document, History, DVec3) {
         &mut doc,
         Mode::EditMesh,
         "mesh.extrude_region",
-        &[("offset", V::Float(0.012))],
+        &[("offset", V::Float(0.014))],
+    );
+    run_op(
+        r,
+        &mut h,
+        &mut doc,
+        Mode::EditMesh,
+        "mesh.inset",
+        &[
+            ("thickness", V::Float(0.003)),
+            ("individual", V::Bool(true)),
+        ],
     );
     run_op(r, &mut h, &mut doc, Mode::EditMesh, "uv.smart_project", &[]);
 
+    // Procedural high-contrast UV test grid texture
     let mut uv_grid =
-        kreate_scene::Image::new("uv_checker.png", 128, 128, kreate_scene::PixelFormat::Rgba8);
-    for y in 0..128u32 {
-        for x in 0..128u32 {
-            let even = ((x / 16) + (y / 16)) % 2 == 0;
-            let border = (x % 16 == 0) || (y % 16 == 0);
+        kreate_scene::Image::new("uv_checker.png", 256, 256, kreate_scene::PixelFormat::Rgba8);
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            let even = ((x / 32) + (y / 32)) % 2 == 0;
+            let border = (x % 32 == 0) || (y % 32 == 0);
+            let sub = (x % 8 == 0) || (y % 8 == 0);
             let c = if border {
-                [72u8, 86, 104, 255]
+                [108u8, 138, 178, 255]
+            } else if sub {
+                [64, 74, 88, 255]
             } else if even {
-                [54, 60, 68, 255]
+                [56, 63, 74, 255]
             } else {
-                [42, 47, 54, 255]
+                [42, 47, 56, 255]
             };
             let tile = kreate_scene::TILE;
             let t = uv_grid.tile_mut(x / tile, y / tile).unwrap();
@@ -1035,21 +1318,21 @@ fn build_edit_mode_scene(r: &OperatorRegistry) -> (Document, History, DVec3) {
 
     assign_mat(
         &mut doc,
-        cube,
+        body,
         Material {
             name: "Machined Titanium".into(),
             base_color: Srgb::new(0.76, 0.80, 0.86).as_reflectance(),
             base_color_image: Some(grid_img),
-            metallic: 0.7,
-            roughness: 0.35,
+            metallic: 0.72,
+            roughness: 0.30,
             ..Default::default()
         },
     );
 
-    (doc, h, DVec3::new(0.0, 0.0, 0.212))
+    (doc, h, DVec3::new(0.0, 0.0, 0.124))
 }
 
-// --- Scene 4: Digital Clay Sculpting Bust + Symmetry Dots --------------------
+// --- Scene 4: Smooth Classical Digital Clay Bust + Symmetry Dots -------------
 
 fn build_sculpt_scene() -> (Document, History, DVec3) {
     let mut h = History::new();
@@ -1064,92 +1347,134 @@ fn build_sculpt_scene() -> (Document, History, DVec3) {
     }
     doc.design.length_unit = kreate_reflect::LengthUnit::Millimetres;
 
-    // Procedurally sculpted high-resolution classical clay bust (symmetric across X!)
-    let mut mesh = kreate_mesh::primitives::uv_sphere(0.11, 96, 64);
+    // Classical sculpted terracotta bust: purely C-infinity smooth transitions
+    // (cranium -> face -> jaw -> graceful neck -> flared shoulders!)
+    let mut mesh = kreate_mesh::primitives::uv_sphere(1.0, 128, 96);
     for p in mesh.positions_mut() {
-        let mut q = *p / 0.11; // unit sphere coords, facing -Y, Z up
-                               // Cranium & jaw taper
-        if q.z < -0.15 {
-            let t = ((-0.15 - q.z) / 0.85).clamp(0.0, 1.0);
-            // Neck cylinder transition
-            if q.z < -0.55 {
-                let neck = ((q.z + 0.55) / -0.45).clamp(0.0, 1.0);
-                q.x *= 0.54 + 0.10 * neck;
-                q.y *= 0.54 + 0.12 * neck;
-                q.z -= 0.18 * neck;
-            } else {
-                q.x *= 1.0 - 0.28 * t;
-                q.y *= 1.0 - 0.12 * t;
-            }
-        } else {
-            q.z *= 1.08;
-            q.x *= 0.92;
-        }
-        // Brow ridge (facing -Y)
-        let brow = (-((q.z - 0.20).powi(2) / 0.012) - ((q.y + 0.90).powi(2) / 0.08)).exp()
-            * (-((q.x.abs() - 0.24).powi(2) / 0.08)).exp();
-        q.y -= 0.11 * brow;
-        // Eye sockets (symmetric concave hollows)
-        let eye = (-(((q.x.abs() - 0.30).powi(2)) / 0.022)
-            - (((q.z - 0.10).powi(2)) / 0.015)
-            - (((q.y + 0.88).powi(2)) / 0.10))
-            .exp();
-        q.y += 0.13 * eye;
-        // Nose bridge & tip
-        let nose_bridge = (-(q.x.powi(2) / 0.010)
-            - (((q.z - 0.02).powi(2)) / 0.045)
-            - (((q.y + 0.92).powi(2)) / 0.12))
-            .exp();
-        let nose_tip = (-(q.x.powi(2) / 0.014)
-            - (((q.z + 0.10).powi(2)) / 0.012)
-            - (((q.y + 0.92).powi(2)) / 0.12))
-            .exp();
-        q.y -= 0.16 * nose_bridge + 0.14 * nose_tip;
-        // Cheekbones
-        let cheek = (-(((q.x.abs() - 0.48).powi(2)) / 0.045)
-            - (((q.z + 0.05).powi(2)) / 0.035)
-            - (((q.y + 0.72).powi(2)) / 0.15))
-            .exp();
-        q.x += q.x.signum() * 0.07 * cheek;
-        q.y -= 0.08 * cheek;
-        // Lips & chin prominence
-        let lips = (-(q.x.powi(2) / 0.030)
-            - (((q.z + 0.27).powi(2)) / 0.006)
-            - (((q.y + 0.85).powi(2)) / 0.10))
-            .exp();
-        let chin = (-(q.x.powi(2) / 0.035)
-            - (((q.z + 0.44).powi(2)) / 0.015)
-            - (((q.y + 0.80).powi(2)) / 0.12))
-            .exp();
-        q.y -= 0.07 * lips + 0.10 * chin;
+        let u = *p; // unit sphere, facing -Y, Z up
+        let mut q = u;
 
-        *p = q * 0.11 + Vec3::new(0.0, 0.0, 0.12);
+        // Vertical proportion: elongated classical head + neck + shoulders
+        let head_w = 0.86 - 0.14 * smoothstep(0.15, -0.58, u.z);
+        let head_d = 0.96 - 0.10 * smoothstep(0.10, -0.55, u.z);
+        q.x *= head_w;
+        q.y *= head_d;
+        q.z *= 1.18;
+
+        // Smooth neck pinch & shoulder flare below chin (no discontinuity!)
+        let neck_band = smoothstep(-0.42, -0.68, u.z) * (1.0 - smoothstep(-0.74, -0.94, u.z));
+        let shoulder_flare = smoothstep(-0.72, -0.98, u.z);
+        let nx_scale = 1.0 - 0.44 * neck_band + 0.52 * shoulder_flare;
+        let ny_scale = 1.0 - 0.38 * neck_band + 0.16 * shoulder_flare;
+        q.x *= nx_scale;
+        q.y *= ny_scale;
+        q.z -= 0.36 * smoothstep(-0.50, -1.0, u.z);
+        // Shift neck slightly back (+Y) relative to chin for natural posture
+        q.y += 0.14 * smoothstep(-0.46, -0.78, u.z);
+
+        // Front-facing mask (-Y side)
+        let front = smoothstep(-0.15, -0.65, u.y);
+
+        // Forehead & brow ridge
+        let brow =
+            (-((u.z - 0.24).powi(2) / 0.013) - ((u.x.abs() - 0.20).powi(2) / 0.085)).exp() * front;
+        q.y -= 0.125 * brow;
+
+        // Deep smooth eye sockets
+        let eye =
+            (-((u.x.abs() - 0.27).powi(2) / 0.019) - ((u.z - 0.12).powi(2) / 0.011)).exp() * front;
+        q.y += 0.165 * eye;
+
+        // Subtle eyeball/eyelid contour inside socket
+        let lid =
+            (-((u.x.abs() - 0.27).powi(2) / 0.008) - ((u.z - 0.115).powi(2) / 0.004)).exp() * front;
+        q.y -= 0.055 * lid;
+
+        // Sculpted nose bridge, tip & nostrils
+        let nose_bridge = (-(u.x.powi(2) / 0.0075) - ((u.z - 0.04).powi(2) / 0.038)).exp() * front;
+        let nose_tip = (-(u.x.powi(2) / 0.010) - ((u.z + 0.09).powi(2) / 0.0085)).exp() * front;
+        let alar = (-((u.x.abs() - 0.105).powi(2) / 0.0038) - ((u.z + 0.11).powi(2) / 0.0038))
+            .exp()
+            * front;
+        q.y -= 0.21 * nose_bridge + 0.20 * nose_tip + 0.065 * alar;
+
+        // High cheekbones & gentle jaw definition
+        let cheek =
+            (-((u.x.abs() - 0.44).powi(2) / 0.038) - ((u.z + 0.03).powi(2) / 0.028)).exp() * front;
+        q.x += u.x.signum() * 0.085 * cheek;
+        q.y -= 0.11 * cheek;
+
+        // Upper & lower sculpted lips + mouth crease
+        let upper_lip = (-(u.x.powi(2) / 0.025) - ((u.z + 0.24).powi(2) / 0.0032)).exp() * front;
+        let mouth_cut = (-(u.x.powi(2) / 0.024) - ((u.z + 0.275).powi(2) / 0.0012)).exp() * front;
+        let lower_lip = (-(u.x.powi(2) / 0.022) - ((u.z + 0.31).powi(2) / 0.0038)).exp() * front;
+        let chin = (-(u.x.powi(2) / 0.026) - ((u.z + 0.43).powi(2) / 0.015)).exp() * front;
+        q.y -= 0.105 * upper_lip + 0.095 * lower_lip + 0.135 * chin;
+        q.y += 0.065 * mouth_cut;
+
+        // Subtle sculpted ear forms on +/-X sides
+        let ear = (-((u.x.abs() - 0.85).powi(2) / 0.028)
+            - ((u.z + 0.02).powi(2) / 0.030)
+            - ((u.y - 0.06).powi(2) / 0.018))
+            .exp();
+        q.x += u.x.signum() * 0.095 * ear;
+
+        // Subtle smooth classical hair crown
+        let crown = smoothstep(0.24, 0.56, u.z);
+        let wave = (u.x * 9.0 + u.y * 5.0).sin() * 0.012 + (u.y * 8.0).cos() * 0.008;
+        q += u * (0.032 * crown + wave * crown);
+
+        *p = q * 0.115 + Vec3::new(0.0, 0.0, 0.22);
     }
-    let num_faces = mesh.num_faces() as usize;
-    mesh.attributes_mut().insert(
-        kreate_mesh::attribute::names::SHADE_SMOOTH,
-        kreate_mesh::attribute::Domain::Face,
-        kreate_mesh::attribute::AttrData::Bool(std::sync::Arc::new(vec![true; num_faces])),
-    );
+    smooth_shade(&mut mesh);
 
-    let bust = doc.add_mesh_object("Clay Bust", mesh);
+    // Find exact surface vertex near right cheekbone (+X) for crisp symmetry dots!
+    let target = Vec3::new(0.054, -0.088, 0.215);
+    let hover_v = mesh
+        .positions()
+        .iter()
+        .min_by(|a, b| {
+            a.distance_squared(target)
+                .total_cmp(&b.distance_squared(target))
+        })
+        .copied()
+        .unwrap_or(target);
+
+    let bust = doc.add_mesh_object("Classical Clay Bust", mesh);
     assign_mat(
         &mut doc,
         bust,
         Material {
             name: "Terracotta Sculpt Clay".into(),
-            base_color: Srgb::new(0.76, 0.46, 0.32).as_reflectance(),
+            base_color: Srgb::new(0.74, 0.43, 0.30).as_reflectance(),
             metallic: 0.0,
-            roughness: 0.48,
+            roughness: 0.46,
+            layers: kreate_scene::shader::SurfaceLayers {
+                coat: 0.15,
+                coat_roughness: 0.35,
+                ..Default::default()
+            },
             ..Default::default()
         },
+    );
+
+    // Dark slate museum pedestal under the bust
+    let mut plinth_mesh = kreate_mesh::primitives::cylinder(0.082, 0.048, 64);
+    for p in plinth_mesh.positions_mut() {
+        p.z += 0.024;
+    }
+    smooth_shade(&mut plinth_mesh);
+    let plinth = doc.add_mesh_object("Sculptor Plinth", plinth_mesh);
+    assign_mat(
+        &mut doc,
+        plinth,
+        physical_mat("granite", "Dark Granite Plinth"),
     );
 
     doc.selection.clear();
     doc.selection.add(bust);
     doc.selection.active = Some(bust);
 
-    // Record clean sculpt history steps for the bottom history strip
     let mut reg = OperatorRegistry::new();
     kreate_ops::register_builtin(&mut reg);
     run_op(
@@ -1159,14 +1484,12 @@ fn build_sculpt_scene() -> (Document, History, DVec3) {
         Mode::Object,
         "object.select",
         &[
-            ("name", V::Text("Clay Bust".into())),
+            ("name", V::Text("Classical Clay Bust".into())),
             ("extend", V::Bool(false)),
         ],
     );
 
-    // Hover point on right cheekbone (+X) -> symmetry indicator mirrors to (-X)!
-    let hover = DVec3::new(0.056, -0.088, 0.115);
-    (doc, h, hover)
+    (doc, h, hover_v.as_dvec3())
 }
 
 // --- Scene 5: Parametric 2D Sketch + Extruded Solid + Feature Edit -----------
@@ -1175,7 +1498,7 @@ fn build_sketch_cad_scene(
     r: &OperatorRegistry,
     width_m: f64,
     extrude_m: f64,
-) -> (Document, History, ObjectId) {
+) -> (Document, History, ObjectId, Option<ObjectId>) {
     let mut h = History::new();
     let mut doc = Document::new();
     kreate::startup::starting_scene(&mut doc);
@@ -1216,7 +1539,7 @@ fn build_sketch_cad_scene(
             ],
         );
     }
-    // Two mounting holes that track inside the bracket
+    // Two mounting holes that track cleanly inside the bracket
     for cx in [0.016, width_m - 0.016] {
         run_op(
             r,
@@ -1230,7 +1553,6 @@ fn build_sketch_cad_scene(
             ],
         );
     }
-    // Constrain first hole radius so Ø / R dimension appears cleanly
     run_op(
         r,
         &mut h,
@@ -1244,6 +1566,7 @@ fn build_sketch_cad_scene(
         ],
     );
 
+    let mut body_out = None;
     if extrude_m > 0.0005 {
         run_op(
             r,
@@ -1262,24 +1585,25 @@ fn build_sketch_cad_scene(
             .map(|(id, _)| id);
         if let Some(body) = body {
             doc.object_mut(body).unwrap().name = "Mounting Bracket".into();
-            let mat = doc.add_material(Material {
-                name: "Aerospace Aluminium".into(),
-                base_color: Srgb::new(0.46, 0.62, 0.82).as_reflectance(),
-                metallic: 0.82,
-                roughness: 0.26,
-                ..Default::default()
-            });
+            let mat = doc.add_material(physical_mat(
+                "anodized_aluminum_blue",
+                "Anodized Aerospace Aluminium",
+            ));
+            if let Some(mid) = doc.object(body).and_then(|o| o.mesh()) {
+                doc.set_mesh_slot(mid, 0, Some(mat));
+            }
             doc.object_mut(body).unwrap().material_overrides = vec![Some(mat)];
+            body_out = Some(body);
         }
     }
 
     doc.selection.clear();
     doc.selection.add(sketch);
     doc.selection.active = Some(sketch);
-    (doc, h, sketch)
+    (doc, h, sketch, body_out)
 }
 
-// --- Scene 6: Articulated Humanoid Robot Rig & Pose Animation ----------------
+// --- Scene 6: Articulated Humanoid Robot Rig (FIXED Bone Parenting!) ---------
 
 fn build_humanoid_scene(phase: f64) -> (Document, History, ObjectId, DVec3) {
     let h = History::new();
@@ -1294,7 +1618,7 @@ fn build_humanoid_scene(phase: f64) -> (Document, History, ObjectId, DVec3) {
     }
     doc.design.length_unit = kreate_reflect::LengthUnit::Millimetres;
 
-    // Build an articulated humanoid armature
+    // 1. Build articulated humanoid armature in REST POSE first!
     let mut arm = Armature::new("HumanoidRig");
     arm.in_front = true;
     arm.bones.clear();
@@ -1328,15 +1652,15 @@ fn build_humanoid_scene(phase: f64) -> (Document, History, ObjectId, DVec3) {
         "Chest",
         Some("Hips"),
         DVec3::new(0.0, 0.0, 1.08),
-        DVec3::new(0.0, 0.0, 1.42),
+        DVec3::new(0.0, 0.0, 1.44),
         true,
     );
     add_b(
         &mut arm,
         "Head",
         Some("Chest"),
-        DVec3::new(0.0, 0.0, 1.44),
-        DVec3::new(0.0, 0.0, 1.68),
+        DVec3::new(0.0, 0.0, 1.46),
+        DVec3::new(0.0, 0.0, 1.70),
         false,
     );
 
@@ -1386,62 +1710,30 @@ fn build_humanoid_scene(phase: f64) -> (Document, History, ObjectId, DVec3) {
             &format!("Foot{suf}"),
             Some(&format!("Shin{suf}")),
             DVec3::new(sx * 0.13, 0.0, 0.06),
-            DVec3::new(sx * 0.13, -0.14, 0.02),
+            DVec3::new(sx * 0.13, -0.15, 0.02),
             true,
         );
     }
 
     let arm_id = doc.add_armature(arm);
-    let mut rig_obj = Object::new("Atlas Humanoid", ObjectData::Armature(arm_id));
+    // Add rig in REST pose BEFORE parenting meshes so parent_inverse matches rest!
+    let rig = doc.add_object(Object::new("Atlas Humanoid", ObjectData::Armature(arm_id)));
 
-    // Smooth sinusoidal pose cycle driven by `phase` in [0, TAU)
-    let wave = phase.sin();
-    let cos_p = phase.cos();
-    rig_obj.pose.entry("Hips").transform.translation =
-        DVec3::new(0.03 * wave, 0.0, 0.015 * cos_p.abs());
-    rig_obj.pose.entry("Chest").transform.rotation =
-        DQuat::from_rotation_z(0.10 * wave) * DQuat::from_rotation_x(-0.06);
-    rig_obj.pose.entry("Head").transform.rotation = DQuat::from_rotation_z(-0.12 * wave);
-    // Left arm raised in an expressive greeting/wave!
-    rig_obj.pose.entry("UpperArm.L").transform.rotation =
-        DQuat::from_rotation_y(-0.85 - 0.12 * wave) * DQuat::from_rotation_z(-0.35);
-    rig_obj.pose.entry("Forearm.L").transform.rotation =
-        DQuat::from_rotation_z(-0.85 + 0.38 * wave);
-    rig_obj.pose.entry("Forearm.L").selected = true;
-    rig_obj.pose.active = Some("Forearm.L".into());
-    // Right arm relaxed athletic guard
-    rig_obj.pose.entry("UpperArm.R").transform.rotation =
-        DQuat::from_rotation_y(1.05) * DQuat::from_rotation_x(-0.22 * wave);
-    rig_obj.pose.entry("Forearm.R").transform.rotation = DQuat::from_rotation_z(0.55);
-    // Subtle athletic stance in legs
-    rig_obj.pose.entry("Thigh.L").transform.rotation = DQuat::from_rotation_x(-0.14 + 0.10 * wave);
-    rig_obj.pose.entry("Shin.L").transform.rotation = DQuat::from_rotation_x(0.22);
-    rig_obj.pose.entry("Thigh.R").transform.rotation = DQuat::from_rotation_x(0.12 - 0.10 * wave);
-    rig_obj.pose.entry("Shin.R").transform.rotation = DQuat::from_rotation_x(0.16);
-
-    let rig = doc.add_object(rig_obj);
-
-    // Attach sleek armored robot plates parented to each bone!
-    let armor_white = doc.add_material(Material {
-        name: "Titanium Armor".into(),
-        base_color: Srgb::new(0.80, 0.85, 0.92).as_reflectance(),
-        metallic: 0.72,
-        roughness: 0.26,
-        ..Default::default()
-    });
-    let joint_dark = doc.add_material(Material {
-        name: "Cobalt Actuator".into(),
-        base_color: Srgb::new(0.22, 0.34, 0.52).as_reflectance(),
-        metallic: 0.80,
-        roughness: 0.30,
-        ..Default::default()
-    });
+    let armor_white = doc.add_material(physical_mat("car_paint_white", "Titanium Ceramic Armor"));
+    let joint_cobalt = doc.add_material(physical_mat(
+        "anodized_aluminum_blue",
+        "Cobalt Actuator Housing",
+    ));
+    let joint_dark = doc.add_material(physical_mat(
+        "anodized_aluminum_black",
+        "Carbon Servo Joint",
+    ));
     let visor_cyan = doc.add_material(Material {
-        name: "Cyan Visor LED".into(),
-        base_color: Srgb::new(0.12, 0.88, 1.0).as_reflectance(),
-        emission: Srgb::new(0.20, 0.90, 1.0).as_reflectance(),
-        emission_strength: 5.0,
-        roughness: 0.12,
+        name: "Cyan Optic Visor".into(),
+        base_color: Srgb::new(0.10, 0.88, 1.0).as_reflectance(),
+        emission: Srgb::new(0.18, 0.92, 1.0).as_reflectance(),
+        emission_strength: 6.0,
+        roughness: 0.10,
         ..Default::default()
     });
 
@@ -1452,7 +1744,6 @@ fn build_humanoid_scene(phase: f64) -> (Document, History, ObjectId, DVec3) {
         .map(|b| (b.name.clone(), b.rest(), b.length()))
         .collect();
 
-    // `primitives::cube(2.0)` spans -1..+1 so `sx, sz` are true half-extents!
     let add_limb = |doc: &mut Document,
                     name: &str,
                     bone: &str,
@@ -1473,34 +1764,50 @@ fn build_humanoid_scene(phase: f64) -> (Document, History, ObjectId, DVec3) {
         doc.set_parent_bone(oid, rig, bone).expect("bone parent");
     };
 
+    let add_joint_sphere = |doc: &mut Document,
+                            name: &str,
+                            bone: &str,
+                            radius: f32,
+                            mat: kreate_scene::document::MaterialId| {
+        let (_, frame, _) = bone_frames.iter().find(|(n, _, _)| n == bone).unwrap();
+        let mut m = kreate_mesh::primitives::uv_sphere(radius, 24, 16);
+        smooth_shade(&mut m);
+        let mid = doc.add_mesh(m);
+        doc.set_mesh_slot(mid, 0, Some(mat));
+        let mut obj = Object::new(name, ObjectData::Mesh(mid));
+        obj.transform = kreate_math::DTransform::from_affine(*frame);
+        let oid = doc.add_object(obj);
+        doc.set_parent_bone(oid, rig, bone).expect("bone parent");
+    };
+
     add_limb(
         &mut doc,
         "Pelvis Chassis",
         "Hips",
-        0.15,
-        0.95,
-        0.10,
+        0.145,
+        0.94,
+        0.095,
         joint_dark,
     );
     add_limb(
         &mut doc,
         "Torso Armor",
         "Chest",
-        0.19,
-        0.94,
-        0.12,
+        0.195,
+        0.92,
+        0.125,
         armor_white,
     );
-    add_limb(&mut doc, "Helmet", "Head", 0.105, 0.90, 0.11, armor_white);
-    // Glowing Visor on Head
+    add_limb(&mut doc, "Helmet", "Head", 0.105, 0.88, 0.11, armor_white);
+    // Glowing Cyan Visor on Head
     {
         let (_, frame, len) = bone_frames.iter().find(|(n, _, _)| n == "Head").unwrap();
         let mut m = kreate_mesh::primitives::cube(2.0);
         for p in m.positions_mut() {
             *p = Vec3::new(
-                p.x * 0.092,
-                (*len as f32) * 0.52 + p.y * 0.028,
-                -0.105 + p.z * 0.022,
+                p.x * 0.096,
+                (*len as f32) * 0.54 + p.y * 0.032,
+                0.108 + p.z * 0.022,
             );
         }
         let mid = doc.add_mesh(m);
@@ -1512,50 +1819,78 @@ fn build_humanoid_scene(phase: f64) -> (Document, History, ObjectId, DVec3) {
     }
 
     for suf in [".L", ".R"] {
+        add_joint_sphere(
+            &mut doc,
+            &format!("Shoulder Servo{suf}"),
+            &format!("UpperArm{suf}"),
+            0.068,
+            joint_dark,
+        );
         add_limb(
             &mut doc,
             &format!("UpperArm Plate{suf}"),
             &format!("UpperArm{suf}"),
-            0.056,
-            0.90,
-            0.056,
+            0.054,
+            0.88,
+            0.054,
             armor_white,
+        );
+        add_joint_sphere(
+            &mut doc,
+            &format!("Elbow Servo{suf}"),
+            &format!("Forearm{suf}"),
+            0.054,
+            joint_dark,
         );
         add_limb(
             &mut doc,
             &format!("Forearm Plate{suf}"),
             &format!("Forearm{suf}"),
-            0.048,
-            0.90,
-            0.048,
-            joint_dark,
+            0.046,
+            0.88,
+            0.046,
+            joint_cobalt,
         );
         add_limb(
             &mut doc,
             &format!("Hand Manipulator{suf}"),
             &format!("Hand{suf}"),
-            0.040,
+            0.038,
             0.88,
-            0.028,
+            0.026,
             armor_white,
+        );
+        add_joint_sphere(
+            &mut doc,
+            &format!("Hip Servo{suf}"),
+            &format!("Thigh{suf}"),
+            0.072,
+            joint_dark,
         );
         add_limb(
             &mut doc,
             &format!("Thigh Actuator{suf}"),
             &format!("Thigh{suf}"),
-            0.074,
-            0.92,
-            0.074,
+            0.072,
+            0.90,
+            0.072,
             armor_white,
+        );
+        add_joint_sphere(
+            &mut doc,
+            &format!("Knee Servo{suf}"),
+            &format!("Shin{suf}"),
+            0.062,
+            joint_dark,
         );
         add_limb(
             &mut doc,
             &format!("Shin Guard{suf}"),
             &format!("Shin{suf}"),
-            0.060,
-            0.92,
-            0.064,
-            joint_dark,
+            0.058,
+            0.90,
+            0.062,
+            joint_cobalt,
         );
         add_limb(
             &mut doc,
@@ -1568,7 +1903,33 @@ fn build_humanoid_scene(phase: f64) -> (Document, History, ObjectId, DVec3) {
         );
     }
 
-    // Add keyframe action on the rig so Dope Sheet & Timeline display rich keyframe diamonds!
+    // 2. NOW apply the animated pose — every parented mesh tracks its bone accurately!
+    let wave = phase.sin();
+    let cos_p = phase.cos();
+    let rig_obj = doc.object_mut(rig).unwrap();
+    rig_obj.pose.entry("Hips").transform.translation =
+        DVec3::new(0.03 * wave, 0.0, 0.015 * cos_p.abs());
+    rig_obj.pose.entry("Chest").transform.rotation =
+        DQuat::from_rotation_z(0.10 * wave) * DQuat::from_rotation_x(-0.06);
+    rig_obj.pose.entry("Head").transform.rotation = DQuat::from_rotation_z(-0.14 * wave);
+    // Left arm raised in an expressive greeting/wave!
+    rig_obj.pose.entry("UpperArm.L").transform.rotation =
+        DQuat::from_rotation_y(-0.55 - 0.12 * wave) * DQuat::from_rotation_z(-0.28);
+    rig_obj.pose.entry("Forearm.L").transform.rotation =
+        DQuat::from_rotation_z(-0.92 + 0.36 * wave);
+    rig_obj.pose.entry("Forearm.L").selected = true;
+    rig_obj.pose.active = Some("Forearm.L".into());
+    // Right arm relaxed athletic guard
+    rig_obj.pose.entry("UpperArm.R").transform.rotation =
+        DQuat::from_rotation_y(0.95) * DQuat::from_rotation_x(-0.22 * wave);
+    rig_obj.pose.entry("Forearm.R").transform.rotation = DQuat::from_rotation_z(0.55);
+    // Subtle athletic stance in legs
+    rig_obj.pose.entry("Thigh.L").transform.rotation = DQuat::from_rotation_x(-0.14 + 0.08 * wave);
+    rig_obj.pose.entry("Shin.L").transform.rotation = DQuat::from_rotation_x(0.22);
+    rig_obj.pose.entry("Thigh.R").transform.rotation = DQuat::from_rotation_x(0.12 - 0.08 * wave);
+    rig_obj.pose.entry("Shin.R").transform.rotation = DQuat::from_rotation_x(0.16);
+
+    // Keyframe action for Dope Sheet & Timeline
     let mut action = Action::new("WaveCycle");
     for bone_name in [
         "Hips",
@@ -1617,12 +1978,18 @@ fn build_humanoid_scene(phase: f64) -> (Document, History, ObjectId, DVec3) {
 #[test]
 #[ignore]
 fn generate_screenshots_and_frames() {
+    generate_screenshots();
+    generate_gif_frames();
+}
+
+#[test]
+#[ignore]
+fn generate_screenshots() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let shots_dir = repo_root.join("screenshots");
-    let frames_root = repo_root.join("target/gif-frames");
 
     // =========================================================================
-    // 1. Render all 6 Full-HD (1920 x 1080) Repository Screenshots
+    // 1. Render all 8 Full-HD (1920 x 1080) Repository Screenshots
     // =========================================================================
     let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
     let r = {
@@ -1631,11 +1998,11 @@ fn generate_screenshots_and_frames() {
         reg
     };
 
-    // 01-mechanical.png
+    // 01-mechanical.png — Precision Helical Gearbox Assembly (Studio Material Preview)
     {
-        let (doc, h, gear_main, _) = build_mechanical_scene(&r, 0.12);
+        let (doc, h, gear_main, _) = build_mechanical_scene(&r, 0.14);
         let pivot = doc.world_transform(gear_main).translation;
-        let rot = DQuat::from_rotation_z(-0.58) * DQuat::from_rotation_x(1.04);
+        let rot = DQuat::from_rotation_z(-0.56) * DQuat::from_rotation_x(1.06);
         hd.render_to_png(
             &ShotSpec {
                 doc: &doc,
@@ -1643,25 +2010,28 @@ fn generate_screenshots_and_frames() {
                 locale: "en",
                 mode: Mode::Object,
                 edit_mode: false,
-                shading: ShadingMode::Studio,
-                centre: DVec3::new(0.028, 0.0, 0.020),
-                radius: 0.072,
+                shading: ShadingMode::Material,
+                path_trace: false,
+                samples: 4,
+                studio_preset: Some(StudioPreset::Studio),
+                centre: DVec3::new(0.032, 0.0, 0.020),
+                radius: 0.082,
                 rotation: rot,
                 ortho: false,
-                title: "*gearbox.kreate",
+                title: "*gearbox_assembly.kreate",
             },
             &shots_dir.join("01-mechanical.png"),
             |state| {
-                state.tools.transform_gizmo = 1; // Move + Planar XY/XZ/YZ Gizmo!
+                state.tools.transform_gizmo = 1;
                 state.gizmo_target = Some((pivot, world_basis()));
             },
         );
     }
 
-    // 02-rendered.png
+    // 02-rendered.png — Path-Traced PBR Rendering + Live Shader Node Graph + Material Orb
     {
         let (doc, h, _) = build_rendered_scene(&r);
-        let rot = DQuat::from_rotation_z(-0.38) * DQuat::from_rotation_x(1.18);
+        let rot = DQuat::from_rotation_z(-0.36) * DQuat::from_rotation_x(1.18);
         hd.render_to_png(
             &ShotSpec {
                 doc: &doc,
@@ -1670,14 +2040,18 @@ fn generate_screenshots_and_frames() {
                 mode: Mode::Object,
                 edit_mode: false,
                 shading: ShadingMode::Rendered,
-                centre: DVec3::new(-0.010, 0.005, 0.082),
-                radius: 0.135,
+                path_trace: true,
+                samples: 12,
+                studio_preset: Some(StudioPreset::GreyRoom),
+                centre: DVec3::new(-0.005, 0.005, 0.082),
+                radius: 0.128,
                 rotation: rot,
                 ortho: false,
-                title: "ceramics.kreate",
+                title: "studio_ceramics.kreate",
             },
             &shots_dir.join("02-rendered.png"),
             |state| {
+                state.switch_workspace(3); // Shading workspace (Viewport + Shader Graph + Properties)
                 let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
                 for area in areas {
                     state.set_properties_tab(area, kreate::shell::PropertiesTab::Material);
@@ -1686,10 +2060,89 @@ fn generate_screenshots_and_frames() {
         );
     }
 
-    // 03-edit-mode.png
+    // 03-ai-assistant.png — Built-in Multi-Provider AI Chat (EXAONE / Claude / Gemini / ChatGPT / Ollama)
+    {
+        let (doc, h, _, _) = build_mechanical_scene(&r, 0.24);
+        let rot = DQuat::from_rotation_z(-0.52) * DQuat::from_rotation_x(1.04);
+        hd.render_to_png(
+            &ShotSpec {
+                doc: &doc,
+                history: &h,
+                locale: "en",
+                mode: Mode::Object,
+                edit_mode: false,
+                shading: ShadingMode::Material,
+                path_trace: false,
+                samples: 4,
+                studio_preset: Some(StudioPreset::Studio),
+                centre: DVec3::new(0.032, 0.0, 0.020),
+                radius: 0.086,
+                rotation: rot,
+                ortho: false,
+                title: "*gearbox_ai_session.kreate",
+            },
+            &shots_dir.join("03-ai-assistant.png"),
+            |state| {
+                use kreate_ui::chat::{ChatAccount, ChatMessage, ChatRole};
+                state.switch_workspace(5); // Scripting workspace: Viewport + AI Chat + Live Script Console
+                state.chat_provider = 3; // EXAONE (alongside Claude, Gemini, ChatGPT, Ollama)
+                state.chat_leaves = false;
+                state.chat_models = vec![
+                    "exaone-4.0-32b".into(),
+                    "exaone-4.0-1.2b".into(),
+                    "exaone-deep-32b".into(),
+                ];
+                state.chat_model = 0;
+                state.chat_account = ChatAccount::SignedIn {
+                    email: "API key ••••9f4a".into(),
+                    detail: "LG AI Research · EXAONE".into(),
+                };
+                state.chat_key_tails = Some(vec![
+                    Some("4c8e".into()),
+                    Some("a12b".into()),
+                    None,
+                    Some("9f4a".into()),
+                ]);
+                state.chat_log = vec![
+                    ChatMessage {
+                        role: ChatRole::User,
+                        text: "Build a 3:2 helical gear reducer on an anodized black baseplate with M6 corner cap screws, keyed shafts, ball bearings, and a brass main gear.".into(),
+                    },
+                    ChatMessage {
+                        role: ChatRole::Tool,
+                        text: "object.add_gear(module=2mm, teeth=36, mate_teeth=24, helix=0.28)".into(),
+                    },
+                    ChatMessage {
+                        role: ChatRole::Tool,
+                        text: "object.add_shaft(diameter=12mm, keyway=true) × 2".into(),
+                    },
+                    ChatMessage {
+                        role: ChatRole::Tool,
+                        text: "object.add_bearing(size=6001-2Z) + object.add_fastener(ISO 4762 M6) × 4".into(),
+                    },
+                    ChatMessage {
+                        role: ChatRole::Tool,
+                        text: "material.assign(Naval Brass, Hardened Brushed Steel, Anodized Aluminium)".into(),
+                    },
+                    ChatMessage {
+                        role: ChatRole::Claude,
+                        text: "Created the 3:2 helical gearbox assembly in the `Gearbox Assembly` collection:\n- **36T Naval Brass main gear** meshed with **24T Brushed Steel pinion** at 60.0 mm centre distance\n- **Keyed shafts** (Ø12 mm & Ø10 mm) with DIN 6885 keys and **6001 / 6000 sealed ball bearings**\n- **200 × 124 mm anodized baseplate** secured by four ISO 4762 M6 stainless cap screws and a phosphor-bronze tensioner spring.".into(),
+                    },
+                    ChatMessage {
+                        role: ChatRole::Turn(1),
+                        text: "14 parts added · 5 physical materials assigned".into(),
+                    },
+                ];
+                state.chat_input =
+                    "Run interference check and verify it fits a 256 mm 3D print bed".into();
+            },
+        );
+    }
+
+    // 04-edit-mode.png — Hard-Surface Mesh Editing & Crisp Full-Scale UV Unwrapping
     {
         let (doc, h, gizmo_pos) = build_edit_mode_scene(&r);
-        let rot = DQuat::from_rotation_z(-0.68) * DQuat::from_rotation_x(1.06);
+        let rot = DQuat::from_rotation_z(-0.62) * DQuat::from_rotation_x(1.08);
         hd.render_to_png(
             &ShotSpec {
                 doc: &doc,
@@ -1697,19 +2150,23 @@ fn generate_screenshots_and_frames() {
                 locale: "en",
                 mode: Mode::EditMesh,
                 edit_mode: true,
-                shading: ShadingMode::Studio,
-                centre: DVec3::new(0.0, 0.0, 0.105),
-                radius: 0.165,
+                shading: ShadingMode::Material,
+                path_trace: false,
+                samples: 4,
+                studio_preset: Some(StudioPreset::Studio),
+                centre: DVec3::new(0.0, 0.0, 0.064),
+                radius: 0.145,
                 rotation: rot,
                 ortho: false,
-                title: "*panel_block.kreate",
+                title: "*telemetry_housing.kreate",
             },
-            &shots_dir.join("03-edit-mode.png"),
+            &shots_dir.join("04-edit-mode.png"),
             |state| {
-                state.switch_workspace(2); // UV Editing workspace!
+                state.switch_workspace(2); // UV Editing workspace
                 let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
                 for area in areas {
                     state.set_uv_checker(area, true);
+                    state.set_uv_scale(area, 640.0);
                 }
                 state.tools.transform_gizmo = 1;
                 state.gizmo_target = Some((gizmo_pos, world_basis()));
@@ -1717,10 +2174,10 @@ fn generate_screenshots_and_frames() {
         );
     }
 
-    // 04-sculpt.png
+    // 05-sculpt.png — Classical Digital Clay Sculpting with Live X-Symmetry
     {
         let (doc, h, hover) = build_sculpt_scene();
-        let rot = DQuat::from_rotation_z(-0.34) * DQuat::from_rotation_x(1.38);
+        let rot = DQuat::from_rotation_z(-0.34) * DQuat::from_rotation_x(1.40);
         hd.render_to_png(
             &ShotSpec {
                 doc: &doc,
@@ -1728,25 +2185,28 @@ fn generate_screenshots_and_frames() {
                 locale: "en",
                 mode: Mode::Sculpt,
                 edit_mode: false,
-                shading: ShadingMode::Studio,
-                centre: DVec3::new(0.0, 0.0, 0.125),
-                radius: 0.130,
+                shading: ShadingMode::Material,
+                path_trace: false,
+                samples: 4,
+                studio_preset: Some(StudioPreset::Studio),
+                centre: DVec3::new(0.0, 0.0, 0.205),
+                radius: 0.155,
                 rotation: rot,
                 ortho: false,
-                title: "*clay_bust.kreate",
+                title: "*classical_bust.kreate",
             },
-            &shots_dir.join("04-sculpt.png"),
+            &shots_dir.join("05-sculpt.png"),
             |state| {
-                state.sculpt.mirror_x = true; // X Symmetry ON
-                state.sculpt_hover_world = Some(hover); // 3D Symmetry mirror dots!
+                state.sculpt.mirror_x = true;
+                state.sculpt_hover_world = Some(hover);
             },
         );
     }
 
-    // 05-sketch.png
+    // 06-sketch-cad.png — Parametric 2D Sketch, Solid CAD & Feature Edit
     {
-        let (doc, h, sketch) = build_sketch_cad_scene(&r, 0.080, 0.014);
-        let rot = DQuat::from_rotation_z(-0.48) * DQuat::from_rotation_x(0.72);
+        let (doc, h, sketch, _) = build_sketch_cad_scene(&r, 0.080, 0.014);
+        let rot = DQuat::from_rotation_z(-0.48) * DQuat::from_rotation_x(0.76);
         let ui = kreate::sketching::SketchUi {
             tool: kreate::sketching::Tool::Dimension,
             seeds: vec![glam::DVec2::new(0.004, 0.004)],
@@ -1761,14 +2221,17 @@ fn generate_screenshots_and_frames() {
                 locale: "en",
                 mode: Mode::Sketch,
                 edit_mode: false,
-                shading: ShadingMode::Studio,
-                centre: DVec3::new(0.040, 0.018, 0.006),
+                shading: ShadingMode::Material,
+                path_trace: false,
+                samples: 4,
+                studio_preset: Some(StudioPreset::Studio),
+                centre: DVec3::new(0.040, 0.018, 0.007),
                 radius: 0.052,
                 rotation: rot,
                 ortho: false,
                 title: "*mounting_bracket.kreate",
             },
-            &shots_dir.join("05-sketch.png"),
+            &shots_dir.join("06-sketch-cad.png"),
             |state| {
                 state.sketch_view = Some(kreate::sketching::view(
                     &doc,
@@ -1779,7 +2242,6 @@ fn generate_screenshots_and_frames() {
                 ));
                 state.features =
                     kreate::sketching::feature_rows(&doc, &state.catalog, &|_| Vec::new());
-                // Open the Extrude feature row (`!is_sketch`) to showcase Through All / Taper / Join-Cut-Intersect!
                 if let Some(ext_row) = state
                     .features
                     .iter()
@@ -1792,7 +2254,7 @@ fn generate_screenshots_and_frames() {
                         second: 0.0,
                         offset: 0.0,
                         taper_deg: 0.0,
-                        expression: String::new(),
+                        expression: "width / 6".into(),
                         row: ext_row,
                     });
                 }
@@ -1800,10 +2262,64 @@ fn generate_screenshots_and_frames() {
         );
     }
 
-    // 06-humanoid.png
+    // 07-drawing-print.png — 3D Print Bed Check & Engineering Drawing Sheet (Multi-Page PDF + GD&T)
     {
-        let (doc, h, _, gizmo_pos) = build_humanoid_scene(0.65);
-        let rot = DQuat::from_rotation_z(-0.36) * DQuat::from_rotation_x(1.38);
+        let (mut doc, h, _, _) = build_mechanical_scene(&r, 0.14);
+        // Select Baseplate so Mesh Check + Print Bed fit readout shows 200 x 124 x 10 mm!
+        let plate_id = doc
+            .objects()
+            .find(|(_, o)| o.name.starts_with("Baseplate"))
+            .map(|(id, _)| id)
+            .expect("baseplate");
+        doc.selection.clear();
+        doc.selection.add(plate_id);
+        doc.selection.active = Some(plate_id);
+        let rot = DQuat::from_rotation_z(-0.56) * DQuat::from_rotation_x(1.06);
+        hd.render_to_png(
+            &ShotSpec {
+                doc: &doc,
+                history: &h,
+                locale: "en",
+                mode: Mode::Object,
+                edit_mode: false,
+                shading: ShadingMode::Material,
+                path_trace: false,
+                samples: 4,
+                studio_preset: Some(StudioPreset::Studio),
+                centre: DVec3::new(-0.020, 0.0, 0.055),
+                radius: 0.185,
+                rotation: rot,
+                ortho: false,
+                title: "gearbox_production.kreate",
+            },
+            &shots_dir.join("07-drawing-print.png"),
+            |state| {
+                state.print_bed_preset = 1; // 256 x 256 x 256 mm
+                state.show_print_bed = true;
+                state.mesh_check = Some((plate_id, [0; 8])); // Watertight / clean!
+                state.sheet.open = true;
+                state.sheet.paper = 1; // A3
+                state.sheet.landscape = true;
+                state.sheet.third_angle = true;
+                state.sheet.iso = true;
+                state.sheet.section = true;
+                state.sheet.multi_page = true;
+                state.sheet.gdt_symbol = 2; // Perpendicularity (ISO 1101)
+                state.sheet.gdt_tolerance_mm = 0.05;
+                state.sheet.gdt_datum = "A".into();
+                state.sheet.title = "Helical Gearbox 3:2".into();
+                state.sheet.number = "KR-2026-042".into();
+                state.sheet.material = "6061-T6 / C360 Brass".into();
+                state.sheet.author = "MinaryHub".into();
+                state.sheet.date = "2026-12-02".into();
+            },
+        );
+    }
+
+    // 08-humanoid.png — Articulated Humanoid Rigging, Pose Mode & Dope Sheet
+    {
+        let (doc, h, _, gizmo_pos) = build_humanoid_scene(0.75);
+        let rot = DQuat::from_rotation_z(-0.34) * DQuat::from_rotation_x(1.38);
         hd.render_to_png(
             &ShotSpec {
                 doc: &doc,
@@ -1811,14 +2327,17 @@ fn generate_screenshots_and_frames() {
                 locale: "en",
                 mode: Mode::Pose,
                 edit_mode: false,
-                shading: ShadingMode::Studio,
-                centre: DVec3::new(0.05, 0.0, 0.86),
-                radius: 0.96,
+                shading: ShadingMode::Material,
+                path_trace: false,
+                samples: 4,
+                studio_preset: Some(StudioPreset::Studio),
+                centre: DVec3::new(0.06, 0.0, 0.90),
+                radius: 0.78,
                 rotation: rot,
                 ortho: false,
                 title: "atlas_humanoid.kreate",
             },
-            &shots_dir.join("06-humanoid.png"),
+            &shots_dir.join("08-humanoid.png"),
             |state| {
                 state.switch_workspace(4); // Animation workspace (Dope Sheet + Timeline)
                 let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
@@ -1830,41 +2349,53 @@ fn generate_screenshots_and_frames() {
             },
         );
     }
+}
 
-    drop(hd);
+#[test]
+#[ignore]
+fn generate_gif_frames() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let frames_root = repo_root.join("target/gif-frames");
+    let r = {
+        let mut reg = OperatorRegistry::new();
+        kreate_ops::register_builtin(&mut reg);
+        reg
+    };
 
     // =========================================================================
     // 2. Render 1280 x 720 Multi-Frame Sequences for Animated GIFs
     // =========================================================================
     let mut anim = MediaRig::new(1280, 720).expect("GPU adapter available");
 
-    // GIF 1: `gears` — 20-frame 100% seamless meshing helical gear train loop!
+    // GIF 1: `gears` — 20-frame seamless meshing helical gear train in Studio Material Preview
     let gears_dir = frames_root.join("gears");
     let gear_frames = 20usize;
     let tooth_pitch_36 = std::f64::consts::TAU / 36.0;
     for i in 0..gear_frames {
         let t = i as f64 / gear_frames as f64;
-        // Advance 3 teeth over 20 frames -> seamless tooth-to-tooth wrap!
         let angle = t * 3.0 * tooth_pitch_36;
         let sway = (t * std::f64::consts::TAU).sin();
         let (mut doc, h, gear_main, _) = build_mechanical_scene(&r, angle);
         doc.playback.frame = 1.0 + t * 119.0;
         let pivot = doc.world_transform(gear_main).translation;
-        let rot = DQuat::from_rotation_z(-0.58 + 0.14 * sway)
-            * DQuat::from_rotation_x(1.04 + 0.05 * (t * std::f64::consts::TAU).cos());
+        let rot = DQuat::from_rotation_z(-0.56 + 0.14 * sway)
+            * DQuat::from_rotation_x(1.06 + 0.04 * (t * std::f64::consts::TAU).cos());
         anim.render_to_png(
             &ShotSpec {
                 doc: &doc,
                 history: &h,
-                locale: "ko-KR",
+                locale: "en",
                 mode: Mode::Object,
                 edit_mode: false,
-                shading: ShadingMode::Studio,
-                centre: DVec3::new(0.028, 0.0, 0.020),
-                radius: 0.072,
+                shading: ShadingMode::Material,
+                path_trace: false,
+                samples: 2,
+                studio_preset: Some(StudioPreset::Studio),
+                centre: DVec3::new(0.032, 0.0, 0.020),
+                radius: 0.082,
                 rotation: rot,
                 ortho: false,
-                title: "*기어박스_조립품.kreate",
+                title: "*gearbox_assembly.kreate",
             },
             &gears_dir.join(format!("frame-{i:03}.png")),
             |state| {
@@ -1874,28 +2405,31 @@ fn generate_screenshots_and_frames() {
         );
     }
 
-    // GIF 2: `humanoid` — 20-frame 100% seamless humanoid pose & timeline loop!
+    // GIF 2: `humanoid` — 20-frame seamless articulated humanoid pose & timeline loop
     let hum_dir = frames_root.join("humanoid");
     let hum_frames = 20usize;
     for i in 0..hum_frames {
         let t = i as f64 / hum_frames as f64;
         let phase = t * std::f64::consts::TAU;
         let (doc, h, _, gizmo_pos) = build_humanoid_scene(phase);
-        let rot = DQuat::from_rotation_z(-0.36 + 0.16 * phase.sin())
+        let rot = DQuat::from_rotation_z(-0.34 + 0.16 * phase.sin())
             * DQuat::from_rotation_x(1.38 + 0.04 * phase.cos());
         anim.render_to_png(
             &ShotSpec {
                 doc: &doc,
                 history: &h,
-                locale: "ko-KR",
+                locale: "en",
                 mode: Mode::Pose,
                 edit_mode: false,
-                shading: ShadingMode::Studio,
-                centre: DVec3::new(0.05, 0.0, 0.86),
-                radius: 0.96,
+                shading: ShadingMode::Material,
+                path_trace: false,
+                samples: 2,
+                studio_preset: Some(StudioPreset::Studio),
+                centre: DVec3::new(0.06, 0.0, 0.90),
+                radius: 0.78,
                 rotation: rot,
                 ortho: false,
-                title: "휴머노이드_리깅.kreate",
+                title: "atlas_humanoid.kreate",
             },
             &hum_dir.join(format!("frame-{i:03}.png")),
             |state| {
@@ -1910,37 +2444,22 @@ fn generate_screenshots_and_frames() {
         );
     }
 
-    // GIF 3: `overview` — 24-frame Parametric 2D Sketch -> 3D Extrude -> Live Resize!
+    // GIF 3: `overview` — 24-frame Parametric 2D Sketch -> 3D Extrude -> Live Resize
     let ov_dir = frames_root.join("overview");
     let ov_frames = 24usize;
     for i in 0..ov_frames {
-        let (width_m, extrude_m, yaw, pitch, locale) = if i < 6 {
-            // Act 1: 2D Sketch angled tilt into 3D
+        let (width_m, extrude_m, yaw, pitch) = if i < 6 {
             let u = i as f64 / 5.0;
-            (0.060, 0.0, -0.45 * u, 0.72 * u, "ko-KR")
+            (0.060, 0.0, -0.45 * u, 0.72 * u)
         } else if i < 14 {
-            // Act 2: Smoothly extrude bracket 0 -> 16 mm
             let u = (i - 6) as f64 / 7.0;
-            (
-                0.060,
-                0.001 + 0.015 * u,
-                -0.45 - 0.15 * u,
-                0.72 + 0.22 * u,
-                "ko-KR",
-            )
+            (0.060, 0.001 + 0.015 * u, -0.45 - 0.15 * u, 0.72 + 0.22 * u)
         } else {
-            // Act 3: Parametric width live resize 60 mm -> 90 mm -> 60 mm + orbit
             let u = (i - 14) as f64 / 9.0;
             let pulse = (u * std::f64::consts::PI).sin();
-            (
-                0.060 + 0.030 * pulse,
-                0.016,
-                -0.60 + 0.35 * pulse,
-                0.94,
-                "ko-KR",
-            )
+            (0.060 + 0.030 * pulse, 0.016, -0.60 + 0.35 * pulse, 0.94)
         };
-        let (doc, h, sketch) = build_sketch_cad_scene(&r, width_m, extrude_m);
+        let (doc, h, sketch, _) = build_sketch_cad_scene(&r, width_m, extrude_m);
         let ui = kreate::sketching::SketchUi {
             tool: if extrude_m < 0.0005 {
                 kreate::sketching::Tool::Extrude
@@ -1957,15 +2476,18 @@ fn generate_screenshots_and_frames() {
             &ShotSpec {
                 doc: &doc,
                 history: &h,
-                locale,
+                locale: "en",
                 mode: Mode::Sketch,
                 edit_mode: false,
-                shading: ShadingMode::Studio,
+                shading: ShadingMode::Material,
+                path_trace: false,
+                samples: 2,
+                studio_preset: Some(StudioPreset::Studio),
                 centre: DVec3::new(width_m * 0.5, 0.018, extrude_m * 0.4),
                 radius: 0.056,
                 rotation: rot,
                 ortho: i == 0,
-                title: "*파라메트릭_브래킷.kreate",
+                title: "*parametric_bracket.kreate",
             },
             &ov_dir.join(format!("frame-{i:03}.png")),
             |state| {

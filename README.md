@@ -1,49 +1,58 @@
 # Kreate
 
-A 3D modelling, sculpting, parametric CAD and animation application written
-from scratch in Rust (wgpu + egui), with a built-in connector that lets Claude
-drive it.
+A 3D modelling, sculpting, parametric CAD, PBR rendering and animation
+application written from scratch in Rust (`wgpu` + `egui`), with a built-in AI
+assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
 
 ![Kreate parametric 2D sketch to 3D CAD workflow](screenshots/kreate-overview.gif)
 
 ## What it does
 
-- **Model & CAD** — mesh editing with the usual operators (extrude, bevel, loop
-  cut and more), parametric 2D sketching with dimensions and constraints, solid
-  features (extrude, revolve, fillet, chamfer, shell), modifiers, and undo for
-  everything.
+- **Model & Parametric CAD** — mesh editing (extrude, bevel, inset, loop cut,
+  UV unwrapping & packing), parametric 2D sketching with dimensions and
+  constraints, solid features (extrude, revolve, fillet, chamfer, shell),
+  mechanical part generators (helical gears, bearings, shafts, ISO fasteners,
+  springs), non-destructive modifiers, and full undo history.
+- **Engineering & 3D Printing** — multi-page engineering drawing sheets (PDF /
+  DXF) with third/first-angle projections, section views and ISO 1101 GD&T
+  feature control frames, plus 3D print-bed volume checks and manifold mesh
+  repair.
 - **Sculpt** — a full brush set (Clay Strips, Crease, Flatten, Snake Hook,
-  Mask, Face Sets …), symmetry with 3D mirror preview, pen pressure, Voxel
+  Mask, Face Sets …), live 3D X-symmetry mirror preview, pen pressure, Voxel
   Remesh and dynamic topology.
-- **Shade and render** — node-based materials with quick surface controls and
-  procedural textures, and a path-traced render that runs the same node graphs
-  as the viewport.
-- **Rig and animate** — armatures, IK, bone constraints, Dope Sheet, timeline
-  with custom FPS and rigid bodies. A robot read from URDF can be posed with an
-  armature and exported moving.
-- **Files** — glTF, OBJ, STL, FBX (rigged and animated), 3MF, PLY, OFF and
-  STEP in; glTF, OBJ, STL, STEP and URDF out. Its own `.kreate` format is
-  versioned so older releases can still read newer files.
-- **Assets** — models, materials and HDRIs from your folders or Poly Haven.
-- **AI connector** — `kreate-mcp` is an MCP server through which Claude can
-  inspect and edit a running Kreate: add assets, sculpt to a reference,
-  rig a character, check proportions.
-- **Shared editing** — several people editing one scene live, through a
-  relay (built in, or `kreate-relay` on an always-on machine).
+- **Shade & Path-Traced Render** — procedural shader node graphs, a physical
+  material library with real densities and surface finishes, real-time studio
+  HDRI reflections, and a GPU compute path tracer with denoising that runs the
+  exact same node graphs as the viewport.
+- **Rig & Animate** — armatures, IK, bone constraints, Dope Sheet, timeline
+  with custom FPS and rigid-body physics. Robots imported from URDF can be
+  posed with an armature and exported moving.
+- **Built-in AI Assistant & MCP** — chat directly inside Kreate with **Claude**,
+  **Gemini**, **ChatGPT**, **EXAONE**, or local **Ollama** (with in-UI API key
+  management, tool-call traces, `@Selection` context, and one-click turn undo),
+  or drive Kreate externally through `kreate-mcp`. Every AI edit runs through
+  the same undoable operator pipeline as manual tools.
+- **Files & Assets** — glTF, OBJ, STL, FBX (rigged and animated), 3MF, PLY, OFF
+  and STEP in; glTF, OBJ, STL, STEP, URDF, PDF and DXF out; versioned `.kreate`
+  project files; local folders and Poly Haven assets.
+- **Shared Editing** — real-time collaborative scene editing through a built-in
+  relay or standalone `kreate-relay`.
 
 ## Motion & Screenshots
 
-| Meshing Gear Assembly | Articulated Humanoid Rig |
+| Meshing Helical Gearbox | Articulated Humanoid Rig |
 |---|---|
 | ![Meshing helical gear train](screenshots/gears-motion.gif) | ![Humanoid rig pose animation](screenshots/humanoid-rig.gif) |
 
-| Mechanical Assembly | Path-Traced & Studio Materials |
+| Mechanical CAD & Studio Reflections | Path-Traced PBR & Shader Nodes |
 |---|---|
-| ![Mechanical assembly](screenshots/01-mechanical.png) | ![Rendered still life](screenshots/02-rendered.png) |
-| **Mesh & UV Editing** | **3D Sculpting with Symmetry** |
-| ![Edit Mode and UV Editor](screenshots/03-edit-mode.png) | ![Sculpt Mode](screenshots/04-sculpt.png) |
-| **Parametric Sketch & CAD** | **Pose Mode & Dope Sheet** |
-| ![Sketch and CAD features](screenshots/05-sketch.png) | ![Humanoid Pose Mode](screenshots/06-humanoid.png) |
+| ![Precision helical gearbox assembly](screenshots/01-mechanical.png) | ![Path-traced ceramics and Shader Editor](screenshots/02-rendered.png) |
+| **Built-in AI Assistant (EXAONE / Claude / …)** | **Hard-Surface Edit Mode & UV Editor** |
+| ![Built-in AI Chat and live script console](screenshots/03-ai-assistant.png) | ![Edit Mode and UV Editing workspace](screenshots/04-edit-mode.png) |
+| **3D Sculpting with Live X-Symmetry** | **Parametric 2D Sketch & Solid Features** |
+| ![Classical clay bust sculpting with symmetry](screenshots/05-sculpt.png) | ![Parametric sketch and Extrude feature edit](screenshots/06-sketch-cad.png) |
+| **3D Print Bed & Engineering Drawing (GD&T)** | **Pose Mode, Rigging & Dope Sheet** |
+| ![3D Print Bed check and Drawing Sheet GD&T dialog](screenshots/07-drawing-print.png) | ![Humanoid Pose Mode and Dope Sheet](screenshots/08-humanoid.png) |
 
 ## Layout
 
@@ -51,7 +60,7 @@ drive it.
 |---|---|
 | `apps/kreate` | The desktop application |
 | `apps/kreatec` | Command-line companion: convert, inspect and check files without a GPU |
-| `apps/kreate-mcp` | MCP server that lets Claude drive a running Kreate |
+| `apps/kreate-mcp` | MCP server that lets AI clients drive a running Kreate |
 | `apps/kreate-relay` | Standalone relay for shared editing |
 | `crates/*` | Math, mesh, scene, operators, renderer, shaders, I/O, UI, collaboration … |
 

@@ -1135,6 +1135,13 @@ node-socket-b = B
 node-socket-r = R
 node-socket-g = G
 node-socket-strength = Strength
+node-socket-occlusion = Occlusion
+node-socket-coat = Coat
+node-socket-anisotropy = Anisotropy
+node-socket-transmission = Transmission
+node-socket-subsurface = Subsurface
+param-transmission = Transmission
+param-ior = IOR
 console-placeholder = kreate.ops.mesh.extrude_region(offset=1.0)
 console-empty = Every edit you make appears here as a line of script. Type one to run it.
 console-same-error = ^ the same error

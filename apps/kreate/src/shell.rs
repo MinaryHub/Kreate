@@ -850,6 +850,10 @@ impl ShellState {
         self.uv_views.entry(area).or_default().checker = checker;
     }
 
+    pub fn set_uv_scale(&mut self, area: kreate_ui::AreaId, scale: f32) {
+        self.uv_views.entry(area).or_default().scale = scale;
+    }
+
     /// Whether a viewport area is showing its sidebar.
     pub fn sidebar_open(&self, area: kreate_ui::AreaId) -> bool {
         self.sidebars.contains(&area)
@@ -7984,7 +7988,8 @@ fn draw_mesh_check_panel(ui: &mut Ui, state: &mut ShellState, doc: &Document, ob
         return;
     }
     let title = state.catalog.get("panel-mesh-check");
-    kreate_ui::panel::section(ui, &title, false, |ui| {
+    let default_open = state.show_print_bed || state.mesh_check.is_some();
+    kreate_ui::panel::section(ui, &title, default_open, |ui| {
         let display = kreate_ui::property_editor::UnitDisplay::of(kreate_reflect::Unit::Length);
         ui.horizontal(|ui| {
             ui.label(state.catalog.get("check-thickness"));
@@ -8842,7 +8847,7 @@ fn draw_sheet(ctx: &egui::Context, state: &mut ShellState) {
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_pos(ctx.content_rect().center())
+        .default_pos(egui::pos2(24.0, 226.0))
         .show(ctx, |ui| {
             ui.weak(t("sheet-hint"));
             egui::Grid::new("sheet-grid").num_columns(2).show(ui, |ui| {

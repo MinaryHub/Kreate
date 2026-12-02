@@ -1150,6 +1150,11 @@ node-socket-b = B
 node-socket-r = R
 node-socket-g = G
 node-socket-strength = 세기
+node-socket-occlusion = 차폐
+node-socket-coat = 코팅
+node-socket-anisotropy = 이방성
+node-socket-transmission = 투과
+node-socket-subsurface = 서브서피스
 console-placeholder = kreate.ops.mesh.extrude_region(offset=1.0)
 console-empty = 편집하는 모든 것이 여기에 스크립트 한 줄로 나타납니다. 한 줄 입력해 실행해 보세요.
 console-same-error = ^ 위와 같은 에러
