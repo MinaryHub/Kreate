@@ -1611,6 +1611,35 @@ impl Gesture {
     pub fn pivot(&self) -> DVec3 {
         self.pivot
     }
+
+    /// World-space unit axis directions currently constraining this gesture
+    /// (`(axis_index 0..=2, unit_dir)`), for drawing 3D axis guide lines.
+    pub fn guide_axes(&self) -> Vec<(u8, DVec3)> {
+        let dir_for = |a: Axis| -> (u8, DVec3) {
+            let idx = match a {
+                Axis::X => 0u8,
+                Axis::Y => 1u8,
+                Axis::Z => 2u8,
+            };
+            (idx, self.axis_direction(a).as_dvec3())
+        };
+        if let Some(a) = self.axis {
+            vec![dir_for(a)]
+        } else if let Some(ex) = self.plane_exclude {
+            [Axis::X, Axis::Y, Axis::Z]
+                .into_iter()
+                .filter(|a| *a != ex)
+                .map(dir_for)
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Active proportional editing falloff radius in world units, if enabled.
+    pub fn proportional_radius(&self) -> Option<f64> {
+        self.proportional
+    }
 }
 
 /// The shortest signed way round between two bearings.

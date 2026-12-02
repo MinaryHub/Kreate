@@ -29,6 +29,8 @@ pub enum Command {
     },
     /// File ▸ Open Recent.
     OpenPath(std::path::PathBuf),
+    /// Clear the File ▸ Open Recent history list.
+    ClearRecent,
     /// Select a bone of an armature object, by the object's outliner key and
     /// the bone's name: the outliner's bone rows. The application turns it
     /// into the pick of whatever mode it is in.

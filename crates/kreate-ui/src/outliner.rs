@@ -81,6 +81,9 @@ pub struct OutlinerRow {
     /// Whether the rows after this one, at greater depth, are this object's
     /// children — which is what earns it an expander.
     pub has_children: bool,
+    /// Whether this object has a parent in the document (preserved during flat
+    /// search so Clear Parent stays available in context menu).
+    pub has_parent: bool,
     /// An armature's bones, under its data row: name, depth in the bone
     /// hierarchy, and whether selected — Blender lists them there, and a rig
     /// of eighty bones is found by name, not by clicking in the viewport.
@@ -103,6 +106,7 @@ impl OutlinerRow {
             materials: Vec::new(),
             bones: Vec::new(),
             has_children: false,
+            has_parent: false,
         }
     }
 }
@@ -379,6 +383,7 @@ pub fn outliner(
     ui.data_mut(|d| d.insert_temp(egui::Id::new("outliner-indent"), fit));
     let mut toggled: Option<u32> = None;
     let mut toggled_group: Option<String> = None;
+    let mut expand_all: Option<bool> = None;
     // A name being typed, Blender's double-click: kept across frames until
     // Enter, a click away, or Escape.
     let rename_id = ui.id().with("renaming");
@@ -416,7 +421,11 @@ pub fn outliner(
             seen_now = Some((visible.start, visible.end));
             for at in visible {
                 match rows[at] {
-                    TreeRow::Root => draw_root(ui, catalog, queue),
+                    TreeRow::Root => {
+                        if let Some(dir) = draw_root(ui, catalog, queue) {
+                            expand_all = Some(dir);
+                        }
+                    }
                     TreeRow::Collection(g) => {
                         if let Some(group) = groups.get(g) {
                             let group_open = !collapsed_groups.contains(&group.name);
@@ -498,18 +507,32 @@ pub fn outliner(
         }
     });
 
-    if let Some(key) = toggled {
-        let mut set = expanded;
-        if !set.remove(&key) {
-            set.insert(key);
+    if let Some(expand) = expand_all {
+        if expand {
+            let mut set = expanded;
+            for &id in order {
+                set.insert(id);
+            }
+            ui.data_mut(|d| d.insert_temp(expanded_id, set));
+            collapsed_groups.clear();
+            ui.data_mut(|d| d.insert_temp(collapsed_groups_id, collapsed_groups));
+        } else {
+            ui.data_mut(|d| d.insert_temp(expanded_id, std::collections::HashSet::<u32>::new()));
         }
-        ui.data_mut(|d| d.insert_temp(expanded_id, set));
-    }
-    if let Some(name) = toggled_group {
-        if !collapsed_groups.remove(&name) {
-            collapsed_groups.insert(name);
+    } else {
+        if let Some(key) = toggled {
+            let mut set = expanded;
+            if !set.remove(&key) {
+                set.insert(key);
+            }
+            ui.data_mut(|d| d.insert_temp(expanded_id, set));
         }
-        ui.data_mut(|d| d.insert_temp(collapsed_groups_id, collapsed_groups));
+        if let Some(name) = toggled_group {
+            if !collapsed_groups.remove(&name) {
+                collapsed_groups.insert(name);
+            }
+            ui.data_mut(|d| d.insert_temp(collapsed_groups_id, collapsed_groups));
+        }
     }
 }
 
@@ -548,13 +571,13 @@ fn indent(ui: &Ui) -> f32 {
 /// Room kept for a row's name, eye and expander, in points.
 const ROW_ROOM: f32 = 170.0;
 
-/// An object row being dragged, by its key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DraggedObject(u32);
+/// One or more object rows being dragged together, by their keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DraggedObjects(Vec<u32>);
 
 /// Outlines a row something can be dropped on while a drag hovers it.
 fn drop_highlight(ui: &Ui, response: &egui::Response) {
-    if response.dnd_hover_payload::<DraggedObject>().is_some() {
+    if response.dnd_hover_payload::<DraggedObjects>().is_some() {
         let theme = crate::theme::from_ui(ui);
         ui.painter().rect_stroke(
             response.rect.expand(1.0),
@@ -602,36 +625,70 @@ fn rename_field(ui: &mut Ui, text: &mut String) -> Option<bool> {
     None
 }
 
-fn draw_root(ui: &mut Ui, catalog: &Catalog, queue: &mut CommandQueue) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-        collection_icon(ui, rect);
-        let response = ui.label(
-            egui::RichText::new(catalog.format("outliner-scene-collection", TextKind::Ui, &[]))
-                .strong(),
-        );
-        // Dropped on the scene: out of any collection.
-        drop_highlight(ui, &response);
-        if let Some(dragged) = response.dnd_release_payload::<DraggedObject>() {
+fn draw_root(ui: &mut Ui, catalog: &Catalog, queue: &mut CommandQueue) -> Option<bool> {
+    let mut expand_all = None;
+    let row_resp = ui
+        .horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+            collection_icon(ui, rect);
+            let response = ui.label(
+                egui::RichText::new(catalog.format("outliner-scene-collection", TextKind::Ui, &[]))
+                    .strong(),
+            );
+            // Dropped on the scene: out of any collection.
+            drop_highlight(ui, &response);
+            if let Some(dragged) = response.dnd_release_payload::<DraggedObjects>() {
+                for id in &dragged.0 {
+                    queue.push(Command::MoveObjectToCollection {
+                        object: *id,
+                        collection: String::new(),
+                    });
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // i18n-exempt: universal '+' glyph with translated tooltip
+                if ui
+                    .small_button("+")
+                    .on_hover_text(catalog.format(
+                        "outliner-new-collection",
+                        TextKind::Tooltip,
+                        &[],
+                    ))
+                    .clicked()
+                {
+                    queue.push(Command::RunOperator {
+                        op_id: "collection.add".into(),
+                        params: kreate_reflect::PropertyMap::new(),
+                    });
+                }
+                // i18n-exempt: geometric arrows with translated tooltips
+                if ui
+                    .small_button("\u{25B6}")
+                    .on_hover_text(catalog.format("outliner-collapse-all", TextKind::Tooltip, &[]))
+                    .clicked()
+                {
+                    expand_all = Some(false);
+                }
+                if ui
+                    .small_button("\u{25BC}")
+                    .on_hover_text(catalog.format("outliner-expand-all", TextKind::Tooltip, &[]))
+                    .clicked()
+                {
+                    expand_all = Some(true);
+                }
+            });
+        })
+        .response;
+    drop_highlight(ui, &row_resp);
+    if let Some(dragged) = row_resp.dnd_release_payload::<DraggedObjects>() {
+        for id in &dragged.0 {
             queue.push(Command::MoveObjectToCollection {
-                object: dragged.0,
+                object: *id,
                 collection: String::new(),
             });
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // i18n-exempt: universal '+' glyph with translated tooltip
-            if ui
-                .small_button("+")
-                .on_hover_text(catalog.format("outliner-new-collection", TextKind::Tooltip, &[]))
-                .clicked()
-            {
-                queue.push(Command::RunOperator {
-                    op_id: "collection.add".into(),
-                    params: kreate_reflect::PropertyMap::new(),
-                });
-            }
-        });
-    });
+    }
+    expand_all
 }
 
 /// A collection's heading: its chevron, its icon, its name, and its eye.
@@ -644,114 +701,130 @@ fn draw_collection_row(
     renaming: &mut Option<Renaming>,
 ) -> bool {
     let mut toggled = false;
-    ui.horizontal(|ui| {
-        ui.add_space(indent(ui).max(12.0) - 12.0);
-        let (chevron, chev_resp) =
-            ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::click());
-        paint_chevron(ui, chevron, open, chev_resp.hovered());
-        if chev_resp.clicked() {
-            toggled = true;
-        }
-        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-        collection_icon(ui, rect);
-        if group.fixed {
-            ui.label(egui::RichText::new(&group.name).weak());
-            return;
-        }
-        let typing = match renaming {
-            Some(Renaming::Collection(name, text)) if *name == group.name => Some(text),
-            _ => None,
-        };
-        if let Some(text) = typing {
-            if let Some(keep) = rename_field(ui, text) {
-                if keep {
+    let row_resp = ui
+        .horizontal(|ui| {
+            ui.add_space(indent(ui).max(12.0) - 12.0);
+            let (chevron, chev_resp) =
+                ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::click());
+            paint_chevron(ui, chevron, open, chev_resp.hovered());
+            if chev_resp.clicked() {
+                toggled = true;
+            }
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+            collection_icon(ui, rect);
+            if group.fixed {
+                ui.label(egui::RichText::new(&group.name).weak());
+                return;
+            }
+            let typing = match renaming {
+                Some(Renaming::Collection(name, text)) if *name == group.name => Some(text),
+                _ => None,
+            };
+            if let Some(text) = typing {
+                if let Some(keep) = rename_field(ui, text) {
+                    if keep {
+                        let mut params = kreate_reflect::PropertyMap::new();
+                        params.set(
+                            "name",
+                            kreate_reflect::PropertyValue::Text(group.name.clone()),
+                        );
+                        params.set(
+                            "new_name",
+                            kreate_reflect::PropertyValue::Text(text.clone()),
+                        );
+                        queue.push(Command::RunOperator {
+                            op_id: "collection.rename".into(),
+                            params,
+                        });
+                    }
+                    *renaming = None;
+                }
+            } else {
+                let mut label = egui::RichText::new(&group.name);
+                if group.hidden {
+                    label = label.weak();
+                }
+                let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
+                if response.double_clicked() {
+                    *renaming = Some(Renaming::Collection(group.name.clone(), group.name.clone()));
+                }
+                // Dropped on a collection: into it, as Blender's.
+                drop_highlight(ui, &response);
+                if let Some(dragged) = response.dnd_release_payload::<DraggedObjects>() {
+                    for id in &dragged.0 {
+                        queue.push(Command::MoveObjectToCollection {
+                            object: *id,
+                            collection: group.name.clone(),
+                        });
+                    }
+                }
+                // Blender's right-click on a collection: rename it, or take it
+                // away and leave what was in it in the scene.
+                response.context_menu(|ui| {
+                    if ui
+                        .button(catalog.format("outliner-rename", TextKind::Ui, &[]))
+                        .clicked()
+                    {
+                        *renaming =
+                            Some(Renaming::Collection(group.name.clone(), group.name.clone()));
+                        ui.close();
+                    }
+                    if ui
+                        .button(catalog.format("outliner-remove-collection", TextKind::Ui, &[]))
+                        .clicked()
+                    {
+                        let mut params = kreate_reflect::PropertyMap::new();
+                        params.set(
+                            "name",
+                            kreate_reflect::PropertyValue::Text(group.name.clone()),
+                        );
+                        queue.push(Command::RunOperator {
+                            op_id: "collection.remove".into(),
+                            params,
+                        });
+                        ui.close();
+                    }
+                });
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (eye, response) =
+                    ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::click());
+                eye_icon(ui, eye, !group.hidden, response.hovered());
+                let response = response.on_hover_text(catalog.format(
+                    if group.hidden {
+                        "outliner-show"
+                    } else {
+                        "outliner-hide"
+                    },
+                    TextKind::Tooltip,
+                    &[],
+                ));
+                if response.clicked() {
                     let mut params = kreate_reflect::PropertyMap::new();
                     params.set(
                         "name",
                         kreate_reflect::PropertyValue::Text(group.name.clone()),
                     );
-                    params.set(
-                        "new_name",
-                        kreate_reflect::PropertyValue::Text(text.clone()),
-                    );
+                    params.set("visible", kreate_reflect::PropertyValue::Bool(group.hidden));
                     queue.push(Command::RunOperator {
-                        op_id: "collection.rename".into(),
+                        op_id: "collection.set_visible".into(),
                         params,
                     });
                 }
-                *renaming = None;
-            }
-        } else {
-            let mut label = egui::RichText::new(&group.name);
-            if group.hidden {
-                label = label.weak();
-            }
-            let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
-            if response.double_clicked() {
-                *renaming = Some(Renaming::Collection(group.name.clone(), group.name.clone()));
-            }
-            // Dropped on a collection: into it, as Blender's.
-            drop_highlight(ui, &response);
-            if let Some(dragged) = response.dnd_release_payload::<DraggedObject>() {
+            });
+        })
+        .response;
+    if !group.fixed {
+        drop_highlight(ui, &row_resp);
+        if let Some(dragged) = row_resp.dnd_release_payload::<DraggedObjects>() {
+            for id in &dragged.0 {
                 queue.push(Command::MoveObjectToCollection {
-                    object: dragged.0,
+                    object: *id,
                     collection: group.name.clone(),
                 });
             }
-            // Blender's right-click on a collection: rename it, or take it
-            // away and leave what was in it in the scene.
-            response.context_menu(|ui| {
-                if ui
-                    .button(catalog.format("outliner-rename", TextKind::Ui, &[]))
-                    .clicked()
-                {
-                    *renaming = Some(Renaming::Collection(group.name.clone(), group.name.clone()));
-                    ui.close();
-                }
-                if ui
-                    .button(catalog.format("outliner-remove-collection", TextKind::Ui, &[]))
-                    .clicked()
-                {
-                    let mut params = kreate_reflect::PropertyMap::new();
-                    params.set(
-                        "name",
-                        kreate_reflect::PropertyValue::Text(group.name.clone()),
-                    );
-                    queue.push(Command::RunOperator {
-                        op_id: "collection.remove".into(),
-                        params,
-                    });
-                    ui.close();
-                }
-            });
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (eye, response) =
-                ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::click());
-            eye_icon(ui, eye, !group.hidden, response.hovered());
-            let response = response.on_hover_text(catalog.format(
-                if group.hidden {
-                    "outliner-show"
-                } else {
-                    "outliner-hide"
-                },
-                TextKind::Tooltip,
-                &[],
-            ));
-            if response.clicked() {
-                let mut params = kreate_reflect::PropertyMap::new();
-                params.set(
-                    "name",
-                    kreate_reflect::PropertyValue::Text(group.name.clone()),
-                );
-                params.set("visible", kreate_reflect::PropertyValue::Bool(group.hidden));
-                queue.push(Command::RunOperator {
-                    op_id: "collection.set_visible".into(),
-                    params,
-                });
-            }
-        });
-    });
+    }
     toggled
 }
 
@@ -835,16 +908,24 @@ fn draw_object_row(
             );
             // Drag the name onto another to parent it there, or onto a
             // collection's heading to move it in — Blender's outliner.
+            // Dragging any selected item carries the whole multi-selection.
             if response.drag_started() {
-                response.dnd_set_drag_payload(DraggedObject(row.id));
+                let payload = if row.selected && selected.len() > 1 {
+                    DraggedObjects(selected.to_vec())
+                } else {
+                    DraggedObjects(vec![row.id])
+                };
+                response.dnd_set_drag_payload(payload);
             }
             drop_highlight(ui, &response);
-            if let Some(dragged) = response.dnd_release_payload::<DraggedObject>() {
-                if dragged.0 != row.id {
-                    queue.push(Command::ParentObject {
-                        child: dragged.0,
-                        parent: row.id,
-                    });
+            if let Some(dragged) = response.dnd_release_payload::<DraggedObjects>() {
+                for id in &dragged.0 {
+                    if *id != row.id {
+                        queue.push(Command::ParentObject {
+                            child: *id,
+                            parent: row.id,
+                        });
+                    }
                 }
             }
             if response.clicked() {
@@ -914,7 +995,7 @@ fn draw_object_row(
                     });
                     ui.close();
                 }
-                if row.depth > 0
+                if (row.has_parent || row.depth > 0)
                     && ui
                         .button(catalog.format("outliner-clear-parent", TextKind::Ui, &[]))
                         .clicked()
@@ -988,6 +1069,17 @@ fn draw_object_row(
             }
         });
     });
+    drop_highlight(ui, &drawn.response);
+    if let Some(dragged) = drawn.response.dnd_release_payload::<DraggedObjects>() {
+        for id in &dragged.0 {
+            if *id != row.id {
+                queue.push(Command::ParentObject {
+                    child: *id,
+                    parent: row.id,
+                });
+            }
+        }
+    }
     if row.active {
         let theme = crate::theme::from_ui(ui);
         let rect =

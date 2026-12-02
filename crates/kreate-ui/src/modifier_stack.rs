@@ -100,11 +100,11 @@ pub fn modifier_stack(
 
     let last = rows.len().saturating_sub(1);
     for (position, row) in rows.iter_mut().enumerate() {
-        header(ui, text, row, position, last, queue);
-        // Parameters are hidden while the modifier is off. Editing the width of
-        // something that is not being applied is a way to spend a minute
-        // wondering why nothing is happening.
-        if row.enabled {
+        let open_id = ui.id().with(("modifier-open", row.index));
+        let mut open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(true);
+        header(ui, text, row, position, last, &mut open, queue);
+        ui.data_mut(|d| d.insert_temp(open_id, open));
+        if open {
             ui.indent(("modifier", row.index), |ui| {
                 parameters(ui, catalog, row, queue);
             });
@@ -121,9 +121,18 @@ fn header(
     row: &mut ModifierRow,
     position: usize,
     last: usize,
+    open: &mut bool,
     queue: &mut CommandQueue,
 ) {
     ui.horizontal(|ui| {
+        // i18n-exempt: geometric disclosure glyph independent of enabled checkbox
+        let arrow = if *open { "\u{25BC}" } else { "\u{25B6}" };
+        if ui
+            .add(egui::Button::new(egui::RichText::new(arrow).small()).frame(false))
+            .clicked()
+        {
+            *open = !*open;
+        }
         let mut enabled = row.enabled;
         if ui
             .checkbox(&mut enabled, "")
@@ -137,7 +146,12 @@ fn header(
         if !row.enabled {
             label = label.weak();
         }
-        ui.label(label);
+        if ui
+            .add(egui::Label::new(label).sense(egui::Sense::click()))
+            .clicked()
+        {
+            *open = !*open;
+        }
 
         // Right-aligned, so the buttons line up down the panel however long the
         // names are.

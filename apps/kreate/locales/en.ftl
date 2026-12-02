@@ -2720,6 +2720,21 @@ sheet-gdt-parallel = Parallelism
 sheet-gdt-circular = Circularity
 sheet-gdt-concentric = Concentricity
 sheet-gdt-position = Position
+view-camera-badge = Camera View
+view-local-badge = Local
+shortcuts-title = Keyboard Shortcuts
+shortcuts-search-hint = Filter shortcuts…
+outliner-expand-all = Expand All
+outliner-collapse-all = Collapse All
+workspace-delete-confirm = Confirm Delete
+workspace-reset-defaults = Reset Default Layouts
+recent-clear = Clear Recent
+properties-selected-more = +{ $count } more
+transform-uniform-scale = Uniform Scale (Lock XYZ)
+prefs-tab-interface = Interface
+prefs-tab-viewport = Viewport
+prefs-tab-ai = AI & API Keys
+prefs-tab-keymap = Keymap
 
 
 

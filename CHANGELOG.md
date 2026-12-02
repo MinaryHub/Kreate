@@ -10,6 +10,47 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **AI Chat streaming, Base URL configuration & quick access**: OpenAI-compatible
+  SSE streaming (`"stream": true`) with instant cancellation and token usage
+  reporting for EXAONE and OpenAI, custom Endpoint URL editor per AI service
+  in Chat & Preferences, one-click **AI Chat** button in the top bar, and
+  auto-opening API key drawer when switching to a key-only provider without a key.
+- **Overhauled Welcome screen & Toast notifications**: clickable **Recent Files**,
+  **Open…**, **Sample**, and **Open AI Chat** buttons with `Escape` dismissal,
+  plus auto-fading bottom-right notification pills for saves, exports, and errors.
+- **3D modeling visual guides & in-app F1 Shortcut Cheat Sheet**: live 3D X/Y/Z
+  axis guide lines during constrained `G`/`R`/`S` transforms, dashed proportional
+  falloff ring during `O` editing, Camera View / Local View badges in the viewport
+  HUD, and a searchable in-app **Keyboard Shortcuts** window on `F1`.
+- **Outliner, Properties, Modifiers & Preferences upgrades**: multi-select drag
+  and full-row drop targets, Expand/Collapse All buttons, Korean choseong (초성)
+  search in Outliner, independent modifier collapse vs. enable state, **Uniform
+  Scale (Lock XYZ)** toggle and multi-selection count badge in Properties,
+  categorized left-rail tabs in **Preferences** (Interface / Viewport / AI / Keymap),
+  two-click Workspace Delete confirmation, **Reset Default Layouts**, and
+  **Clear Recent** in `File > Open Recent`.
+- **Sketch Revolve preview & camera restore**: 3D wireframe preview and Join/Cut
+  target list for **Revolve**, **Extrude** taper and through-all preview, and
+  automatic 3D camera restoration when exiting Sketch Mode.
+
+### Fixed
+
+- **Interactive context menus, wheel/zoom bleed & Export/Fillet polish**:
+  right-click modal operators (`Move`/`Rotate`/`Scale`/`Bevel`/`Inset`/`Extrude`/
+  `Loop Cut`/`Knife`) now launch interactively, scroll wheel and pinch-zoom are
+  gated to the viewport, `mm`-aware scrub speeds with `Shift`/`Ctrl` precision
+  modifiers, right-click numeric reset/keyframe/driver menu, modal arithmetic &
+  unit expressions (`+`, `*`, `(`, `)`), auto-appended export file extensions,
+  and edit-cage raycasting so Loop Cut / Knife / Alt-Click Edge Loop work even
+  with active modifiers.
+- **Real HTTP API error reporting & Sketch UX fixes**: preserved 4xx/5xx JSON
+  error bodies for EXAONE/OpenAI/Anthropic/Gemini, hid irrelevant 3D gizmo tools
+  in the Sketch ribbon, prevented `sketch_waiting` from sticking when dismissing
+  the plane picker, fixed main viewport pan/orbit scaling in split layouts, and
+  eliminated overlapping floating overlays and nested Preferences scroll areas.
+
 ## [0.19.1] - 2026-11-30
 
 ### Fixed

@@ -1128,6 +1128,8 @@ struct App {
     /// The sketch the camera was last turned to face, so entering turns it
     /// once and leaves the user's own orbit alone after.
     sketch_faced: Option<kreate_scene::Uid>,
+    /// Prior 3D viewport camera saved upon entering Sketch Mode and restored on exit.
+    sketch_prev_camera: Option<kreate_render::Camera>,
     /// Which points of the sketch are pinned, and what that was worked out
     /// for: the analysis is a matrix reduction, not a per-frame cost.
     sketch_pinned: (u64, Vec<bool>),
@@ -1413,6 +1415,7 @@ impl App {
             touches: kreate::touch::Touches::new(),
             pending_pick: None,
             sketch_faced: None,
+            sketch_prev_camera: None,
             sketch_pinned: (0, Vec::new()),
             drawing_pinned: (u64::MAX, Vec::new()),
             measure: None,
@@ -8773,13 +8776,19 @@ impl App {
             if self.active_sketching().is_some() {
                 self.sketch_waiting = false;
                 self.set_mode(OpMode::Sketch);
-            } else if self.ui.context_menu.groups.is_empty() && !self.sketch_face_pick {
+            } else if (self.ui.context_menu.at.is_none() || self.ui.context_menu.groups.is_empty())
+                && !self.sketch_face_pick
+            {
                 self.sketch_waiting = false;
             }
         }
         if self.op_ctx.mode != OpMode::Sketch {
             self.ui.sketch_view = None;
             self.sketch_faced = None;
+            if let Some(prev) = self.sketch_prev_camera.take() {
+                self.motion.target = prev;
+                self.redraw.set(RedrawReason::CAMERA_MOVED);
+            }
             if self.sketching.tool != Tool::Select || !self.sketching.clicks.is_empty() {
                 self.sketching = Default::default();
             }
@@ -8791,6 +8800,9 @@ impl App {
         };
         let uid = self.doc.object(id).map(|o| o.uid);
         if self.sketch_faced != uid {
+            if self.sketch_prev_camera.is_none() {
+                self.sketch_prev_camera = Some(self.camera);
+            }
             self.sketch_faced = uid;
             self.sketching = Default::default();
             // Face the plane: the camera turned as the sketch is, looking
@@ -8991,10 +9003,18 @@ impl App {
     /// from a part, in the accent where it joins one or stands alone.
     fn preview_extrude(&mut self, id: ObjectId, world: glam::DAffine3) {
         use kreate::sketching::Tool;
-        if self.sketching.tool != Tool::Extrude || self.sketching.seeds.is_empty() {
+        let tool = self.sketching.tool;
+        if !matches!(tool, Tool::Extrude | Tool::Revolve) || self.sketching.seeds.is_empty() {
             return;
         }
-        let regions = kreate_scene::feature::sketch_regions(&self.doc, id);
+        let regions = match (tool, self.sketching.axis) {
+            (Tool::Revolve, Some(axis)) => kreate_scene::feature::shape_regions(
+                &self.doc,
+                id,
+                &kreate::sketching::revolve_shape(axis),
+            ),
+            _ => kreate_scene::feature::sketch_regions(&self.doc, id),
+        };
         let mut picked: Vec<usize> = Vec::new();
         for s in &self.sketching.seeds {
             if let Some(i) = kreate_mesh::regions::region_at(&regions, s.as_vec2()) {
@@ -9003,53 +9023,168 @@ impl App {
                 }
             }
         }
-        let dialog = &self.ui.solid_dialog;
-        let d = dialog.distance * self.ui.length_unit;
-        if !d.is_finite() || d.abs() < 1e-12 {
+        if picked.is_empty() {
             return;
         }
-        // From its start offset, and back along its second side, as it will
-        // be made.
-        let more = if dialog.more {
-            kreate_scene::feature::ExtrudeMore {
-                second: if dialog.symmetric {
-                    0.0
-                } else {
-                    dialog.second * self.ui.length_unit
-                },
-                offset: dialog.offset * self.ui.length_unit,
-                ..Default::default()
-            }
-        } else {
-            Default::default()
-        };
-        let (z0, z1) = more.span(d, dialog.symmetric);
+        let dialog = &self.ui.solid_dialog;
         let cut = dialog.operation == 2;
         let at =
             |p: glam::Vec2, z: f64| world.transform_point3(DVec3::new(p.x as f64, p.y as f64, z));
         let mut lines: Vec<Vec<DVec3>> = Vec::new();
-        for i in picked {
-            let region = &regions[i];
-            for ring in std::iter::once(&region.outline).chain(&region.holes) {
-                if ring.len() < 2 {
-                    continue;
+
+        if tool == Tool::Revolve {
+            let Some([ax0, ax1]) = self.ui.sketch_view.as_ref().and_then(|v| v.axis_line) else {
+                return;
+            };
+            let axis_dir = (ax1 - ax0).normalize_or_zero();
+            if axis_dir.length_squared() < 1e-12 {
+                return;
+            }
+            let total = dialog.angle.to_radians();
+            if !total.is_finite() || total.abs() < 1e-6 {
+                return;
+            }
+            let (a0, a1) = if dialog.symmetric {
+                (-total * 0.5, total * 0.5)
+            } else {
+                (0.0, total)
+            };
+            let steps =
+                ((total.abs() / (std::f64::consts::TAU / 16.0)).ceil() as usize).clamp(4, 24);
+            let spin = |p: glam::Vec2, theta: f64| -> DVec3 {
+                let w = at(p, 0.0);
+                ax0 + glam::DQuat::from_axis_angle(axis_dir, theta) * (w - ax0)
+            };
+            for i in picked {
+                let region = &regions[i];
+                for ring in std::iter::once(&region.outline).chain(&region.holes) {
+                    if ring.len() < 2 {
+                        continue;
+                    }
+                    // Start, end, and up to 4 intermediate cross-section profiles.
+                    let meridian_step = (steps / 4).max(1);
+                    for s in 0..=steps {
+                        if s != 0 && s != steps && s % meridian_step != 0 {
+                            continue;
+                        }
+                        let theta = a0 + (a1 - a0) * (s as f64 / steps as f64);
+                        let mut l: Vec<DVec3> = ring.iter().map(|p| spin(*p, theta)).collect();
+                        l.push(spin(ring[0], theta));
+                        lines.push(l);
+                    }
+                    // Swept revolution arcs at corners / sampled vertices.
+                    let n = ring.len();
+                    let vstep = n.div_ceil(12).max(1);
+                    for (k, p) in ring.iter().enumerate() {
+                        let (before, after) = (ring[(k + n - 1) % n], ring[(k + 1) % n]);
+                        let turn = (*p - before)
+                            .normalize_or_zero()
+                            .dot((after - *p).normalize_or_zero());
+                        if turn < 0.97 || k % vstep == 0 {
+                            let arc: Vec<DVec3> = (0..=steps)
+                                .map(|s| {
+                                    let theta = a0 + (a1 - a0) * (s as f64 / steps as f64);
+                                    spin(*p, theta)
+                                })
+                                .collect();
+                            lines.push(arc);
+                        }
+                    }
                 }
-                for z in [z0, z1] {
-                    let mut l: Vec<DVec3> = ring.iter().map(|p| at(*p, z)).collect();
-                    l.push(at(ring[0], z));
-                    lines.push(l);
+            }
+        } else {
+            let mut d = dialog.distance * self.ui.length_unit;
+            if dialog.through && !dialog.target.is_empty() {
+                if let Some((tid, mesh)) = self.evaluated.iter().find(|(oid, _)| {
+                    self.doc
+                        .object(*oid)
+                        .is_some_and(|o| o.name == dialog.target)
+                }) {
+                    let to_sketch = world.inverse() * self.doc.world_transform(*tid);
+                    let mut z_min = f64::INFINITY;
+                    let mut z_max = f64::NEG_INFINITY;
+                    for p in mesh.positions() {
+                        let z = to_sketch.transform_point3(p.as_dvec3()).z;
+                        z_min = z_min.min(z);
+                        z_max = z_max.max(z);
+                    }
+                    if z_min.is_finite() && z_max.is_finite() {
+                        let sign = if d < 0.0 { -1.0 } else { 1.0 };
+                        let reach = if sign > 0.0 {
+                            z_max.max(0.0)
+                        } else {
+                            z_min.min(0.0)
+                        };
+                        if reach.abs() > 1e-6 {
+                            d = reach + sign * 1e-4;
+                        }
+                    }
                 }
-                // The edges up its side: at its corners, and some way round
-                // a curve, which has a corner at every piece.
-                let n = ring.len();
-                let step = n.div_ceil(16).max(1);
-                for (k, p) in ring.iter().enumerate() {
-                    let (before, after) = (ring[(k + n - 1) % n], ring[(k + 1) % n]);
-                    let turn = (*p - before)
-                        .normalize_or_zero()
-                        .dot((after - *p).normalize_or_zero());
-                    if turn < 0.97 || k % step == 0 {
-                        lines.push(vec![at(*p, z0), at(*p, z1)]);
+            }
+            if !d.is_finite() || d.abs() < 1e-12 {
+                return;
+            }
+            // From its start offset, and back along its second side, as it will
+            // be made.
+            let more = if dialog.more {
+                kreate_scene::feature::ExtrudeMore {
+                    second: if dialog.symmetric {
+                        0.0
+                    } else {
+                        dialog.second * self.ui.length_unit
+                    },
+                    offset: dialog.offset * self.ui.length_unit,
+                    ..Default::default()
+                }
+            } else {
+                Default::default()
+            };
+            let (z0, z1) = more.span(d, dialog.symmetric);
+            let taper_tan = if dialog.more && dialog.taper.is_finite() && dialog.taper.abs() > 1e-4
+            {
+                dialog.taper.clamp(-60.0, 60.0).to_radians().tan()
+            } else {
+                0.0
+            };
+            let tapered = |ring: &[glam::Vec2], p: glam::Vec2, z: f64| -> glam::Vec2 {
+                if taper_tan == 0.0 || (z - z0).abs() < 1e-9 {
+                    return p;
+                }
+                let mut centroid = glam::Vec2::ZERO;
+                for q in ring {
+                    centroid += *q;
+                }
+                centroid /= ring.len().max(1) as f32;
+                let dir = (p - centroid).normalize_or_zero();
+                p + dir * ((z - z0).abs() * taper_tan) as f32
+            };
+            for i in picked {
+                let region = &regions[i];
+                for ring in std::iter::once(&region.outline).chain(&region.holes) {
+                    if ring.len() < 2 {
+                        continue;
+                    }
+                    for z in [z0, z1] {
+                        let mut l: Vec<DVec3> =
+                            ring.iter().map(|p| at(tapered(ring, *p, z), z)).collect();
+                        l.push(at(tapered(ring, ring[0], z), z));
+                        lines.push(l);
+                    }
+                    // The edges up its side: at its corners, and some way round
+                    // a curve, which has a corner at every piece.
+                    let n = ring.len();
+                    let step = n.div_ceil(16).max(1);
+                    for (k, p) in ring.iter().enumerate() {
+                        let (before, after) = (ring[(k + n - 1) % n], ring[(k + 1) % n]);
+                        let turn = (*p - before)
+                            .normalize_or_zero()
+                            .dot((after - *p).normalize_or_zero());
+                        if turn < 0.97 || k % step == 0 {
+                            lines.push(vec![
+                                at(tapered(ring, *p, z0), z0),
+                                at(tapered(ring, *p, z1), z1),
+                            ]);
+                        }
                     }
                 }
             }
@@ -9094,17 +9229,12 @@ impl App {
     /// of one, a join to it; in the open, a new body. Looked at in the
     /// middle of what the extrude would fill, and just behind the sketch.
     fn choose_solid_operation(&mut self, sketch: ObjectId) {
-        let seeds = self.sketching.seeds.clone();
-        if seeds.is_empty() {
-            // Closed: the next extrude chooses afresh.
-            self.ui.solid_dialog.chosen = false;
-            self.solid_auto = None;
+        use kreate::sketching::Tool;
+        let tool = self.sketching.tool;
+        if !matches!(tool, Tool::Extrude | Tool::Revolve) {
             return;
         }
-        if self.sketching.tool != kreate::sketching::Tool::Extrude {
-            return;
-        }
-        // Every part a join or cut could go into, for the dialog to offer.
+        // Every part a join or cut could go into, for both Extrude and Revolve dialogs.
         let parts: Vec<String> = self
             .evaluated
             .iter()
@@ -9118,6 +9248,22 @@ impl App {
                 .then(|| o.name.clone())
             })
             .collect();
+        if tool == Tool::Revolve {
+            if self.ui.solid_dialog.target.is_empty()
+                || !parts.contains(&self.ui.solid_dialog.target)
+            {
+                self.ui.solid_dialog.target = parts.first().cloned().unwrap_or_default();
+            }
+            self.ui.solid_dialog.targets = parts;
+            return;
+        }
+        let seeds = self.sketching.seeds.clone();
+        if seeds.is_empty() {
+            // Closed: the next extrude chooses afresh.
+            self.ui.solid_dialog.chosen = false;
+            self.solid_auto = None;
+            return;
+        }
         if self.ui.solid_dialog.chosen {
             self.ui.solid_dialog.targets = parts;
             return;
@@ -9220,18 +9366,32 @@ impl App {
             self.input.cursor,
         ) {
             let aspect = self.viewport_aspect();
-            let hit = self
-                .pick
-                .raycast_ndc(&self.doc, &self.evaluated, &self.camera, ndc, aspect);
             let stored = self.doc.mesh_arc(mesh_id).cloned();
             let as_drawn = self
                 .evaluated
                 .iter()
                 .find(|(id, _)| *id == object)
                 .map(|(_, m)| m.clone());
-            if let (Some(hit), Some(mesh), Some(drawn)) = (hit, stored, as_drawn) {
-                if hit.object == object && Arc::ptr_eq(&mesh, &drawn) && hit.face < mesh.num_faces()
-                {
+            if let Some(mesh) = stored {
+                let direct_hit =
+                    self.pick
+                        .raycast_ndc(&self.doc, &self.evaluated, &self.camera, ndc, aspect);
+                let hit = match (direct_hit, as_drawn) {
+                    (Some(h), Some(drawn))
+                        if h.object == object
+                            && Arc::ptr_eq(&mesh, &drawn)
+                            && h.face < mesh.num_faces() =>
+                    {
+                        Some(h)
+                    }
+                    _ => {
+                        let cage = [(object, mesh.clone())];
+                        self.pick
+                            .raycast_ndc(&self.doc, &cage, &self.camera, ndc, aspect)
+                            .filter(|h| h.object == object && h.face < mesh.num_faces())
+                    }
+                };
+                if let Some(hit) = hit {
                     let ppp = self.egui_ctx.pixels_per_point();
                     let at = egui::pos2(x as f32 / ppp, y as f32 / ppp);
                     let world = self.doc.world_transform(object);
@@ -9335,35 +9495,37 @@ impl App {
         self.update_loop_cut_hover();
     }
 
-    /// Finds the edge under the pointer and redraws the preview.
-    ///
-    /// The face under the pointer is found the way auto-depth finds it, by a
-    /// ray, so what is behind the model is not offered; the edge is whichever
-    /// of that face's edges is nearest the pointer on screen. On the active
-    /// mesh only, and only while it is drawn as it is stored — a modifier
-    /// stack numbers its faces differently.
-    /// The edge of the active mesh nearest the pointer on the face under it:
-    /// a ray finds the face, so what is behind the model is not offered, and
-    /// the edge is whichever of that face's is nearest on screen. Only while the
-    /// mesh is drawn as it is stored — a modifier stack numbers its faces
-    /// otherwise.
+    /// Finds the edge under the pointer on the active mesh's edit cage (falling
+    /// back to raycasting the edit cage directly when modifiers are active).
     fn edge_under_cursor(&mut self) -> Option<u32> {
         let object = kreate_ops::ops::mesh::target_object(&self.doc)?;
         let mesh_id = kreate_ops::ops::mesh::target_mesh(&self.doc)?;
         let (ndc, projector, (x, y)) = (self.cursor_ndc()?, self.ui.projector?, self.input.cursor?);
         let aspect = self.viewport_aspect();
-        let hit = self
-            .pick
-            .raycast_ndc(&self.doc, &self.evaluated, &self.camera, ndc, aspect)?;
         let mesh = self.doc.mesh_arc(mesh_id).cloned()?;
         let drawn = self
             .evaluated
             .iter()
             .find(|(id, _)| *id == object)
-            .map(|(_, m)| m.clone())?;
-        if hit.object != object || !Arc::ptr_eq(&mesh, &drawn) || hit.face >= mesh.num_faces() {
-            return None;
-        }
+            .map(|(_, m)| m.clone());
+        let direct_hit =
+            self.pick
+                .raycast_ndc(&self.doc, &self.evaluated, &self.camera, ndc, aspect);
+        let hit = match (direct_hit, drawn) {
+            (Some(h), Some(drawn))
+                if h.object == object
+                    && Arc::ptr_eq(&mesh, &drawn)
+                    && h.face < mesh.num_faces() =>
+            {
+                h
+            }
+            _ => {
+                let cage = [(object, mesh.clone())];
+                self.pick
+                    .raycast_ndc(&self.doc, &cage, &self.camera, ndc, aspect)
+                    .filter(|h| h.object == object && h.face < mesh.num_faces())?
+            }
+        };
         let ppp = self.egui_ctx.pixels_per_point();
         let at = egui::pos2(x as f32 / ppp, y as f32 / ppp);
         let world = self.doc.world_transform(object);
@@ -9439,18 +9601,32 @@ impl App {
             self.input.cursor,
         ) {
             let aspect = self.viewport_aspect();
-            let hit = self
-                .pick
-                .raycast_ndc(&self.doc, &self.evaluated, &self.camera, ndc, aspect);
             let stored = self.doc.mesh_arc(mesh_id).cloned();
             let as_drawn = self
                 .evaluated
                 .iter()
                 .find(|(id, _)| *id == object)
                 .map(|(_, m)| m.clone());
-            if let (Some(hit), Some(mesh), Some(drawn)) = (hit, stored, as_drawn) {
-                if hit.object == object && Arc::ptr_eq(&mesh, &drawn) && hit.face < mesh.num_faces()
-                {
+            if let Some(mesh) = stored {
+                let direct_hit =
+                    self.pick
+                        .raycast_ndc(&self.doc, &self.evaluated, &self.camera, ndc, aspect);
+                let hit = match (direct_hit, as_drawn) {
+                    (Some(h), Some(drawn))
+                        if h.object == object
+                            && Arc::ptr_eq(&mesh, &drawn)
+                            && h.face < mesh.num_faces() =>
+                    {
+                        Some(h)
+                    }
+                    _ => {
+                        let cage = [(object, mesh.clone())];
+                        self.pick
+                            .raycast_ndc(&self.doc, &cage, &self.camera, ndc, aspect)
+                            .filter(|h| h.object == object && h.face < mesh.num_faces())
+                    }
+                };
+                if let Some(hit) = hit {
                     let ppp = self.egui_ctx.pixels_per_point();
                     let at = egui::pos2(x as f32 / ppp, y as f32 / ppp);
                     let world = self.doc.world_transform(object);
@@ -10045,6 +10221,13 @@ impl App {
                     if self.confirm_discarding_changes("unsaved-what-open") {
                         self.open_from(&path);
                     }
+                }
+                Command::ClearRecent => {
+                    self.ui.recent_files.clear();
+                    if let Some(file) = kreate::prefs::recent_path() {
+                        let _ = kreate::prefs::save_recent(&file, &self.ui.recent_files);
+                    }
+                    self.redraw.set(RedrawReason::UI);
                 }
                 Command::SetVisible { object, visible } => {
                     let uid = shell::object_from_key(&self.doc, object)
@@ -13275,6 +13458,9 @@ impl App {
         // seen has no end point worth trusting, and committing a selection the
         // user did not finish is worse than losing one they did.
         self.drag_select = None;
+        if self.gizmo_drag.is_some() || self.gesture.is_some() {
+            self.cancel_gesture();
+        }
         self.input.shift_down = false;
         self.input.ctrl_down = false;
         self.input.command_down = false;
@@ -15442,11 +15628,16 @@ impl App {
 
     fn apply_input(&mut self) {
         let height = self
-            .window
-            .as_ref()
-            .map(|w| w.inner_size().height)
-            .unwrap_or(1)
-            .max(1) as f64;
+            .viewport_px
+            .map(|(_, _, _, h)| h as f64)
+            .filter(|h| *h >= 1.0)
+            .unwrap_or_else(|| {
+                self.window
+                    .as_ref()
+                    .map(|w| w.inner_size().height)
+                    .unwrap_or(1)
+                    .max(1) as f64
+            });
 
         // Navigation writes to the *target*; the drawn camera eases toward it.
         // Taking hold of the view also cancels any framing move in flight — a
@@ -15748,6 +15939,18 @@ impl App {
         });
         self.ui.gizmo_target = gizmo_target;
         self.ui.gizmo_active = self.gizmo_drag;
+        if let Some((g, _)) = &self.gesture {
+            let pivot = g.pivot();
+            self.ui.modal_axis_guides = g
+                .guide_axes()
+                .into_iter()
+                .map(|(idx, dir)| (pivot, dir, idx))
+                .collect();
+            self.ui.proportional_ring = g.proportional_radius().map(|r| (pivot, r));
+        } else {
+            self.ui.modal_axis_guides.clear();
+            self.ui.proportional_ring = None;
+        }
         // The header's tool settings show what the keys last set.
         self.ui.tools.snap = self.snap.enabled;
         self.ui.tools.snap_mode = kreate::snap::Mode::ALL
@@ -16766,6 +16969,8 @@ impl App {
                     self.camera.projection,
                     kreate_render::Projection::Orthographic
                 ),
+                camera_view: self.camera_view.is_some(),
+                local_view: self.local_view.is_some(),
             };
         } else {
             if self.path_trace_key.take().is_some() {
@@ -16783,6 +16988,8 @@ impl App {
                     self.camera.projection,
                     kreate_render::Projection::Orthographic
                 ),
+                camera_view: self.camera_view.is_some(),
+                local_view: self.local_view.is_some(),
                 ..Default::default()
             };
         }
@@ -17428,8 +17635,8 @@ impl App {
                 return;
             }
             KeyCode::F1 => {
-                println!("{HELP}");
-                self.print_keymap();
+                self.ui.shortcuts_open = !self.ui.shortcuts_open;
+                self.redraw.set(RedrawReason::UI);
                 return;
             }
             _ => {}
@@ -18464,6 +18671,7 @@ impl App {
         )
     }
 
+    #[allow(dead_code)]
     fn print_keymap(&self) {
         println!("--- keymap: {} ---", self.preset.name());
         for b in self.keymap.bindings() {

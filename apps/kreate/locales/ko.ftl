@@ -3091,6 +3091,21 @@ sheet-gdt-parallel = 평행도
 sheet-gdt-circular = 진원도
 sheet-gdt-concentric = 동심도
 sheet-gdt-position = 위치도
+view-camera-badge = 카메라 뷰
+view-local-badge = 로컬
+shortcuts-title = 단축키 안내
+shortcuts-search-hint = 단축키 검색…
+outliner-expand-all = 모두 펼치기
+outliner-collapse-all = 모두 접기
+workspace-delete-confirm = 정말 삭제
+workspace-reset-defaults = 기본 레이아웃 복원
+recent-clear = 최근 목록 비우기
+properties-selected-more = +{ $count }개 더 선택됨
+transform-uniform-scale = 균일 스케일 (XYZ 잠금)
+prefs-tab-interface = 인터페이스
+prefs-tab-viewport = 뷰포트
+prefs-tab-ai = AI · API 키
+prefs-tab-keymap = 단축키
 
 
 

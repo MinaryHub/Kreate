@@ -476,6 +476,21 @@ pub struct ShellState {
     /// The knife's path while `K` is drawing it: the points clicked, then
     /// where the next one would go. Empty otherwise.
     pub knife_preview: Vec<kreate_math::DVec3>,
+    /// Active 3D axis guide lines (`(pivot, unit_dir, axis_index 0..=2)`) shown
+    /// during axis-constrained G/R/S gestures.
+    pub modal_axis_guides: Vec<(kreate_math::DVec3, kreate_math::DVec3, u8)>,
+    /// Active proportional editing falloff circle `(pivot, world_radius)`.
+    pub proportional_ring: Option<(kreate_math::DVec3, f64)>,
+    /// Whether the F1 in-app Shortcut Cheat Sheet window is open.
+    pub shortcuts_open: bool,
+    /// Search query inside the F1 Shortcut Cheat Sheet window.
+    pub shortcuts_query: String,
+    /// Uniform-scale lock toggle for the Transform Scale XYZ fields.
+    pub scale_lock: bool,
+    /// Active left-rail category tab in Preferences (`0=Interface, 1=Viewport, 2=AI, 3=Keymap`).
+    pub prefs_tab: u8,
+    /// Pending workspace delete confirmation index (two-click guard).
+    pub workspace_delete_confirm: Option<usize>,
     /// The sketch being drawn, as the sketch tools see it, for the overlay:
     /// see [`SketchView`]. `None` outside sketch mode.
     pub sketch_view: Option<SketchView>,
@@ -1136,6 +1151,13 @@ impl Default for ShellState {
             texture_paint: TexturePaintSettings::default(),
             loop_cut_preview: Vec::new(),
             knife_preview: Vec::new(),
+            modal_axis_guides: Vec::new(),
+            proportional_ring: None,
+            shortcuts_open: false,
+            shortcuts_query: String::new(),
+            scale_lock: false,
+            prefs_tab: 0,
+            workspace_delete_confirm: None,
             sketch_view: None,
             length_unit: 0.001,
             sketch_lines: Vec::new(),
@@ -1434,6 +1456,7 @@ impl OutlinerOrder {
             data_name,
             materials,
             has_children,
+            has_parent: object.parent.is_some(),
             // Each bone at its depth under its parent, the active one lit.
             bones: doc
                 .armature_of(id)
@@ -1463,6 +1486,38 @@ impl OutlinerOrder {
                 .unwrap_or(1) as usize,
         })
     }
+}
+
+/// Matches an Outliner object name against a lowercased query using either
+/// direct substring matching or Korean Hangul initial-consonant (초성) matching
+/// (e.g. `"ㅋㅂ"` matches `"큐브"`).
+fn matches_outliner_query(name: &str, query_lower: &str) -> bool {
+    if name.to_lowercase().contains(query_lower) {
+        return true;
+    }
+    const CHOSEONG: [char; 19] = [
+        'ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ',
+        'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ',
+    ];
+    let is_choseong_query =
+        !query_lower.is_empty() && query_lower.chars().all(|c| CHOSEONG.contains(&c));
+    if !is_choseong_query {
+        return false;
+    }
+    let initials: String = name
+        .chars()
+        .filter_map(|c| {
+            let code = c as u32;
+            if (0xAC00..=0xD7A3).contains(&code) {
+                Some(CHOSEONG[((code - 0xAC00) / 588) as usize])
+            } else if CHOSEONG.contains(&c) {
+                Some(c)
+            } else {
+                None
+            }
+        })
+        .collect();
+    initials.contains(query_lower)
 }
 
 /// Builds every row, for a caller that genuinely wants them all.
@@ -1624,6 +1679,10 @@ pub struct ViewStatus {
     pub samples: u32,
     /// Which overlays are on, for the menu's check marks.
     pub overlays: Overlays,
+    /// Whether the viewport is looking through a scene camera (`Numpad 0`).
+    pub camera_view: bool,
+    /// Whether the viewport is isolated in Local View (`/`).
+    pub local_view: bool,
 }
 
 /// The header's tool settings. The application owns snapping and
@@ -1683,6 +1742,8 @@ impl Default for ViewStatus {
             orthographic: false,
             samples: 0,
             overlays: Overlays::default(),
+            camera_view: false,
+            local_view: false,
         }
     }
 }
@@ -4116,6 +4177,71 @@ fn draw_area(
                             }
                         }
                     }
+                    // 3D axis guide lines during constrained G/R/S and dashed
+                    // proportional falloff ring when O (proportional editing) is active.
+                    if let Some(projector) = state.projector.filter(|_| {
+                        !state.modal_axis_guides.is_empty() || state.proportional_ring.is_some()
+                    }) {
+                        let painter = ui.painter().with_clip_rect(inner);
+                        let theme = kreate_ui::theme::from_ui(ui).over_viewport();
+                        let fwd = projector.rotation * -kreate_math::DVec3::Z;
+                        let near_p = projector.eye + fwd * 0.05;
+                        for &(pivot, dir, axis_idx) in &state.modal_axis_guides {
+                            if dir.length_squared() < 1e-12 {
+                                continue;
+                            }
+                            let span = ((pivot - projector.eye).length() * 6.0).max(50.0);
+                            let mut a = pivot - dir * span;
+                            let mut b = pivot + dir * span;
+                            let da = (a - near_p).dot(fwd);
+                            let db = (b - near_p).dot(fwd);
+                            if da < 0.0 && db < 0.0 {
+                                continue;
+                            }
+                            if da < 0.0 {
+                                a = a.lerp(b, da / (da - db));
+                            } else if db < 0.0 {
+                                b = b.lerp(a, db / (db - da));
+                            }
+                            if let (Some(pa), Some(pb)) =
+                                (projector.project(a), projector.project(b))
+                            {
+                                let colour = match axis_idx {
+                                    0 => theme.axis_x,
+                                    1 => theme.axis_y,
+                                    _ => theme.axis_z,
+                                };
+                                painter.line_segment(
+                                    [pa, pb],
+                                    egui::Stroke::new(1.5, colour.gamma_multiply(0.85)),
+                                );
+                            }
+                        }
+                        if let Some((pivot, radius)) = state.proportional_ring {
+                            if radius.is_finite() && radius > 1e-6 {
+                                let cam_right = projector.rotation * kreate_math::DVec3::X;
+                                if let (Some(c), Some(e)) = (
+                                    projector.project(pivot),
+                                    projector.project(pivot + cam_right * radius),
+                                ) {
+                                    let r_px = (e - c).length().clamp(6.0, 2000.0);
+                                    const SEG: usize = 48;
+                                    let pts: Vec<egui::Pos2> = (0..=SEG)
+                                        .map(|i| {
+                                            let a = (i as f32) * std::f32::consts::TAU / SEG as f32;
+                                            c + egui::vec2(a.cos() * r_px, a.sin() * r_px)
+                                        })
+                                        .collect();
+                                    painter.add(egui::Shape::dashed_line(
+                                        &pts,
+                                        egui::Stroke::new(1.4, theme.accent.gamma_multiply(0.85)),
+                                        6.0,
+                                        4.0,
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     draw_adjust_float(ui, state, registry, history, inner);
                     draw_fillet_float(ui, state, inner);
                     if !state.phone && state.show_touch_bar {
@@ -4188,7 +4314,7 @@ fn draw_area(
                                 .filter(|(_, key)| {
                                     doc.object_at_slot(**key)
                                         .and_then(|id| doc.object(id))
-                                        .is_some_and(|o| o.name.to_lowercase().contains(&query))
+                                        .is_some_and(|o| matches_outliner_query(&o.name, &query))
                                 })
                                 .map(|(i, _)| i)
                                 .collect();
@@ -7632,11 +7758,17 @@ fn draw_view_info(
     let theme = kreate_ui::theme::from_ui(ui).over_viewport();
     let painter = ui.painter().with_clip_rect(viewport);
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let view = if state.view_status.orthographic {
-        &l.view_user_orthographic
+    let mut view = if state.view_status.camera_view {
+        state.catalog.get("view-camera-badge")
+    } else if state.view_status.orthographic {
+        l.view_user_orthographic.clone()
     } else {
-        &l.view_user_perspective
+        l.view_user_perspective.clone()
     };
+    if state.view_status.local_view {
+        let local = state.catalog.get("view-local-badge");
+        view = format!("{view} ({local})");
+    }
     // Outside object mode, the viewport framed in the mode's tint: which
     // mode the clicks in it will act in, seen without looking away from the
     // model.
@@ -8041,8 +8173,8 @@ fn draw_tablet_shortcut_bar(
 ) {
     let t = |key: &str| state.catalog.get(key);
     let pos = egui::pos2(viewport_rect.center().x, viewport_rect.bottom() - 12.0);
-    egui::Area::new(egui::Id::new("tablet-shortcut-bar"))
-        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, 0.0))
+    let area = egui::Area::new(egui::Id::new("tablet-shortcut-bar"))
+        .pivot(egui::Align2::CENTER_BOTTOM)
         .fixed_pos(pos)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
@@ -8103,6 +8235,7 @@ fn draw_tablet_shortcut_bar(
                     });
                 });
         });
+    state.viewport_blockers.push(area.response.rect);
 }
 
 /// The work plane: a grid around the 3D cursor in the plane it is turned to,
@@ -8481,6 +8614,98 @@ fn draw_help_windows(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
     draw_render_progress(ctx, state);
     draw_fits(ctx, state, l);
     draw_sheet(ctx, state);
+    draw_shortcuts_window(ctx, state);
+}
+
+/// F1: In-app searchable keyboard shortcut cheat sheet, grouped by category.
+fn draw_shortcuts_window(ctx: &egui::Context, state: &mut ShellState) {
+    if !state.shortcuts_open {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.shortcuts_open = false;
+        return;
+    }
+    let title = state.catalog.get("shortcuts-title");
+    let search_hint = state.catalog.get("shortcuts-search-hint");
+    let close_label = state.catalog.get("welcome-close");
+    let mut open = true;
+    let resp = egui::Window::new(title)
+        .id(egui::Id::new("kreate-shortcuts-window"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(520.0)
+        .default_height(460.0)
+        .show(ctx, |ui| {
+            let theme = kreate_ui::theme::from_ui(ui);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.shortcuts_query)
+                        .hint_text(&search_hint)
+                        .desired_width(ui.available_width() - 64.0),
+                );
+                if !state.shortcuts_query.is_empty() && ui.button("×").clicked() {
+                    state.shortcuts_query.clear();
+                }
+            });
+            ui.separator();
+            let q = state.shortcuts_query.trim().to_ascii_lowercase();
+            let mut entries: Vec<_> = state
+                .command_info
+                .iter()
+                .filter(|(_, info)| !info.shortcut.is_empty())
+                .filter(|(id, info)| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    info.name.to_ascii_lowercase().contains(&q)
+                        || info.shortcut.to_ascii_lowercase().contains(&q)
+                        || id.to_ascii_lowercase().contains(&q)
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(360.0)
+                .show(ui, |ui| {
+                    egui::Grid::new("shortcuts-grid")
+                        .num_columns(2)
+                        .striped(true)
+                        .spacing([16.0, 4.0])
+                        .show(ui, |ui| {
+                            for (_, info) in &entries {
+                                egui::Frame::new()
+                                    .fill(theme.sunken)
+                                    .stroke(egui::Stroke::new(1.0, theme.border))
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&info.shortcut)
+                                                .monospace()
+                                                .strong()
+                                                .color(theme.text),
+                                        );
+                                    });
+                                ui.label(&info.name);
+                                ui.end_row();
+                            }
+                        });
+                });
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(&close_label).clicked() {
+                    state.shortcuts_open = false;
+                }
+            });
+        });
+    if let Some(inner) = resp {
+        state.viewport_blockers.push(inner.response.rect);
+    }
+    if !open {
+        state.shortcuts_open = false;
+    }
 }
 
 /// Help ▸ Check for Updates: the version running, and what the look for a
@@ -12208,6 +12433,8 @@ fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
     let current = names.get(active).cloned().unwrap_or_default();
     let dup_label = state.catalog.get("workspace-duplicate");
     let del_label = state.catalog.get("workspace-delete");
+    let del_confirm_label = state.catalog.get("workspace-delete-confirm");
+    let reset_label = state.catalog.get("workspace-reset-defaults");
     let rename_hint = state.catalog.get("workspace-rename-hint");
     let rename_id = ui.id().with("workspace-rename");
     egui::ComboBox::from_id_salt("workspace")
@@ -12217,12 +12444,14 @@ fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
         .show_ui(ui, |ui| {
             for (index, name) in names.iter().enumerate() {
                 if ui.selectable_label(index == active, name).clicked() {
+                    state.workspace_delete_confirm = None;
                     state.switch_workspace(index);
                     ui.close();
                 }
             }
             ui.separator();
             if ui.button(&dup_label).clicked() {
+                state.workspace_delete_confirm = None;
                 let copy_name = format!("{current} +");
                 state.workspaces.duplicate_active(copy_name);
                 if let Some(path) = crate::prefs::workspace_path() {
@@ -12246,17 +12475,40 @@ fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
                     }
                 }
                 typed.clear();
+                state.workspace_delete_confirm = None;
                 ui.close();
             }
             ui.data_mut(|d| d.insert_temp(rename_id, typed));
+            let armed = state.workspace_delete_confirm == Some(active);
+            let del_btn_text = if armed {
+                egui::RichText::new(&del_confirm_label)
+                    .color(kreate_ui::theme::from_ui(ui).axis_x)
+                    .strong()
+            } else {
+                egui::RichText::new(&del_label)
+            };
             if ui
-                .add_enabled(names.len() > 1, egui::Button::new(&del_label))
+                .add_enabled(names.len() > 1, egui::Button::new(del_btn_text))
                 .clicked()
             {
-                if state.workspaces.remove(active) {
-                    if let Some(path) = crate::prefs::workspace_path() {
-                        let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
+                if armed {
+                    if state.workspaces.remove(active) {
+                        if let Some(path) = crate::prefs::workspace_path() {
+                            let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
+                        }
                     }
+                    state.workspace_delete_confirm = None;
+                    ui.close();
+                } else {
+                    state.workspace_delete_confirm = Some(active);
+                }
+            }
+            ui.separator();
+            if ui.button(&reset_label).clicked() {
+                state.workspace_delete_confirm = None;
+                state.workspaces = kreate_ui::Workspaces::default();
+                if let Some(path) = crate::prefs::workspace_path() {
+                    let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
                 }
                 ui.close();
             }
@@ -12569,6 +12821,7 @@ fn draw_context_menu(ui: &mut egui::Ui, state: &mut ShellState, viewport: egui::
     }
     if close {
         state.context_menu.at = None;
+        state.context_menu.groups.clear();
     }
 }
 
@@ -12893,6 +13146,11 @@ fn draw_recent_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
                 ui.close();
             }
         }
+        ui.separator();
+        if ui.button(state.catalog.get("recent-clear")).clicked() {
+            state.queue.push(Command::ClearRecent);
+            ui.close();
+        }
     });
 }
 
@@ -13212,13 +13470,30 @@ fn draw_nav_gizmo(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
                 .dispatch("view.toggle_projection", PropertyMap::new());
         }
 
-        if draw_pill(ui, 4, false, egui::Sense::click())
+        if draw_pill(ui, 4, state.view_status.camera_view, egui::Sense::click())
             .on_hover_text(state.catalog.get("nav-camera-hint"))
             .clicked()
         {
             state.queue.dispatch("view.camera", PropertyMap::new());
         }
     }
+}
+
+/// Right-edge inset for viewport-anchored floating dialogs (`Adjust Last`,
+/// `Extrude`/`Revolve`, `Pattern`) so they never overlap the vertical nav
+/// companion strip or an open N-sidebar.
+fn viewport_safe_right_inset(inner: egui::Rect, state: &ShellState) -> f32 {
+    let mut inset = if state.nav_companion_rect.is_some() {
+        44.0
+    } else {
+        12.0
+    };
+    if let Some(area) = state.primary_viewport {
+        if state.sidebar_open(area) {
+            inset += sidebar_width(inner);
+        }
+    }
+    inset
 }
 
 /// The adjust-last-operation panel.
@@ -13277,11 +13552,7 @@ fn draw_adjust_float(
     } else {
         label
     };
-    let right_inset = if state.nav_companion_rect.is_some() {
-        44.0
-    } else {
-        12.0
-    };
+    let right_inset = viewport_safe_right_inset(viewport, state);
     let shown = egui::Area::new(egui::Id::new((
         "adjust-float",
         viewport.min.x as i32,
@@ -13677,7 +13948,25 @@ fn draw_object_tab(
         return;
     };
     // i18n-exempt: an object's name is the user's own text
-    ui.label(&active.name);
+    let sel_count = doc.selection.objects.len();
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(&active.name).strong());
+        if sel_count > 1 {
+            let theme = kreate_ui::theme::from_ui(ui);
+            let badge = state.catalog.format(
+                "properties-selected-more",
+                TextKind::Ui,
+                &[("count", &(sel_count - 1).to_string())],
+            );
+            egui::Frame::new()
+                .fill(theme.accent_wash)
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(6, 1))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(badge).small().color(theme.accent));
+                });
+        }
+    });
     ui.separator();
     let Some(info) = registry.get("object.set_transform") else {
         return;
@@ -13980,6 +14269,7 @@ fn draw_object_transform(
     l: &Labels,
 ) {
     let Some(o) = doc.object(object) else { return };
+    let prev_scale = o.transform.scale.to_array();
     let text = field_menu_text(&state.catalog);
     let out = kreate_ui::property_editor_full(
         ui,
@@ -14007,6 +14297,10 @@ fn draw_object_transform(
         },
         &text,
     );
+    ui.checkbox(
+        &mut state.scale_lock,
+        state.catalog.get("transform-uniform-scale"),
+    );
     let multi_count = doc.selection.objects.len();
     let apply_id = ui.id().with("transform-apply-selected");
     let mut apply_all: bool = ui.data_mut(|d| d.get_temp(apply_id)).unwrap_or(false);
@@ -14021,6 +14315,23 @@ fn draw_object_transform(
         }
     }
     if out.changed {
+        if state.scale_lock {
+            if let Some(&kreate_reflect::PropertyValue::Vec3(s)) = params.get("scale") {
+                if let Some(axis) = (0..3).find(|&i| (s[i] - prev_scale[i]).abs() > 1e-9) {
+                    let next = if prev_scale[axis].abs() > 1e-9 {
+                        let ratio = s[axis] / prev_scale[axis];
+                        [
+                            prev_scale[0] * ratio,
+                            prev_scale[1] * ratio,
+                            prev_scale[2] * ratio,
+                        ]
+                    } else {
+                        [s[axis]; 3]
+                    };
+                    params.set("scale", kreate_reflect::PropertyValue::Vec3(next));
+                }
+            }
+        }
         let (dragging, alt) = ui.ctx().input(|i| (i.pointer.any_down(), i.modifiers.alt));
         if multi_count > 1 && (apply_all || alt) {
             params.set("all_selected", kreate_reflect::PropertyValue::Bool(true));
@@ -17560,24 +17871,28 @@ fn draw_ribbon(
                             ui.add_space(4.0);
                         }
                     });
-                    // The groups, the tools first.
+                    // The groups, the tools first (omitted in Sketch Mode where
+                    // 3D move/rotate/scale gizmos do not apply, keeping Constrain,
+                    // Extrude and Finish Sketch visible on laptop screens).
                     ui.horizontal(|ui| {
-                        // As wide as its buttons: a centred column would
-                        // take the whole row.
-                        ui.vertical(|ui| {
-                            ui.set_min_height(64.0);
-                            draw_tool_buttons(ui, state, mode);
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(
-                                    state.catalog.get("ribbon-tools").to_uppercase(),
-                                )
-                                .small()
-                                .strong()
-                                .color(theme.text_dim),
-                            );
-                        });
-                        ui.separator();
+                        if mode != kreate_ops::operator::Mode::Sketch {
+                            // As wide as its buttons: a centred column would
+                            // take the whole row.
+                            ui.vertical(|ui| {
+                                ui.set_min_height(64.0);
+                                draw_tool_buttons(ui, state, mode);
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        state.catalog.get("ribbon-tools").to_uppercase(),
+                                    )
+                                    .small()
+                                    .strong()
+                                    .color(theme.text_dim),
+                                );
+                            });
+                            ui.separator();
+                        }
                         if mode.acts_on() == kreate_ops::mode::ActsOn::Sculpt {
                             draw_sculpt_ribbon(ui, state);
                             ui.separator();
@@ -18587,7 +18902,8 @@ fn draw_sketches(
             egui::FontId::monospace(11.0),
             theme.text,
         );
-        painter.rect_filled(r.expand(2.0), 3.0, theme.sunken.gamma_multiply(0.88));
+        let box_rect = r.expand(2.0);
+        painter.rect_filled(box_rect, 3.0, theme.sunken.gamma_multiply(0.88));
         painter.text(
             at,
             egui::Align2::CENTER_CENTER,
@@ -18595,6 +18911,7 @@ fn draw_sketches(
             egui::FontId::monospace(11.0),
             theme.text,
         );
+        state.viewport_blockers.push(box_rect);
         // A double click on the number opens it for typing.
         if double && pointer.is_some_and(|p| r.expand(4.0).contains(p) && inner.contains(p)) {
             state.sketch_dim_edit = Some((
@@ -18647,14 +18964,13 @@ fn draw_sketches(
     };
     if !prompt.is_empty() {
         let at = inner.left_bottom() + egui::vec2(12.0, -14.0);
-        let r = painter.text(
-            at,
-            egui::Align2::LEFT_BOTTOM,
-            &prompt,
-            egui::FontId::proportional(12.0),
-            theme.text,
-        );
-        let _ = r;
+        let galley =
+            painter.layout_no_wrap(prompt.clone(), egui::FontId::proportional(12.0), theme.text);
+        let pill = egui::Align2::LEFT_BOTTOM
+            .anchor_size(at, galley.size())
+            .expand2(egui::vec2(6.0, 2.0));
+        painter.rect_filled(pill, 4.0, theme.sunken.gamma_multiply(0.84));
+        painter.galley(pill.min + egui::vec2(6.0, 2.0), galley, theme.text);
     }
     // Whether the sketch is fully defined, over the prompt: in the ink
     // held geometry is drawn in when it is, in free geometry's blue with
@@ -18672,13 +18988,13 @@ fn draw_sketches(
                 egui::Color32::from_rgb(0x4d, 0x9d, 0xf0),
             )
         };
-        painter.text(
-            inner.left_bottom() + egui::vec2(12.0, -32.0),
-            egui::Align2::LEFT_BOTTOM,
-            said,
-            egui::FontId::proportional(11.0),
-            ink,
-        );
+        let at = inner.left_bottom() + egui::vec2(12.0, -34.0);
+        let galley = painter.layout_no_wrap(said, egui::FontId::proportional(11.0), ink);
+        let pill = egui::Align2::LEFT_BOTTOM
+            .anchor_size(at, galley.size())
+            .expand2(egui::vec2(6.0, 2.0));
+        painter.rect_filled(pill, 4.0, theme.sunken.gamma_multiply(0.84));
+        painter.galley(pill.min + egui::vec2(6.0, 2.0), galley, ink);
     }
 
     // The dimension being typed into.
@@ -18815,10 +19131,11 @@ fn draw_pattern_dialog(ui: &Ui, state: &mut ShellState, view: &SketchView, inner
     let picked = (!view.picked_points.is_empty() || !view.picked_lines.is_empty())
         && (!d.along_path || !d.path.is_empty());
     let mut done: Option<bool> = None;
+    let right_inset = viewport_safe_right_inset(inner, state);
     let shown = egui::Area::new(egui::Id::new("pattern-dialog"))
         .order(egui::Order::Middle)
         .pivot(egui::Align2::RIGHT_TOP)
-        .fixed_pos(inner.right_top() + egui::vec2(-12.0, 132.0))
+        .fixed_pos(inner.right_top() + egui::vec2(-right_inset, 132.0))
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_width(250.0);
@@ -18996,7 +19313,7 @@ fn draw_dimension_edit(
         return;
     };
     let mut keep = true;
-    egui::Area::new(egui::Id::new("sketch-dim-edit"))
+    let shown = egui::Area::new(egui::Id::new("sketch-dim-edit"))
         .order(egui::Order::Foreground)
         .fixed_pos(at + egui::vec2(-40.0, -12.0))
         .show(ui.ctx(), |ui| {
@@ -19064,6 +19381,17 @@ fn draw_dimension_edit(
                 }
             });
         });
+    let edit_rect = shown.response.rect;
+    state.viewport_blockers.push(edit_rect);
+    let clicked_outside = ui.ctx().input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer
+                .interact_pos()
+                .is_some_and(|p| !edit_rect.contains(p))
+    });
+    if clicked_outside {
+        keep = false;
+    }
     if keep {
         state.sketch_dim_edit = Some((index, text));
     }
@@ -19084,10 +19412,11 @@ fn draw_solid_dialog(ui: &Ui, state: &mut ShellState, view: &SketchView, inner: 
     ];
     let mut d = state.solid_dialog.clone();
     let mut done: Option<bool> = None;
+    let right_inset = viewport_safe_right_inset(inner, state);
     let shown = egui::Area::new(egui::Id::new("solid-dialog"))
         .order(egui::Order::Middle)
         .pivot(egui::Align2::RIGHT_TOP)
-        .fixed_pos(inner.right_top() + egui::vec2(-12.0, 132.0))
+        .fixed_pos(inner.right_top() + egui::vec2(-right_inset, 132.0))
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_width(240.0);
@@ -19993,209 +20322,275 @@ fn draw_preferences_contents(
     preset: kreate_input::Preset,
     overrides: &std::collections::BTreeMap<kreate_input::BindingId, kreate_input::Override>,
 ) {
-    ui.horizontal(|ui| {
-        ui.label(state.catalog.get("prefs-language"));
-        let choices: [(Option<&str>, &str); 3] = [
-            (None, "prefs-language-auto"),
-            (Some("ko-KR"), "prefs-language-ko"),
-            (Some("en-US"), "prefs-language-en"),
-        ];
-        for (code, key) in choices {
-            let selected = state.language_pref.as_deref() == code;
-            if ui
-                .selectable_label(selected, state.catalog.get(key))
-                .clicked()
-                && !selected
-            {
-                state.language_pref = code.map(str::to_string);
-                let iface = crate::prefs::interface_path();
-                if let Some(path) = &iface {
-                    let _ = crate::prefs::save_language(path, code);
-                }
-                let effective = crate::prefs::effective_locale(None, iface.as_deref());
-                let opts = state.catalog.options;
-                let mut next = load_catalog(&effective);
-                next.options = opts;
-                state.catalog = next;
-                state.labels_cache = None;
-                state.outliner.sketch_heading.clear();
-            }
-        }
-    });
-    if state
-        .catalog
-        .locales()
-        .next()
-        .is_some_and(|l| l.language.as_str() != "en")
-    {
-        ui.horizontal(|ui| {
-            ui.label(state.catalog.get("prefs-translate"));
-            let mut opts = state.catalog.options;
-            let mut changed = false;
-            changed |= ui
-                .checkbox(&mut opts.ui, state.catalog.get("prefs-translate-ui"))
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut opts.tooltips,
-                    state.catalog.get("prefs-translate-tooltips"),
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut opts.new_data_names,
-                    state.catalog.get("prefs-translate-new-data"),
-                )
-                .changed();
-            if changed {
-                state.catalog.options = opts;
-                state.labels_cache = None;
-                state.outliner.sketch_heading.clear();
-                if let Some(path) = crate::prefs::interface_path() {
-                    let _ = crate::prefs::save_translation_options(&path, opts);
+    let tabs: [(u8, &str); 4] = [
+        (0, "prefs-tab-interface"),
+        (1, "prefs-tab-viewport"),
+        (2, "prefs-tab-ai"),
+        (3, "prefs-tab-keymap"),
+    ];
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_min_width(128.0);
+            ui.set_max_width(140.0);
+            for (id, key) in tabs {
+                let selected = state.prefs_tab == id;
+                let label = state.catalog.get(key);
+                if ui
+                    .add(
+                        egui::Button::selectable(selected, label).min_size(egui::vec2(124.0, 26.0)),
+                    )
+                    .clicked()
+                {
+                    state.prefs_tab = id;
                 }
             }
         });
-    }
-    ui.horizontal(|ui| {
-        ui.label(state.catalog.get("prefs-theme"));
-        for a in kreate_ui::Appearance::ALL {
-            let key = match a {
-                kreate_ui::Appearance::Dark => "prefs-theme-dark",
-                kreate_ui::Appearance::Light => "prefs-theme-light",
-            };
-            if ui
-                .selectable_label(state.appearance == a, state.catalog.get(key))
-                .clicked()
-                && state.appearance != a
-            {
-                state.appearance = a;
-                kreate_ui::Theme::new(a, kreate_ui::Density::default()).install(ui.ctx());
-                if let Some(path) = crate::prefs::interface_path() {
-                    let _ = crate::prefs::save_appearance(&path, a);
+        ui.separator();
+        ui.vertical(|ui| {
+            ui.set_min_width((ui.available_width()).max(220.0));
+            match state.prefs_tab {
+                0 => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("prefs-interface-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(state.catalog.get("prefs-language"));
+                                let choices: [(Option<&str>, &str); 3] = [
+                                    (None, "prefs-language-auto"),
+                                    (Some("ko-KR"), "prefs-language-ko"),
+                                    (Some("en-US"), "prefs-language-en"),
+                                ];
+                                for (code, key) in choices {
+                                    let selected = state.language_pref.as_deref() == code;
+                                    if ui
+                                        .selectable_label(selected, state.catalog.get(key))
+                                        .clicked()
+                                        && !selected
+                                    {
+                                        state.language_pref = code.map(str::to_string);
+                                        let iface = crate::prefs::interface_path();
+                                        if let Some(path) = &iface {
+                                            let _ = crate::prefs::save_language(path, code);
+                                        }
+                                        let effective =
+                                            crate::prefs::effective_locale(None, iface.as_deref());
+                                        let opts = state.catalog.options;
+                                        let mut next = load_catalog(&effective);
+                                        next.options = opts;
+                                        state.catalog = next;
+                                        state.labels_cache = None;
+                                        state.outliner.sketch_heading.clear();
+                                    }
+                                }
+                            });
+                            if state
+                                .catalog
+                                .locales()
+                                .next()
+                                .is_some_and(|l| l.language.as_str() != "en")
+                            {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(state.catalog.get("prefs-translate"));
+                                    let mut opts = state.catalog.options;
+                                    let mut changed = false;
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut opts.ui,
+                                            state.catalog.get("prefs-translate-ui"),
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut opts.tooltips,
+                                            state.catalog.get("prefs-translate-tooltips"),
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut opts.new_data_names,
+                                            state.catalog.get("prefs-translate-new-data"),
+                                        )
+                                        .changed();
+                                    if changed {
+                                        state.catalog.options = opts;
+                                        state.labels_cache = None;
+                                        state.outliner.sketch_heading.clear();
+                                        if let Some(path) = crate::prefs::interface_path() {
+                                            let _ =
+                                                crate::prefs::save_translation_options(&path, opts);
+                                        }
+                                    }
+                                });
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(state.catalog.get("prefs-theme"));
+                                for a in kreate_ui::Appearance::ALL {
+                                    let key = match a {
+                                        kreate_ui::Appearance::Dark => "prefs-theme-dark",
+                                        kreate_ui::Appearance::Light => "prefs-theme-light",
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            state.appearance == a,
+                                            state.catalog.get(key),
+                                        )
+                                        .clicked()
+                                        && state.appearance != a
+                                    {
+                                        state.appearance = a;
+                                        kreate_ui::Theme::new(a, kreate_ui::Density::default())
+                                            .install(ui.ctx());
+                                        if let Some(path) = crate::prefs::interface_path() {
+                                            let _ = crate::prefs::save_appearance(&path, a);
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(state.catalog.get("prefs-ui-scale"));
+                                for scale in crate::prefs::UI_SCALES {
+                                    // i18n-exempt: a percentage
+                                    let label = format!("{:.0}%", scale * 100.0);
+                                    if ui
+                                        .selectable_label(
+                                            (state.ui_scale - scale).abs() < 1e-3,
+                                            label,
+                                        )
+                                        .on_hover_text(state.catalog.get("prefs-ui-scale-desc"))
+                                        .clicked()
+                                    {
+                                        state.ui_scale = scale;
+                                        ui.ctx().set_zoom_factor(scale);
+                                        if let Some(path) = crate::prefs::interface_path() {
+                                            let _ = crate::prefs::save_ui_scale(&path, scale);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                }
+                1 => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("prefs-viewport-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(state.catalog.get("prefs-resolution-scale"));
+                                let mut scale = state.resolution_scale;
+                                let resp = ui
+                                    .add(egui::Slider::new(
+                                        &mut scale,
+                                        crate::prefs::MIN_RESOLUTION_SCALE..=1.0,
+                                    ))
+                                    .on_hover_text(
+                                        state.catalog.get("prefs-resolution-scale-desc"),
+                                    );
+                                if resp.changed() {
+                                    state.resolution_scale = scale;
+                                }
+                                if resp.drag_stopped() || resp.lost_focus() {
+                                    if let Some(path) = crate::prefs::viewport_path() {
+                                        let _ = crate::prefs::save_viewport(
+                                            &path,
+                                            state.resolution_scale,
+                                            state.punchy,
+                                            state.trace_when_still,
+                                            state.studio_preset,
+                                        );
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            let punchy = ui
+                                .checkbox(&mut state.punchy, state.catalog.get("prefs-punchy"))
+                                .on_hover_text(state.catalog.get("prefs-punchy-desc"))
+                                .changed();
+                            let still = ui
+                                .checkbox(
+                                    &mut state.trace_when_still,
+                                    state.catalog.get("prefs-trace-when-still"),
+                                )
+                                .on_hover_text(state.catalog.get("prefs-trace-when-still-desc"))
+                                .changed();
+                            if punchy || still {
+                                if let Some(path) = crate::prefs::viewport_path() {
+                                    let _ = crate::prefs::save_viewport(
+                                        &path,
+                                        state.resolution_scale,
+                                        state.punchy,
+                                        state.trace_when_still,
+                                        state.studio_preset,
+                                    );
+                                }
+                            }
+                        });
+                }
+                2 => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("prefs-ai-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(state.catalog.get("chat-keys")).strong());
+                            ui.add_space(4.0);
+                            let keys = build_chat_keys(state);
+                            let key_held = state.catalog.format(
+                                "chat-key-held",
+                                kreate_i18n::TextKind::Ui,
+                                &[("tail", "{tail}")],
+                            );
+                            let key_none = state.catalog.get("chat-key-none");
+                            let key_placeholder = state.catalog.get("chat-key-placeholder");
+                            let key_save = state.catalog.get("chat-key-save");
+                            let key_forget = state.catalog.get("chat-key-forget");
+                            let key_get = state.catalog.get("chat-key-get");
+                            let key_note = state.catalog.get("chat-key-note");
+                            let key_url_label = state.catalog.get("chat-key-url-label");
+                            let key_url_reset = state.catalog.get("chat-key-url-reset");
+                            let key_invalid_hint = state.catalog.get("chat-key-invalid-hint");
+                            let labels = kreate_ui::chat::ApiKeysText {
+                                key_held: &key_held,
+                                key_none: &key_none,
+                                key_placeholder: &key_placeholder,
+                                key_save: &key_save,
+                                key_forget: &key_forget,
+                                key_get: &key_get,
+                                key_note: &key_note,
+                                key_url_label: &key_url_label,
+                                key_url_reset: &key_url_reset,
+                                key_invalid_hint: &key_invalid_hint,
+                            };
+                            kreate_ui::chat::api_keys_editor(ui, &labels, &keys, &mut state.queue);
+                        });
+                }
+                _ => {
+                    let conflicts = keymap.conflicts();
+                    let text = keymap_text(
+                        &state.catalog,
+                        keymap,
+                        &state.command_info,
+                        overrides.len(),
+                        conflicts.len(),
+                    );
+                    let mut edits = std::mem::take(&mut state.keymap_edits);
+                    kreate_ui::keymap_editor(
+                        ui,
+                        keymap,
+                        preset,
+                        overrides,
+                        &conflicts,
+                        &text,
+                        &mut state.capturing,
+                        &mut edits,
+                    );
+                    state.keymap_edits = edits;
+                    state.keymap_editor_shown = true;
                 }
             }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label(state.catalog.get("prefs-ui-scale"));
-        for scale in crate::prefs::UI_SCALES {
-            // i18n-exempt: a percentage
-            let label = format!("{:.0}%", scale * 100.0);
-            if ui
-                .selectable_label((state.ui_scale - scale).abs() < 1e-3, label)
-                .on_hover_text(state.catalog.get("prefs-ui-scale-desc"))
-                .clicked()
-            {
-                state.ui_scale = scale;
-                ui.ctx().set_zoom_factor(scale);
-                if let Some(path) = crate::prefs::interface_path() {
-                    let _ = crate::prefs::save_ui_scale(&path, scale);
-                }
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label(state.catalog.get("prefs-resolution-scale"));
-        let mut scale = state.resolution_scale;
-        if ui
-            .add(egui::Slider::new(
-                &mut scale,
-                crate::prefs::MIN_RESOLUTION_SCALE..=1.0,
-            ))
-            .on_hover_text(state.catalog.get("prefs-resolution-scale-desc"))
-            .changed()
-        {
-            state.resolution_scale = scale;
-            if let Some(path) = crate::prefs::viewport_path() {
-                let _ = crate::prefs::save_viewport(
-                    &path,
-                    scale,
-                    state.punchy,
-                    state.trace_when_still,
-                    state.studio_preset,
-                );
-            }
-        }
-    });
-    let punchy = ui
-        .checkbox(&mut state.punchy, state.catalog.get("prefs-punchy"))
-        .on_hover_text(state.catalog.get("prefs-punchy-desc"))
-        .changed();
-    let still = ui
-        .checkbox(
-            &mut state.trace_when_still,
-            state.catalog.get("prefs-trace-when-still"),
-        )
-        .on_hover_text(state.catalog.get("prefs-trace-when-still-desc"))
-        .changed();
-    if punchy || still {
-        if let Some(path) = crate::prefs::viewport_path() {
-            let _ = crate::prefs::save_viewport(
-                &path,
-                state.resolution_scale,
-                state.punchy,
-                state.trace_when_still,
-                state.studio_preset,
-            );
-        }
-    }
-    ui.separator();
-    egui::CollapsingHeader::new(state.catalog.get("chat-keys"))
-        .id_salt("prefs-api-keys")
-        .default_open(true)
-        .show(ui, |ui| {
-            let keys = build_chat_keys(state);
-            let key_held = state.catalog.format(
-                "chat-key-held",
-                kreate_i18n::TextKind::Ui,
-                &[("tail", "{tail}")],
-            );
-            let key_none = state.catalog.get("chat-key-none");
-            let key_placeholder = state.catalog.get("chat-key-placeholder");
-            let key_save = state.catalog.get("chat-key-save");
-            let key_forget = state.catalog.get("chat-key-forget");
-            let key_get = state.catalog.get("chat-key-get");
-            let key_note = state.catalog.get("chat-key-note");
-            let key_url_label = state.catalog.get("chat-key-url-label");
-            let key_url_reset = state.catalog.get("chat-key-url-reset");
-            let key_invalid_hint = state.catalog.get("chat-key-invalid-hint");
-            let labels = kreate_ui::chat::ApiKeysText {
-                key_held: &key_held,
-                key_none: &key_none,
-                key_placeholder: &key_placeholder,
-                key_save: &key_save,
-                key_forget: &key_forget,
-                key_get: &key_get,
-                key_note: &key_note,
-                key_url_label: &key_url_label,
-                key_url_reset: &key_url_reset,
-                key_invalid_hint: &key_invalid_hint,
-            };
-            kreate_ui::chat::api_keys_editor(ui, &labels, &keys, &mut state.queue);
         });
-    ui.separator();
-    let conflicts = keymap.conflicts();
-    let text = keymap_text(
-        &state.catalog,
-        keymap,
-        &state.command_info,
-        overrides.len(),
-        conflicts.len(),
-    );
-    let mut edits = std::mem::take(&mut state.keymap_edits);
-    kreate_ui::keymap_editor(
-        ui,
-        keymap,
-        preset,
-        overrides,
-        &conflicts,
-        &text,
-        &mut state.capturing,
-        &mut edits,
-    );
-    state.keymap_edits = edits;
-    state.keymap_editor_shown = true;
+    });
 }
 
 fn draw_preferences_window(
@@ -20208,20 +20603,20 @@ fn draw_preferences_window(
     if !state.preferences_open {
         return;
     }
+    if !state.is_capturing() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.preferences_open = false;
+        return;
+    }
     let mut open = state.preferences_open;
     let title = state.catalog.get("op-app-preferences");
     let shown = egui::Window::new(title)
         .id(egui::Id::new("preferences-window"))
-        .default_size(egui::vec2(640.0, 520.0))
-        .min_size(egui::vec2(420.0, 320.0))
+        .default_size(egui::vec2(680.0, 520.0))
+        .min_size(egui::vec2(480.0, 340.0))
         .collapsible(false)
         .open(&mut open)
         .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    draw_preferences_contents(ui, state, keymap, preset, overrides);
-                });
+            draw_preferences_contents(ui, state, keymap, preset, overrides);
         });
     if let Some(shown) = shown {
         state.viewport_blockers.push(shown.response.rect);
@@ -22519,5 +22914,13 @@ mod parameter_labels {
             missing.len(),
             missing.join(" ")
         );
+    }
+
+    #[test]
+    fn outliner_query_matches_substring_and_korean_choseong() {
+        assert!(super::matches_outliner_query("Cube.001", "cube"));
+        assert!(super::matches_outliner_query("큐브", "ㅋㅂ"));
+        assert!(super::matches_outliner_query("메인 카메라", "ㅋㅁㄹ"));
+        assert!(!super::matches_outliner_query("큐브", "ㅋㅁ"));
     }
 }
