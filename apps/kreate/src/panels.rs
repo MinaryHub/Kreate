@@ -643,11 +643,11 @@ impl App {
                     if chat.signing_in() {
                         continue;
                     }
-                    // An API key is forgotten under API keys, not signed
-                    // out of; a model on this computer has no account.
-                    self.ui.chat_leaves = provider
-                        .service()
-                        .is_some_and(|s| kreate::ai_keys::key(s).is_none());
+                    // An API key (saved or environment) is managed under API keys,
+                    // not signed out of; EXAONE and Ollama have no CLI account.
+                    self.ui.chat_leaves = provider != kreate::claude::Provider::Exaone
+                        && provider.service().is_some()
+                        && kreate::ai_api::api_key_for(provider).is_none();
                     self.ui.chat_account = match account {
                         Account::Checking => ChatAccount::Checking,
                         Account::SignedOut => ChatAccount::SignedOut,

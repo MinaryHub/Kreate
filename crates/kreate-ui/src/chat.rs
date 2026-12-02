@@ -135,6 +135,9 @@ pub struct ChatText {
     pub key_forget: String,
     pub key_get: String,
     pub key_note: String,
+    pub key_url_label: String,
+    pub key_url_reset: String,
+    pub key_invalid_hint: String,
 }
 
 /// An assistant's API key as the panel shows it: never the key itself.
@@ -145,6 +148,12 @@ pub struct ChatKey {
     pub held: Option<String>,
     /// Where one is made.
     pub console: String,
+    /// Custom Base URL override saved for this service, if any.
+    pub base_url: Option<String>,
+    /// Default HTTPS API base URL shown as placeholder.
+    pub default_base_url: String,
+    /// Whether this service requires an API key directly (no CLI login).
+    pub key_only: bool,
 }
 
 /// Draws the panel. `input` is what is being typed; Enter sends it and
@@ -189,6 +198,22 @@ pub fn chat(
     let theme = crate::theme::from_ui(ui);
     let input_id = egui::Id::new("kreate-chat-input");
     let keys_open_id = ui.id().with("chat-keys-open");
+    // Auto-open the API keys drawer once when switching to a key-only provider
+    // (such as EXAONE) that has no key yet, while still letting the user close it.
+    let auto_open_id = ui.id().with("chat-keys-auto-opened");
+    let key_only_unavailable = matches!(account, ChatAccount::Unavailable(_))
+        && keys.get(providers.current).is_some_and(|k| k.key_only);
+    if key_only_unavailable {
+        let already: Option<usize> = ui.data(|d| d.get_temp(auto_open_id)).flatten();
+        if already != Some(providers.current) {
+            ui.data_mut(|d| {
+                d.insert_temp(keys_open_id, true);
+                d.insert_temp(auto_open_id, Some(providers.current));
+            });
+        }
+    } else {
+        ui.data_mut(|d| d.remove::<Option<usize>>(auto_open_id));
+    }
     // How long the answer in progress has been coming, for the line that
     // says it is: a spinner alone says nothing of a long think.
     let since_id = egui::Id::new("kreate-chat-busy-since");
@@ -443,8 +468,10 @@ pub fn chat(
                 }
                 let entered = response.has_focus()
                     && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                // Something attached is worth sending without a word.
-                let something = !input.trim().is_empty() || !attachments.is_empty();
+                // Something attached is worth sending without a word, unless the
+                // selected assistant is unavailable (e.g. missing an API key).
+                let something = (!input.trim().is_empty() || !attachments.is_empty())
+                    && !matches!(account, ChatAccount::Unavailable(_));
                 ui.horizontal(|ui| {
                     if ui
                         .add(egui::Button::new(&text.attach).frame(false))
@@ -681,11 +708,8 @@ fn draw_account(
                         queue.push(Command::ChatSignIn);
                     }
                     let open: bool = ui.data(|d| d.get_temp(keys_open_id)).unwrap_or(false);
-                    if ui
-                        .add(egui::Button::new(&text.keys).selected(open))
-                        .clicked()
-                    {
-                        ui.data_mut(|d| d.insert_temp(keys_open_id, !open));
+                    if !open && ui.add(egui::Button::new(&text.keys)).clicked() {
+                        ui.data_mut(|d| d.insert_temp(keys_open_id, true));
                     }
                 });
             });
@@ -740,11 +764,8 @@ fn draw_account(
                 // i18n-exempt: the CLI's own explanation
                 ui.add(egui::Label::new(egui::RichText::new(why).color(theme.accent)).wrap());
                 let open: bool = ui.data(|d| d.get_temp(keys_open_id)).unwrap_or(false);
-                if ui
-                    .add(egui::Button::new(&text.keys).selected(open))
-                    .clicked()
-                {
-                    ui.data_mut(|d| d.insert_temp(keys_open_id, !open));
+                if !open && ui.add(egui::Button::new(&text.keys)).clicked() {
+                    ui.data_mut(|d| d.insert_temp(keys_open_id, true));
                 }
             });
         }
@@ -860,10 +881,13 @@ pub struct ApiKeysText<'a> {
     pub key_forget: &'a str,
     pub key_get: &'a str,
     pub key_note: &'a str,
+    pub key_url_label: &'a str,
+    pub key_url_reset: &'a str,
+    pub key_invalid_hint: &'a str,
 }
 
 /// Renders one row per AI service with its saved status, console link,
-/// password-masked key input, Save, and Forget buttons.
+/// password-masked key input, Save, Forget, and optional custom Base URL editor.
 pub fn api_keys_editor(
     ui: &mut Ui,
     text: &ApiKeysText<'_>,
@@ -872,6 +896,10 @@ pub fn api_keys_editor(
 ) {
     let theme = crate::theme::from_ui(ui);
     for (service, key) in keys.iter().enumerate() {
+        let url_open_id = ui.id().with(("chat-url-open", service));
+        let mut url_open: bool = ui
+            .data(|d| d.get_temp(url_open_id))
+            .unwrap_or(key.base_url.is_some());
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(&key.label).strong());
             let said = match &key.held {
@@ -885,9 +913,26 @@ pub fn api_keys_editor(
             };
             ui.label(egui::RichText::new(said).color(colour));
             ui.hyperlink_to(text.key_get, &key.console);
+            if !key.default_base_url.is_empty() {
+                let btn = egui::Button::new(egui::RichText::new(text.key_url_label).small().color(
+                    if key.base_url.is_some() {
+                        theme.accent
+                    } else {
+                        theme.text_dim
+                    },
+                ))
+                .frame(false)
+                .selected(url_open);
+                if ui.add(btn).clicked() {
+                    url_open = !url_open;
+                    ui.data_mut(|d| d.insert_temp(url_open_id, url_open));
+                }
+            }
         });
         let typed_id = ui.id().with(("chat-key", service));
+        let invalid_id = ui.id().with(("chat-key-invalid", service));
         let mut typed: String = ui.data_mut(|d| d.get_temp(typed_id)).unwrap_or_default();
+        let mut invalid: bool = ui.data(|d| d.get_temp(invalid_id)).unwrap_or(false);
         ui.horizontal(|ui| {
             let width = (ui.available_width() - 120.0).clamp(120.0, 260.0);
             let field = ui.add(
@@ -896,26 +941,94 @@ pub fn api_keys_editor(
                     .hint_text(text.key_placeholder)
                     .desired_width(width),
             );
+            if field.changed() {
+                invalid = false;
+            }
             let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let trimmed = typed.trim();
             let save = ui
-                .add_enabled(!typed.trim().is_empty(), egui::Button::new(text.key_save))
+                .add_enabled(!trimmed.is_empty(), egui::Button::new(text.key_save))
                 .clicked();
-            if (save || entered) && !typed.trim().is_empty() {
-                queue.push(Command::ChatApiKey {
-                    service,
-                    key: typed.trim().to_string(),
-                });
-                typed.clear();
+            if (save || entered) && !trimmed.is_empty() {
+                if trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_graphic()) {
+                    queue.push(Command::ChatApiKey {
+                        service,
+                        key: trimmed.to_string(),
+                    });
+                    typed.clear();
+                    invalid = false;
+                } else {
+                    // Keep what the user typed so they can fix a typo instead of re-pasting.
+                    invalid = true;
+                }
             }
             if key.held.is_some() && ui.button(text.key_forget).clicked() {
                 queue.push(Command::ChatApiKey {
                     service,
                     key: String::new(),
                 });
+                invalid = false;
             }
         });
+        if invalid {
+            ui.label(
+                egui::RichText::new(text.key_invalid_hint)
+                    .small()
+                    .color(theme.accent),
+            );
+        }
         // Kept only while it is being typed, never past the save.
-        ui.data_mut(|d| d.insert_temp(typed_id, typed));
+        ui.data_mut(|d| {
+            d.insert_temp(typed_id, typed);
+            d.insert_temp(invalid_id, invalid);
+        });
+
+        if url_open && !key.default_base_url.is_empty() {
+            let url_id = ui.id().with(("chat-url", service));
+            let url_synced_id = ui.id().with(("chat-url-synced", service));
+            let synced: Option<String> = ui.data(|d| d.get_temp(url_synced_id)).flatten();
+            let mut url_text: String = if synced != key.base_url {
+                let init = key.base_url.clone().unwrap_or_default();
+                ui.data_mut(|d| {
+                    d.insert_temp(url_synced_id, key.base_url.clone());
+                    d.insert_temp(url_id, init.clone());
+                });
+                init
+            } else {
+                ui.data_mut(|d| d.get_temp(url_id))
+                    .unwrap_or_else(|| key.base_url.clone().unwrap_or_default())
+            };
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 130.0).clamp(120.0, 280.0);
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut url_text)
+                        .hint_text(&key.default_base_url)
+                        .desired_width(width),
+                );
+                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let trimmed = url_text.trim();
+                let changed =
+                    Some(trimmed) != key.base_url.as_deref().or(Some("")) && !trimmed.is_empty();
+                let save = ui
+                    .add_enabled(changed, egui::Button::new(text.key_save))
+                    .clicked();
+                if (save || entered) && !trimmed.is_empty() {
+                    queue.push(Command::ChatBaseUrl {
+                        service,
+                        url: trimmed.to_string(),
+                    });
+                }
+                if key.base_url.is_some() && ui.button(text.key_url_reset).clicked() {
+                    url_text.clear();
+                    queue.push(Command::ChatBaseUrl {
+                        service,
+                        url: String::new(),
+                    });
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(url_id, url_text));
+        }
+
         ui.add_space(4.0);
     }
     ui.label(
@@ -942,6 +1055,9 @@ fn draw_keys(
         key_forget: &text.key_forget,
         key_get: &text.key_get,
         key_note: &text.key_note,
+        key_url_label: &text.key_url_label,
+        key_url_reset: &text.key_url_reset,
+        key_invalid_hint: &text.key_invalid_hint,
     };
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -958,10 +1074,8 @@ fn draw_keys(
 mod tests {
     use super::*;
 
-    #[test]
-    fn api_keys_button_toggles_drawer_with_shared_id() {
-        let ctx = egui::Context::default();
-        let text = ChatText {
+    fn sample_text() -> ChatText {
+        ChatText {
             empty: "empty".into(),
             placeholder: "ask".into(),
             send: "Send".into(),
@@ -1003,7 +1117,16 @@ mod tests {
             key_forget: "Forget".into(),
             key_get: "Get a key".into(),
             key_note: "Stored locally.".into(),
-        };
+            key_url_label: "Endpoint".into(),
+            key_url_reset: "Reset".into(),
+            key_invalid_hint: "API keys must be at least 16 characters with no spaces.".into(),
+        }
+    }
+
+    #[test]
+    fn api_keys_button_toggles_drawer_with_shared_id_and_auto_opens_for_key_only() {
+        let ctx = egui::Context::default();
+        let text = sample_text();
         let providers = ChatProviders {
             names: &["Claude", "EXAONE"],
             current: 1,
@@ -1011,21 +1134,34 @@ mod tests {
             model: 0,
             efforts: &["Default".into(), "Low".into()],
             effort: 0,
-            leaves: true,
+            leaves: false,
             other: true,
         };
-        let keys = vec![ChatKey {
-            label: "EXAONE (LG AI Research)".into(),
-            held: None,
-            console: "https://docs.exaone.ai".into(),
-        }];
+        let keys = vec![
+            ChatKey {
+                label: "Claude (Anthropic)".into(),
+                held: None,
+                console: "https://console.anthropic.com".into(),
+                base_url: None,
+                default_base_url: "https://api.anthropic.com".into(),
+                key_only: false,
+            },
+            ChatKey {
+                label: "EXAONE (LG AI Research)".into(),
+                held: None,
+                console: "https://docs.exaone.ai".into(),
+                base_url: None,
+                default_base_url: "https://api.exaone.ai/v1".into(),
+                key_only: true,
+            },
+        ];
         let mut input = String::new();
         let mut code = String::new();
         let mut queue = CommandQueue::default();
 
-        // First frame: record the shared `keys_open_id` and toggle it on.
+        // First frame: key-only provider in Unavailable state auto-opens the API keys drawer once.
         let mut captured_id = None;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
             captured_id = Some(ui.id().with("chat-keys-open"));
             let _ = chat(
                 ui,
@@ -1042,11 +1178,12 @@ mod tests {
             );
         });
         let open_id = captured_id.expect("id captured");
-        assert!(!ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)));
-        ctx.data_mut(|d| d.insert_temp(open_id, true));
+        assert!(!out.shapes.is_empty());
+        assert!(ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)));
 
-        // Second frame: drawer renders the EXAONE key row without panicking.
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        // Manually closing the drawer must persist across subsequent frames.
+        ctx.data_mut(|d| d.insert_temp(open_id, false));
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = chat(
                 ui,
                 &text,
@@ -1061,7 +1198,6 @@ mod tests {
                 &mut queue,
             );
         });
-        assert!(!out.shapes.is_empty());
-        assert!(ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)));
+        assert!(!ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)));
     }
 }

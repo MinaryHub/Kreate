@@ -9802,6 +9802,7 @@ impl App {
                     };
                     self.status(&said);
                     self.ui.chat_key_tails = None;
+                    self.publish_chat_choices();
                     // The assistant that takes this key answers to it now.
                     if let Some(chat) = &self.chat {
                         if chat.provider().service() == Some(which) {
@@ -9809,6 +9810,33 @@ impl App {
                             chat.check_account();
                         }
                     }
+                }
+                Command::ChatBaseUrl { service, url } => {
+                    let Some(which) = kreate::ai_keys::Service::ALL.get(service).copied() else {
+                        continue;
+                    };
+                    let said = match kreate::ai_keys::save_base_url(which, &url) {
+                        Ok(()) if url.trim().is_empty() => {
+                            self.ui.catalog.get("chat-key-url-cleared")
+                        }
+                        Ok(()) => self.ui.catalog.get("chat-key-url-saved"),
+                        Err(why) => why,
+                    };
+                    self.status(&said);
+                    self.ui.chat_base_urls = None;
+                }
+                Command::OpenAiChat => {
+                    let (w, h) = self
+                        .window
+                        .as_ref()
+                        .map(|win| {
+                            let s = win.inner_size();
+                            let scale = win.scale_factor() as f32;
+                            ((s.width as f32 / scale), (s.height as f32 / scale))
+                        })
+                        .unwrap_or((1280.0, 760.0));
+                    self.ui.open_or_toggle_ai_chat(w, h);
+                    self.redraw.set(RedrawReason::UI);
                 }
                 Command::ChatProvider { index } => {
                     let Some(provider) = kreate::claude::Provider::ALL.get(index).copied() else {
@@ -12104,10 +12132,11 @@ impl App {
         self.redraw.set(RedrawReason::SCENE_CHANGED);
     }
 
-    /// Puts a line in the log and on the status bar.
+    /// Puts a line in the log, on the status bar, and as an auto-fading toast.
     fn status(&mut self, message: &str) {
         tracing::info!("{message}");
         self.ui.status = Some(message.to_string());
+        self.ui.push_toast(message);
         self.redraw.set(RedrawReason::UI);
     }
 

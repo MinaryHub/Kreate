@@ -68,10 +68,56 @@ impl Service {
             Service::Exaone => &["EXAONE_API_KEY"],
         }
     }
+
+    /// Default HTTPS API base URL for direct API calls.
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            Service::Anthropic => "https://api.anthropic.com",
+            Service::Google => "https://generativelanguage.googleapis.com",
+            Service::OpenAi => "https://api.openai.com/v1",
+            Service::Exaone => "https://api.exaone.ai/v1",
+        }
+    }
+
+    /// Whether this service requires an API key directly (no CLI login fallback).
+    pub fn is_key_only(self) -> bool {
+        self == Service::Exaone
+    }
 }
 
 fn path(service: Service) -> Option<PathBuf> {
     crate::prefs::config_dir().map(|d| d.join("ai-keys").join(service.file()))
+}
+
+fn url_path(service: Service) -> Option<PathBuf> {
+    crate::prefs::config_dir().map(|d| d.join("ai-keys").join(format!("{}.url", service.file())))
+}
+
+/// Optional custom Base URL saved for `service` in Kreate's settings folder.
+pub fn base_url(service: Service) -> Option<String> {
+    let url = std::fs::read_to_string(url_path(service)?).ok()?;
+    let url = url.trim().to_string();
+    (!url.is_empty()).then_some(url)
+}
+
+/// Saves a custom Base URL for `service`, or clears it back to default when empty.
+pub fn save_base_url(service: Service, url: &str) -> Result<(), String> {
+    let path = url_path(service).ok_or("no settings folder")?;
+    let url = url.trim();
+    if url.is_empty() {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => return Ok(()),
+        }
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.chars().any(char::is_whitespace)
+    {
+        return Err("Base URL must start with http:// or https://".into());
+    }
+    let dir = path.parent().ok_or("no settings folder")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(&path, url).map_err(|e| e.to_string())
 }
 
 /// The key held for `service`, if one is.
@@ -167,5 +213,18 @@ mod tests {
         save(s, "").unwrap();
         assert_eq!(key(s), None);
         assert!(environment(s).is_empty());
+
+        // Custom Base URL validation and round-trip.
+        save_base_url(Service::Exaone, "").unwrap();
+        assert_eq!(base_url(Service::Exaone), None);
+        assert!(save_base_url(Service::Exaone, "not-a-url").is_err());
+        assert!(save_base_url(Service::Exaone, "https://api.exaone.ai /v1").is_err());
+        save_base_url(Service::Exaone, "https://proxy.example.com/v1").unwrap();
+        assert_eq!(
+            base_url(Service::Exaone).as_deref(),
+            Some("https://proxy.example.com/v1")
+        );
+        save_base_url(Service::Exaone, "").unwrap();
+        assert_eq!(base_url(Service::Exaone), None);
     }
 }

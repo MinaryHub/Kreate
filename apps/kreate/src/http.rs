@@ -150,6 +150,33 @@ pub fn post_text(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Sends a POST request returning `(status_code, body_text)` even for 4xx/5xx
+/// responses so API clients can parse structured error messages from the body.
+pub fn post_text_with_status(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    timeout: Duration,
+    max_bytes: u64,
+) -> Result<(u16, String), String> {
+    let agent: Agent = Agent::config_builder()
+        .tls_config(tls_config())
+        .user_agent(user_agent())
+        .timeout_connect(Some(Duration::from_secs(15).min(timeout)))
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut req = agent.post(url);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let mut resp = req.send(body).map_err(|e| format_error(url, e))?;
+    let code = resp.status().as_u16();
+    let bytes = read_capped(resp.body_mut().as_reader(), max_bytes)?;
+    Ok((code, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
 /// Sends a POST request with JSON/bytes and returns a streaming buffered reader over the response body.
 pub fn post_stream(
     url: &str,
@@ -166,6 +193,33 @@ pub fn post_stream(
     let resp = req.send(body).map_err(|e| format_error(url, e))?;
     let (_, body) = resp.into_parts();
     Ok(BufReader::new(Box::new(body.into_reader())))
+}
+
+/// Sends a POST request returning `(status_code, reader)` even on 4xx/5xx so
+/// streaming API clients can read JSON error details when a call fails.
+pub fn post_stream_with_status(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<(u16, BufReader<Box<dyn Read + Send + Sync>>), String> {
+    let agent: Agent = Agent::config_builder()
+        .tls_config(tls_config())
+        .user_agent(user_agent())
+        .timeout_connect(Some(connect_timeout))
+        .timeout_recv_body(Some(read_timeout))
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut req = agent.post(url);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let resp = req.send(body).map_err(|e| format_error(url, e))?;
+    let code = resp.status().as_u16();
+    let (_, body) = resp.into_parts();
+    Ok((code, BufReader::new(Box::new(body.into_reader()))))
 }
 
 /// Sends a GET request and returns a streaming buffered reader over the response body.

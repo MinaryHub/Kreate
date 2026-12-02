@@ -227,6 +227,13 @@ pub enum Command {
         service: usize,
         key: String,
     },
+    /// Save or clear a custom API Base URL for the service at `service`.
+    ChatBaseUrl {
+        service: usize,
+        url: String,
+    },
+    /// Open or focus the built-in AI Chat panel from any workspace.
+    OpenAiChat,
     /// From the chat panel: talk to another assistant — an index into the
     /// list the panel was given.
     ChatProvider {

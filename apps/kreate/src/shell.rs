@@ -157,6 +157,11 @@ pub struct ShellState {
     /// `crate::ai_keys::Service::ALL`; read again when one is kept or
     /// forgotten (set to `None`), not every frame.
     pub chat_key_tails: Option<Vec<Option<String>>>,
+    /// Optional custom Base URLs saved for each service in `Service::ALL`;
+    /// refreshed when updated (set to `None`).
+    pub chat_base_urls: Option<Vec<Option<String>>>,
+    /// Auto-fading notification pills shown above the bottom-right status bar.
+    pub toasts: Vec<ToastItem>,
     /// Laid out for a phone this frame: one viewport, a bar along the top,
     /// tools and tabs along the bottom, and panels in a sheet that rises
     /// from it. See [`draw_phone`].
@@ -753,6 +758,66 @@ impl ShellState {
         }
     }
 
+    /// Whether an AI Chat editor is currently open (docked or floating) in the active workspace.
+    pub fn ai_chat_open(&self) -> bool {
+        if self.phone {
+            return self.phone_sheet == Some(PhoneSheet::Assistant);
+        }
+        self.screen()
+            .areas()
+            .iter()
+            .any(|(_, e)| *e == kreate_ui::EditorId::CLAUDE)
+            || self
+                .screen()
+                .floating()
+                .iter()
+                .any(|f| f.editor == kreate_ui::EditorId::CLAUDE)
+    }
+
+    /// Opens the AI Chat panel as a floating window (or closes an existing
+    /// floating AI Chat window when toggled from the top bar).
+    pub fn open_or_toggle_ai_chat(&mut self, window_w: f32, window_h: f32) {
+        if self.phone {
+            self.phone_sheet = if self.phone_sheet == Some(PhoneSheet::Assistant) {
+                None
+            } else {
+                Some(PhoneSheet::Assistant)
+            };
+            return;
+        }
+        if self.viewport_only {
+            self.viewport_only = false;
+        }
+        if let Some(id) = self
+            .screen()
+            .floating()
+            .iter()
+            .find(|f| f.editor == kreate_ui::EditorId::CLAUDE)
+            .map(|f| f.id)
+        {
+            self.screen_mut().remove_floating(id);
+            self.layout_dirty = true;
+            return;
+        }
+        // Already docked in the current workspace — nothing more to open.
+        if self
+            .screen()
+            .areas()
+            .iter()
+            .any(|(_, e)| *e == kreate_ui::EditorId::CLAUDE)
+        {
+            return;
+        }
+        let width = (window_w * 0.34).clamp(320.0, 420.0);
+        let height = (window_h - 110.0).clamp(360.0, 680.0);
+        let x = (window_w - width - 16.0).max(16.0);
+        let y = 64.0;
+        let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height));
+        self.screen_mut()
+            .add_floating(kreate_ui::EditorId::CLAUDE, rect);
+        self.layout_dirty = true;
+    }
+
     /// Which tab each properties area is showing.
     ///
     /// Per area rather than one setting, because two properties editors side by
@@ -965,6 +1030,8 @@ impl Default for ShellState {
             chat_attachments: Vec::new(),
             chat_focused: false,
             chat_key_tails: None,
+            chat_base_urls: None,
+            toasts: Vec::new(),
             phone: false,
             layout_force: None,
             phone_sheet: None,
@@ -1115,7 +1182,40 @@ impl Default for ShellState {
     }
 }
 
+/// A transient notification pill displayed above the status bar.
+#[derive(Clone, Debug)]
+pub struct ToastItem {
+    pub text: String,
+    pub is_error: bool,
+    pub created: std::time::Instant,
+}
+
 impl ShellState {
+    /// Queues a transient notification toast translated through the active catalog.
+    pub fn push_toast(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (text, is_error) = translate_status_message(&self.catalog, trimmed);
+        let now = std::time::Instant::now();
+        if let Some(last) = self.toasts.last_mut() {
+            if last.text == text && now.duration_since(last.created).as_secs_f32() < 1.5 {
+                last.created = now;
+                return;
+            }
+        }
+        self.toasts.push(ToastItem {
+            text,
+            is_error,
+            created: now,
+        });
+        if self.toasts.len() > 3 {
+            let overflow = self.toasts.len() - 3;
+            self.toasts.drain(0..overflow);
+        }
+    }
+
     /// Whether the panel is listening for a keystroke to bind.
     ///
     /// While it is, the keymap must not act on keys — pressing `E` to bind it
@@ -2739,8 +2839,18 @@ pub fn draw(
         state.apply_area_edits();
         draw_help_windows(ui.ctx(), state, &l);
         draw_object_pick(ui.ctx(), state, doc, &l);
+        draw_welcome(
+            ui,
+            state,
+            if rect != egui::Rect::ZERO {
+                rect
+            } else {
+                ui.ctx().content_rect()
+            },
+        );
         draw_search(ui, state, &l, history, mode);
         draw_pie(ui, state, &l, doc, mode);
+        draw_toasts(ui, state);
         return rect;
     }
 
@@ -3124,8 +3234,18 @@ pub fn draw(
     draw_export_dialog(ui.ctx(), state, doc);
     draw_object_pick(ui.ctx(), state, doc, &l);
     draw_rename(ui, state);
+    draw_welcome(
+        ui,
+        state,
+        if viewport_rect != egui::Rect::ZERO {
+            viewport_rect
+        } else {
+            ui.ctx().content_rect()
+        },
+    );
     draw_search(ui, state, &l, history, mode);
     draw_pie(ui, state, &l, doc, mode);
+    draw_toasts(ui, state);
     viewport_rect
 }
 
@@ -6523,25 +6643,28 @@ fn draw_viewport(
     draw_nav_gizmo(ui, state, gizmo_room);
     draw_context_menu(ui, state, rect);
     draw_imports(ui, state, rect);
-    draw_welcome(ui, state, rect);
 }
 
-/// The first start's card: what Kreate does, in four lines each saying how
-/// to begin, and a scene to start from. Over the empty document, until it
-/// is closed; after that from Help ▸ Welcome.
+/// The first start's card: what Kreate does, recent files, quick start actions
+/// (Open, Sample, AI Chat), and Escape/Close. Shown over the empty document
+/// until closed; reopened any time from Help ▸ Welcome.
 fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
     if !state.welcome_open || !state.importing.is_empty() {
         return;
     }
-    let width = 440.0f32.min(viewport.width() - 16.0).max(160.0);
+    let width = 460.0f32.min(viewport.width() - 16.0).max(200.0);
     let t = |key: &str| state.catalog.get(key);
+    let recent: Vec<std::path::PathBuf> = state.recent_files.iter().take(4).cloned().collect();
+    let mut open_recent: Option<std::path::PathBuf> = None;
+    let mut open_file = false;
     let mut sample = false;
-    let mut close = false;
-    egui::Area::new(egui::Id::new("welcome"))
+    let mut open_ai = false;
+    let mut close = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+    let area = egui::Area::new(egui::Id::new("welcome"))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(
             viewport.center().x - width / 2.0,
-            viewport.min.y + 48.0,
+            viewport.min.y + 44.0,
         ))
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style())
@@ -6562,10 +6685,33 @@ fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
                         ui.label(t(how));
                         ui.add_space(6.0);
                     }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    if !recent.is_empty() {
+                        ui.separator();
+                        ui.label(egui::RichText::new(t("welcome-recent")).strong());
+                        ui.add_space(2.0);
+                        for path in &recent {
+                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("...");
+                            // i18n-exempt: user's file name and full path tooltip
+                            if ui
+                                .add(egui::Button::new(name).frame(false))
+                                .on_hover_text(path.display().to_string())
+                                .clicked()
+                            {
+                                open_recent = Some(path.clone());
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(t("welcome-open-file")).clicked() {
+                            open_file = true;
+                        }
                         if ui.button(t("welcome-sample")).clicked() {
                             sample = true;
+                        }
+                        if ui.button(t("welcome-open-ai")).clicked() {
+                            open_ai = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button(t("welcome-close")).clicked() {
@@ -6575,12 +6721,89 @@ fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
                     });
                 });
         });
-    if sample {
+    state.viewport_blockers.push(area.response.rect);
+    if let Some(path) = open_recent {
+        state.queue.push(Command::CloseWelcome);
+        state.queue.push(Command::OpenPath(path));
+    } else if open_file {
+        state.queue.push(Command::CloseWelcome);
+        state.queue.push(Command::OpenDocument);
+    } else if sample {
         state.queue.push(Command::OpenSample);
-    }
-    if close {
+    } else if open_ai {
+        state.queue.push(Command::CloseWelcome);
+        state.queue.push(Command::OpenAiChat);
+    } else if close {
         state.queue.push(Command::CloseWelcome);
     }
+}
+
+/// Renders auto-fading transient notification pills stacked bottom-right above
+/// the status bar. Errors stay visible slightly longer; clicking dismisses one.
+fn draw_toasts(ui: &mut Ui, state: &mut ShellState) {
+    if state.toasts.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    state.toasts.retain(|t| {
+        let ttl = if t.is_error { 6.5 } else { 4.2 };
+        now.duration_since(t.created).as_secs_f32() < ttl
+    });
+    if state.toasts.is_empty() {
+        return;
+    }
+    let theme = kreate_ui::theme::from_ui(ui);
+    let mut dismiss: Option<usize> = None;
+    let area = egui::Area::new(egui::Id::new("kreate-toasts"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -34.0))
+        .show(ui.ctx(), |ui| {
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for (idx, toast) in state.toasts.iter().enumerate().rev() {
+                    let ttl = if toast.is_error { 6.5 } else { 4.2 };
+                    let age = now.duration_since(toast.created).as_secs_f32();
+                    let remaining = (ttl - age).max(0.0);
+                    let alpha = (remaining / 0.6).clamp(0.0, 1.0);
+                    let bg = if toast.is_error {
+                        theme.raised.linear_multiply(alpha)
+                    } else {
+                        theme.raised.gamma_multiply(0.95 * alpha)
+                    };
+                    let border = if toast.is_error {
+                        theme.axis_x.gamma_multiply(alpha)
+                    } else {
+                        theme.accent.gamma_multiply(0.75 * alpha)
+                    };
+                    let ink = theme.text.gamma_multiply(alpha);
+                    let resp = egui::Frame::new()
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.2, border))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_max_width(360.0);
+                            // i18n-exempt: already translated via translate_status_message
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&toast.text).color(ink))
+                                    .wrap()
+                                    .sense(egui::Sense::click()),
+                            )
+                        });
+                    if resp.response.clicked() || resp.inner.clicked() {
+                        dismiss = Some(idx);
+                    }
+                }
+            });
+        });
+    state.viewport_blockers.push(area.response.rect);
+    if let Some(idx) = dismiss {
+        if idx < state.toasts.len() {
+            state.toasts.remove(idx);
+        }
+    }
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(80));
 }
 
 /// A file being read, as the progress card shows it.
@@ -9870,25 +10093,11 @@ fn draw_chat(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
         key_forget: state.catalog.get("chat-key-forget"),
         key_get: state.catalog.get("chat-key-get"),
         key_note: state.catalog.get("chat-key-note"),
+        key_url_label: state.catalog.get("chat-key-url-label"),
+        key_url_reset: state.catalog.get("chat-key-url-reset"),
+        key_invalid_hint: state.catalog.get("chat-key-invalid-hint"),
     };
-    let tails = state
-        .chat_key_tails
-        .get_or_insert_with(|| {
-            crate::ai_keys::Service::ALL
-                .iter()
-                .map(|s| crate::ai_keys::tail(*s))
-                .collect()
-        })
-        .clone();
-    let keys: Vec<kreate_ui::chat::ChatKey> = crate::ai_keys::Service::ALL
-        .iter()
-        .zip(tails)
-        .map(|(s, held)| kreate_ui::chat::ChatKey {
-            label: s.label().to_string(),
-            held,
-            console: s.console().to_string(),
-        })
-        .collect();
+    let keys = build_chat_keys(state);
     let mut input = std::mem::take(&mut state.chat_input);
     let mut code = std::mem::take(&mut state.chat_code);
     let names: Vec<&str> = crate::claude::Provider::ALL
@@ -17148,6 +17357,18 @@ fn draw_app_bar(ui: &mut Ui, state: &mut ShellState, l: &Labels, can_undo: bool,
             state.preferences_open = !state.preferences_open;
         }
     }
+    {
+        let ai_open = state.ai_chat_open();
+        let ai_label = state.catalog.get("chat-open-button");
+        let ai_hint = state.catalog.get("chat-open-hint");
+        if ui
+            .add(egui::Button::new(ai_label).selected(ai_open))
+            .on_hover_text(ai_hint)
+            .clicked()
+        {
+            state.queue.push(Command::OpenAiChat);
+        }
+    }
     ui.add_space(10.0);
     // The document, as a tab: its name, and a dot while it has changes no
     // save has kept.
@@ -17177,12 +17398,13 @@ fn draw_app_bar(ui: &mut Ui, state: &mut ShellState, l: &Labels, can_undo: bool,
             });
         });
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let tip = state
+        let search_name = state
             .command_info
             .get("app.search")
             .map(|i| i.name.clone())
             .unwrap_or_else(|| state.catalog.get("search-commands"));
-        if bar_button(ui, RibbonIcon::Search, true, &tip).clicked() {
+        let search_tip = tip(state, "app.search", &search_name);
+        if bar_button(ui, RibbonIcon::Search, true, &search_tip).clicked() {
             state.palette.open();
         }
         if !state.recoverable.is_empty() && !state.recovery_banner_dismissed {
@@ -19661,6 +19883,42 @@ fn translate_history_label(state: &ShellState, raw: &str) -> String {
     raw.to_string()
 }
 
+/// Builds the `ChatKey` rows for both the Chat panel and Preferences from
+/// cached key tails and custom Base URLs.
+fn build_chat_keys(state: &mut ShellState) -> Vec<kreate_ui::chat::ChatKey> {
+    let tails = state
+        .chat_key_tails
+        .get_or_insert_with(|| {
+            crate::ai_keys::Service::ALL
+                .iter()
+                .map(|s| crate::ai_keys::tail(*s))
+                .collect()
+        })
+        .clone();
+    let urls = state
+        .chat_base_urls
+        .get_or_insert_with(|| {
+            crate::ai_keys::Service::ALL
+                .iter()
+                .map(|s| crate::ai_keys::base_url(*s))
+                .collect()
+        })
+        .clone();
+    crate::ai_keys::Service::ALL
+        .iter()
+        .zip(tails)
+        .zip(urls)
+        .map(|((s, held), base_url)| kreate_ui::chat::ChatKey {
+            label: s.label().to_string(),
+            held,
+            console: s.console().to_string(),
+            base_url,
+            default_base_url: s.default_base_url().to_string(),
+            key_only: s.is_key_only(),
+        })
+        .collect()
+}
+
 /// Translates common English status bar templates into the active locale at
 /// display time without altering `state.status` (preserving internal `starts_with`
 /// invariants) and flags error/warning messages for visual badge highlighting.
@@ -19671,6 +19929,11 @@ fn translate_status_message(catalog: &Catalog, raw: &str) -> (String, bool) {
         || lower.contains("failed")
         || lower.contains("refused")
         || lower.contains("could not")
+        || lower.contains("does not look like")
+        || lower.contains("must start with")
+        || lower.contains("has no camera")
+        || lower.contains("http 4")
+        || lower.contains("http 5")
         || raw.contains("실패")
         || raw.contains("오류")
         || raw.contains("할 수 없");
@@ -19679,6 +19942,9 @@ fn translate_status_message(catalog: &Catalog, raw: &str) -> (String, bool) {
         "nothing selected" => Some("status-msg-nothing-selected"),
         "copied rendered image to clipboard" => Some("status-msg-copied-render"),
         "nothing to export" => Some("status-msg-nothing-to-export"),
+        "that does not look like an API key" => Some("status-msg-bad-api-key"),
+        "Base URL must start with http:// or https://" => Some("status-msg-bad-base-url"),
+        "the scene has no camera" => Some("status-msg-no-camera"),
         _ => None,
     };
     if let Some(k) = exact_key {
@@ -19697,6 +19963,7 @@ fn translate_status_message(catalog: &Catalog, raw: &str) -> (String, bool) {
         ("cannot open ", "status-msg-cannot-open"),
         ("cannot export ", "status-msg-cannot-export"),
         ("cannot import ", "status-msg-cannot-import"),
+        ("autosave failed: ", "status-msg-autosave-failed"),
     ] {
         if let Some(rest) = raw.strip_prefix(prefix) {
             if catalog.has(key) {
@@ -19878,24 +20145,7 @@ fn draw_preferences_contents(
         .id_salt("prefs-api-keys")
         .default_open(true)
         .show(ui, |ui| {
-            let tails = state
-                .chat_key_tails
-                .get_or_insert_with(|| {
-                    crate::ai_keys::Service::ALL
-                        .iter()
-                        .map(|s| crate::ai_keys::tail(*s))
-                        .collect()
-                })
-                .clone();
-            let keys: Vec<kreate_ui::chat::ChatKey> = crate::ai_keys::Service::ALL
-                .iter()
-                .zip(tails)
-                .map(|(s, held)| kreate_ui::chat::ChatKey {
-                    label: s.label().to_string(),
-                    held,
-                    console: s.console().to_string(),
-                })
-                .collect();
+            let keys = build_chat_keys(state);
             let key_held = state.catalog.format(
                 "chat-key-held",
                 kreate_i18n::TextKind::Ui,
@@ -19907,6 +20157,9 @@ fn draw_preferences_contents(
             let key_forget = state.catalog.get("chat-key-forget");
             let key_get = state.catalog.get("chat-key-get");
             let key_note = state.catalog.get("chat-key-note");
+            let key_url_label = state.catalog.get("chat-key-url-label");
+            let key_url_reset = state.catalog.get("chat-key-url-reset");
+            let key_invalid_hint = state.catalog.get("chat-key-invalid-hint");
             let labels = kreate_ui::chat::ApiKeysText {
                 key_held: &key_held,
                 key_none: &key_none,
@@ -19915,6 +20168,9 @@ fn draw_preferences_contents(
                 key_forget: &key_forget,
                 key_get: &key_get,
                 key_note: &key_note,
+                key_url_label: &key_url_label,
+                key_url_reset: &key_url_reset,
+                key_invalid_hint: &key_invalid_hint,
             };
             kreate_ui::chat::api_keys_editor(ui, &labels, &keys, &mut state.queue);
         });
