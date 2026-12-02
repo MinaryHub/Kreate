@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-02
+
 ### Added
 
 - **AI Chat streaming, Base URL configuration & quick access**: OpenAI-compatible
@@ -1385,7 +1387,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.19.1...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.20.0
 [0.19.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.19.1
 [0.19.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.19.0
 [0.18.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.18.0
