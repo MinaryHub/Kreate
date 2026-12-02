@@ -237,7 +237,16 @@ impl LatencyStats {
 /// Shared by both gesture handlers, because a number typed into a transform
 /// means the same thing whichever one is running — and two copies of this
 /// table is two chances for one of them to miss a key.
-fn typed_character(code: KeyCode) -> Option<char> {
+fn typed_character(code: KeyCode, shift: bool, allow_unit_letters: bool) -> Option<char> {
+    if shift {
+        match code {
+            KeyCode::Equal => return Some('+'),
+            KeyCode::Digit8 => return Some('*'),
+            KeyCode::Digit9 => return Some('('),
+            KeyCode::Digit0 => return Some(')'),
+            _ => {}
+        }
+    }
     match code {
         KeyCode::Digit0 | KeyCode::Numpad0 => Some('0'),
         KeyCode::Digit1 | KeyCode::Numpad1 => Some('1'),
@@ -251,8 +260,23 @@ fn typed_character(code: KeyCode) -> Option<char> {
         KeyCode::Digit9 | KeyCode::Numpad9 => Some('9'),
         KeyCode::Period | KeyCode::NumpadDecimal => Some('.'),
         KeyCode::Minus | KeyCode::NumpadSubtract => Some('-'),
+        KeyCode::NumpadAdd => Some('+'),
         KeyCode::Slash | KeyCode::NumpadDivide => Some('/'),
         KeyCode::NumpadMultiply => Some('*'),
+        _ if allow_unit_letters => match code {
+            KeyCode::KeyM => Some('m'),
+            KeyCode::KeyC => Some('c'),
+            KeyCode::KeyI => Some('i'),
+            KeyCode::KeyN => Some('n'),
+            KeyCode::KeyF => Some('f'),
+            KeyCode::KeyT => Some('t'),
+            KeyCode::KeyD => Some('d'),
+            KeyCode::KeyE => Some('e'),
+            KeyCode::KeyG => Some('g'),
+            KeyCode::KeyR => Some('r'),
+            KeyCode::KeyA => Some('a'),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -5547,18 +5571,23 @@ impl App {
                 return true;
             }
             (KeyCode::Escape, _) => {
-                self.fillet_tool = None;
-                self.ui.edges_hover.clear();
-                self.ui.edges_picked.clear();
-                let message = self.ui.catalog.get("fillet-cancelled");
-                self.status(&message);
-                self.redraw.set(RedrawReason::UI);
+                self.cancel_fillet();
                 return true;
             }
             _ => return false,
         }
         self.say_fillet();
         true
+    }
+
+    fn cancel_fillet(&mut self) {
+        self.fillet_tool = None;
+        self.ui.fillet_dialog = None;
+        self.ui.edges_hover.clear();
+        self.ui.edges_picked.clear();
+        let message = self.ui.catalog.get("fillet-cancelled");
+        self.status(&message);
+        self.redraw.set(RedrawReason::UI);
     }
 
     /// The Fillet tool's edges rounded by the radius typed — a millimetre's
@@ -9662,7 +9691,8 @@ impl App {
                 true
             }
             _ => {
-                let typed = typed_character(code);
+                let allow_units = self.gesture.as_ref().is_some_and(|(g, _)| g.has_typed());
+                let typed = typed_character(code, self.input.shift_down, allow_units);
                 match typed {
                     Some(c) => {
                         if let Some((gesture, _)) = &mut self.gesture {
@@ -10881,6 +10911,12 @@ impl App {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "untitled".into());
         let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = self.file.path().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(window) = self.window.as_ref() {
+            dialog = dialog.set_parent(window.as_ref());
+        }
         let default_ext =
             if let Some(format) = format_index.and_then(|i| kreate::formats::EXPORT.get(i)) {
                 dialog = dialog
@@ -10894,10 +10930,15 @@ impl App {
                 dialog = dialog.set_title("Export");
                 "glb"
             };
-        if let Some(path) = dialog
+        if let Some(mut path) = dialog
             .set_file_name(format!("{stem}.{default_ext}"))
             .save_file()
         {
+            // Keep the chosen format when the user omits the extension instead
+            // of silently falling back to GLB.
+            if path.extension().is_none() {
+                path.set_extension(default_ext);
+            }
             let _ = self.export_to_opts(&path, selected_only, metres_per_unit);
         }
     }
@@ -17177,7 +17218,7 @@ impl App {
                 true
             }
             _ => {
-                let typed = typed_character(code);
+                let typed = typed_character(code, self.input.shift_down, false);
                 match typed {
                     Some(c) => {
                         let taken = self
@@ -17243,9 +17284,6 @@ impl App {
             self.status("Align Faces cancelled");
             return;
         }
-        if self.fillet_tool.is_some() && self.fillet_key(code) {
-            return;
-        }
         if self.datum_faces.is_some() && code == KeyCode::Escape {
             self.datum_faces = None;
             self.status("");
@@ -17281,6 +17319,12 @@ impl App {
         // Backspace and Escape, and took them from there too. "make it 40
         // wide" in the chat drew a line 40 long.
         let typing = self.ui.egui_wants_keyboard || self.ui.ime_active || self.ui.overlay_open();
+        if self.fillet_tool.is_some()
+            && (!typing || code == KeyCode::Escape)
+            && self.fillet_key(code)
+        {
+            return;
+        }
         if self.measure.is_some() && !typing {
             match code {
                 KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space
@@ -19038,7 +19082,7 @@ impl ApplicationHandler for App {
                         _ => {}
                     }
                 }
-                // Fillet: left picks an edge, right finishes.
+                // Fillet: left picks an edge, right cancels (Enter / OK applies).
                 if self.fillet_tool.is_some() && pressed {
                     match button {
                         MouseButton::Left if self.press_belongs_to_viewport() => {
@@ -19046,7 +19090,7 @@ impl ApplicationHandler for App {
                             return;
                         }
                         MouseButton::Right => {
-                            self.finish_fillet();
+                            self.cancel_fillet();
                             return;
                         }
                         _ => {}
@@ -19345,7 +19389,7 @@ impl ApplicationHandler for App {
                 self.input.note_event();
                 self.input.scroll += y;
             }
-            WindowEvent::MouseWheel { delta, .. } if self.cursor_in_viewport() => {
+            WindowEvent::MouseWheel { delta, .. } if self.press_belongs_to_viewport() => {
                 let is_pixel = matches!(delta, MouseScrollDelta::PixelDelta(_));
                 let (x, y) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (x as f64, y as f64),
@@ -19381,7 +19425,7 @@ impl ApplicationHandler for App {
             // Windows and Linux a trackpad pinch arrives as a wheel event
             // instead, which the arm above already handles — there is no
             // gesture to miss, only a different name for it.
-            WindowEvent::PinchGesture { delta, .. } if self.cursor_in_viewport() => {
+            WindowEvent::PinchGesture { delta, .. } if self.press_belongs_to_viewport() => {
                 self.apply_wheel(0.0, delta * PINCH_NOTCHES);
             }
 

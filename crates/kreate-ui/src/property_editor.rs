@@ -53,7 +53,13 @@ impl UnitDisplay {
                         kreate_reflect::LengthUnit::Inches => " in",
                         kreate_reflect::LengthUnit::Feet => " ft",
                     },
-                    default_step: 0.01,
+                    default_step: match unit {
+                        kreate_reflect::LengthUnit::Metres => 0.01,
+                        kreate_reflect::LengthUnit::Centimetres => 0.1,
+                        kreate_reflect::LengthUnit::Millimetres => 1.0,
+                        kreate_reflect::LengthUnit::Inches => 0.1,
+                        kreate_reflect::LengthUnit::Feet => 0.05,
+                    },
                     decimals: unit.decimals(),
                 }
             }
@@ -310,15 +316,30 @@ pub fn property_editor_full(
                 // with the name centred against all three, the next vector's
                 // name sat nearer the last one's Z than its own X, and which
                 // X belonged to which was a guess.
+                let field_ctx = field_menu.as_ref().map(|m| (m, text));
                 let vector = matches!(
                     (&desc.kind, values.get(desc.name)),
                     (PropertyKind::Vec3, Some(PropertyValue::Vec3(_)))
                 );
                 if vector {
-                    out.changed |= vector_component(ui, Some(catalog), desc, values, 0);
+                    let (ch, act) = vector_component(ui, Some(catalog), desc, values, 0, field_ctx);
+                    out.changed |= ch;
+                    if let Some(a) = act {
+                        out.action = Some((desc.name, a));
+                    }
                 } else {
-                    out.changed |=
-                        property_widget_with_catalog(ui, Some(catalog), op_id, desc, values);
+                    let (ch, act) = property_widget_with_menu(
+                        ui,
+                        Some(catalog),
+                        op_id,
+                        desc,
+                        values,
+                        field_ctx,
+                    );
+                    out.changed |= ch;
+                    if let Some(a) = act {
+                        out.action = Some((desc.name, a));
+                    }
                 }
                 if decorated {
                     match mark(desc.name) {
@@ -347,7 +368,12 @@ pub fn property_editor_full(
                 if vector {
                     for i in 1..3 {
                         ui.label("");
-                        out.changed |= vector_component(ui, Some(catalog), desc, values, i);
+                        let (ch, act) =
+                            vector_component(ui, Some(catalog), desc, values, i, field_ctx);
+                        out.changed |= ch;
+                        if let Some(a) = act {
+                            out.action = Some((desc.name, a));
+                        }
                         if decorated {
                             ui.label("");
                         }
@@ -366,29 +392,35 @@ fn vector_component(
     desc: &PropertyDesc,
     values: &mut PropertyMap,
     i: usize,
-) -> bool {
+    field_ctx: Option<(&FieldMenu, &FieldMenuText)>,
+) -> (bool, Option<FieldAction>) {
     let Some(PropertyValue::Vec3(mut v)) = values.get(desc.name).cloned() else {
-        return false;
+        return (false, None);
     };
     let mut changed = false;
+    let mut action = None;
     ui.horizontal(|ui| {
         // i18n-exempt: axis letters are conventionally untranslated
         ui.label(["X", "Y", "Z"][i]);
         // Adding zero turns a negative zero positive, which would otherwise
         // show as "-0°" — a sign on nothing.
         let mut component = v[i] + 0.0;
-        let default_i = Some(natural_default_float(desc));
-        let field = ui.scope(|ui| drag_float_inner(ui, catalog, desc, default_i, &mut component));
+        let default_i = natural_default_float(desc);
+        let field = ui
+            .scope(|ui| drag_float_inner(ui, catalog, desc, default_i, field_ctx, &mut component));
         axis_marker(ui, field.response.rect, i);
-        if field.inner {
+        if field.inner.0 {
             v[i] = component;
             changed = true;
+        }
+        if field.inner.1.is_some() {
+            action = field.inner.1;
         }
     });
     if changed {
         values.set(desc.name, desc.clamp(PropertyValue::Vec3(v)));
     }
-    changed
+    (changed, action)
 }
 
 /// The right-click menu of one field.
@@ -399,53 +431,63 @@ fn field_context_menu(
 ) -> Option<FieldAction> {
     let mut chosen = None;
     response.context_menu(|ui| {
-        if m.animatable {
-            if ui.button(&text.insert_key).clicked() {
-                chosen = Some(FieldAction::InsertKey);
-                ui.close();
-            }
-            if ui
-                .add_enabled(m.keyed_here, egui::Button::new(&text.delete_key))
-                .clicked()
-            {
-                chosen = Some(FieldAction::DeleteKey);
-                ui.close();
-            }
-        }
-        if !m.driven.is_empty() {
-            ui.separator();
-            let one = m.driven.len() == 1;
-            let name = |i: usize, base: &str| {
-                // i18n-exempt: a translated verb and a component's letter
-                if one {
-                    base.to_string()
-                } else {
-                    format!("{base} ({})", text.components[i.min(3)])
-                }
-            };
-            for (i, driven) in m.driven.iter().enumerate() {
-                let (label, action) = if *driven {
-                    (
-                        name(i, &text.remove_driver),
-                        FieldAction::RemoveDriver(i as u8),
-                    )
-                } else {
-                    (name(i, &text.add_driver), FieldAction::AddDriver(i as u8))
-                };
-                if ui.button(label).clicked() {
-                    chosen = Some(action);
-                    ui.close();
-                }
-            }
-        }
-        if m.resettable {
-            ui.separator();
-            if ui.button(&text.reset).clicked() {
-                chosen = Some(FieldAction::Reset);
-                ui.close();
-            }
-        }
+        chosen = field_context_menu_items(ui, m, text);
     });
+    chosen
+}
+
+fn field_context_menu_items(
+    ui: &mut Ui,
+    m: &FieldMenu,
+    text: &FieldMenuText,
+) -> Option<FieldAction> {
+    let mut chosen = None;
+    if m.animatable {
+        if ui.button(&text.insert_key).clicked() {
+            chosen = Some(FieldAction::InsertKey);
+            ui.close();
+        }
+        if ui
+            .add_enabled(m.keyed_here, egui::Button::new(&text.delete_key))
+            .clicked()
+        {
+            chosen = Some(FieldAction::DeleteKey);
+            ui.close();
+        }
+    }
+    if !m.driven.is_empty() {
+        ui.separator();
+        let one = m.driven.len() == 1;
+        let name = |i: usize, base: &str| {
+            // i18n-exempt: a translated verb and a component's letter
+            if one {
+                base.to_string()
+            } else {
+                format!("{base} ({})", text.components[i.min(3)])
+            }
+        };
+        for (i, driven) in m.driven.iter().enumerate() {
+            let (label, action) = if *driven {
+                (
+                    name(i, &text.remove_driver),
+                    FieldAction::RemoveDriver(i as u8),
+                )
+            } else {
+                (name(i, &text.add_driver), FieldAction::AddDriver(i as u8))
+            };
+            if ui.button(label).clicked() {
+                chosen = Some(action);
+                ui.close();
+            }
+        }
+    }
+    if m.resettable {
+        ui.separator();
+        if ui.button(&text.reset).clicked() {
+            chosen = Some(FieldAction::Reset);
+            ui.close();
+        }
+    }
     chosen
 }
 
@@ -481,18 +523,20 @@ fn key_diamond(ui: &mut Ui, mark: KeyMark) -> egui::Response {
 
 /// Draws the widget for one parameter.
 pub fn property_widget(ui: &mut Ui, desc: &PropertyDesc, values: &mut PropertyMap) -> bool {
-    property_widget_with_catalog(ui, None, "", desc, values)
+    property_widget_with_menu(ui, None, "", desc, values, None).0
 }
 
-fn property_widget_with_catalog(
+fn property_widget_with_menu(
     ui: &mut Ui,
     catalog: Option<&Catalog>,
     op_id: &str,
     desc: &PropertyDesc,
     values: &mut PropertyMap,
-) -> bool {
+    field_ctx: Option<(&FieldMenu, &FieldMenuText)>,
+) -> (bool, Option<FieldAction>) {
     let current = values.get(desc.name).cloned();
     let mut changed = false;
+    let mut action = None;
 
     match (&desc.kind, current) {
         (PropertyKind::Bool, Some(PropertyValue::Bool(mut v))) => {
@@ -504,17 +548,25 @@ fn property_widget_with_catalog(
 
         (PropertyKind::Int, Some(PropertyValue::Int(v))) => {
             let mut n = v;
-            if drag_int_with_catalog(ui, catalog, desc, &mut n) {
+            let (ch, act) = drag_int_with_catalog(ui, catalog, desc, field_ctx, &mut n);
+            if ch {
                 values.set(desc.name, desc.clamp(PropertyValue::Int(n)));
                 changed = true;
+            }
+            if act.is_some() {
+                action = act;
             }
         }
 
         (PropertyKind::Float, Some(PropertyValue::Float(v))) => {
             let mut f = v;
-            if drag_float_with_catalog(ui, catalog, desc, &mut f) {
+            let (ch, act) = drag_float_with_catalog(ui, catalog, desc, field_ctx, &mut f);
+            if ch {
                 values.set(desc.name, desc.clamp(PropertyValue::Float(f)));
                 changed = true;
+            }
+            if act.is_some() {
+                action = act;
             }
         }
 
@@ -533,14 +585,24 @@ fn property_widget_with_catalog(
                         // i18n-exempt: axis letters are conventionally untranslated
                         ui.label(*axis);
                         let mut component = out[i] + 0.0;
-                        let default_i = Some(natural_default_float(desc));
+                        let default_i = natural_default_float(desc);
                         let field = ui.scope(|ui| {
-                            drag_float_inner(ui, catalog, desc, default_i, &mut component)
+                            drag_float_inner(
+                                ui,
+                                catalog,
+                                desc,
+                                default_i,
+                                field_ctx,
+                                &mut component,
+                            )
                         });
                         axis_marker(ui, field.response.rect, i);
-                        if field.inner {
+                        if field.inner.0 {
                             out[i] = component;
                             changed = true;
+                        }
+                        if field.inner.1.is_some() {
+                            action = field.inner.1;
                         }
                     });
                 }
@@ -712,7 +774,7 @@ fn property_widget_with_catalog(
             ui.weak(format!("<{what}>"));
         }
     }
-    changed
+    (changed, action)
 }
 
 fn enum_variant_label(
@@ -825,21 +887,46 @@ fn axis_marker(ui: &Ui, rect: egui::Rect, axis: usize) {
     );
 }
 
-fn natural_default_float(desc: &PropertyDesc) -> f64 {
-    let base: f64 = if desc.name == "scale" { 1.0 } else { 0.0 };
-    base.clamp(
+/// Fallback reset value only for well-known spatial fields when no operator
+/// `FieldMenu` is supplied; avoids resetting IOR/Roughness/Samples to `0`.
+fn natural_default_float(desc: &PropertyDesc) -> Option<f64> {
+    let base: f64 = match desc.name {
+        "scale" => 1.0,
+        "location" | "rotation" | "offset" => 0.0,
+        _ => return None,
+    };
+    Some(base.clamp(
         desc.min.unwrap_or(f64::NEG_INFINITY),
         desc.max.unwrap_or(f64::INFINITY),
-    )
+    ))
+}
+
+fn scrub_speed_for_modifiers(ui: &Ui, base: f64) -> f64 {
+    let (shift, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
+    if shift {
+        (base * 0.1).max(1e-4)
+    } else if ctrl {
+        base * 5.0
+    } else {
+        base
+    }
 }
 
 fn drag_float_with_catalog(
     ui: &mut Ui,
     catalog: Option<&Catalog>,
     desc: &PropertyDesc,
+    field_ctx: Option<(&FieldMenu, &FieldMenuText)>,
     value: &mut f64,
-) -> bool {
-    drag_float_inner(ui, catalog, desc, Some(natural_default_float(desc)), value)
+) -> (bool, Option<FieldAction>) {
+    drag_float_inner(
+        ui,
+        catalog,
+        desc,
+        natural_default_float(desc),
+        field_ctx,
+        value,
+    )
 }
 
 fn drag_float_inner(
@@ -847,13 +934,14 @@ fn drag_float_inner(
     catalog: Option<&Catalog>,
     desc: &PropertyDesc,
     default_stored: Option<f64>,
+    field_ctx: Option<(&FieldMenu, &FieldMenuText)>,
     value: &mut f64,
-) -> bool {
+) -> (bool, Option<FieldAction>) {
     let display = UnitDisplay::of(desc.unit);
     let initial_shown = *value * display.to_display;
     let mut shown = initial_shown;
 
-    let step = display_scrub_step(desc, &display);
+    let step = scrub_speed_for_modifiers(ui, display_scrub_step(desc, &display));
     let unit = desc.unit;
     let to_display = display.to_display;
     let mut drag = egui::DragValue::new(&mut shown)
@@ -905,6 +993,7 @@ fn drag_float_inner(
     }
 
     let mut menu_changed = false;
+    let mut field_action = None;
     if let Some(c) = catalog {
         let clip_id = egui::Id::new("kreate-num-clip");
         response.context_menu(|ui| {
@@ -930,7 +1019,14 @@ fn drag_float_inner(
                 }
                 ui.close();
             }
-            if let Some(def) = default_stored {
+            if let Some((fm, ft)) = field_ctx {
+                if fm.animatable || !fm.driven.is_empty() || fm.resettable {
+                    ui.separator();
+                    if let Some(a) = field_context_menu_items(ui, fm, ft) {
+                        field_action = Some(a);
+                    }
+                }
+            } else if let Some(def) = default_stored {
                 ui.separator();
                 if ui
                     .add_enabled(
@@ -947,7 +1043,7 @@ fn drag_float_inner(
         });
     }
 
-    if menu_changed {
+    let changed = if menu_changed {
         true
     } else if response.changed() {
         if response.dragged() {
@@ -964,19 +1060,22 @@ fn drag_float_inner(
         true
     } else {
         false
-    }
+    };
+    (changed, field_action)
 }
 
 fn drag_int_with_catalog(
     ui: &mut Ui,
     catalog: Option<&Catalog>,
     desc: &PropertyDesc,
+    field_ctx: Option<(&FieldMenu, &FieldMenuText)>,
     value: &mut i64,
-) -> bool {
+) -> (bool, Option<FieldAction>) {
     let initial = *value;
     let mut n = initial;
+    let speed = scrub_speed_for_modifiers(ui, desc.step.unwrap_or(1.0));
     let mut drag = egui::DragValue::new(&mut n)
-        .speed(desc.step.unwrap_or(1.0))
+        .speed(speed)
         .clamp_existing_to_range(false)
         .update_while_editing(false)
         .custom_parser(|s| {
@@ -991,9 +1090,9 @@ fn drag_int_with_catalog(
     }
     let response = ui.add(drag);
     let mut menu_changed = false;
+    let mut field_action = None;
     if let Some(c) = catalog {
         let clip_id = egui::Id::new("kreate-num-clip");
-        let def = 0_i64.clamp(hard_lo, hard_hi);
         response.context_menu(|ui| {
             if ui
                 .button(c.format("num-menu-copy", TextKind::Ui, &[]))
@@ -1017,21 +1116,17 @@ fn drag_int_with_catalog(
                 }
                 ui.close();
             }
-            ui.separator();
-            if ui
-                .add_enabled(
-                    *value != def,
-                    egui::Button::new(c.format("field-reset", TextKind::Ui, &[])),
-                )
-                .clicked()
-            {
-                *value = def;
-                menu_changed = true;
-                ui.close();
+            if let Some((fm, ft)) = field_ctx {
+                if fm.animatable || !fm.driven.is_empty() || fm.resettable {
+                    ui.separator();
+                    if let Some(a) = field_context_menu_items(ui, fm, ft) {
+                        field_action = Some(a);
+                    }
+                }
             }
         });
     }
-    if menu_changed {
+    let changed = if menu_changed {
         true
     } else if response.changed() {
         if response.dragged() {
@@ -1046,7 +1141,8 @@ fn drag_int_with_catalog(
         true
     } else {
         false
-    }
+    };
+    (changed, field_action)
 }
 
 #[cfg(test)]

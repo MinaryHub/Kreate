@@ -577,7 +577,10 @@ enum Renaming {
 /// Enter, or a click elsewhere, as Blender takes it — `Some(false)` on
 /// Escape, `None` while typing.
 fn rename_field(ui: &mut Ui, text: &mut String) -> Option<bool> {
-    let response = ui.add(egui::TextEdit::singleline(text).desired_width(150.0));
+    let output = egui::TextEdit::singleline(text)
+        .desired_width(150.0)
+        .show(ui);
+    let response = output.response;
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         return Some(false);
     }
@@ -586,6 +589,15 @@ fn rename_field(ui: &mut Ui, text: &mut String) -> Option<bool> {
     }
     if !response.has_focus() {
         response.request_focus();
+        let mut state = output.state;
+        let len = text.chars().count();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(len),
+            )));
+        state.store(ui.ctx(), response.id);
     }
     None
 }

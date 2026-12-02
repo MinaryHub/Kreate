@@ -975,6 +975,11 @@ impl Gesture {
         self.numeric.pop();
     }
 
+    /// Whether the user has started typing a numeric expression or unit.
+    pub fn has_typed(&self) -> bool {
+        !self.numeric.is_empty()
+    }
+
     /// The pointer displacement, ignoring precision mode.
     fn raw_delta(&self, cursor: (f32, f32)) -> (f32, f32) {
         (cursor.0 - self.start.0, cursor.1 - self.start.1)

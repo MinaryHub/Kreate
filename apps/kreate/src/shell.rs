@@ -3123,6 +3123,7 @@ pub fn draw(
     draw_preferences_window(ui.ctx(), state, keymap, preset, overrides);
     draw_export_dialog(ui.ctx(), state, doc);
     draw_object_pick(ui.ctx(), state, doc, &l);
+    draw_rename(ui, state);
     draw_search(ui, state, &l, history, mode);
     draw_pie(ui, state, &l, doc, mode);
     viewport_rect
@@ -6521,7 +6522,6 @@ fn draw_viewport(
     }
     draw_nav_gizmo(ui, state, gizmo_room);
     draw_context_menu(ui, state, rect);
-    draw_rename(ui, state, rect);
     draw_imports(ui, state, rect);
     draw_welcome(ui, state, rect);
 }
@@ -6679,33 +6679,43 @@ fn draw_imports(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
 
 /// F2, Blender's: the active object's name in a field under the pointer.
 /// Enter or a click away keeps it, Escape leaves it as it was.
-fn draw_rename(ui: &mut egui::Ui, state: &mut ShellState, viewport: egui::Rect) {
+fn draw_rename(ui: &mut egui::Ui, state: &mut ShellState) {
     let Some((at, text)) = state.rename.as_mut() else {
         return;
     };
-    // The viewport it was asked for in, as the context menu is.
-    if !viewport.contains(*at) {
-        return;
-    }
+    let bounds = ui.ctx().content_rect();
     let mut done: Option<bool> = None;
     let title = state.catalog.format("outliner-rename", TextKind::Ui, &[]);
-    egui::Area::new(egui::Id::new("rename-popup"))
+    let shown = egui::Area::new(egui::Id::new("rename-popup"))
         .order(egui::Order::Foreground)
         .fixed_pos(*at)
-        .constrain_to(viewport)
+        .constrain_to(bounds)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.label(title);
-                let response = ui.add(egui::TextEdit::singleline(text).desired_width(180.0));
+                let output = egui::TextEdit::singleline(text)
+                    .desired_width(180.0)
+                    .show(ui);
+                let response = output.response;
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     done = Some(false);
                 } else if response.lost_focus() {
                     done = Some(true);
                 } else if !response.has_focus() {
                     response.request_focus();
+                    let mut edit_state = output.state;
+                    let len = text.chars().count();
+                    edit_state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(len),
+                        )));
+                    edit_state.store(ui.ctx(), response.id);
                 }
             });
         });
+    state.viewport_blockers.push(shown.response.rect);
     if let Some(keep) = done {
         if keep {
             let mut params = PropertyMap::new();
@@ -19479,7 +19489,7 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
     }
 }
 
-/// Floating Fillet / Chamfer input card over the top-left of the 3D viewport.
+/// Floating Fillet / Chamfer input card over the 3D viewport (clear of view HUD).
 fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
     let Some(mut dialog) = state.fillet_dialog.clone() else {
         return;
@@ -19489,12 +19499,14 @@ fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
     } else {
         "feature-fillet"
     });
-    let anchor = viewport.min + egui::vec2(14.0, 42.0);
+    // Placed below `draw_view_info` + statistics HUD so it never overlaps them.
+    let anchor = viewport.min + egui::vec2(14.0, 96.0);
     let mut confirmed = false;
     let mut cancelled = false;
-    egui::Window::new(title)
+    let shown = egui::Window::new(title)
         .id(egui::Id::new("fillet-float-dialog"))
-        .fixed_pos(anchor)
+        .default_pos(anchor)
+        .constrain_to(viewport)
         .collapsible(false)
         .resizable(false)
         .show(ui.ctx(), |ui| {
@@ -19506,15 +19518,33 @@ fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
             ui.weak(edges_text);
             ui.horizontal(|ui| {
                 ui.label(state.catalog.get("fillet-dialog-radius"));
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut dialog.radius_text)
-                        .desired_width(68.0)
-                        // i18n-exempt: numeric default radius hint
-                        .hint_text("1.0"),
+                let mut r_val = dialog
+                    .radius_text
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| *v > 0.0)
+                    .unwrap_or(1.0);
+                let step = if ui.input(|i| i.modifiers.shift) {
+                    0.05
+                } else {
+                    0.25
+                };
+                let drag = ui.add(
+                    egui::DragValue::new(&mut r_val)
+                        .speed(step)
+                        .range(0.01..=10_000.0)
+                        .max_decimals(3)
+                        .suffix(format!(" {}", dialog.unit_symbol))
+                        .update_while_editing(false),
                 );
-                // i18n-exempt: unit symbol (`mm`, `m`, `in`)
-                ui.weak(dialog.unit_symbol);
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if drag.changed() {
+                    dialog.radius_text = format!("{r_val:.3}")
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_string();
+                }
+                if drag.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     confirmed = true;
                 }
             });
@@ -19533,6 +19563,9 @@ fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
                 }
             });
         });
+    if let Some(inner) = shown {
+        state.viewport_blockers.push(inner.response.rect);
+    }
     if confirmed {
         state.queue.push(Command::FilletConfirm {
             radius_text: dialog.radius_text,
@@ -19946,7 +19979,23 @@ fn draw_export_dialog(ctx: &egui::Context, state: &mut ShellState, doc: &Documen
     };
     let mut open = true;
     let mut keep = true;
-    let title = state.catalog.get("export-dialog-title");
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return;
+    }
+    let fmt = dialog
+        .format_index
+        .and_then(|i| crate::formats::EXPORT.get(i));
+    let base_title = state.catalog.get("export-dialog-title");
+    let title = match fmt {
+        Some(f) => format!("{base_title} — {}", f.name),
+        None => base_title,
+    };
+    let ext = fmt.and_then(|f| f.extensions.first().copied());
+    let supports_scope = !matches!(ext, Some("urdf" | "csv" | "dxf"));
+    let supports_unit = !matches!(
+        ext,
+        Some("glb" | "gltf" | "usd" | "usda" | "usdc" | "usdz" | "urdf" | "csv")
+    );
     let scope_lbl = state.catalog.get("export-scope");
     let scope_vis = state.catalog.get("export-scope-visible");
     let scope_sel = state.catalog.get("export-scope-selected");
@@ -19967,35 +20016,45 @@ fn draw_export_dialog(ctx: &egui::Context, state: &mut ShellState, doc: &Documen
         .open(&mut open)
         .show(ctx, |ui| {
             ui.set_min_width(320.0);
-            ui.label(&scope_lbl);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut dialog.selected_only, false, &scope_vis);
-                ui.add_enabled_ui(has_selection, |ui| {
-                    ui.selectable_value(&mut dialog.selected_only, true, &scope_sel);
+            if supports_scope {
+                ui.label(&scope_lbl);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut dialog.selected_only, false, &scope_vis);
+                    ui.add_enabled_ui(has_selection, |ui| {
+                        ui.selectable_value(&mut dialog.selected_only, true, &scope_sel);
+                    });
                 });
-            });
-            ui.add_space(6.0);
-            ui.label(&unit_lbl);
-            let unit_choices = [scene_unit_lbl.as_str(), "mm", "cm", "m", "in"];
-            ui.horizontal(|ui| {
-                for (idx, name) in unit_choices.iter().enumerate() {
-                    // i18n-exempt: standard SI/imperial unit symbols and translated Scene Unit
-                    ui.selectable_value(&mut dialog.unit_choice, idx, *name);
-                }
-            });
-            ui.add_space(10.0);
+                ui.add_space(6.0);
+            }
+            if supports_unit {
+                ui.label(&unit_lbl);
+                let unit_choices = [scene_unit_lbl.as_str(), "mm", "cm", "m", "in"];
+                ui.horizontal(|ui| {
+                    for (idx, name) in unit_choices.iter().enumerate() {
+                        // i18n-exempt: standard SI/imperial unit symbols and translated Scene Unit
+                        ui.selectable_value(&mut dialog.unit_choice, idx, *name);
+                    }
+                });
+                ui.add_space(10.0);
+            } else {
+                ui.add_space(6.0);
+            }
             ui.horizontal(|ui| {
                 if ui.button(&continue_lbl).clicked() {
-                    let metres = match dialog.unit_choice {
-                        1 => 0.001,
-                        2 => 0.01,
-                        3 => 1.0,
-                        4 => 0.0254,
-                        _ => doc.design.length_unit.metres(),
+                    let metres = if supports_unit {
+                        match dialog.unit_choice {
+                            1 => 0.001,
+                            2 => 0.01,
+                            3 => 1.0,
+                            4 => 0.0254,
+                            _ => doc.design.length_unit.metres(),
+                        }
+                    } else {
+                        1.0
                     };
                     state.queue.push(Command::ExportWithOptions {
                         format_index: dialog.format_index,
-                        selected_only: dialog.selected_only && has_selection,
+                        selected_only: supports_scope && dialog.selected_only && has_selection,
                         metres_per_unit: metres,
                     });
                     keep = false;

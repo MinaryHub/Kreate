@@ -97,13 +97,40 @@ pub fn command_button(ui: &mut egui::Ui, info: &CommandInfo, wide: bool) -> (egu
     (response, chosen)
 }
 
+/// Whether `op_id` starts an interactive modal gesture in the application's
+/// dispatcher (Move, Rotate, Scale, Extrude, Inset, Bevel, Loop Cut, Knife,
+/// Edge Slide, UV Transform) rather than executing a static one-shot operator.
+fn is_interactive_modal(op_id: &str) -> bool {
+    matches!(
+        op_id,
+        "object.translate"
+            | "mesh.translate"
+            | "pose.translate"
+            | "object.rotate"
+            | "mesh.rotate"
+            | "pose.rotate"
+            | "object.scale"
+            | "mesh.scale"
+            | "pose.scale"
+            | "mesh.edge_slide"
+            | "mesh.extrude_region"
+            | "mesh.inset"
+            | "mesh.bevel"
+            | "mesh.loop_cut"
+            | "mesh.knife"
+            | "uv.transform"
+    )
+}
+
 /// Queues what choosing `entry` does.
 ///
-/// An application command (opening another menu) is not an operator, and
-/// goes the way its key does. Run as an operator it named nothing the
-/// registry knows, and the row did nothing.
+/// An application command (opening another menu) and interactive modal
+/// operators (when invoked with default empty parameters) go through the
+/// application dispatcher the same way their shortcuts do.
 pub fn choose(entry: &Entry, queue: &mut CommandQueue) {
-    if entry.op_id.starts_with("app.") {
+    if entry.op_id.starts_with("app.")
+        || (entry.params.is_empty() && is_interactive_modal(&entry.op_id))
+    {
         queue.dispatch(entry.op_id.clone(), entry.params.clone());
     } else {
         queue.run(entry.op_id.clone(), entry.params.clone());
@@ -117,24 +144,30 @@ pub fn choose(entry: &Entry, queue: &mut CommandQueue) {
 /// the user and the result they asked to see.
 pub fn menu_body(ui: &mut egui::Ui, groups: &[Group], queue: &mut CommandQueue) -> bool {
     let mut chosen = false;
-    for (index, group) in groups.iter().enumerate() {
-        if group.entries.is_empty() {
-            continue;
-        }
-        if index > 0 {
-            ui.separator();
-        }
-        if !group.title.is_empty() {
-            ui.weak(&group.title);
-        }
-        for entry in &group.entries {
-            let (_, clicked) = command_button(ui, &entry.info, true);
-            if clicked {
-                choose(entry, queue);
-                chosen = true;
+    let max_h = (ui.ctx().content_rect().height() - 48.0).max(200.0);
+    egui::ScrollArea::vertical()
+        .id_salt("context-menu-scroll")
+        .max_height(max_h)
+        .show(ui, |ui| {
+            for (index, group) in groups.iter().enumerate() {
+                if group.entries.is_empty() {
+                    continue;
+                }
+                if index > 0 {
+                    ui.separator();
+                }
+                if !group.title.is_empty() {
+                    ui.weak(&group.title);
+                }
+                for entry in &group.entries {
+                    let (_, clicked) = command_button(ui, &entry.info, true);
+                    if clicked {
+                        choose(entry, queue);
+                        chosen = true;
+                    }
+                }
             }
-        }
-    }
+        });
     chosen
 }
 
