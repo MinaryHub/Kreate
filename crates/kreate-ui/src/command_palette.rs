@@ -206,12 +206,11 @@ pub fn command_palette(
     let mut chosen = None;
     let screen = ctx.content_rect();
     let width = (screen.width() - 32.0).clamp(240.0, 560.0);
+    let top_y = (screen.min.y + 60.0).min(screen.min.y + (screen.height() * 0.12).max(16.0));
+    let list_max_height = (screen.max.y - top_y - 96.0).clamp(120.0, 360.0);
     let area = egui::Area::new(egui::Id::new("command-palette"))
         .order(egui::Order::Foreground)
-        .fixed_pos(egui::pos2(
-            screen.center().x - width / 2.0,
-            screen.min.y + 60.0,
-        ))
+        .fixed_pos(egui::pos2(screen.center().x - width / 2.0, top_y))
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 let theme = crate::theme::from_ui(ui);
@@ -239,7 +238,7 @@ pub fn command_palette(
                 let row_height = ui.text_style_height(&egui::TextStyle::Button)
                     + ui.spacing().button_padding.y * 2.0;
                 let mut scroll = egui::ScrollArea::vertical()
-                    .max_height(360.0)
+                    .max_height(list_max_height)
                     .auto_shrink([false, true]);
                 if up || down {
                     let target_y =

@@ -58,6 +58,9 @@ struct Picker {
     ime_commits: Vec<String>,
     /// Active IME composing preedit string (empty when not composing).
     ime_preedit: String,
+    /// Safe-area insets `[left, top, right, bottom]` in logical dp (status bar,
+    /// camera cutout, gesture bar, and soft keyboard).
+    safe_insets: [f32; 4],
     /// A file the picker brought in, for the next `pick_file`.
     ready: Option<PathBuf>,
     /// A `pick_file` opened the picker since the shell last asked.
@@ -134,6 +137,18 @@ pub fn take_ime_commits() -> Vec<String> {
 /// Returns the current IME composing preedit string (empty when idle).
 pub fn ime_preedit() -> String {
     with(|p| p.ime_preedit.clone())
+}
+
+/// Updates Android safe-area insets `[left, top, right, bottom]` in logical dp.
+pub fn set_safe_insets(insets: [f32; 4]) {
+    let clean = insets.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    with(|p| p.safe_insets = clean);
+    wake_shell();
+}
+
+/// Returns the latest safe-area insets `[left, top, right, bottom]` in logical dp.
+pub fn safe_insets() -> [f32; 4] {
+    with(|p| p.safe_insets)
 }
 
 /// The soft keyboard shown or put away, where there is one.
@@ -511,6 +526,13 @@ mod tests {
         assert_eq!(ime_preedit(), "");
         assert_eq!(take_ime_commits(), vec!["한글".to_string()]);
         assert!(take_ime_commits().is_empty());
+
+        // Safe-area insets: finite values round-trip, negative/NaN/Inf clamp to 0.
+        assert_eq!(safe_insets(), [0.0; 4]);
+        set_safe_insets([12.0, 36.0, 0.0, 24.0]);
+        assert_eq!(safe_insets(), [12.0, 36.0, 0.0, 24.0]);
+        set_safe_insets([-5.0, f32::NAN, f32::INFINITY, 18.5]);
+        assert_eq!(safe_insets(), [0.0, 0.0, 0.0, 18.5]);
 
         *PICKER.lock().unwrap() = None;
     }

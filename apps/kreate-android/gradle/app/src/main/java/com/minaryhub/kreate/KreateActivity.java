@@ -6,14 +6,19 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
+import android.graphics.Insets;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.view.DisplayCutout;
 import android.view.KeyEvent;
+import android.view.View;
+import android.view.WindowInsets;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -39,6 +44,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * - System clipboard ({@link #getClipboardText}, {@link #setClipboardText}).
  * - Korean/CJK IME composition bridge ({@link #nativeImePreedit},
  *   {@link #nativeImeCommit}) via an invisible {@link EditText} host.
+ * - Safe-area insets ({@link #nativeSafeAreaInsets}) so the top title bar and
+ *   bottom controls never overlap Android's status bar, camera cutout, or
+ *   navigation bar.
  */
 public class KreateActivity extends NativeActivity {
     private static final int OPEN = 1;
@@ -62,6 +70,7 @@ public class KreateActivity extends NativeActivity {
     private static native void nativeFileArrived(String path);
     private static native void nativeImeCommit(String text);
     private static native void nativeImePreedit(String text);
+    private static native void nativeSafeAreaInsets(float left, float top, float right, float bottom);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -75,6 +84,84 @@ public class KreateActivity extends NativeActivity {
             }
         }
         installImeHost();
+        installSafeAreaListener();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && getWindow() != null) {
+            View decor = getWindow().getDecorView();
+            if (decor != null) {
+                decor.requestApplyInsets();
+            }
+        }
+    }
+
+    private void installSafeAreaListener() {
+        if (getWindow() == null) {
+            return;
+        }
+        View decor = getWindow().getDecorView();
+        if (decor == null) {
+            return;
+        }
+        decor.setOnApplyWindowInsetsListener((v, insets) -> {
+            dispatchSafeInsets(insets);
+            return v.onApplyWindowInsets(insets);
+        });
+        decor.post(() -> {
+            WindowInsets root = decor.getRootWindowInsets();
+            if (root != null) {
+                dispatchSafeInsets(root);
+            } else {
+                decor.requestApplyInsets();
+            }
+        });
+    }
+
+    @SuppressWarnings("deprecation")
+    private void dispatchSafeInsets(WindowInsets insets) {
+        if (insets == null) {
+            return;
+        }
+        float density = getResources().getDisplayMetrics().density;
+        if (density <= 0.0f) {
+            density = 1.0f;
+        }
+        int left;
+        int top;
+        int right;
+        int bottom;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Insets sys = insets.getInsets(
+                    WindowInsets.Type.systemBars()
+                            | WindowInsets.Type.displayCutout()
+                            | WindowInsets.Type.ime());
+            left = sys.left;
+            top = sys.top;
+            right = sys.right;
+            bottom = sys.bottom;
+        } else {
+            left = insets.getSystemWindowInsetLeft();
+            top = insets.getSystemWindowInsetTop();
+            right = insets.getSystemWindowInsetRight();
+            bottom = insets.getSystemWindowInsetBottom();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                DisplayCutout cutout = insets.getDisplayCutout();
+                if (cutout != null) {
+                    left = Math.max(left, cutout.getSafeInsetLeft());
+                    top = Math.max(top, cutout.getSafeInsetTop());
+                    right = Math.max(right, cutout.getSafeInsetRight());
+                    bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                }
+            }
+        }
+        nativeSafeAreaInsets(
+                left / density,
+                top / density,
+                right / density,
+                bottom / density);
     }
 
     @Override

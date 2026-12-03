@@ -279,4 +279,18 @@ mod picker {
         let s = read_jstring(env, text).unwrap_or_default();
         kreate::android::set_ime_preedit(s);
     }
+
+    /// `KreateActivity.nativeSafeAreaInsets(l, t, r, b)`: system bar, camera
+    /// cutout, and IME safe-area insets in logical dp.
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_minaryhub_kreate_KreateActivity_nativeSafeAreaInsets(
+        _env: *mut JNIEnv,
+        _class: jclass,
+        left: f32,
+        top: f32,
+        right: f32,
+        bottom: f32,
+    ) {
+        kreate::android::set_safe_insets([left, top, right, bottom]);
+    }
 }

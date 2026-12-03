@@ -175,6 +175,9 @@ pub struct ShellState {
     /// the viewport moves, turns or scales what is selected, and a tap still
     /// selects.
     pub phone_tool: Option<PhoneTool>,
+    /// System safe-area insets `[left, top, right, bottom]` in logical points
+    /// (Android status bar, camera cutout, gesture bar, and soft keyboard).
+    pub safe_insets: [f32; 4],
     /// The last pointer was a finger, not a mouse: controls a finger's
     /// size, boundaries wider to take hold of, picking more forgiving. A
     /// mouse moved puts it back.
@@ -1055,6 +1058,7 @@ impl Default for ShellState {
             layout_force: None,
             phone_sheet: None,
             phone_tool: None,
+            safe_insets: [0.0; 4],
             touch: false,
             viewport_only: false,
             chat_busy: false,
@@ -2880,7 +2884,11 @@ pub fn draw(
         finger_sized(ui);
     }
     // A phone's screen: its own arrangement, the same editors in it.
-    let narrow = ui.ctx().content_rect().width() < PHONE_WIDTH;
+    // Match Android's `sw600dp` smallest-width rule so rotating a phone into
+    // landscape (e.g. 844×390) keeps the phone layout instead of crushing the
+    // full desktop chrome into 390dp of height.
+    let content_rect = ui.ctx().content_rect();
+    let narrow = content_rect.width().min(content_rect.height()) < PHONE_WIDTH;
     state.phone = state
         .layout_force
         .unwrap_or(cfg!(target_os = "android") && narrow);
@@ -2903,6 +2911,8 @@ pub fn draw(
         );
         state.apply_area_edits();
         draw_help_windows(ui.ctx(), state, &l);
+        draw_preferences_window(ui.ctx(), state, keymap, preset, overrides);
+        draw_export_dialog(ui.ctx(), state, doc);
         draw_object_pick(ui.ctx(), state, doc, &l);
         draw_welcome(
             ui,
@@ -2919,6 +2929,9 @@ pub fn draw(
         return rect;
     }
 
+    let [inset_l, inset_t, inset_r, inset_b] = state.safe_insets;
+    let base_panel_margin = egui::Frame::side_top_panel(ui.style()).inner_margin;
+
     // **The top bar is the application's, not the viewport's.** Blender's
     // rule, and the reason this row got short: what you can *do to a scene*
     // — add, select, transform, change mode, change shading — belongs to the
@@ -2926,194 +2939,201 @@ pub fn draw(
     // is left up here is what is true of the whole window: the file, undo, and
     // which workspace is open. A viewport in the UV workspace has the same
     // Object menu as the one in Layout because the menu is *its own*.
-    Panel::top("menu").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            flat_buttons(ui);
-            // File and Edit, from the same tree F3 searches. Undo and redo
-            // live under Edit rather than as buttons on the row, which is
-            // both Blender's arrangement and the honest one: they are reached
-            // by keystroke a hundred times for every once by pointer.
+    Panel::top("menu")
+        .frame(safe_panel_frame(
+            ui,
+            base_panel_margin,
+            inset_l,
+            inset_t,
+            inset_r,
+        ))
+        .show(ui, |ui| {
             // The steps, for Edit ▸ Undo History.
             state.history_steps = history.entries().iter().map(|e| e.label.clone()).collect();
             state.history_at = history.cursor();
-            for menu in top_bar_menus(&l, history.can_undo(), history.can_redo()) {
-                ui.menu_button(&menu.label, |ui| draw_nodes(ui, state, &l, &menu.nodes));
-            }
-
-            ui.separator();
-            draw_app_bar(ui, state, &l, history.can_undo(), history.can_redo());
+            draw_top_menu_bar(ui, state, &l, history.can_undo(), history.can_redo());
         });
-    });
     // The toolbar under it: the workspace, the mode tabs, the mode's tools.
     draw_ribbon(ui, state, doc, &l, mode);
 
-    Panel::bottom("status").show(ui, |ui| {
-        ui.horizontal(|ui| {
-            // Edit mode wears the accent, which is the same thing the accent
-            // says everywhere else: this is what you are acting on. Object
-            // mode is the resting state and says it quietly.
-            let theme = kreate_ui::theme::from_ui(ui);
-            let name = state.catalog.format(mode.label_key(), TextKind::Ui, &[]);
-            // The mode in its own tint, as the viewport header names it;
-            // object mode, the resting state, plainly. Not the accent: that
-            // means "selected", and a mode is not a selection.
-            match theme.mode_tint(mode.tag()) {
-                Some((_, text)) => {
-                    ui.colored_label(text, name);
+    Panel::bottom("status")
+        .frame(safe_panel_frame(
+            ui,
+            base_panel_margin,
+            inset_l,
+            0.0,
+            inset_r,
+        ))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // Edit mode wears the accent, which is the same thing the accent
+                // says everywhere else: this is what you are acting on. Object
+                // mode is the resting state and says it quietly.
+                let theme = kreate_ui::theme::from_ui(ui);
+                let name = state.catalog.format(mode.label_key(), TextKind::Ui, &[]);
+                // The mode in its own tint, as the viewport header names it;
+                // object mode, the resting state, plainly. Not the accent: that
+                // means "selected", and a mode is not a selection.
+                match theme.mode_tint(mode.tag()) {
+                    Some((_, text)) => {
+                        ui.colored_label(text, name);
+                    }
+                    None => {
+                        ui.label(name);
+                    }
                 }
-                None => {
-                    ui.label(name);
-                }
-            }
-            // The mode's everyday keys, as Blender's status bar keeps them in
-            // view: what the hand does next, without opening a menu to learn
-            // it. Read from the keymap, so a rebinding shows here too.
-            let hints: &[&str] = match mode.acts_on() {
-                // The sketch tools' keys are on the toolbar's buttons.
-                kreate_ops::mode::ActsOn::Sketch => &[],
-                kreate_ops::mode::ActsOn::Objects => &[
-                    "object.translate",
-                    "object.rotate",
-                    "object.scale",
-                    "anim.keyframe_insert",
-                ],
-                kreate_ops::mode::ActsOn::MeshElements => &[
-                    "mesh.translate",
-                    "mesh.rotate",
-                    "mesh.scale",
-                    "mesh.extrude_region",
-                ],
-                kreate_ops::mode::ActsOn::Bones => &[
-                    "pose.translate",
-                    "pose.rotate",
-                    "pose.scale",
-                    "anim.keyframe_insert",
-                ],
-                kreate_ops::mode::ActsOn::BoneJoints => &[
-                    "armature.translate",
-                    "armature.extrude",
-                    "armature.bone_add",
-                    "armature.delete",
-                ],
-                // The brush is the mouse; there are no keys to learn yet.
-                kreate_ops::mode::ActsOn::Weights
-                | kreate_ops::mode::ActsOn::Sculpt
-                | kreate_ops::mode::ActsOn::Texture => &[],
-            };
-            // What the mouse does here, ahead of the keys: the first thing a
-            // newcomer reaches for, and the one thing no menu says.
-            let mouse: &[&str] = match mode.acts_on() {
-                kreate_ops::mode::ActsOn::Objects
-                | kreate_ops::mode::ActsOn::MeshElements
-                | kreate_ops::mode::ActsOn::Bones
-                | kreate_ops::mode::ActsOn::BoneJoints => &[
-                    "status-click-select",
-                    "status-shift-click",
-                    "status-drag-box",
-                ],
-                kreate_ops::mode::ActsOn::Weights
-                | kreate_ops::mode::ActsOn::Sculpt
-                | kreate_ops::mode::ActsOn::Texture => &["status-drag-brush"],
-                // The sketch's tool says what it wants at the top of the view.
-                kreate_ops::mode::ActsOn::Sketch => &[],
-            };
-            for key in mouse {
-                ui.add_space(6.0);
-                ui.weak(egui::RichText::new(state.catalog.get(key)).small());
-            }
-            for id in hints {
-                if let Some(info) = state
-                    .command_info
-                    .get(*id)
-                    .filter(|i| !i.shortcut.is_empty())
-                {
+                // The mode's everyday keys, as Blender's status bar keeps them in
+                // view: what the hand does next, without opening a menu to learn
+                // it. Read from the keymap, so a rebinding shows here too.
+                let hints: &[&str] = match mode.acts_on() {
+                    // The sketch tools' keys are on the toolbar's buttons.
+                    kreate_ops::mode::ActsOn::Sketch => &[],
+                    kreate_ops::mode::ActsOn::Objects => &[
+                        "object.translate",
+                        "object.rotate",
+                        "object.scale",
+                        "anim.keyframe_insert",
+                    ],
+                    kreate_ops::mode::ActsOn::MeshElements => &[
+                        "mesh.translate",
+                        "mesh.rotate",
+                        "mesh.scale",
+                        "mesh.extrude_region",
+                    ],
+                    kreate_ops::mode::ActsOn::Bones => &[
+                        "pose.translate",
+                        "pose.rotate",
+                        "pose.scale",
+                        "anim.keyframe_insert",
+                    ],
+                    kreate_ops::mode::ActsOn::BoneJoints => &[
+                        "armature.translate",
+                        "armature.extrude",
+                        "armature.bone_add",
+                        "armature.delete",
+                    ],
+                    // The brush is the mouse; there are no keys to learn yet.
+                    kreate_ops::mode::ActsOn::Weights
+                    | kreate_ops::mode::ActsOn::Sculpt
+                    | kreate_ops::mode::ActsOn::Texture => &[],
+                };
+                // What the mouse does here, ahead of the keys: the first thing a
+                // newcomer reaches for, and the one thing no menu says.
+                let mouse: &[&str] = match mode.acts_on() {
+                    kreate_ops::mode::ActsOn::Objects
+                    | kreate_ops::mode::ActsOn::MeshElements
+                    | kreate_ops::mode::ActsOn::Bones
+                    | kreate_ops::mode::ActsOn::BoneJoints => &[
+                        "status-click-select",
+                        "status-shift-click",
+                        "status-drag-box",
+                    ],
+                    kreate_ops::mode::ActsOn::Weights
+                    | kreate_ops::mode::ActsOn::Sculpt
+                    | kreate_ops::mode::ActsOn::Texture => &["status-drag-brush"],
+                    // The sketch's tool says what it wants at the top of the view.
+                    kreate_ops::mode::ActsOn::Sketch => &[],
+                };
+                for key in mouse {
                     ui.add_space(6.0);
-                    // A key cap: the shortcut on a raised chip, in the
-                    // monospaced face, and what it does beside it.
-                    egui::Frame::new()
-                        .fill(theme.raised)
-                        .stroke(egui::Stroke::new(1.0, theme.border))
-                        .corner_radius(4)
-                        .inner_margin(egui::Margin::symmetric(5, 0))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(&info.shortcut)
-                                    .monospace()
-                                    .small()
-                                    .color(theme.text),
+                    ui.weak(egui::RichText::new(state.catalog.get(key)).small());
+                }
+                for id in hints {
+                    if let Some(info) = state
+                        .command_info
+                        .get(*id)
+                        .filter(|i| !i.shortcut.is_empty())
+                    {
+                        ui.add_space(6.0);
+                        // A key cap: the shortcut on a raised chip, in the
+                        // monospaced face, and what it does beside it.
+                        egui::Frame::new()
+                            .fill(theme.raised)
+                            .stroke(egui::Stroke::new(1.0, theme.border))
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(5, 0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(&info.shortcut)
+                                        .monospace()
+                                        .small()
+                                        .color(theme.text),
+                                );
+                            });
+                        ui.weak(egui::RichText::new(&info.name).small());
+                    }
+                }
+                // Recovered work waiting under File ▸ Recover. Said here, quietly
+                // and for as long as it waits, because a menu nobody opens is a
+                // menu nobody finds — and the person this is for has just lost a
+                // session.
+                if !state.recoverable.is_empty() {
+                    ui.separator();
+                    let latest_path = state.recoverable[0].path.clone();
+                    let hint = state.catalog.format(
+                        "recover-hint",
+                        TextKind::Ui,
+                        &[("count", &state.recoverable.len().to_string())],
+                    );
+                    if ui
+                        .add(
+                            egui::Label::new(egui::RichText::new(hint).color(theme.info))
+                                .sense(egui::Sense::click()),
+                        )
+                        .clicked()
+                    {
+                        state
+                            .queue
+                            .push(Command::RecoverDocument { path: latest_path });
+                    }
+                }
+                // The last thing that happened.
+                // A save that reports nothing is a save the user cannot distinguish
+                // from one that silently failed.
+                if let Some(message) = &state.status {
+                    ui.separator();
+                    let (shown, is_error) = translate_status_message(&state.catalog, message);
+                    if is_error {
+                        egui::Frame::new()
+                            .fill(theme.axis_x.gamma_multiply(0.22))
+                            .stroke(egui::Stroke::new(1.0, theme.axis_x))
+                            .corner_radius(4)
+                            .inner_margin(egui::Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                // i18n-exempt: composed from translated template or runtime error
+                                ui.colored_label(theme.text, egui::RichText::new(shown).strong());
+                            });
+                    } else {
+                        // i18n-exempt: composed from a translated template and a path
+                        ui.label(shown);
+                    }
+                }
+                // The standing counts on the right, where Blender keeps its
+                // statistics: what is true of the scene, apart from what just
+                // happened to it. Placed first from the right so a long script
+                // echo truncates cleanly instead of colliding on narrow windows.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak(&status);
+                    if let Some(entry) = history.last() {
+                        ui.add_space(8.0);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.separator();
+                            // i18n-exempt: a generated script line is API text, not prose
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(entry.to_script_preview(SCRIPT_PREVIEW))
+                                        .monospace(),
+                                )
+                                .truncate(),
                             );
                         });
-                    ui.weak(egui::RichText::new(&info.name).small());
-                }
-            }
-            // Recovered work waiting under File ▸ Recover. Said here, quietly
-            // and for as long as it waits, because a menu nobody opens is a
-            // menu nobody finds — and the person this is for has just lost a
-            // session.
-            if !state.recoverable.is_empty() {
-                ui.separator();
-                let latest_path = state.recoverable[0].path.clone();
-                let hint = state.catalog.format(
-                    "recover-hint",
-                    TextKind::Ui,
-                    &[("count", &state.recoverable.len().to_string())],
-                );
-                if ui
-                    .add(
-                        egui::Label::new(egui::RichText::new(hint).color(theme.info))
-                            .sense(egui::Sense::click()),
-                    )
-                    .clicked()
-                {
-                    state
-                        .queue
-                        .push(Command::RecoverDocument { path: latest_path });
-                }
-            }
-            // The last thing that happened.
-            // A save that reports nothing is a save the user cannot distinguish
-            // from one that silently failed.
-            if let Some(message) = &state.status {
-                ui.separator();
-                let (shown, is_error) = translate_status_message(&state.catalog, message);
-                if is_error {
-                    egui::Frame::new()
-                        .fill(theme.axis_x.gamma_multiply(0.22))
-                        .stroke(egui::Stroke::new(1.0, theme.axis_x))
-                        .corner_radius(4)
-                        .inner_margin(egui::Margin::symmetric(6, 1))
-                        .show(ui, |ui| {
-                            // i18n-exempt: composed from translated template or runtime error
-                            ui.colored_label(theme.text, egui::RichText::new(shown).strong());
-                        });
-                } else {
-                    // i18n-exempt: composed from a translated template and a path
-                    ui.label(shown);
-                }
-            }
-            // The standing counts on the right, where Blender keeps its
-            // statistics: what is true of the scene, apart from what just
-            // happened to it. Placed first from the right so a long script
-            // echo truncates cleanly instead of colliding on narrow windows.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(&status);
-                if let Some(entry) = history.last() {
-                    ui.add_space(8.0);
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.separator();
-                        // i18n-exempt: a generated script line is API text, not prose
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(entry.to_script_preview(SCRIPT_PREVIEW))
-                                    .monospace(),
-                            )
-                            .truncate(),
-                        );
-                    });
-                }
+                    }
+                });
             });
+            if inset_b > 0.0 {
+                ui.add_space(inset_b);
+            }
         });
-    });
 
     draw_history_strip(ui, state, &l);
 
@@ -6783,6 +6803,12 @@ fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
         return;
     }
     let width = 460.0f32.min(viewport.width() - 16.0).max(200.0);
+    let top_offset = if viewport.height() < 460.0 {
+        12.0
+    } else {
+        44.0
+    };
+    let max_body_height = (viewport.height() - top_offset - 96.0).max(120.0);
     let t = |key: &str| state.catalog.get(key);
     let recent: Vec<std::path::PathBuf> = state.recent_files.iter().take(4).cloned().collect();
     let mut open_recent: Option<std::path::PathBuf> = None;
@@ -6794,44 +6820,51 @@ fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(
             viewport.center().x - width / 2.0,
-            viewport.min.y + 44.0,
+            viewport.min.y + top_offset,
         ))
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style())
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(width);
-                    ui.label(egui::RichText::new(t("welcome-title")).heading());
-                    ui.add_space(4.0);
-                    ui.weak(t("welcome-intro"));
-                    ui.add_space(10.0);
-                    for (head, how) in [
-                        ("welcome-model", "welcome-model-how"),
-                        ("welcome-design", "welcome-design-how"),
-                        ("welcome-render", "welcome-render-how"),
-                        ("welcome-ai", "welcome-ai-how"),
-                    ] {
-                        ui.label(egui::RichText::new(t(head)).strong());
-                        ui.label(t(how));
-                        ui.add_space(6.0);
-                    }
-                    if !recent.is_empty() {
-                        ui.separator();
-                        ui.label(egui::RichText::new(t("welcome-recent")).strong());
-                        ui.add_space(2.0);
-                        for path in &recent {
-                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("...");
-                            // i18n-exempt: user's file name and full path tooltip
-                            if ui
-                                .add(egui::Button::new(name).frame(false))
-                                .on_hover_text(path.display().to_string())
-                                .clicked()
-                            {
-                                open_recent = Some(path.clone());
+                    egui::ScrollArea::vertical()
+                        .id_salt("welcome-scroll")
+                        .max_height(max_body_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(t("welcome-title")).heading());
+                            ui.add_space(4.0);
+                            ui.weak(t("welcome-intro"));
+                            ui.add_space(10.0);
+                            for (head, how) in [
+                                ("welcome-model", "welcome-model-how"),
+                                ("welcome-design", "welcome-design-how"),
+                                ("welcome-render", "welcome-render-how"),
+                                ("welcome-ai", "welcome-ai-how"),
+                            ] {
+                                ui.label(egui::RichText::new(t(head)).strong());
+                                ui.label(t(how));
+                                ui.add_space(6.0);
                             }
-                        }
-                        ui.add_space(4.0);
-                    }
+                            if !recent.is_empty() {
+                                ui.separator();
+                                ui.label(egui::RichText::new(t("welcome-recent")).strong());
+                                ui.add_space(2.0);
+                                for path in &recent {
+                                    let name =
+                                        path.file_name().and_then(|n| n.to_str()).unwrap_or("...");
+                                    // i18n-exempt: user's file name and full path tooltip
+                                    if ui
+                                        .add(egui::Button::new(name).frame(false))
+                                        .on_hover_text(path.display().to_string())
+                                        .clicked()
+                                    {
+                                        open_recent = Some(path.clone());
+                                    }
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(t("welcome-open-file")).clicked() {
@@ -13571,8 +13604,9 @@ fn draw_adjust_float(
     .constrain_to(viewport)
     .show(ui.ctx(), |ui| {
         let theme = kreate_ui::theme::from_ui(ui);
+        let panel_w = 260.0f32.min((viewport.width() - right_inset - 16.0).max(160.0));
         egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.set_width(260.0);
+            ui.set_width(panel_w);
             // The title strip: the operation's name in capitals, as a
             // dialog's heading.
             ui.horizontal(|ui| {
@@ -17261,6 +17295,30 @@ impl RibbonIcon {
     }
 }
 
+/// A panel frame that extends the panel background edge-to-edge while keeping
+/// interactive controls clear of Android status bars, display cutouts, and
+/// horizontal notches.
+fn safe_panel_frame(ui: &Ui, base: egui::Margin, left: f32, top: f32, right: f32) -> egui::Frame {
+    let mut frame = egui::Frame::side_top_panel(ui.style());
+    frame.inner_margin = egui::Margin {
+        left: (f32::from(base.left) + left).round().clamp(0.0, 120.0) as i8,
+        right: (f32::from(base.right) + right).round().clamp(0.0, 120.0) as i8,
+        top: (f32::from(base.top) + top).round().clamp(0.0, 120.0) as i8,
+        bottom: base.bottom,
+    };
+    frame
+}
+
+/// Icon button dimensions on the top bar: compact on mouse desktops and
+/// finger-sized on touch screens.
+fn bar_button_size(ui: &Ui) -> egui::Vec2 {
+    if ui.spacing().interact_size.y >= 34.0 {
+        egui::vec2(36.0, 36.0)
+    } else {
+        egui::vec2(26.0, 24.0)
+    }
+}
+
 /// A small icon-only button on the application bar.
 fn bar_button(ui: &mut Ui, icon: RibbonIcon, enabled: bool, tip: &str) -> egui::Response {
     let theme = kreate_ui::theme::from_ui(ui);
@@ -17269,7 +17327,8 @@ fn bar_button(ui: &mut Ui, icon: RibbonIcon, enabled: bool, tip: &str) -> egui::
     } else {
         egui::Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 24.0), sense);
+    let size = bar_button_size(ui);
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     if response.hovered() && enabled {
         ui.painter().rect_filled(rect, 4.0, theme.border);
     }
@@ -17278,7 +17337,12 @@ fn bar_button(ui: &mut Ui, icon: RibbonIcon, enabled: bool, tip: &str) -> egui::
     } else {
         theme.border_strong
     };
-    icon.paint(ui.painter(), rect.shrink2(egui::vec2(6.0, 5.0)), colour);
+    let inset = if size.y >= 34.0 {
+        egui::vec2(9.0, 9.0)
+    } else {
+        egui::vec2(6.0, 5.0)
+    };
+    icon.paint(ui.painter(), rect.shrink2(inset), colour);
     response.on_hover_text(tip)
 }
 
@@ -17362,7 +17426,7 @@ fn finger_sized(ui: &mut Ui) {
 }
 
 /// A phone's screen: the viewport whole, a bar over it — the mode, undo and
-/// redo, search, and every menu under ⋮ — and along the bottom the tools to
+/// redo, search, and every menu under Menus — and along the bottom the tools to
 /// add, move, turn, scale and delete, and the tabs that raise a sheet with
 /// the scene, the properties, the material or the assistant in it. What a
 /// phone is for here: looking at a model, changing it a little, and asking
@@ -17386,138 +17450,286 @@ fn draw_phone(
 ) -> egui::Rect {
     use kreate_ops::operator::Mode;
     let theme = kreate_ui::theme::from_ui(ui);
+    let [inset_l, inset_t, inset_r, inset_b] = state.safe_insets;
+    let base_panel_margin = egui::Frame::side_top_panel(ui.style()).inner_margin;
     state.history_steps = history.entries().iter().map(|e| e.label.clone()).collect();
     state.history_at = history.cursor();
 
     // The bar: the mode on the left; undo, redo, search and the menus on
-    // the right.
-    Panel::top("phone-bar").show(ui, |ui| {
-        finger_sized(ui);
-        ui.horizontal(|ui| {
-            let has = kreate_ops::mode::Has::of(doc);
-            let name = |kind: Mode| state.catalog.format(kind.label_key(), TextKind::Ui, &[]);
-            let current = name(mode);
-            let offered: Vec<Mode> = Mode::ALL
-                .iter()
-                .copied()
-                .filter(|k| *k == mode || (k.offered(has) && k.can_enter(has)))
-                .collect();
-            let mut chosen = None;
-            egui::ComboBox::from_id_salt("phone-mode")
-                // i18n-exempt: a translated mode name
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    for kind in &offered {
-                        if ui.selectable_label(*kind == mode, name(*kind)).clicked() && *kind != mode {
-                            chosen = Some(*kind);
+    // the right. Reserve the exact width of the right action cluster first so
+    // the mode dropdown and the buttons can never collide even on 320dp
+    // portrait phones or with long translated mode names.
+    Panel::top("phone-bar")
+        .frame(safe_panel_frame(
+            ui,
+            egui::Margin::symmetric(8, 4),
+            inset_l,
+            inset_t,
+            inset_r,
+        ))
+        .show(ui, |ui| {
+            finger_sized(ui);
+            ui.spacing_mut().interact_size.y = 36.0;
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 6.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            let more_label = state.catalog.get("phone-more");
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let more_text_w = ui
+                .painter()
+                .layout_no_wrap(more_label.clone(), font, theme.text)
+                .size()
+                .x;
+            let more_w = more_text_w + ui.spacing().button_padding.x * 2.0 + 6.0;
+            let btn_size = bar_button_size(ui);
+            let spacing_x = ui.spacing().item_spacing.x;
+            let right_w = btn_size.x * 3.0 + more_w + spacing_x * 3.0 + 4.0;
+            let total_w = ui.available_width();
+            let left_w = (total_w - right_w - 6.0).max(56.0);
+            let row_h = ui.spacing().interact_size.y.max(btn_size.y);
+
+            ui.horizontal(|ui| {
+                let left_resp = ui.allocate_ui_with_layout(
+                    egui::vec2(left_w, row_h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(left_w);
+                        let has = kreate_ops::mode::Has::of(doc);
+                        let name =
+                            |kind: Mode| state.catalog.format(kind.label_key(), TextKind::Ui, &[]);
+                        let current = name(mode);
+                        let offered: Vec<Mode> = Mode::ALL
+                            .iter()
+                            .copied()
+                            .filter(|k| *k == mode || (k.offered(has) && k.can_enter(has)))
+                            .collect();
+                        let mut chosen = None;
+                        let mode_w = (left_w - 4.0).clamp(52.0, 180.0);
+                        egui::ComboBox::from_id_salt("phone-mode")
+                            .width(mode_w)
+                            .truncate()
+                            // i18n-exempt: a translated mode name
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                finger_sized(ui);
+                                for kind in &offered {
+                                    if ui.selectable_label(*kind == mode, name(*kind)).clicked()
+                                        && *kind != mode
+                                    {
+                                        chosen = Some(*kind);
+                                    }
+                                }
+                            });
+                        if let Some(kind) = chosen {
+                            state.queue.push(Command::SetMode(kind.tag().to_string()));
                         }
-                    }
-                });
-            if let Some(kind) = chosen {
-                state.queue.push(Command::SetMode(kind.tag().to_string()));
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Words, not ⋮: the interface's font has no such glyph.
-                ui.menu_button(state.catalog.get("phone-more"), |ui| {
-                    finger_sized(ui);
-                    let menus = searchable_menus(
-                        &state.catalog,
-                        mode,
-                        state.select_mode,
-                        history.can_undo(),
-                        history.can_redo(),
-                    );
-                    for menu in menus {
-                        ui.menu_button(&menu.label, |ui| {
+                    },
+                );
+                let right_resp =
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // Words, not ⋮: the interface's font has no such glyph.
+                        let r_more = ui.menu_button(&more_label, |ui| {
                             finger_sized(ui);
-                            draw_nodes(ui, state, l, &menu.nodes);
+                            let menus = searchable_menus(
+                                &state.catalog,
+                                mode,
+                                state.select_mode,
+                                history.can_undo(),
+                                history.can_redo(),
+                            );
+                            for menu in menus {
+                                ui.menu_button(&menu.label, |ui| {
+                                    finger_sized(ui);
+                                    draw_nodes(ui, state, l, &menu.nodes);
+                                });
+                            }
                         });
-                    }
-                });
-                if bar_button(ui, RibbonIcon::Search, true, &state.catalog.get("search-commands"))
-                    .clicked()
+                        let r_search = bar_button(
+                            ui,
+                            RibbonIcon::Search,
+                            true,
+                            &state.catalog.get("search-commands"),
+                        );
+                        if r_search.clicked() {
+                            state.palette.open();
+                        }
+                        let r_redo = bar_button(ui, RibbonIcon::Redo, history.can_redo(), &l.redo);
+                        if r_redo.clicked() {
+                            state.queue.push(Command::Redo);
+                        }
+                        let r_undo = bar_button(ui, RibbonIcon::Undo, history.can_undo(), &l.undo);
+                        if r_undo.clicked() {
+                            state.queue.push(Command::Undo);
+                        }
+                        r_more
+                            .response
+                            .rect
+                            .union(r_search.rect)
+                            .union(r_redo.rect)
+                            .union(r_undo.rect)
+                    });
+                #[cfg(test)]
                 {
-                    state.palette.open();
+                    let left_rect = left_resp.response.rect;
+                    let right_rect = right_resp.inner;
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("test-top-bar-left"), left_rect);
+                        d.insert_temp(egui::Id::new("test-top-bar-right"), right_rect);
+                    });
                 }
-                if bar_button(ui, RibbonIcon::Redo, history.can_redo(), &l.redo).clicked() {
-                    state.queue.push(Command::Redo);
-                }
-                if bar_button(ui, RibbonIcon::Undo, history.can_undo(), &l.undo).clicked() {
-                    state.queue.push(Command::Undo);
-                }
+                #[cfg(not(test))]
+                let _ = (left_resp, right_resp);
             });
         });
-    });
 
     // The tabs along the very bottom: each raises its sheet, and lowers it
     // again when it is already up.
-    Panel::bottom("phone-tabs").show(ui, |ui| {
-        finger_sized(ui);
-        ui.columns(PhoneSheet::ALL.len(), |columns| {
-            for (column, sheet) in columns.iter_mut().zip(PhoneSheet::ALL) {
-                finger_sized(column);
-                let open = state.phone_sheet == Some(sheet);
-                let label = state.catalog.get(sheet.label_key());
-                let button = egui::Button::new(label)
-                    .selected(open)
-                    .min_size(egui::vec2(column.available_width(), 40.0));
-                if column.add(button).clicked() {
-                    state.phone_sheet = (!open).then_some(sheet);
-                }
-            }
-        });
-    });
-
-    // The tools over the tabs: what adds, the three a finger transforms
-    // with, and delete — in object mode. Other modes keep their menus here.
-    Panel::bottom("phone-tools").show(ui, |ui| {
-        finger_sized(ui);
-        egui::ScrollArea::horizontal().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let menus = viewport_menus(l, mode, state.select_mode);
-                if mode.acts_on() == kreate_ops::mode::ActsOn::Objects {
-                    if let Some(add) = menus.iter().find(|m| m.label == l.add_menu) {
-                        ui.menu_button(&add.label, |ui| {
-                            finger_sized(ui);
-                            draw_nodes(ui, state, l, &add.nodes);
-                        });
-                    }
-                    for tool in PhoneTool::ALL {
-                        let on = state.phone_tool == Some(tool);
-                        let label = state.catalog.get(tool.label_key());
-                        if ui.add(egui::Button::new(label).selected(on)).clicked() {
-                            state.phone_tool = (!on).then_some(tool);
-                        }
-                    }
-                    if ui
-                        .add_enabled(
-                            !doc.selection.objects.is_empty(),
-                            egui::Button::new(state.catalog.get("phone-delete")),
-                        )
-                        .clicked()
-                    {
-                        state.queue.run("object.delete", PropertyMap::new());
-                    }
-                } else {
-                    for menu in &menus {
-                        ui.menu_button(&menu.label, |ui| {
-                            finger_sized(ui);
-                            draw_nodes(ui, state, l, &menu.nodes);
-                        });
+    Panel::bottom("phone-tabs")
+        .frame(safe_panel_frame(
+            ui,
+            egui::Margin::symmetric(8, 4),
+            inset_l,
+            0.0,
+            inset_r,
+        ))
+        .show(ui, |ui| {
+            finger_sized(ui);
+            ui.spacing_mut().button_padding = egui::vec2(6.0, 8.0);
+            ui.columns(PhoneSheet::ALL.len(), |columns| {
+                for (column, sheet) in columns.iter_mut().zip(PhoneSheet::ALL) {
+                    finger_sized(column);
+                    column.spacing_mut().button_padding = egui::vec2(6.0, 8.0);
+                    let open = state.phone_sheet == Some(sheet);
+                    let label = state.catalog.get(sheet.label_key());
+                    let button = egui::Button::new(label)
+                        .truncate()
+                        .selected(open)
+                        .min_size(egui::vec2(column.available_width(), 40.0));
+                    if column.add(button).clicked() {
+                        state.phone_sheet = (!open).then_some(sheet);
                     }
                 }
             });
+            if inset_b > 0.0 {
+                ui.add_space(inset_b);
+            }
         });
-    });
+
+    // The tools over the tabs: what adds, the three a finger transforms
+    // with, and delete — in object mode. Edit mode exposes quick Vert/Edge/Face
+    // toggles alongside its menus, and every mode ends with a shading switcher.
+    Panel::bottom("phone-tools")
+        .frame(safe_panel_frame(
+            ui,
+            egui::Margin::symmetric(8, 4),
+            inset_l,
+            0.0,
+            inset_r,
+        ))
+        .show(ui, |ui| {
+            finger_sized(ui);
+            ui.spacing_mut().interact_size.y = 36.0;
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            egui::ScrollArea::horizontal()
+                .id_salt("phone-tools-scroll")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let menus = viewport_menus(l, mode, state.select_mode);
+                        if mode.info().element_buttons {
+                            let prev_spacing = ui.spacing().item_spacing.x;
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for element in kreate_ui::element_icon::Element::ALL {
+                                let index = element.index();
+                                let name = state.catalog.get(element.label_key());
+                                if kreate_ui::element_icon::element_button(
+                                    ui,
+                                    element,
+                                    state.select_mode == index,
+                                )
+                                .on_hover_text(&name)
+                                .clicked()
+                                {
+                                    state.queue.push(Command::SetSelectMode(index));
+                                }
+                            }
+                            ui.spacing_mut().item_spacing.x = prev_spacing;
+                            ui.separator();
+                        }
+                        if mode.acts_on() == kreate_ops::mode::ActsOn::Objects {
+                            if let Some(add) = menus.iter().find(|m| m.label == l.add_menu) {
+                                ui.menu_button(&add.label, |ui| {
+                                    finger_sized(ui);
+                                    draw_nodes(ui, state, l, &add.nodes);
+                                });
+                            }
+                            for tool in PhoneTool::ALL {
+                                let on = state.phone_tool == Some(tool);
+                                let label = state.catalog.get(tool.label_key());
+                                if ui.add(egui::Button::new(label).selected(on)).clicked() {
+                                    state.phone_tool = (!on).then_some(tool);
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    !doc.selection.objects.is_empty(),
+                                    egui::Button::new(state.catalog.get("phone-delete")),
+                                )
+                                .clicked()
+                            {
+                                state.queue.run("object.delete", PropertyMap::new());
+                            }
+                        } else {
+                            for menu in &menus {
+                                ui.menu_button(&menu.label, |ui| {
+                                    finger_sized(ui);
+                                    draw_nodes(ui, state, l, &menu.nodes);
+                                });
+                            }
+                        }
+                        ui.separator();
+                        let current_shading = state.view_status.shading;
+                        ui.menu_button(shading_label(current_shading, l), |ui| {
+                            finger_sized(ui);
+                            for shading in [
+                                kreate_render::ShadingMode::Wireframe,
+                                kreate_render::ShadingMode::Studio,
+                                kreate_render::ShadingMode::Material,
+                                kreate_render::ShadingMode::Rendered,
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        current_shading == shading,
+                                        shading_label(shading, l),
+                                    )
+                                    .clicked()
+                                {
+                                    state.queue.push(Command::SetShading(shading));
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                });
+        });
 
     // The sheet, over the bottom half: its panel, a title and a close.
     let screen_height = ui.ctx().content_rect().height();
+    let usable_height = (screen_height - inset_t - inset_b).max(180.0);
     if let Some(sheet) = state.phone_sheet {
         Panel::bottom("phone-sheet")
+            .frame(safe_panel_frame(
+                ui,
+                base_panel_margin,
+                inset_l,
+                0.0,
+                inset_r,
+            ))
             .resizable(true)
-            .default_size(screen_height * 0.45)
-            .min_size(screen_height * 0.2)
-            .max_size(screen_height * 0.85)
+            .default_size(usable_height * 0.42)
+            .min_size((usable_height * 0.22).min(140.0))
+            .max_size(usable_height * 0.78)
             .show(ui, |ui| {
                 finger_sized(ui);
                 ui.horizontal(|ui| {
@@ -17601,22 +17813,165 @@ fn draw_phone(
     viewport_rect
 }
 
-fn draw_app_bar(ui: &mut Ui, state: &mut ShellState, l: &Labels, can_undo: bool, can_redo: bool) {
-    let theme = kreate_ui::theme::from_ui(ui);
-    ui.spacing_mut().item_spacing.x = 2.0;
-    // Each with its key, as the menus show theirs.
-    let tip = |state: &ShellState, id: &str, label: &str| match state
+/// Exact horizontal room needed by the right-aligned app bar cluster (Search
+/// plus any active recovery, autosave-error, or collaboration badges).
+fn app_bar_right_width(ui: &Ui, state: &ShellState) -> f32 {
+    let spacing = ui.spacing();
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_w = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_string(), font.clone(), egui::Color32::WHITE)
+            .size()
+            .x
+    };
+    let button_w = |text: &str| text_w(text) + spacing.button_padding.x * 2.0 + 4.0;
+    let gap = spacing.item_spacing.x;
+
+    let mut width = bar_button_size(ui).x + 4.0;
+    if !state.recoverable.is_empty() && !state.recovery_banner_dismissed {
+        width += gap + button_w(&state.catalog.get("recover-banner-dismiss"));
+        width += gap + button_w(&state.catalog.get("recover-banner-restore"));
+    }
+    if state.autosave_error.is_some() {
+        width += gap + button_w(&state.catalog.get("autosave-failed-badge"));
+    }
+    if let Some(collab) = &state.collab_view {
+        let count = (collab.peers.len() + 1).to_string();
+        let badge = state.catalog.format(
+            if collab.live {
+                "collab-badge-live"
+            } else {
+                "collab-badge-connecting"
+            },
+            TextKind::Ui,
+            &[("count", count.as_str())],
+        );
+        width += gap + button_w(&badge);
+    }
+    width
+}
+
+/// The desktop and tablet application title bar: menus, quick actions, document
+/// tab, and right-aligned search/status badges. Collapses top-level menus into
+/// a single `Menus` dropdown on narrow/tablet screens and reserves exact room
+/// for the right-aligned controls so left and right sides never overlap.
+fn draw_top_menu_bar(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    l: &Labels,
+    can_undo: bool,
+    can_redo: bool,
+) {
+    flat_buttons(ui);
+    if state.touch {
+        ui.spacing_mut().interact_size.y = 36.0;
+        ui.spacing_mut().button_padding = egui::vec2(8.0, 6.0);
+        ui.spacing_mut().item_spacing.x = 4.0;
+    }
+
+    let total_w = ui.available_width();
+    let right_w = app_bar_right_width(ui, state);
+    let left_w = (total_w - right_w - 6.0).max(48.0);
+    let row_h = ui.spacing().interact_size.y.max(bar_button_size(ui).y);
+    let collapse_menus = total_w < if state.touch { 920.0 } else { 780.0 };
+    let show_doc_tab = total_w >= if state.touch { 660.0 } else { 540.0 };
+    let doc_max_w = (total_w * 0.22).clamp(72.0, 220.0);
+
+    ui.horizontal(|ui| {
+        let left_resp = ui.allocate_ui_with_layout(
+            egui::vec2(left_w, row_h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("app-bar-left")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .max_width(left_w)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if collapse_menus {
+                                let more_label = state.catalog.get("phone-more");
+                                ui.menu_button(more_label, |ui| {
+                                    if state.touch {
+                                        finger_sized(ui);
+                                    }
+                                    for menu in top_bar_menus(l, can_undo, can_redo) {
+                                        ui.menu_button(&menu.label, |ui| {
+                                            if state.touch {
+                                                finger_sized(ui);
+                                            }
+                                            draw_nodes(ui, state, l, &menu.nodes);
+                                        });
+                                    }
+                                });
+                            } else {
+                                // File and Edit, from the same tree F3 searches.
+                                for menu in top_bar_menus(l, can_undo, can_redo) {
+                                    ui.menu_button(&menu.label, |ui| {
+                                        if state.touch {
+                                            finger_sized(ui);
+                                        }
+                                        draw_nodes(ui, state, l, &menu.nodes);
+                                    });
+                                }
+                            }
+                            ui.separator();
+                            draw_app_bar_left(
+                                ui,
+                                state,
+                                l,
+                                can_undo,
+                                can_redo,
+                                show_doc_tab,
+                                doc_max_w,
+                            );
+                        });
+                    });
+            },
+        );
+        let right_resp = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            draw_app_bar_right(ui, state)
+        });
+        #[cfg(test)]
+        {
+            let left_rect = left_resp.response.rect;
+            let right_rect = right_resp.inner;
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new("test-top-bar-left"), left_rect);
+                d.insert_temp(egui::Id::new("test-top-bar-right"), right_rect);
+            });
+        }
+        #[cfg(not(test))]
+        let _ = (left_resp, right_resp);
+    });
+}
+
+fn app_bar_tip(state: &ShellState, id: &str, label: &str) -> String {
+    match state
         .command_info
         .get(id)
         .map(|info| info.shortcut.as_str())
     {
         Some(keys) if !keys.is_empty() => format!("{label}  ({keys})"),
         _ => label.to_string(),
-    };
+    }
+}
+
+fn draw_app_bar_left(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    l: &Labels,
+    can_undo: bool,
+    can_redo: bool,
+    show_doc_tab: bool,
+    doc_max_w: f32,
+) {
+    let theme = kreate_ui::theme::from_ui(ui);
+    ui.spacing_mut().item_spacing.x = if state.touch { 4.0 } else { 2.0 };
+    // Each with its key, as the menus show theirs.
     let (save, undo, redo) = (
-        tip(state, "file.save", &l.file_save),
-        tip(state, "edit.undo", &l.undo),
-        tip(state, "edit.redo", &l.redo),
+        app_bar_tip(state, "file.save", &l.file_save),
+        app_bar_tip(state, "edit.undo", &l.undo),
+        app_bar_tip(state, "edit.redo", &l.redo),
     );
     if bar_button(ui, RibbonIcon::Save, true, &save).clicked() {
         state.queue.push(Command::SaveDocument);
@@ -17642,7 +17997,7 @@ fn draw_app_bar(ui: &mut Ui, state: &mut ShellState, l: &Labels, can_undo: bool,
     {
         state.viewport_only = !state.viewport_only;
     }
-    let prefs_tip = tip(
+    let prefs_tip = app_bar_tip(
         state,
         "app.preferences",
         &state.catalog.get("op-app-preferences"),
@@ -17685,117 +18040,128 @@ fn draw_app_bar(ui: &mut Ui, state: &mut ShellState, l: &Labels, can_undo: bool,
             state.queue.push(Command::OpenAiChat);
         }
     }
-    ui.add_space(10.0);
-    // The document, as a tab: its name, and a dot while it has changes no
-    // save has kept.
-    let (modified, name) = match state.document_title.strip_prefix('*') {
-        Some(name) => (true, name.to_string()),
-        None => (false, state.document_title.clone()),
-    };
-    egui::Frame::new()
-        .fill(theme.sunken)
-        .stroke(egui::Stroke::new(1.0, theme.border))
-        .corner_radius(egui::CornerRadius {
-            nw: 6,
-            ne: 6,
-            sw: 0,
-            se: 0,
-        })
-        .inner_margin(egui::Margin::symmetric(10, 2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                // i18n-exempt: the user's own file name
-                ui.label(egui::RichText::new(name).color(theme.text));
-                if modified {
-                    let (dot, _) =
-                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 3.0, theme.accent);
-                }
+    if show_doc_tab {
+        ui.add_space(10.0);
+        // The document, as a tab: its name, and a dot while it has changes no
+        // save has kept.
+        let (modified, name) = match state.document_title.strip_prefix('*') {
+            Some(name) => (true, name.to_string()),
+            None => (false, state.document_title.clone()),
+        };
+        egui::Frame::new()
+            .fill(theme.sunken)
+            .stroke(egui::Stroke::new(1.0, theme.border))
+            .corner_radius(egui::CornerRadius {
+                nw: 6,
+                ne: 6,
+                sw: 0,
+                se: 0,
+            })
+            .inner_margin(egui::Margin::symmetric(10, 2))
+            .show(ui, |ui| {
+                ui.set_max_width(doc_max_w);
+                ui.horizontal(|ui| {
+                    // i18n-exempt: the user's own file name
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(name).color(theme.text)).truncate(),
+                    );
+                    if modified {
+                        let (dot, _) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.0, theme.accent);
+                    }
+                });
             });
-        });
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let search_name = state
-            .command_info
-            .get("app.search")
-            .map(|i| i.name.clone())
-            .unwrap_or_else(|| state.catalog.get("search-commands"));
-        let search_tip = tip(state, "app.search", &search_name);
-        if bar_button(ui, RibbonIcon::Search, true, &search_tip).clicked() {
-            state.palette.open();
+    }
+}
+
+fn draw_app_bar_right(ui: &mut Ui, state: &mut ShellState) -> egui::Rect {
+    let theme = kreate_ui::theme::from_ui(ui);
+    let search_name = state
+        .command_info
+        .get("app.search")
+        .map(|i| i.name.clone())
+        .unwrap_or_else(|| state.catalog.get("search-commands"));
+    let search_tip = app_bar_tip(state, "app.search", &search_name);
+    let search_resp = bar_button(ui, RibbonIcon::Search, true, &search_tip);
+    let mut bounds = search_resp.rect;
+    if search_resp.clicked() {
+        state.palette.open();
+    }
+    if !state.recoverable.is_empty() && !state.recovery_banner_dismissed {
+        let latest_name = state.recoverable[0].name.clone();
+        let latest_path = state.recoverable[0].path.clone();
+        let prompt = state.catalog.format(
+            "recover-banner-prompt",
+            TextKind::Ui,
+            &[
+                ("name", latest_name.as_str()),
+                ("count", &state.recoverable.len().to_string()),
+            ],
+        );
+        let dismiss = ui.small_button(state.catalog.get("recover-banner-dismiss"));
+        bounds = bounds.union(dismiss.rect);
+        if dismiss.clicked() {
+            state.recovery_banner_dismissed = true;
         }
-        if !state.recoverable.is_empty() && !state.recovery_banner_dismissed {
-            let latest_name = state.recoverable[0].name.clone();
-            let latest_path = state.recoverable[0].path.clone();
-            let prompt = state.catalog.format(
-                "recover-banner-prompt",
-                TextKind::Ui,
-                &[
-                    ("name", latest_name.as_str()),
-                    ("count", &state.recoverable.len().to_string()),
-                ],
-            );
-            if ui
-                .small_button(state.catalog.get("recover-banner-dismiss"))
-                .clicked()
-            {
-                state.recovery_banner_dismissed = true;
-            }
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new(state.catalog.get("recover-banner-restore"))
-                            .color(theme.accent)
-                            .strong(),
-                    )
-                    .stroke(egui::Stroke::new(1.0, theme.accent)),
+        let restore = ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(state.catalog.get("recover-banner-restore"))
+                        .color(theme.accent)
+                        .strong(),
                 )
-                .on_hover_text(prompt)
-                .clicked()
-            {
-                state
-                    .queue
-                    .push(Command::RecoverDocument { path: latest_path });
-            }
+                .stroke(egui::Stroke::new(1.0, theme.accent)),
+            )
+            .on_hover_text(prompt);
+        bounds = bounds.union(restore.rect);
+        if restore.clicked() {
+            state
+                .queue
+                .push(Command::RecoverDocument { path: latest_path });
         }
-        if let Some(err) = state.autosave_error.clone() {
-            let warn = egui::Color32::from_rgb(235, 110, 80);
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new(state.catalog.get("autosave-failed-badge"))
-                            .color(warn)
-                            .strong(),
-                    )
-                    .stroke(egui::Stroke::new(1.0, warn)),
+    }
+    if let Some(err) = state.autosave_error.clone() {
+        let warn = egui::Color32::from_rgb(235, 110, 80);
+        let badge = ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(state.catalog.get("autosave-failed-badge"))
+                        .color(warn)
+                        .strong(),
                 )
-                .on_hover_text(err)
-                .clicked()
-            {
-                state.autosave_error = None;
-            }
+                .stroke(egui::Stroke::new(1.0, warn)),
+            )
+            .on_hover_text(err);
+        bounds = bounds.union(badge.rect);
+        if badge.clicked() {
+            state.autosave_error = None;
         }
-        if let Some(collab) = &state.collab_view {
-            let count = (collab.peers.len() + 1).to_string();
-            let badge = state.catalog.format(
-                if collab.live {
-                    "collab-badge-live"
-                } else {
-                    "collab-badge-connecting"
-                },
-                TextKind::Ui,
-                &[("count", count.as_str())],
-            );
-            let dot_color = if collab.live {
-                egui::Color32::from_rgb(0x4c, 0xd9, 0x64)
+    }
+    if let Some(collab) = &state.collab_view {
+        let count = (collab.peers.len() + 1).to_string();
+        let badge = state.catalog.format(
+            if collab.live {
+                "collab-badge-live"
             } else {
-                theme.info
-            };
-            let rich = egui::RichText::new(badge).color(dot_color).strong();
-            if ui.button(rich).clicked() {
-                state.collab.open = true;
-            }
+                "collab-badge-connecting"
+            },
+            TextKind::Ui,
+            &[("count", count.as_str())],
+        );
+        let dot_color = if collab.live {
+            egui::Color32::from_rgb(0x4c, 0xd9, 0x64)
+        } else {
+            theme.info
+        };
+        let rich = egui::RichText::new(badge).color(dot_color).strong();
+        let resp = ui.button(rich);
+        bounds = bounds.union(resp.rect);
+        if resp.clicked() {
+            state.collab.open = true;
         }
-    });
+    }
+    bounds
 }
 
 /// The toolbar under the application bar, as Fusion lays it out: the
@@ -17813,11 +18179,17 @@ fn draw_ribbon(
 ) {
     use kreate_ops::operator::Mode;
     let theme = kreate_ui::theme::from_ui(ui);
+    let [inset_l, _, inset_r, _] = state.safe_insets;
     Panel::top("ribbon")
         .frame(
             egui::Frame::new()
                 .fill(theme.base)
-                .inner_margin(egui::Margin::symmetric(8, 4)),
+                .inner_margin(egui::Margin {
+                    left: (8.0 + inset_l).round().clamp(0.0, 120.0) as i8,
+                    right: (8.0 + inset_r).round().clamp(0.0, 120.0) as i8,
+                    top: 4,
+                    bottom: 4,
+                }),
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -20614,10 +20986,17 @@ fn draw_preferences_window(
     }
     let mut open = state.preferences_open;
     let title = state.catalog.get("op-app-preferences");
+    let screen = ctx.content_rect();
+    let [inset_l, inset_t, inset_r, inset_b] = state.safe_insets;
+    let avail_w = (screen.width() - inset_l - inset_r - 16.0).max(240.0);
+    let avail_h = (screen.height() - inset_t - inset_b - 24.0).max(220.0);
+    let default_size = egui::vec2(680.0f32.min(avail_w), 520.0f32.min(avail_h));
+    let min_size = egui::vec2(480.0f32.min(avail_w), 340.0f32.min(avail_h));
     let shown = egui::Window::new(title)
         .id(egui::Id::new("preferences-window"))
-        .default_size(egui::vec2(680.0, 520.0))
-        .min_size(egui::vec2(480.0, 340.0))
+        .default_size(default_size)
+        .min_size(min_size)
+        .max_size(egui::vec2(avail_w, avail_h))
         .collapsible(false)
         .open(&mut open)
         .show(ctx, |ui| {
@@ -20664,17 +21043,19 @@ fn draw_export_dialog(ctx: &egui::Context, state: &mut ShellState, doc: &Documen
     let continue_lbl = state.catalog.get("export-continue");
     let cancel_lbl = state.catalog.get("export-cancel");
     let has_selection = !doc.selection.is_empty();
+    let max_dialog_w = (ctx.content_rect().width() - 32.0).max(220.0);
     let shown = egui::Window::new(title)
         .id(egui::Id::new("export-options-dialog"))
         .collapsible(false)
         .resizable(false)
+        .max_width(max_dialog_w)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .open(&mut open)
         .show(ctx, |ui| {
-            ui.set_min_width(320.0);
+            ui.set_min_width(320.0f32.min(max_dialog_w));
             if supports_scope {
                 ui.label(&scope_lbl);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut dialog.selected_only, false, &scope_vis);
                     ui.add_enabled_ui(has_selection, |ui| {
                         ui.selectable_value(&mut dialog.selected_only, true, &scope_sel);
@@ -20685,7 +21066,7 @@ fn draw_export_dialog(ctx: &egui::Context, state: &mut ShellState, doc: &Documen
             if supports_unit {
                 ui.label(&unit_lbl);
                 let unit_choices = [scene_unit_lbl.as_str(), "mm", "cm", "m", "in"];
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (idx, name) in unit_choices.iter().enumerate() {
                         // i18n-exempt: standard SI/imperial unit symbols and translated Scene Unit
                         ui.selectable_value(&mut dialog.unit_choice, idx, *name);
@@ -22927,5 +23308,169 @@ mod parameter_labels {
         assert!(super::matches_outliner_query("큐브", "ㅋㅂ"));
         assert!(super::matches_outliner_query("메인 카메라", "ㅋㅁㄹ"));
         assert!(!super::matches_outliner_query("큐브", "ㅋㅁ"));
+    }
+}
+
+#[cfg(test)]
+mod mobile_layout {
+    use super::*;
+
+    fn run_layout_case(
+        size: [f32; 2],
+        locale: &str,
+        phone: bool,
+        touch: bool,
+        safe_insets: [f32; 4],
+        mode: kreate_ops::operator::Mode,
+        autosave_error: bool,
+    ) -> (egui::Rect, egui::Rect, egui::Rect) {
+        let [width, height] = size;
+        let ctx = egui::Context::default();
+        kreate_ui::install_fonts(&ctx);
+        kreate_ui::Theme::new(
+            kreate_ui::Appearance::default(),
+            kreate_ui::Density::default(),
+        )
+        .install(&ctx);
+        let mut state = ShellState::with_catalog(load_catalog(locale));
+        state.layout_force = Some(phone);
+        state.touch = touch;
+        state.safe_insets = safe_insets;
+        state.welcome_open = false;
+        state.document_title = "*very_long_mechanical_assembly_v12.kreate".to_string();
+        if autosave_error {
+            state.autosave_error = Some("disk full".to_string());
+        }
+        let mut doc = Document::new();
+        let cube = doc.add_mesh_object("Cube", kreate_mesh::primitives::cube(1.0));
+        doc.selection.objects.push(cube);
+        doc.selection.active = Some(cube);
+        let mut registry = kreate_ops::OperatorRegistry::new();
+        kreate_ops::register_builtin(&mut registry);
+        let history = kreate_ops::History::new();
+        let keymap = kreate_input::presets::load(kreate_input::Preset::default());
+        let overrides = std::collections::BTreeMap::new();
+
+        let mut viewport = egui::Rect::ZERO;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                viewport = draw(
+                    ui,
+                    &mut state,
+                    &doc,
+                    &registry,
+                    &history,
+                    &keymap,
+                    kreate_input::Preset::default(),
+                    &overrides,
+                    mode,
+                    None,
+                );
+            });
+        }
+        let left = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-top-bar-left")))
+            .expect("top bar left rect recorded");
+        let right = ctx
+            .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-top-bar-right")))
+            .expect("top bar right rect recorded");
+        (left, right, viewport)
+    }
+
+    #[test]
+    fn phone_portrait_title_bar_never_overlaps_and_respects_safe_insets() {
+        for (w, h, locale, mode) in [
+            (320.0, 640.0, "ko-KR", kreate_ops::operator::Mode::Object),
+            (360.0, 800.0, "ko-KR", kreate_ops::operator::Mode::Object),
+            (360.0, 800.0, "ko-KR", kreate_ops::operator::Mode::EditMesh),
+            (360.0, 800.0, "en", kreate_ops::operator::Mode::TexturePaint),
+        ] {
+            let insets = [0.0, 36.0, 0.0, 24.0];
+            let (left, right, viewport) =
+                run_layout_case([w, h], locale, true, true, insets, mode, false);
+            assert!(
+                left.max.x <= right.min.x + 0.5,
+                "{w}x{h} ({locale}, {mode:?}): title bar left ({left:?}) overlaps right ({right:?})"
+            );
+            assert!(
+                left.min.y >= insets[1] - 0.5 && right.min.y >= insets[1] - 0.5,
+                "{w}x{h}: title bar did not clear top safe inset ({left:?}, {right:?})"
+            );
+            assert!(
+                viewport.height() > 200.0 && viewport.max.y <= h - insets[3],
+                "{w}x{h}: viewport ({viewport:?}) did not stay clear of bottom inset"
+            );
+        }
+    }
+
+    #[test]
+    fn phone_landscape_title_bar_clears_side_cutout_without_overlap() {
+        let insets = [36.0, 0.0, 12.0, 20.0];
+        let (left, right, viewport) = run_layout_case(
+            [844.0, 390.0],
+            "ko-KR",
+            true,
+            true,
+            insets,
+            kreate_ops::operator::Mode::Object,
+            false,
+        );
+        assert!(
+            left.min.x >= insets[0] - 0.5,
+            "landscape left cutout ignored: {left:?}"
+        );
+        assert!(
+            right.max.x <= 844.0 - insets[2] + 0.5,
+            "landscape right cutout ignored: {right:?}"
+        );
+        assert!(
+            left.max.x <= right.min.x + 0.5,
+            "landscape title bar overlaps: left={left:?} right={right:?}"
+        );
+        assert!(
+            viewport.height() > 140.0,
+            "landscape viewport crushed: {viewport:?}"
+        );
+    }
+
+    #[test]
+    fn tablet_and_narrow_desktop_title_bar_never_overlaps() {
+        for (w, h, touch, autosave_error) in [
+            (600.0, 900.0, true, false),
+            (640.0, 960.0, true, true),
+            (780.0, 600.0, true, false),
+            (700.0, 600.0, false, true),
+            (1280.0, 720.0, false, false),
+        ] {
+            let insets = [0.0, 28.0, 0.0, 16.0];
+            let (left, right, viewport) = run_layout_case(
+                [w, h],
+                "ko-KR",
+                false,
+                touch,
+                insets,
+                kreate_ops::operator::Mode::Object,
+                autosave_error,
+            );
+            assert!(
+                left.max.x <= right.min.x + 0.5,
+                "{w}x{h} (touch={touch}, err={autosave_error}): desktop/tablet top bar overlaps: left={left:?} right={right:?}"
+            );
+            assert!(
+                left.min.y >= insets[1] - 0.5 && right.min.y >= insets[1] - 0.5,
+                "{w}x{h}: top bar did not clear status bar inset ({left:?}, {right:?})"
+            );
+            assert!(
+                viewport.height() > 120.0,
+                "{w}x{h}: viewport crushed ({viewport:?})"
+            );
+        }
     }
 }

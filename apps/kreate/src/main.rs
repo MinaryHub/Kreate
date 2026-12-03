@@ -16002,6 +16002,10 @@ impl App {
                         active_range_chars: None,
                     }));
             }
+            #[cfg(target_os = "android")]
+            {
+                ui_state.safe_insets = kreate::android::safe_insets();
+            }
             self.egui_ctx.run_ui(raw_input, |ui| {
                 viewport_rect = shell::draw(
                     ui, ui_state, doc, registry, history, keymap, preset, overrides, mode, image,
