@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-03
+
 ### Added
 
 - **Android safe-area insets & mobile usability upgrades**: bridged Android
@@ -1411,7 +1413,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.20.1...HEAD
+[0.20.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.20.1
 [0.20.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.20.0
 [0.19.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.19.1
 [0.19.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.19.0
