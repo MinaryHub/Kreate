@@ -1175,14 +1175,50 @@ fn ctrl_plus_and_ctrl_l_grow_through_the_operator() {
             .count(),
         1
     );
+    // Select Linked in Face mode selects only the 4 directly edge-adjacent faces (5 total, not opposite face).
     run(
         &mut doc,
         &ctx,
         "mesh.select",
-        &[("action", PropertyValue::Enum(8))],
+        &[
+            ("action", PropertyValue::Enum(8)),
+            ("mode", PropertyValue::Enum(2)),
+        ],
     )
     .unwrap();
-    assert!(flags(&doc, names::SELECT_FACE).iter().all(|s| *s));
+    assert_eq!(
+        flags(&doc, names::SELECT_FACE)
+            .iter()
+            .filter(|s| **s)
+            .count(),
+        5
+    );
+    // Select Linked in Edge mode selects only edges directly sharing a vertex with the selected edge.
+    select(&mut doc, names::SELECT_EDGE, Domain::Edge, &[0]);
+    run(
+        &mut doc,
+        &ctx,
+        "mesh.select",
+        &[
+            ("action", PropertyValue::Enum(8)),
+            ("mode", PropertyValue::Enum(1)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        flags(&doc, names::SELECT_EDGE)
+            .iter()
+            .filter(|s| **s)
+            .count(),
+        5
+    );
+    assert_eq!(
+        flags(&doc, names::SELECT_FACE)
+            .iter()
+            .filter(|s| **s)
+            .count(),
+        0
+    );
 }
 
 #[test]

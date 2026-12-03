@@ -2902,7 +2902,7 @@ impl Operator for SelectElements {
                     match params.action {
                         6 => selection::select_more(mesh, mode, &corner_edges),
                         7 => selection::select_less(mesh, mode, &corner_edges),
-                        _ => selection::select_linked(mesh, &corner_edges),
+                        _ => selection::select_linked(mesh, mode, &corner_edges),
                     }
                 })? {
                     OpResult::Finished

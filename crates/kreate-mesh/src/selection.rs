@@ -700,45 +700,133 @@ pub fn select_linked_from(mesh: &mut MeshData, seed: &[u32], deselect: bool) -> 
     (selected(mesh, Domain::Point), selected(mesh, Domain::Face)) != before
 }
 
-/// Selects every piece the selection touches — `Ctrl+L`: all that is joined to
-/// a selected vertex by edges, through visible edges only. `false` when
-/// nothing was added.
-pub fn select_linked(mesh: &mut MeshData, corner_edges: &[u32]) -> bool {
+/// Selects elements directly connected (1-hop) to the current selection —
+/// `Ctrl+L` / Select → Linked — respecting the active element mode and
+/// skipping hidden geometry:
+/// - **Edge mode**: selects visible edges directly sharing a vertex with any
+///   selected edge (without pulling in unrelated edges or faces).
+/// - **Face mode**: selects visible faces directly sharing an edge with any
+///   selected face (excluding faces that only touch at a corner vertex).
+/// - **Vertex mode**: selects visible vertices directly connected by a visible
+///   edge to any selected vertex.
+///
+/// Returns `false` when nothing new was added.
+pub fn select_linked(mesh: &mut MeshData, mode: SelectMode, corner_edges: &[u32]) -> bool {
     ensure_layers(mesh);
-    let verts = selected_flags(mesh, Domain::Point);
+    let nv = mesh.num_verts() as usize;
+    let ne = mesh.num_edges() as usize;
+    let nf = mesh.num_faces() as usize;
+    let hidden_verts = hidden_flags(mesh, Domain::Point);
     let hidden_edges = hidden_flags(mesh, Domain::Edge);
-    let n = verts.len();
-    let mut parent: Vec<u32> = (0..n as u32).collect();
-    fn root(parent: &mut [u32], mut v: u32) -> u32 {
-        while parent[v as usize] != v {
-            parent[v as usize] = parent[parent[v as usize] as usize];
-            v = parent[v as usize];
+    let hidden_faces = hidden_flags(mesh, Domain::Face);
+
+    match mode {
+        SelectMode::Edge => {
+            let mut edges = selected_flags(mesh, Domain::Edge);
+            edges.resize(ne, false);
+            let before = edges.iter().filter(|s| **s).count();
+
+            let mut seed_verts = vec![false; nv];
+            for (e, [a, b]) in mesh.edges().iter().enumerate() {
+                if edges[e] && !hidden_edges[e] {
+                    let (a, b) = (*a as usize, *b as usize);
+                    if a < nv && !hidden_verts[a] {
+                        seed_verts[a] = true;
+                    }
+                    if b < nv && !hidden_verts[b] {
+                        seed_verts[b] = true;
+                    }
+                }
+            }
+
+            for (e, [a, b]) in mesh.edges().iter().enumerate() {
+                if hidden_edges[e] {
+                    continue;
+                }
+                let (a, b) = (*a as usize, *b as usize);
+                if a < nv
+                    && b < nv
+                    && !hidden_verts[a]
+                    && !hidden_verts[b]
+                    && (seed_verts[a] || seed_verts[b])
+                {
+                    edges[e] = true;
+                }
+            }
+
+            write(mesh, Domain::Edge, edges);
+            flush_with(mesh, SelectMode::Edge, corner_edges);
+            selected(mesh, Domain::Edge).len() != before
         }
-        v
+        SelectMode::Face => {
+            let mut faces = selected_flags(mesh, Domain::Face);
+            faces.resize(nf, false);
+            let before = faces.iter().filter(|s| **s).count();
+
+            // Mark every visible boundary edge of the currently selected faces.
+            let mut seed_edges = vec![false; ne];
+            for f in 0..nf {
+                if !faces[f] || hidden_faces[f] {
+                    continue;
+                }
+                for c in mesh.face_corner_range(f as u32) {
+                    if let Some(&e) = corner_edges.get(c) {
+                        let e = e as usize;
+                        if e < ne && !hidden_edges[e] {
+                            seed_edges[e] = true;
+                        }
+                    }
+                }
+            }
+
+            // Select only visible faces that directly share one of those edges.
+            for f in 0..nf {
+                if faces[f] || hidden_faces[f] {
+                    continue;
+                }
+                let touches_edge = mesh.face_corner_range(f as u32).any(|c| {
+                    corner_edges
+                        .get(c)
+                        .is_some_and(|&e| (e as usize) < ne && seed_edges[e as usize])
+                });
+                if touches_edge {
+                    faces[f] = true;
+                }
+            }
+
+            write(mesh, Domain::Point, vec![false; nv]);
+            write(mesh, Domain::Edge, vec![false; ne]);
+            write(mesh, Domain::Face, faces);
+            flush_with(mesh, SelectMode::Face, corner_edges);
+            selected(mesh, Domain::Face).len() != before
+        }
+        SelectMode::Vert => {
+            let mut verts = selected_flags(mesh, Domain::Point);
+            verts.resize(nv, false);
+            let before = verts.iter().filter(|s| **s).count();
+
+            let mut grown = verts.clone();
+            for (e, [a, b]) in mesh.edges().iter().enumerate() {
+                if hidden_edges[e] {
+                    continue;
+                }
+                let (a, b) = (*a as usize, *b as usize);
+                if a < nv
+                    && b < nv
+                    && !hidden_verts[a]
+                    && !hidden_verts[b]
+                    && (verts[a] || verts[b])
+                {
+                    grown[a] = true;
+                    grown[b] = true;
+                }
+            }
+
+            write(mesh, Domain::Point, grown);
+            flush_with(mesh, SelectMode::Vert, corner_edges);
+            selected(mesh, Domain::Point).len() != before
+        }
     }
-    for (e, [a, b]) in mesh.edges().iter().enumerate() {
-        if hidden_edges[e] {
-            continue;
-        }
-        let (ra, rb) = (root(&mut parent, *a), root(&mut parent, *b));
-        if ra != rb {
-            parent[ra as usize] = rb;
-        }
-    }
-    let mut reached = vec![false; n];
-    for (v, on) in verts.iter().enumerate() {
-        if *on {
-            let r = root(&mut parent, v as u32);
-            reached[r as usize] = true;
-        }
-    }
-    let before = selected(mesh, Domain::Point).len();
-    let grown: Vec<bool> = (0..n)
-        .map(|v| reached[root(&mut parent, v as u32) as usize])
-        .collect();
-    write(mesh, Domain::Point, grown);
-    flush_with(mesh, SelectMode::Vert, corner_edges);
-    selected(mesh, Domain::Point).len() != before
 }
 
 /// What Select Similar compares — Blender's Shift+G, per element type.
@@ -1161,7 +1249,47 @@ mod hide_tests {
     }
 
     #[test]
-    fn linked_takes_the_whole_piece_and_nothing_else() {
+    fn linked_selects_only_directly_connected_edges_faces_and_verts() {
+        // 3x3 grid of 9 quads (16 verts, 24 edges, 9 faces)
+        let mut grid = grid();
+        let ce = grid.corner_edges();
+        let middle = (0..grid.num_faces())
+            .find(|f| {
+                grid.face_verts(*f).iter().all(|v| {
+                    grid.positions()[*v as usize].x.abs() < 1.0
+                        && grid.positions()[*v as usize].y.abs() < 1.0
+                })
+            })
+            .expect("a middle face");
+
+        // Face mode: only the 4 faces directly sharing an edge with `middle`
+        // are added (5 total), NOT the 4 diagonal corner faces and NOT all 9.
+        set_selected(&mut grid, Domain::Face, middle, true);
+        flush_with(&mut grid, SelectMode::Face, &ce);
+        assert!(select_linked(&mut grid, SelectMode::Face, &ce));
+        assert_eq!(selected(&grid, Domain::Face).len(), 5);
+
+        // Edge mode on a cube (12 edges, 6 faces): 1 edge expands only to the
+        // 4 edges directly meeting its 2 endpoints (5 edges total, 0 faces).
+        let mut cube = primitives::cube(1.0);
+        let cube_ce = cube.corner_edges();
+        set_selected(&mut cube, Domain::Edge, 0, true);
+        flush_with(&mut cube, SelectMode::Edge, &cube_ce);
+        assert!(select_linked(&mut cube, SelectMode::Edge, &cube_ce));
+        assert_eq!(selected(&cube, Domain::Edge).len(), 5);
+        assert_eq!(selected(&cube, Domain::Face).len(), 0);
+
+        // Vertex mode on the 3x3 grid: 1 interior vertex expands only to its
+        // 4 direct edge-connected neighbors (5 vertices total, NOT 9).
+        select_none(&mut grid);
+        let centre_vert = grid.face_verts(middle)[0];
+        set_selected(&mut grid, Domain::Point, centre_vert, true);
+        flush_with(&mut grid, SelectMode::Vert, &ce);
+        assert!(select_linked(&mut grid, SelectMode::Vert, &ce));
+        assert_eq!(selected(&grid, Domain::Point).len(), 5);
+
+        // Disconnected pieces: direct-linked selection never crosses to an
+        // unconnected piece and returns false once no new neighbors remain.
         let mut a = primitives::cube(1.0);
         let b = primitives::cube(1.0);
         let n = a.num_verts();
@@ -1170,14 +1298,15 @@ mod hide_tests {
             transform: glam::DAffine3::IDENTITY,
         };
         a = crate::edit::join::join(&[part(&a), part(&b)]).0;
-        let ce = a.corner_edges();
-        set_selected(&mut a, Domain::Point, 0, true);
-        assert!(select_linked(&mut a, &ce));
-        let sel = selected(&a, Domain::Point);
-        assert_eq!(sel.len() as u32, n, "{sel:?}");
-        assert!(sel.iter().all(|v| *v < n));
+        let a_ce = a.corner_edges();
+        set_selected(&mut a, Domain::Face, 0, true);
+        flush_with(&mut a, SelectMode::Face, &a_ce);
+        assert!(select_linked(&mut a, SelectMode::Face, &a_ce));
+        assert_eq!(selected(&a, Domain::Face).len(), 5);
+        assert!(selected(&a, Domain::Point).iter().all(|v| *v < n));
+        assert!(select_linked(&mut a, SelectMode::Face, &a_ce));
         assert_eq!(selected(&a, Domain::Face).len(), 6);
-        assert!(!select_linked(&mut a, &ce));
+        assert!(!select_linked(&mut a, SelectMode::Face, &a_ce));
     }
 }
 
