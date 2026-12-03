@@ -10,6 +10,30 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **Android safe-area insets & mobile usability upgrades**: bridged Android
+  system bar, display cutout (camera hole/notch), and soft keyboard (IME)
+  insets through `KreateActivity` so top and bottom panels never sit behind
+  system chrome; adopted Android's `sw600dp` smallest-width rule so landscape
+  phones keep the phone layout; enlarged top-bar touch targets (`36×36`),
+  added one-tap Edit Mode **Vertex / Edge / Face** buttons and a **Shading**
+  mode switcher to the mobile tool strip, and enabled mobile-clamped
+  **Preferences** and **Export Options** dialogs.
+
+### Fixed
+
+- **Title bar menu overlap on mobile, tablets & narrow windows**: reserved
+  exact width for right-aligned top-bar controls (`Undo`/`Redo`/`Search`/
+  `Menus` on phones; `Search` and status badges on tablets/desktops), capped
+  and truncated the mobile mode dropdown, collapsed `File`/`Edit`/`Render`/
+  `Help` into a single **Menus** button on narrow screens, and constrained
+  welcome/adjust/command-palette popups so controls never collide or clip.
+- **Mesh `Select > Linked` direct adjacency**: updated **Select Linked** in
+  Edit Mode to expand only to elements directly connected to the current
+  selection (1-hop adjacent edges, faces, or vertices) rather than flooding
+  the entire connected mesh island.
+
 ## [0.20.0] - 2026-12-02
 
 ### Added
