@@ -338,6 +338,26 @@ impl Image {
         self.tiles.iter().filter(|t| t.is_some()).count()
     }
 
+    /// Heap bytes owned exclusively by this `Image` (`Arc::strong_count == 1`
+    /// tiles plus the tile pointer table).
+    pub fn uniquely_held_bytes(&self) -> usize {
+        let tile_bytes = TILE as usize * TILE as usize * 4;
+        let unique_tiles = self
+            .tiles
+            .iter()
+            .filter(|t| t.as_ref().is_some_and(|arc| Arc::strong_count(arc) == 1))
+            .count();
+        self.tiles.capacity() * std::mem::size_of::<Option<Arc<Tile>>>() + unique_tiles * tile_bytes
+    }
+
+    /// Total pixel bytes across all resident tiles (for deduplicated snapshot
+    /// accounting across an undo stack).
+    pub fn total_tile_bytes(&self) -> usize {
+        let tile_bytes = TILE as usize * TILE as usize * 4;
+        self.tiles.capacity() * std::mem::size_of::<Option<Arc<Tile>>>()
+            + self.resident_tiles() * tile_bytes
+    }
+
     fn index_of(&self, tile_x: u32, tile_y: u32) -> Option<usize> {
         let (across, down) = self.tile_counts();
         if tile_x >= across || tile_y >= down {

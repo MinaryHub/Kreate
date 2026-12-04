@@ -1081,6 +1081,9 @@ struct UniformRing {
     /// Distance between slots, rounded up to the device's alignment.
     stride: u32,
     capacity: u32,
+    /// Reusable CPU staging slice so all object uniforms upload in one
+    /// `queue.write_buffer` call per ring instead of one call per object.
+    staging: Vec<u8>,
 }
 
 impl UniformRing {
@@ -1118,11 +1121,33 @@ impl UniformRing {
             bind,
             stride: stride as u32,
             capacity: capacity.max(1),
+            staging: Vec::new(),
         }
     }
 
     fn offset(&self, index: u32) -> u32 {
         self.stride * index
+    }
+
+    fn begin_write(&mut self, count: usize) {
+        let needed = count * self.stride as usize;
+        if self.staging.len() < needed {
+            self.staging.resize(needed, 0);
+        }
+    }
+
+    fn write_slot<T: bytemuck::Pod>(&mut self, index: usize, value: &T) {
+        let bytes = bytemuck::bytes_of(value);
+        let start = index * self.stride as usize;
+        self.staging[start..start + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn flush(&self, queue: &wgpu::Queue, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let len = count * self.stride as usize;
+        queue.write_buffer(&self.buffer, 0, &self.staging[..len]);
     }
 
     /// Grows to hold `needed` slots, reallocating only when it must.
@@ -1140,7 +1165,9 @@ impl UniformRing {
         // Geometric growth, so a scene that grows steadily does not reallocate
         // on every object added.
         let capacity = needed.next_power_of_two();
-        *self = Self::new(device, layout, element_size, capacity, label);
+        let mut next = Self::new(device, layout, element_size, capacity, label);
+        next.staging = std::mem::take(&mut self.staging);
+        *self = next;
     }
 }
 
@@ -1649,8 +1676,12 @@ pub struct Viewport {
     volumes: crate::volume::Volumes,
     /// What the volumes were last frame, so a change starts the mean again.
     volume_signature: u64,
-    /// The path tracer, for the rendered view when it is asked for.
-    pathtracer: crate::pathtrace::PathTracer,
+    /// The path tracer, lazily compiled the first time path tracing is used
+    /// so startup does not pay for its compute/resolve megashaders when unused.
+    pathtracer: Option<crate::pathtrace::PathTracer>,
+    /// Cached environment importance map so a lazily initialised path tracer
+    /// inherits the active HDRI/studio environment immediately.
+    pt_env_map: Option<crate::environment::ImportanceMap>,
     /// Whether the rendered view is path traced rather than rasterised.
     pub path_trace: bool,
     /// Filters the path tracer's young mean.
@@ -2304,8 +2335,8 @@ impl Viewport {
             ],
         });
         // The path tracer reads the lights and the environment through the
-        // same group, which is why that layout is visible to compute.
-        let pathtracer_0 = crate::pathtrace::PathTracer::new(device, &shading_layout);
+        // same group, which is why that layout is visible to compute. It is
+        // compiled lazily on first path-traced use to avoid startup stalls.
         let dfg_buf = wgpu::util::DeviceExt::create_buffer_init(
             device,
             &wgpu::util::BufferInitDescriptor {
@@ -2900,7 +2931,8 @@ impl Viewport {
             volume_signature: 0,
             accum: crate::accum::Accum::new(device, color_format, width.max(1), height.max(1)),
             accumulate: true,
-            pathtracer: pathtracer_0,
+            pathtracer: None,
+            pt_env_map: None,
             path_trace: false,
             path_trace_lens: None,
             denoise: crate::denoise::Denoise::new(device, 1, 1),
@@ -3026,7 +3058,9 @@ impl Viewport {
         };
         self.denoise.resize(device, want_denoise.0, want_denoise.1);
         if self.shading != ShadingMode::Rendered || !self.wants_path_trace_scene() {
-            self.pathtracer.release_framebuffers(device);
+            if let Some(pt) = self.pathtracer.as_mut() {
+                pt.release_framebuffers(device);
+            }
         }
     }
 
@@ -3081,8 +3115,10 @@ impl Viewport {
         }
         // The path tracer travels through them too; the raster march draws
         // them where it is not tracing.
-        if self.pathtracer.set_volumes(device, queue, volumes) {
-            self.restart_accumulation();
+        if let Some(pt) = self.pathtracer.as_mut() {
+            if pt.set_volumes(device, queue, volumes) {
+                self.restart_accumulation();
+            }
         }
         if volumes.is_empty() && self.volumes.is_empty() {
             return;
@@ -3299,37 +3335,39 @@ impl Viewport {
         }
         if self.path_tracing() {
             if let Some(n) = self.frame_sample {
-                self.pathtracer.noise_threshold = self.path_trace_noise_threshold;
-                // A floor under a backdrop, as the rasterised view has one.
-                self.pathtracer.ground = self.backdrop.is_some() && self.show_ground_shadow;
-                self.pathtracer.transparent_background = self.transparent_background;
-                self.pathtracer.tile = self.path_trace_tile;
-                self.pathtracer.max_bounces = self.path_trace_bounces;
-                let pt_aspect = match self.path_trace_tile {
-                    Some([_, _, fw, fh]) if fw > 0 && fh > 0 => fw as f64 / fh as f64,
-                    _ => aspect,
-                };
-                self.pathtracer.prepare(
-                    device,
-                    queue,
-                    camera.projection_matrix(pt_aspect),
-                    camera.view_rotation(),
-                    camera.eye(),
-                    self.render_size,
-                    self.lights.count(),
-                    n,
-                    self.path_trace_lens,
-                );
-                if self.path_trace_denoise {
-                    self.denoise.prepare(
+                if let Some(pt) = self.pathtracer.as_mut() {
+                    pt.noise_threshold = self.path_trace_noise_threshold;
+                    // A floor under a backdrop, as the rasterised view has one.
+                    pt.ground = self.backdrop.is_some() && self.show_ground_shadow;
+                    pt.transparent_background = self.transparent_background;
+                    pt.tile = self.path_trace_tile;
+                    pt.max_bounces = self.path_trace_bounces;
+                    let pt_aspect = match self.path_trace_tile {
+                        Some([_, _, fw, fh]) if fw > 0 && fh > 0 => fw as f64 / fh as f64,
+                        _ => aspect,
+                    };
+                    pt.prepare(
                         device,
                         queue,
-                        &self.ssr.gbuffer()[0],
-                        &self.depth,
+                        camera.projection_matrix(pt_aspect),
+                        camera.view_rotation(),
+                        camera.eye(),
                         self.render_size,
+                        self.lights.count(),
                         n,
-                        self.pathtracer.sums(),
+                        self.path_trace_lens,
                     );
+                    if self.path_trace_denoise {
+                        self.denoise.prepare(
+                            device,
+                            queue,
+                            &self.ssr.gbuffer()[0],
+                            &self.depth,
+                            self.render_size,
+                            n,
+                            pt.sums(),
+                        );
+                    }
                 }
             }
         }
@@ -3532,140 +3570,180 @@ impl Viewport {
         // Each draw's box, for which of them cast onto the floor.
         let mut each = Vec::with_capacity(draws.len());
 
-        // One slot per draw, not per mesh. Two linked duplicates share a single
-        // datablock and differ only here, so a buffer owned by the mesh would let
-        // the second draw overwrite the first and both would land in one place.
+        // One slot per draw, not per mesh. Pack all active per-object uniform
+        // structs into reusable CPU staging slices and flush once per active
+        // ring instead of issuing 5 separate `queue.write_buffer` calls per
+        // object per frame.
+        let need_objects = !self.shading.lit()
+            || self.show_outline
+            || draws.iter().any(|d| d.weights || d.sculpt_overlay);
+        let need_rendered = self.shading.lit();
+        let need_elements = self.show_elements;
+        let need_edges = self.show_wireframe
+            || self.show_elements
+            || draws.iter().any(|d| d.wire_only || d.selected);
+        let count = draws.len();
+        if need_objects {
+            self.objects.begin_write(count);
+        }
+        if need_rendered {
+            self.rendered_objects.begin_write(count);
+        }
+        if need_elements {
+            self.element_objects.begin_write(count);
+        }
+        if need_edges {
+            self.edge_objects.begin_write(count);
+        }
         for (i, draw) in draws.iter().enumerate() {
-            let i = i as u32;
+            let idx = i as u32;
             let m = camera.model_matrix_relative(&draw.transform);
             let normal = normal_matrix(&m);
-            queue.write_buffer(
-                &self.objects.buffer,
-                self.objects.offset(i) as u64,
-                bytemuck::bytes_of(&ObjectData {
-                    model: m.to_cols_array_2d(),
-                    normal_col0: normal.x_axis.extend(0.0).to_array(),
-                    normal_col1: normal.y_axis.extend(0.0).to_array(),
-                    normal_col2: normal.z_axis.extend(0.0).to_array(),
-                    base_color: draw.mesh.color.to_array(),
-                    slot_colors: std::array::from_fn(|k| {
-                        draw.colors
-                            .get(k)
-                            .copied()
-                            .filter(|c| c[3] > 0.0)
-                            .unwrap_or(draw.mesh.color.to_array())
-                    }),
-                    slot_layers: std::array::from_fn(|row| {
-                        std::array::from_fn(|k| {
-                            let slot = row * 4 + k;
-                            // The layer whole; a cut-out's threshold in the
-                            // fraction, halved so it never rounds to the next.
-                            draw.layers.get(slot).map_or(-1.0, |l| {
-                                let clip = draw
-                                    .clips
-                                    .get(slot)
-                                    .copied()
-                                    .unwrap_or(0.0)
-                                    .clamp(0.0, 0.998);
-                                if *l >= 0 {
-                                    *l as f32 + clip * 0.5
-                                } else {
-                                    *l as f32
-                                }
+            if need_objects {
+                self.objects.write_slot(
+                    i,
+                    &ObjectData {
+                        model: m.to_cols_array_2d(),
+                        normal_col0: normal.x_axis.extend(0.0).to_array(),
+                        normal_col1: normal.y_axis.extend(0.0).to_array(),
+                        normal_col2: normal.z_axis.extend(0.0).to_array(),
+                        base_color: draw.mesh.color.to_array(),
+                        slot_colors: std::array::from_fn(|k| {
+                            draw.colors
+                                .get(k)
+                                .copied()
+                                .filter(|c| c[3] > 0.0)
+                                .unwrap_or(draw.mesh.color.to_array())
+                        }),
+                        slot_layers: std::array::from_fn(|row| {
+                            std::array::from_fn(|k| {
+                                let slot = row * 4 + k;
+                                // The layer whole; a cut-out's threshold in the
+                                // fraction, halved so it never rounds to the next.
+                                draw.layers.get(slot).map_or(-1.0, |l| {
+                                    let clip = draw
+                                        .clips
+                                        .get(slot)
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                        .clamp(0.0, 0.998);
+                                    if *l >= 0 {
+                                        *l as f32 + clip * 0.5
+                                    } else {
+                                        *l as f32
+                                    }
+                                })
                             })
-                        })
-                    }),
-                    paint: [
-                        if draw.weights {
-                            1.0
-                        } else if draw.sculpt_overlay {
-                            2.0
-                        } else {
-                            0.0
-                        },
-                        // How the outline marks it: see `outline.wgsl`.
-                        if !draw.selected {
-                            0.0
-                        } else if draw.active {
-                            1.0
-                        } else {
-                            0.5
-                        },
-                        0.0,
-                        0.0,
-                    ],
-                }),
-            );
+                        }),
+                        paint: [
+                            if draw.weights {
+                                1.0
+                            } else if draw.sculpt_overlay {
+                                2.0
+                            } else {
+                                0.0
+                            },
+                            // How the outline marks it: see `outline.wgsl`.
+                            if !draw.selected {
+                                0.0
+                            } else if draw.active {
+                                1.0
+                            } else {
+                                0.5
+                            },
+                            0.0,
+                            0.0,
+                        ],
+                    },
+                );
+            }
             // The shadow pass draws the same geometry from a different
             // camera, so it needs the same model matrix and nothing else.
-            self.shadows.set_object(
-                queue,
-                i,
-                &m,
-                self.see_through(draw),
-                self.accum_samples,
-                Self::cut_of(draw),
-            );
+            if need_rendered || self.show_ground_shadow {
+                self.shadows.set_object(
+                    queue,
+                    idx,
+                    &m,
+                    self.see_through(draw),
+                    self.accum_samples,
+                    Self::cut_of(draw),
+                );
+            }
             let placed = transformed_bounds(&m, draw.mesh.bounds);
             drawn = drawn.union(placed);
             each.push(placed);
-            queue.write_buffer(
-                &self.rendered_objects.buffer,
-                self.rendered_objects.offset(i) as u64,
-                bytemuck::bytes_of(&RenderedObject {
-                    model: m.to_cols_array_2d(),
-                    normal_col0: normal.x_axis.extend(0.0).to_array(),
-                    normal_col1: normal.y_axis.extend(0.0).to_array(),
-                    normal_col2: normal.z_axis.extend(0.0).to_array(),
-                }),
-            );
-            queue.write_buffer(
-                &self.element_objects.buffer,
-                self.element_objects.offset(i) as u64,
-                bytemuck::bytes_of(&ElementObject {
-                    model: m.to_cols_array_2d(),
-                    selected_color: selected_color(),
-                    unselected_color: palette::display_rgba(palette::HANDLE),
-                    flags: [
-                        f32::from(u8::from(draw.preview)),
-                        // Fades the vertex dots as they grow too dense to read.
-                        // The face fill shares this uniform and ignores it: a
-                        // fill does not get less legible as the mesh gets
-                        // denser, it stays the same colour.
-                        draw.detail.point_alpha,
-                        0.0,
-                        0.0,
-                    ],
-                }),
-            );
-            queue.write_buffer(
-                &self.edge_objects.buffer,
-                self.edge_objects.offset(i) as u64,
-                bytemuck::bytes_of(&EdgeObject {
-                    model: m.to_cols_array_2d(),
-                    base_color: if self.edge_show(draw) == EdgeShow::Features {
-                        FEATURE_INK
-                    } else {
-                        palette::display_rgba(palette::WIRE)
+            if need_rendered {
+                self.rendered_objects.write_slot(
+                    i,
+                    &RenderedObject {
+                        model: m.to_cols_array_2d(),
+                        normal_col0: normal.x_axis.extend(0.0).to_array(),
+                        normal_col1: normal.y_axis.extend(0.0).to_array(),
+                        normal_col2: normal.z_axis.extend(0.0).to_array(),
                     },
-                    selected_color: selected_color(),
-                    flags_params: [
-                        // The wireframe's base alpha, scaled by the density
-                        // fade. Folded in here rather than in the shader so the
-                        // shader keeps one alpha and not two to multiply.
-                        0.55 * wire_alpha(self.shading, draw.wire_only, draw.detail),
-                        1.0,
-                        f32::from(u8::from(draw.selected)),
-                        f32::from(u8::from(draw.preview)),
-                    ],
-                    show: [
-                        f32::from(u8::from(self.edge_show(draw) == EdgeShow::Selected)),
-                        f32::from(u8::from(self.edge_show(draw) == EdgeShow::Features)),
-                        0.0,
-                        0.0,
-                    ],
-                }),
-            );
+                );
+            }
+            if need_elements {
+                self.element_objects.write_slot(
+                    i,
+                    &ElementObject {
+                        model: m.to_cols_array_2d(),
+                        selected_color: selected_color(),
+                        unselected_color: palette::display_rgba(palette::HANDLE),
+                        flags: [
+                            f32::from(u8::from(draw.preview)),
+                            // Fades the vertex dots as they grow too dense to read.
+                            // The face fill shares this uniform and ignores it: a
+                            // fill does not get less legible as the mesh gets
+                            // denser, it stays the same colour.
+                            draw.detail.point_alpha,
+                            0.0,
+                            0.0,
+                        ],
+                    },
+                );
+            }
+            if need_edges {
+                self.edge_objects.write_slot(
+                    i,
+                    &EdgeObject {
+                        model: m.to_cols_array_2d(),
+                        base_color: if self.edge_show(draw) == EdgeShow::Features {
+                            FEATURE_INK
+                        } else {
+                            palette::display_rgba(palette::WIRE)
+                        },
+                        selected_color: selected_color(),
+                        flags_params: [
+                            // The wireframe's base alpha, scaled by the density
+                            // fade. Folded in here rather than in the shader so the
+                            // shader keeps one alpha and not two to multiply.
+                            0.55 * wire_alpha(self.shading, draw.wire_only, draw.detail),
+                            1.0,
+                            f32::from(u8::from(draw.selected)),
+                            f32::from(u8::from(draw.preview)),
+                        ],
+                        show: [
+                            f32::from(u8::from(self.edge_show(draw) == EdgeShow::Selected)),
+                            f32::from(u8::from(self.edge_show(draw) == EdgeShow::Features)),
+                            0.0,
+                            0.0,
+                        ],
+                    },
+                );
+            }
+        }
+        if need_objects {
+            self.objects.flush(queue, count);
+        }
+        if need_rendered {
+            self.rendered_objects.flush(queue, count);
+        }
+        if need_elements {
+            self.element_objects.flush(queue, count);
+        }
+        if need_edges {
+            self.edge_objects.flush(queue, count);
         }
 
         // The camera as well as the geometry: a parallel light splits its map
@@ -4178,7 +4256,10 @@ impl Viewport {
         self.has_environment = true;
         // Where its light comes from, for the path tracer to aim at.
         let map = crate::environment::ImportanceMap::of(width, height, pixels);
-        self.pathtracer.set_environment(device, Some(&map));
+        if let Some(pt) = self.pathtracer.as_mut() {
+            pt.set_environment(device, Some(&map));
+        }
+        self.pt_env_map = Some(map);
         self.rebuild_shading_bind(device);
         queue.write_buffer(
             &self.shading_globals_buf,
@@ -4194,7 +4275,10 @@ impl Viewport {
         }
         self.environment = crate::environment::Environment::placeholder(device);
         self.has_environment = false;
-        self.pathtracer.set_environment(device, None);
+        self.pt_env_map = None;
+        if let Some(pt) = self.pathtracer.as_mut() {
+            pt.set_environment(device, None);
+        }
         self.rebuild_shading_bind(device);
         queue.write_buffer(
             &self.shading_globals_buf,
@@ -4427,19 +4511,20 @@ impl Viewport {
             count,
             "id objects",
         );
+        self.id_objects.begin_write(draws.len());
         for (i, draw) in draws.iter().enumerate() {
             let m = camera.model_matrix_relative(&draw.transform);
-            queue.write_buffer(
-                &self.id_objects.buffer,
-                self.id_objects.offset(i as u32) as u64,
-                bytemuck::bytes_of(&IdObject {
+            self.id_objects.write_slot(
+                i,
+                &IdObject {
                     model: m.to_cols_array_2d(),
                     // Plus one, so that an untouched pixel reads as a miss rather
                     // than as the first object in the scene.
                     ids: [draw.object_id + 1, 0, 0, 0],
-                }),
+                },
             );
         }
+        self.id_objects.flush(queue, draws.len());
     }
 
     /// Records the id pass into `target`.
@@ -4615,7 +4700,10 @@ impl Viewport {
         });
         self.render_frame(device, queue, &mut encoder, &view, &draws);
         // The id pass too: it is the one the user provokes by moving the mouse,
-        // and it has a pipeline per element domain and per x-ray setting.
+        // and it has a pipeline per element domain and per x-ray setting. Reuse
+        // one scratch texture across all 8 passes instead of holding 8 full-res
+        // Rg32Uint targets live simultaneously during start-up.
+        let ids = self.warm_id_target(device, warm);
         for domain in [
             PickDomain::Object,
             PickDomain::Face,
@@ -4624,7 +4712,6 @@ impl Viewport {
         ] {
             for xray in [false, true] {
                 self.prepare_ids(device, queue, &camera, &draws, domain);
-                let ids = self.warm_id_target(device, warm);
                 self.render_ids(&mut encoder, &ids, &draws, domain, xray);
             }
         }
@@ -4637,6 +4724,11 @@ impl Viewport {
             self.cluster_path,
             self.occlusion_culling,
         ) = saved;
+        // Release the full-resolution Hi-Z pyramid allocated solely for the
+        // warm-up pass when occlusion culling is disabled.
+        if !self.occlusion_culling {
+            self.hiz.resize(device, 1, 1);
+        }
     }
 
     /// A scratch id target for the warm-up, matching the id pass format.
@@ -5251,7 +5343,9 @@ impl Viewport {
 
     pub fn restart_accumulation(&mut self) {
         self.accum_samples = 0;
-        self.pathtracer.forget_history();
+        if let Some(pt) = self.pathtracer.as_mut() {
+            pt.forget_history();
+        }
     }
 
     /// Whether a still view still has frames to add, so the caller should
@@ -5280,7 +5374,7 @@ impl Viewport {
     pub fn path_tracing(&self) -> bool {
         (self.path_trace || self.auto_trace)
             && self.shading == ShadingMode::Rendered
-            && self.pathtracer.has_scene()
+            && self.pathtracer.as_ref().is_some_and(|pt| pt.has_scene())
     }
 
     /// Whether the rendered view wants the path tracer's scene: always
@@ -5305,8 +5399,14 @@ impl Viewport {
         if !self.path_trace_allowed {
             return;
         }
-        self.pathtracer
-            .set_scene(device, queue, meshes, surfaces, images, materials);
+        let pt = self.pathtracer.get_or_insert_with(|| {
+            let mut pt = crate::pathtrace::PathTracer::new(device, &self.shading_layout);
+            if let Some(map) = &self.pt_env_map {
+                pt.set_environment(device, Some(map));
+            }
+            pt
+        });
+        pt.set_scene(device, queue, meshes, surfaces, images, materials);
         self.accum_samples = 0;
     }
 
@@ -5322,7 +5422,11 @@ impl Viewport {
         if !self.path_trace_allowed {
             return true;
         }
-        if self.pathtracer.update_surfaces(queue, surfaces, values) {
+        if self
+            .pathtracer
+            .as_mut()
+            .is_some_and(|pt| pt.update_surfaces(queue, surfaces, values))
+        {
             self.accum_samples = 0;
             true
         } else {
@@ -5334,7 +5438,9 @@ impl Viewport {
     /// per-pixel accumulation buffers, and denoiser targets when leaving path
     /// tracing.
     pub fn clear_path_trace(&mut self, device: &wgpu::Device) {
-        self.pathtracer.clear_scene(device);
+        if let Some(pt) = self.pathtracer.as_mut() {
+            pt.clear_scene(device);
+        }
         self.denoise.resize(device, 1, 1);
         self.auto_trace = false;
     }
@@ -5428,11 +5534,13 @@ impl Viewport {
             && !self.auto_trace
             && self.still_frames >= STILL_FRAMES
             && self.shading == ShadingMode::Rendered
-            && self.pathtracer.has_scene()
+            && self.pathtracer.as_ref().is_some_and(|pt| pt.has_scene())
         {
             self.auto_trace = true;
             self.accum_samples = 0;
-            self.pathtracer.forget_history();
+            if let Some(pt) = self.pathtracer.as_mut() {
+                pt.forget_history();
+            }
         }
         if self.accum_samples >= self.sample_limit() {
             self.frame_sample = None;
@@ -5576,6 +5684,11 @@ impl Viewport {
             }
         }
 
+        let gbuffer_store = if self.show_reflections {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
+        };
         let glass;
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -5610,7 +5723,7 @@ impl Viewport {
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
+                            store: gbuffer_store,
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
@@ -5619,7 +5732,7 @@ impl Viewport {
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
+                            store: gbuffer_store,
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
@@ -5628,7 +5741,7 @@ impl Viewport {
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
+                            store: gbuffer_store,
                         },
                     }),
                 ],
@@ -5691,24 +5804,32 @@ impl Viewport {
                     depth_or_array_layers: 1,
                 },
             );
-            let load = |view| {
+            let load = |view, keep: bool| {
                 Some(wgpu::RenderPassColorAttachment {
                     view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
+                        load: if keep {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                        },
+                        store: if keep {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
                     },
                 })
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("viewport rendered glass"),
                 color_attachments: &[
-                    load(self.hdr.view()),
-                    load(&self.ssr.gbuffer()[0]),
-                    load(&self.ssr.gbuffer()[1]),
-                    load(&self.ssr.gbuffer()[2]),
+                    load(self.hdr.view(), true),
+                    load(&self.ssr.gbuffer()[0], self.show_reflections),
+                    load(&self.ssr.gbuffer()[1], self.show_reflections),
+                    load(&self.ssr.gbuffer()[2], self.show_reflections),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth,
@@ -5810,7 +5931,9 @@ impl Viewport {
                 // A replaced mean: shown as it is, through the same glow and
                 // display transform, with nothing traced or filtered.
                 self.encode_lit_scene(encoder, draws);
-                self.pathtracer.resolve(encoder, self.hdr.view());
+                if let Some(pt) = self.pathtracer.as_ref() {
+                    pt.resolve(encoder, self.hdr.view());
+                }
                 if self.blooming() {
                     self.bloom.apply(encoder, self.hdr.view());
                 }
@@ -5818,8 +5941,9 @@ impl Viewport {
                 self.encode_lit_scene(encoder, draws);
                 // The tracer travels through the smoke itself — its shadows,
                 // the light it scatters and the flame's glow on what is near.
-                self.pathtracer
-                    .render(encoder, &self.shading_bind, self.hdr.view());
+                if let Some(pt) = self.pathtracer.as_ref() {
+                    pt.render(encoder, &self.shading_bind, self.hdr.view());
+                }
                 if self.path_trace_denoise {
                     self.denoise.apply(
                         encoder,
@@ -6403,10 +6527,13 @@ impl Viewport {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<crate::pathtrace::Gathered, String> {
+        let Some(pt) = self.pathtracer.as_ref() else {
+            return Err("the view is not path traced".into());
+        };
         if !self.path_tracing() {
             return Err("the view is not path traced".into());
         }
-        self.pathtracer.read_gathered(device, queue)
+        pt.read_gathered(device, queue)
     }
 
     /// Shows `mean` in place of the path tracer's own: a finished render's
@@ -6419,8 +6546,10 @@ impl Viewport {
         gathered: &crate::pathtrace::Gathered,
         mean: &[[f32; 3]],
     ) {
-        self.pathtracer.replace_mean(queue, gathered, mean);
-        self.resolve_again.set(true);
+        if let Some(pt) = self.pathtracer.as_mut() {
+            pt.replace_mean(queue, gathered, mean);
+            self.resolve_again.set(true);
+        }
     }
 
     /// The last drawn frame's passes, for a render's EXR. `exposure` is the

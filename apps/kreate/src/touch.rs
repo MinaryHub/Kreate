@@ -76,32 +76,56 @@ enum Mode {
 }
 
 /// The fingers down, and what they are doing.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Touches {
     fingers: Vec<(u64, (f64, f64))>,
     mode: Mode,
+    /// Drag-vs-tap threshold in physical pixels (scaled by display DPI on
+    /// high-density touchscreens to match Android's ~8 dp touch slop).
+    slop_px: f64,
 }
 
-fn centre(points: &[(f64, f64)]) -> (f64, f64) {
-    let n = points.len().max(1) as f64;
-    let (x, y) = points
-        .iter()
-        .fold((0.0, 0.0), |(x, y), p| (x + p.0, y + p.1));
-    (x / n, y / n)
+impl Default for Touches {
+    fn default() -> Self {
+        Self {
+            fingers: Vec::new(),
+            mode: Mode::Idle,
+            slop_px: SLOP,
+        }
+    }
 }
 
-fn spread(points: &[(f64, f64)]) -> f64 {
-    let c = centre(points);
-    points
-        .iter()
-        .map(|p| ((p.0 - c.0).powi(2) + (p.1 - c.1).powi(2)).sqrt())
-        .sum::<f64>()
-        / points.len().max(1) as f64
+fn centre_and_spread(fingers: &[(u64, (f64, f64))]) -> ((f64, f64), f64) {
+    let n = fingers.len().max(1) as f64;
+    let (mut x, mut y) = (0.0, 0.0);
+    for (_, p) in fingers {
+        x += p.0;
+        y += p.1;
+    }
+    let c = (x / n, y / n);
+    let mut sum = 0.0;
+    for (_, p) in fingers {
+        sum += ((p.0 - c.0).powi(2) + (p.1 - c.1).powi(2)).sqrt();
+    }
+    (c, sum / n)
 }
 
 impl Touches {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Updates the drag threshold for the window's DPI scale factor so high-DPI
+    /// phones (3×–4×) use Android's ~8 dp touch slop instead of 3–4 dp.
+    pub fn set_scale_factor(&mut self, scale_factor: f64) {
+        if scale_factor.is_finite() && scale_factor > 0.0 {
+            self.slop_px = (8.0 * scale_factor).max(SLOP);
+        }
+    }
+
+    /// Midpoint of all active fingers in physical pixels, for pinch-zoom focus.
+    pub fn centre(&self) -> Option<(f64, f64)> {
+        (!self.fingers.is_empty()).then(|| centre_and_spread(&self.fingers).0)
     }
 
     /// Fingers down now.
@@ -174,9 +198,7 @@ impl Touches {
         let Some(i) = self.fingers.iter().position(|f| f.0 == id) else {
             return Vec::new();
         };
-        let before: Vec<(f64, f64)> = self.fingers.iter().map(|f| f.1).collect();
-        self.fingers[i].1 = at;
-        let after: Vec<(f64, f64)> = self.fingers.iter().map(|f| f.1).collect();
+        let slop = self.slop_px;
         match &mut self.mode {
             Mode::One {
                 id: one,
@@ -184,7 +206,8 @@ impl Touches {
                 pressed,
                 ..
             } if *one == id => {
-                let far = ((at.0 - start.0).powi(2) + (at.1 - start.1).powi(2)).sqrt() > SLOP;
+                self.fingers[i].1 = at;
+                let far = ((at.0 - start.0).powi(2) + (at.1 - start.1).powi(2)).sqrt() > slop;
                 if *pressed {
                     vec![Out::Pointer(at.0, at.1)]
                 } else if far {
@@ -200,17 +223,18 @@ impl Touches {
                 }
             }
             Mode::Gesture { moved, travel, .. } => {
-                let (c0, c1) = (centre(&before), centre(&after));
+                let (c0, s0) = centre_and_spread(&self.fingers);
+                self.fingers[i].1 = at;
+                let (c1, s1) = centre_and_spread(&self.fingers);
                 let shift = (c1.0 - c0.0, c1.1 - c0.1);
-                let (s0, s1) = (spread(&before), spread(&after));
                 *travel += shift.0.abs() + shift.1.abs() + (s1 - s0).abs();
-                if *travel > SLOP {
+                if *travel > slop {
                     *moved = true;
                 }
                 if !*moved {
                     return Vec::new();
                 }
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(2);
                 if self.fingers.len() >= 3 {
                     out.push(Out::Pan(shift.0, shift.1));
                 } else {
@@ -221,7 +245,10 @@ impl Touches {
                 }
                 out
             }
-            _ => Vec::new(),
+            _ => {
+                self.fingers[i].1 = at;
+                Vec::new()
+            }
         }
     }
 
@@ -385,5 +412,22 @@ mod tests {
             t.touch(1, Phase::Up, (10.0, 10.0)),
             vec![Out::Pointer(10.0, 10.0), Out::RightClick]
         );
+    }
+
+    #[test]
+    fn high_dpi_slop_and_pinch_centre() {
+        let mut t = Touches::new();
+        t.set_scale_factor(3.5); // 8 dp * 3.5 = 28 px
+        t.touch(1, Phase::Down, (100.0, 100.0));
+        // 20 px finger wobble on a 3.5x phone is < 28 px slop -> still a tap, not a drag.
+        assert!(t.touch(1, Phase::Move, (120.0, 100.0)).is_empty());
+        assert_eq!(
+            t.touch(1, Phase::Up, (120.0, 100.0)),
+            vec![Out::Pointer(100.0, 100.0), Out::Press, Out::Release]
+        );
+        // Two-finger midpoint reported for pinch zoom focus.
+        t.touch(1, Phase::Down, (100.0, 200.0));
+        t.touch(2, Phase::Down, (300.0, 400.0));
+        assert_eq!(t.centre(), Some((200.0, 300.0)));
     }
 }

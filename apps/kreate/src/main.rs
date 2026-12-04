@@ -625,7 +625,7 @@ struct LivePreview {
 }
 
 struct Gfx {
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
     gpu: kreate_render::Gpu,
     viewport: Viewport,
@@ -1076,6 +1076,21 @@ struct App {
     /// a raycast and a re-run of the stroke, so they are driven once a frame,
     /// not once a move.
     stroke_moved: bool,
+    /// Coalesced pointer-move flags for modal gestures, UV gestures, and
+    /// interactive hover tools so 120–240 Hz touch/mouse reports run at most
+    /// once per rendered frame.
+    gesture_moved: bool,
+    uv_gesture_moved: bool,
+    hover_tool_moved: bool,
+    /// Whether `resolution_scale` was explicitly saved by the user; when false,
+    /// Android picks a DPI-aware default once the window's scale factor is known.
+    resolution_scale_explicit: bool,
+    /// Last `(doc_version, shading_is_lit)` for which `Materials::compile` ran,
+    /// avoiding per-frame WGSL recompilation during camera orbit/UI frames.
+    materials_cache_key: Option<(u64, bool)>,
+    /// Last `(doc_version, mode, active_sketch, phone, locale)` for which
+    /// `update_sketch_view` rebuilt sketch overlays and feature-tree rows.
+    sketch_view_cache_key: Option<(u64, OpMode, Option<ObjectId>, bool, String)>,
     /// The painted mesh as the screen shows it in weight paint mode, with the
     /// active group's weights where the renderer's ramp reads them — kept, so
     /// an unchanged mesh is the same handle and is not uploaded again. Keyed
@@ -1264,20 +1279,21 @@ impl App {
         kreate_ops::register_builtin(&mut registry);
         let mut app = Self::empty(doc, locale, registry);
         // File ▸ Open Recent, as the last session left it.
-        app.ui.resolution_scale = kreate::prefs::viewport_path()
-            .map_or(1.0, |p| kreate::prefs::load_resolution_scale(&p));
-        app.ui.punchy =
-            kreate::prefs::viewport_path().is_none_or(|p| kreate::prefs::load_punchy(&p));
-        app.ui.studio_preset = kreate::prefs::viewport_path()
-            .map(|p| kreate::prefs::load_room(&p))
+        let viewport_prefs = kreate::prefs::viewport_path()
+            .map(|p| kreate::prefs::load_viewport_prefs(&p))
             .unwrap_or_default();
+        app.resolution_scale_explicit = viewport_prefs.resolution_scale.is_some();
+        app.ui.resolution_scale = viewport_prefs
+            .resolution_scale
+            .unwrap_or_else(|| kreate::prefs::default_resolution_scale(3.0));
+        app.ui.punchy = viewport_prefs.punchy;
+        app.ui.studio_preset = viewport_prefs.room;
         if let Some(p) = kreate::prefs::environments_path() {
             let (files, chosen) = kreate::prefs::load_environments(&p);
             app.ui.environment_files = files;
             app.ui.environment_file = chosen;
         }
-        app.ui.trace_when_still =
-            kreate::prefs::viewport_path().is_none_or(|p| kreate::prefs::load_trace_when_still(&p));
+        app.ui.trace_when_still = viewport_prefs.trace_when_still;
         if let Some(iface) = kreate::prefs::interface_path() {
             app.ui.appearance = kreate::prefs::load_appearance(&iface);
             app.ui.ui_scale = kreate::prefs::load_ui_scale(&iface);
@@ -1401,6 +1417,12 @@ impl App {
             bake_tokens: 0,
             solid_images: Vec::new(),
             stroke_moved: false,
+            gesture_moved: false,
+            uv_gesture_moved: false,
+            hover_tool_moved: false,
+            resolution_scale_explicit: false,
+            materials_cache_key: None,
+            sketch_view_cache_key: None,
             texture_stroke: None,
             weight_display: None,
             unhidden: Vec::new(),
@@ -5281,7 +5303,11 @@ impl App {
     /// is on screen. Not during a sculpt stroke, which changes the mesh every
     /// frame; the stroke's end measures it again.
     fn publish_mass(&mut self) {
-        if self.sculpt_stroke.is_some() {
+        if self.sculpt_stroke.is_some()
+            || self.gesture.is_some()
+            || self.gizmo_drag.is_some()
+            || (self.ui.phone && self.ui.phone_sheet != Some(shell::PhoneSheet::Properties))
+        {
             return;
         }
         let found = self.doc.selection.active.and_then(|id| {
@@ -5881,6 +5907,10 @@ impl App {
         let (Some(window), Some(gfx)) = (self.window.clone(), self.gfx.as_mut()) else {
             return;
         };
+        // Release the old VkSurfaceKHR before creating a new one on the
+        // resumed ANativeWindow so the driver never sees two surfaces bound to
+        // the same window.
+        gfx.surface = None;
         let surface = match gfx.gpu.instance.create_surface(window.clone()) {
             Ok(surface) => surface,
             Err(e) => {
@@ -5889,11 +5919,15 @@ impl App {
             }
         };
         let size = window.inner_size();
-        gfx.config.width = size.width.max(1);
-        gfx.config.height = size.height.max(1);
+        gfx.config = kreate_render::gpu::surface_config(
+            &surface,
+            &gfx.gpu.adapter,
+            size.width.max(1),
+            size.height.max(1),
+        );
         surface.configure(&gfx.gpu.device, &gfx.config);
-        gfx.surface = surface;
-        self.redraw.set(RedrawReason::UI);
+        gfx.surface = Some(surface);
+        self.redraw.set(RedrawReason::RESIZE);
         window.request_redraw();
     }
 
@@ -5955,17 +5989,20 @@ impl App {
                     self.input.note_event();
                     self.input.orbit_delta.0 += dx;
                     self.input.orbit_delta.1 += dy;
-                    self.redraw.set(RedrawReason::SCENE_CHANGED);
+                    self.redraw.set(RedrawReason::CAMERA_MOVED);
                 }
                 Out::Pan(dx, dy) => {
                     self.input.note_event();
                     self.input.pan_delta.0 += dx;
                     self.input.pan_delta.1 += dy;
-                    self.redraw.set(RedrawReason::SCENE_CHANGED);
+                    self.redraw.set(RedrawReason::CAMERA_MOVED);
                 }
                 Out::Zoom(z) => {
+                    if let Some(mid) = self.touches.centre() {
+                        self.input.cursor = Some(mid);
+                    }
                     self.apply_wheel(0.0, z * PINCH_NOTCHES);
-                    self.redraw.set(RedrawReason::SCENE_CHANGED);
+                    self.redraw.set(RedrawReason::CAMERA_MOVED);
                 }
             }
         }
@@ -8760,15 +8797,35 @@ impl App {
         let active = (self.op_ctx.mode == OpMode::Sketch)
             .then(|| self.sketch_target().map(|t| t.0))
             .flatten();
-        self.ui.sketch_lines = kreate::sketching::other_lines_marked(&self.doc, active);
-        self.ui.length_unit = self.doc.design.length_unit.metres();
-        let modifiers = &self.modifiers;
-        self.ui.features = kreate::sketching::feature_rows(&self.doc, &self.ui.catalog, &|uid| {
-            modifiers
-                .body_status(uid)
-                .map(|s| s.to_vec())
-                .unwrap_or_default()
-        });
+        let key = (
+            self.doc.version(),
+            self.op_ctx.mode,
+            active,
+            self.ui.phone,
+            self.ui
+                .catalog
+                .locales()
+                .next()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        );
+        if self.sketch_view_cache_key.as_ref() != Some(&key) {
+            self.ui.sketch_lines = kreate::sketching::other_lines_marked(&self.doc, active);
+            self.ui.length_unit = self.doc.design.length_unit.metres();
+            if self.ui.phone {
+                self.ui.features.clear();
+            } else {
+                let modifiers = &self.modifiers;
+                self.ui.features =
+                    kreate::sketching::feature_rows(&self.doc, &self.ui.catalog, &|uid| {
+                        modifiers
+                            .body_status(uid)
+                            .map(|s| s.to_vec())
+                            .unwrap_or_default()
+                    });
+            }
+            self.sketch_view_cache_key = Some(key);
+        }
 
         // Waiting for a plane: entered once the new sketch is active, given
         // up when the menu closed without one.
@@ -14850,7 +14907,35 @@ impl App {
         if self.cursor_viewport_px().is_none() {
             return false;
         }
-        let hit = self.hover;
+        let mut hit = self.hover;
+        // On touchscreens there is no hover cursor, so the continuous per-frame
+        // GPU ID pass is skipped in Object and Face modes (and even when on,
+        // a fast tap finishes before the 3-frame GPU readback ring returns).
+        // Resolve the tap immediately via the cached CPU BVH instead.
+        if self.from_touch || self.ui.touch {
+            let domain = self.pick_domain();
+            let use_bvh = matches!(
+                self.op_ctx.mode.acts_on(),
+                kreate_ops::mode::ActsOn::Objects
+            ) || (matches!(
+                self.op_ctx.mode.acts_on(),
+                kreate_ops::mode::ActsOn::MeshElements
+            ) && domain == kreate_render::PickDomain::Face);
+            if use_bvh {
+                if let Some(ndc) = self.cursor_ndc() {
+                    let aspect = self.viewport_aspect();
+                    hit = self
+                        .pick
+                        .raycast_ndc(&self.doc, &self.evaluated, &self.camera, ndc, aspect)
+                        .map(|r| kreate_render::PickHit {
+                            domain,
+                            object: shell::object_key(r.object),
+                            element: r.face,
+                            distance_px: 0,
+                        });
+                }
+            }
+        }
         // Exhaustive on what the mode acts on, so a mode that acts on bones
         // has to say what a click does rather than landing in a default.
         match self.op_ctx.mode.acts_on() {
@@ -16114,10 +16199,20 @@ impl App {
         // What the id pass will be asked for, settled before `gfx` is borrowed
         // mutably for the rest of the frame: both parts read `self`, and one of
         // them reads the viewport's own size.
-        let pick_request = self
-            .cursor_viewport_px()
-            .map(|cursor| (self.pick_domain(), cursor));
         let region_request = self.region_request();
+        let navigating = self.input.has_pending() || self.motion.is_animating();
+        let domain = self.pick_domain();
+        let skip_touch_hover = self.ui.touch
+            && region_request.is_none()
+            && !matches!(
+                domain,
+                kreate_render::PickDomain::Vert | kreate_render::PickDomain::Edge
+            );
+        let pick_request = if navigating || skip_touch_hover {
+            None
+        } else {
+            self.cursor_viewport_px().map(|cursor| (domain, cursor))
+        };
         // Settled before `gfx` is borrowed for the frame, like the other two.
         // Only an element drag previews through the overlays: the bitset an
         // object drag fills is indexed by object, and the overlays highlight
@@ -16154,26 +16249,29 @@ impl App {
         }
 
         use wgpu::CurrentSurfaceTexture as Acquired;
-        let frame = match gfx.surface.get_current_texture() {
-            Acquired::Success(f) => Some(f),
-            Acquired::Suboptimal(f) => {
-                gfx.surface.configure(&gfx.gpu.device, &gfx.config);
-                Some(f)
-            }
-            Acquired::Outdated | Acquired::Lost => {
-                gfx.surface.configure(&gfx.gpu.device, &gfx.config);
-                self.redraw.set(RedrawReason::RESIZE);
-                None
-            }
-            Acquired::Occluded => None,
-            Acquired::Timeout => {
-                tracing::warn!("timed out acquiring a surface texture");
-                None
-            }
-            Acquired::Validation => {
-                tracing::error!("validation error acquiring a surface texture");
-                None
-            }
+        let frame = match gfx.surface.as_ref() {
+            Some(surface) => match surface.get_current_texture() {
+                Acquired::Success(f) => Some(f),
+                Acquired::Suboptimal(f) => {
+                    surface.configure(&gfx.gpu.device, &gfx.config);
+                    Some(f)
+                }
+                Acquired::Outdated | Acquired::Lost => {
+                    surface.configure(&gfx.gpu.device, &gfx.config);
+                    self.redraw.set(RedrawReason::RESIZE);
+                    None
+                }
+                Acquired::Occluded => None,
+                Acquired::Timeout => {
+                    tracing::warn!("timed out acquiring a surface texture");
+                    None
+                }
+                Acquired::Validation => {
+                    tracing::error!("validation error acquiring a surface texture");
+                    None
+                }
+            },
+            None => None,
         };
         // A hidden window has no frame to draw into, and normally that means
         // nothing is drawn. Not while a capture or a render waits on the
@@ -16334,13 +16432,16 @@ impl App {
         // A boolean's cutter is drawn as edges, or it would cover the very
         // cut it makes. See `boolean_cutters`.
         let cutters = kreate_scene::modifier::boolean_cutters(&self.doc);
-        let mut draws: Vec<Draw> = Vec::new();
+        let mesh_index: std::collections::HashMap<usize, &GpuMesh> = gfx
+            .meshes
+            .iter()
+            .map(|(m, g)| (Arc::as_ptr(m) as usize, g))
+            .collect();
+        let mut draws: Vec<Draw> = Vec::with_capacity(self.evaluated.len());
         for (at, (id, mesh)) in self.evaluated.iter().enumerate() {
-            let resident = gfx
-                .meshes
-                .iter()
-                .find(|(m, _)| Arc::ptr_eq(m, mesh))
-                .map(|(_, g)| g)
+            let resident = mesh_index
+                .get(&(Arc::as_ptr(mesh) as usize))
+                .copied()
                 .or_else(|| {
                     gfx.skinned
                         .iter()
@@ -16640,75 +16741,82 @@ impl App {
                     .set_world_shape(&gfx.gpu.queue, rotation, strength);
             }
 
-            // The materials. Compiled every frame because it is string
-            // building; uploaded only when the *code* changed, because that is
-            // a pipeline and an atlas. Dragging a colour writes sixteen bytes
-            // per material and nothing else — which is the whole reason the
-            // compiler keeps constants out of the text.
-            let materials = kreate::materials::Materials::compile(&self.doc);
-            let transmissive: Vec<f32> = materials
-                .compiled
-                .iter()
-                .map(|c| c.transmission())
-                .collect();
-            gfx.viewport.set_transmissive(&transmissive);
-            for v in gfx.extra.values_mut() {
-                v.viewport.set_transmissive(&transmissive);
-            }
-            let same = self
-                .materials
-                .as_ref()
-                .is_some_and(|held| held.same_code_as(&materials));
-            if same && !fresh {
-                for (i, compiled) in materials.compiled.iter().enumerate() {
-                    gfx.viewport.set_material_constants(
-                        &gfx.gpu.queue,
-                        i,
-                        &compiled.constants,
-                        &compiled.image_slots,
-                    );
-                    for v in gfx.extra.values_mut() {
-                        v.viewport.set_material_constants(
+            // The materials: recompile only when the document version moved,
+            // a texture paint stroke is live, or a new extra viewport was added.
+            // Pure camera orbit / pinch / UI frames reuse the already uploaded
+            // pipelines, atlases, and constants with zero CPU work.
+            let mat_key = (self.doc.version(), true);
+            let materials_current = !fresh
+                && self.texture_stroke.is_none()
+                && self.materials.is_some()
+                && self.materials_cache_key == Some(mat_key);
+            if !materials_current {
+                let materials = kreate::materials::Materials::compile(&self.doc);
+                let transmissive: Vec<f32> = materials
+                    .compiled
+                    .iter()
+                    .map(|c| c.transmission())
+                    .collect();
+                gfx.viewport.set_transmissive(&transmissive);
+                for v in gfx.extra.values_mut() {
+                    v.viewport.set_transmissive(&transmissive);
+                }
+                let same = self
+                    .materials
+                    .as_ref()
+                    .is_some_and(|held| held.same_code_as(&materials));
+                if same && !fresh {
+                    for (i, compiled) in materials.compiled.iter().enumerate() {
+                        gfx.viewport.set_material_constants(
                             &gfx.gpu.queue,
                             i,
                             &compiled.constants,
                             &compiled.image_slots,
                         );
+                        for v in gfx.extra.values_mut() {
+                            v.viewport.set_material_constants(
+                                &gfx.gpu.queue,
+                                i,
+                                &compiled.constants,
+                                &compiled.image_slots,
+                            );
+                        }
+                    }
+                } else {
+                    // The pixels first and the borrows after, because a material
+                    // source borrows them — untiling into a temporary inside the
+                    // map would hand over a reference to something dropped at the
+                    // end of the closure.
+                    let pixels: Vec<Vec<kreate::materials::TextureImage>> = materials
+                        .compiled
+                        .iter()
+                        .map(|c| kreate::materials::pixels_for(&self.doc, c))
+                        .collect();
+                    let images: Vec<Vec<kreate_render::material::SourceImage<'_>>> = pixels
+                        .iter()
+                        .map(|set| set.iter().map(|i| i.source()).collect())
+                        .collect();
+                    let sources: Vec<kreate_render::viewport::MaterialSource<'_>> = materials
+                        .compiled
+                        .iter()
+                        .zip(&images)
+                        .map(|(c, images)| kreate_render::viewport::MaterialSource {
+                            wgsl: &c.wgsl,
+                            constants: &c.constants,
+                            image_slots: &c.image_slots,
+                            images,
+                        })
+                        .collect();
+                    gfx.viewport
+                        .set_materials(&gfx.gpu.device, &gfx.gpu.queue, &sources);
+                    for v in gfx.extra.values_mut() {
+                        v.viewport
+                            .set_materials(&gfx.gpu.device, &gfx.gpu.queue, &sources);
                     }
                 }
-            } else {
-                // The pixels first and the borrows after, because a material
-                // source borrows them — untiling into a temporary inside the
-                // map would hand over a reference to something dropped at the
-                // end of the closure.
-                let pixels: Vec<Vec<kreate::materials::TextureImage>> = materials
-                    .compiled
-                    .iter()
-                    .map(|c| kreate::materials::pixels_for(&self.doc, c))
-                    .collect();
-                let images: Vec<Vec<kreate_render::material::SourceImage<'_>>> = pixels
-                    .iter()
-                    .map(|set| set.iter().map(|i| i.source()).collect())
-                    .collect();
-                let sources: Vec<kreate_render::viewport::MaterialSource<'_>> = materials
-                    .compiled
-                    .iter()
-                    .zip(&images)
-                    .map(|(c, images)| kreate_render::viewport::MaterialSource {
-                        wgsl: &c.wgsl,
-                        constants: &c.constants,
-                        image_slots: &c.image_slots,
-                        images,
-                    })
-                    .collect();
-                gfx.viewport
-                    .set_materials(&gfx.gpu.device, &gfx.gpu.queue, &sources);
-                for v in gfx.extra.values_mut() {
-                    v.viewport
-                        .set_materials(&gfx.gpu.device, &gfx.gpu.queue, &sources);
-                }
+                self.materials = Some(materials);
+                self.materials_cache_key = Some(mat_key);
             }
-            self.materials = Some(materials);
             // Through a camera with an aperture, the path tracer is that lens.
             gfx.viewport.path_trace_lens = self
                 .camera_view
@@ -17234,7 +17342,14 @@ impl App {
         // egui builds its font set lazily inside the first pass, so warming the
         // atlas has to wait until now rather than happening beside `install`.
         if !self.fonts_warmed {
-            kreate_ui::prewarm_fonts(&self.egui_ctx);
+            let locale = self
+                .ui
+                .catalog
+                .locales()
+                .next()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            kreate_ui::fonts::prewarm_for_locale(&self.egui_ctx, &locale);
             self.fonts_warmed = true;
         }
 
@@ -18951,6 +19066,47 @@ struct ScriptLine {
     images: Vec<(String, u64)>,
 }
 
+impl App {
+    /// Drains coalesced pointer-move flags once per rendered frame (or right
+    /// before a click/release) so 120–240 Hz touch/mouse reports never re-run
+    /// modal transforms, BVH raycasts, or sharp-edge scans multiple times in
+    /// the same frame.
+    fn flush_coalesced_pointer(&mut self) {
+        if std::mem::take(&mut self.stroke_moved) {
+            self.drive_strokes();
+        }
+        if std::mem::take(&mut self.gesture_moved) && self.gesture.is_some() {
+            self.drive_gesture();
+        }
+        if std::mem::take(&mut self.uv_gesture_moved) && self.uv_gesture.is_some() {
+            self.drive_uv_gesture();
+        }
+        if std::mem::take(&mut self.hover_tool_moved) {
+            if self.loop_cut_hover.is_some() {
+                self.update_loop_cut_hover();
+            }
+            if self.knife.is_some() {
+                self.update_knife();
+            }
+            if self.op_ctx.mode == OpMode::Sketch {
+                self.sketch_hover();
+            }
+            if self.curve_drag.is_some() {
+                self.drive_curve_drag();
+            }
+            if self.measure.is_some() {
+                self.update_measure();
+            }
+            if self.fillet_tool.is_some() {
+                self.update_fillet_hover();
+            }
+            if self.ui.brush_adjust.is_some() {
+                self.update_brush_adjust();
+            }
+        }
+    }
+}
+
 impl ApplicationHandler for App {
     /// The mouse's own movement, which Walk Navigation turns the head by:
     /// the pointer is held still meanwhile and reports nothing.
@@ -18981,6 +19137,27 @@ impl ApplicationHandler for App {
     /// Android: the native window under the surface is gone.
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.suspended = true;
+        self.cancel_all_drags();
+        let _ = self.file.autosave_now(&self.doc);
+        if let Some(gfx) = self.gfx.as_mut() {
+            gfx.surface = None;
+            gfx.material_preview = None;
+            gfx.material_preview_busy = false;
+        }
+        self.pick = kreate::pick::PickCache::new();
+        self.stroke_pick = kreate::pick::PickCache::new();
+    }
+
+    /// Android `onLowMemory` / `onTrimMemory`: release rebuildable caches so
+    /// the OS LMK is less likely to terminate the app.
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(gfx) = self.gfx.as_mut() {
+            gfx.material_preview = None;
+            gfx.material_preview_busy = false;
+        }
+        self.pick = kreate::pick::PickCache::new();
+        self.stroke_pick = kreate::pick::PickCache::new();
+        self.modifiers = kreate_scene::ModifierCache::new();
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -19010,6 +19187,12 @@ impl ApplicationHandler for App {
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
 
+        let scale_factor = window.scale_factor();
+        self.touches.set_scale_factor(scale_factor);
+        if !self.resolution_scale_explicit {
+            self.ui.resolution_scale = kreate::prefs::default_resolution_scale(scale_factor as f32);
+        }
+
         let opts = GpuOptions::default();
         let instance = kreate_render::Gpu::create_instance(&opts);
         let surface = instance
@@ -19036,7 +19219,7 @@ impl ApplicationHandler for App {
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
             &window,
-            Some(window.scale_factor() as f32),
+            Some(scale_factor as f32),
             None,
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         ));
@@ -19072,7 +19255,15 @@ impl ApplicationHandler for App {
         );
         window.set_visible(true);
 
-        let target = ViewportTarget::new(&gpu.device, &mut egui_renderer, size.width, size.height);
+        // Size the initial 3D viewport targets with `resolution_scale` right
+        // away so high-DPI phones do not allocate full 3×–4× targets at start-up.
+        let init_scale = self
+            .ui
+            .resolution_scale
+            .clamp(kreate::prefs::MIN_RESOLUTION_SCALE, 1.0);
+        let init_w = ((size.width as f32 * init_scale).round() as u32).max(64);
+        let init_h = ((size.height as f32 * init_scale).round() as u32).max(64);
+        let target = ViewportTarget::new(&gpu.device, &mut egui_renderer, init_w, init_h);
         let warming = self.ui.catalog.get("splash-warming");
         let opening = self.ui.catalog.get("splash-opening");
         // The compiling holds this thread for seconds, so the splash is drawn
@@ -19105,11 +19296,20 @@ impl ApplicationHandler for App {
             viewport.path_trace_allowed = gpu.info.can_path_trace();
             // A moving view smoothed as a still one is: see
             // `Viewport::temporal_aa`.
-            viewport.temporal_aa = true;
+            viewport.temporal_aa = !cfg!(target_os = "android");
             // The preview: the materials under a light of their own, with
             // the wireframe overlay on from the start — the user's choice.
             viewport.shading = ShadingMode::Material;
             viewport.show_wireframe = true;
+            // Mobile tile-GPU preset: skip heavy multi-pass raymarch/AO/16-frame
+            // accumulation by default on Android to keep frame times smooth and
+            // thermals/VRAM well within phone budgets.
+            if cfg!(target_os = "android") {
+                viewport.show_reflections = false;
+                viewport.contact_shadows = false;
+                viewport.ambient_occlusion = false;
+                viewport.accumulate = false;
+            }
             // Pay for shader compilation now, while the window is still coming
             // up, rather than on the frame where the user first presses Tab or
             // moves the mouse over the scene. Creating a pipeline and compiling
@@ -19147,7 +19347,7 @@ impl ApplicationHandler for App {
         // visible.
         let deformer = kreate_render::Deformer::new(&gpu.device);
         self.gfx = Some(Gfx {
-            surface,
+            surface: Some(surface),
             config,
             gpu,
             viewport,
@@ -19227,12 +19427,15 @@ impl ApplicationHandler for App {
                 if let Some(gfx) = self.gfx.as_mut() {
                     gfx.config.width = size.width.max(1);
                     gfx.config.height = size.height.max(1);
-                    gfx.surface.configure(&gfx.gpu.device, &gfx.config);
+                    if let Some(surface) = gfx.surface.as_ref() {
+                        surface.configure(&gfx.gpu.device, &gfx.config);
+                    }
                 }
                 self.redraw.set(RedrawReason::RESIZE);
             }
 
-            WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.touches.set_scale_factor(scale_factor);
                 // A DPI change discards the whole font atlas; re-warm it rather
                 // than re-rasterising a Korean interface lazily mid-drag.
                 self.fonts_warmed = false;
@@ -19246,6 +19449,7 @@ impl ApplicationHandler for App {
             // moved with nothing pressed.
             WindowEvent::MouseInput { state, button, .. } => {
                 self.mouse_seen();
+                self.flush_coalesced_pointer();
                 let pressed = state == ElementState::Pressed;
                 let slot = match button {
                     MouseButton::Left => Some(0),
@@ -19565,12 +19769,15 @@ impl ApplicationHandler for App {
                 self.phone_drag_transform();
                 // After the cursor is recorded, because the gesture reads it
                 // from there rather than from the event — one source of truth
-                // for where the pointer is.
+                // for where the pointer is. Coalesce to once per frame so
+                // 120–240 Hz touch/mouse reports do not duplicate modal/BVH work.
                 if self.gesture.is_some() {
-                    self.drive_gesture();
+                    self.gesture_moved = true;
+                    self.redraw.set(RedrawReason::SCENE_CHANGED);
                 }
                 if self.uv_gesture.is_some() {
-                    self.drive_uv_gesture();
+                    self.uv_gesture_moved = true;
+                    self.redraw.set(RedrawReason::UI);
                 }
                 if self.paint_stroke.is_some()
                     || self.sculpt_stroke.is_some()
@@ -19579,26 +19786,16 @@ impl ApplicationHandler for App {
                     self.stroke_moved = true;
                     self.redraw.set(RedrawReason::SCENE_CHANGED);
                 }
-                if self.loop_cut_hover.is_some() {
-                    self.update_loop_cut_hover();
-                }
-                if self.knife.is_some() {
-                    self.update_knife();
-                }
-                if self.op_ctx.mode == OpMode::Sketch {
-                    self.sketch_hover();
-                }
-                if self.curve_drag.is_some() {
-                    self.drive_curve_drag();
-                }
-                if self.measure.is_some() {
-                    self.update_measure();
-                }
-                if self.fillet_tool.is_some() {
-                    self.update_fillet_hover();
-                }
-                if self.ui.brush_adjust.is_some() {
-                    self.update_brush_adjust();
+                if self.loop_cut_hover.is_some()
+                    || self.knife.is_some()
+                    || self.op_ctx.mode == OpMode::Sketch
+                    || self.curve_drag.is_some()
+                    || self.measure.is_some()
+                    || self.fillet_tool.is_some()
+                    || self.ui.brush_adjust.is_some()
+                {
+                    self.hover_tool_moved = true;
+                    self.redraw.set(RedrawReason::HOVER_CHANGED);
                 }
                 if self.circle.is_some() {
                     self.redraw.set(RedrawReason::HOVER_CHANGED);
@@ -19737,9 +19934,7 @@ impl ApplicationHandler for App {
             // No surface to draw on while Android has the window away.
             WindowEvent::RedrawRequested if self.suspended => {}
             WindowEvent::RedrawRequested => {
-                if std::mem::take(&mut self.stroke_moved) {
-                    self.drive_strokes();
-                }
+                self.flush_coalesced_pointer();
                 self.advance_playback();
                 self.advance_joint_animation();
                 self.advance_walk();
@@ -19774,6 +19969,13 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // While Android has suspended the activity there is no window surface
+        // to present to: sleep on `Wait` so pending redraw/animation flags
+        // never busy-spin the CPU at 100% in the background.
+        if self.suspended {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
         if self.arrivals_waiting {
             self.serve_arrivals();
         }
@@ -19801,9 +20003,6 @@ impl ApplicationHandler for App {
             self.ui.update_check = Some(update_said(&self.ui.catalog, &checked));
             self.redraw.set(RedrawReason::UI);
         }
-        // While the user is dragging, stay on Poll so motion is continuous;
-        // otherwise Wait, so an idle window costs nothing — or until the
-        // interface asked to be drawn again.
         if self.ui_repaint_at.is_some_and(|at| at <= Instant::now()) {
             self.ui_repaint_at = None;
             self.redraw.set(RedrawReason::UI);
@@ -19820,8 +20019,13 @@ impl ApplicationHandler for App {
         {
             if let Some(w) = &self.window {
                 w.request_redraw();
+                // On Android (Choreographer vsync) and desktop winit, `request_redraw`
+                // already schedules the next RedrawRequested event; `Wait` lets the
+                // thread sleep between vsyncs instead of spinning the ALooper.
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::Poll);
             }
-            event_loop.set_control_flow(ControlFlow::Poll);
         } else if let Some(at) = self.ui_repaint_at {
             let at = if self.session.is_some() {
                 at.min(Instant::now() + std::time::Duration::from_millis(30))
@@ -20736,27 +20940,30 @@ pub fn run(event_loop: EventLoop<()>, args: Vec<String>) {
         }
     }));
     app.ui.asset_folders = kreate::assets::load_folders();
-    let proxy = std::sync::Mutex::new(event_loop.create_proxy());
-    if let Some(info) = kreate::bridge::info_path() {
-        match kreate::bridge::start(&info, move || {
-            if let Ok(proxy) = proxy.lock() {
+    #[cfg(not(target_os = "android"))]
+    {
+        let proxy = std::sync::Mutex::new(event_loop.create_proxy());
+        if let Some(info) = kreate::bridge::info_path() {
+            match kreate::bridge::start(&info, move || {
+                if let Ok(proxy) = proxy.lock() {
+                    let _ = proxy.send_event(());
+                }
+            }) {
+                Ok(bridge) => {
+                    tracing::info!(port = bridge.port, "connector bridge listening");
+                    app.bridge = Some(bridge);
+                }
+                Err(e) => tracing::warn!(error = %e, "connector bridge not started"),
+            }
+        }
+        // Off the main thread: a slow network never holds up the window.
+        let update_proxy = std::sync::Mutex::new(event_loop.create_proxy());
+        app.update_ready = Some(kreate::update::check_in_background(move || {
+            if let Ok(proxy) = update_proxy.lock() {
                 let _ = proxy.send_event(());
             }
-        }) {
-            Ok(bridge) => {
-                tracing::info!(port = bridge.port, "connector bridge listening");
-                app.bridge = Some(bridge);
-            }
-            Err(e) => tracing::warn!(error = %e, "connector bridge not started"),
-        }
+        }));
     }
-    // Off the main thread: a slow network never holds up the window.
-    let update_proxy = std::sync::Mutex::new(event_loop.create_proxy());
-    app.update_ready = Some(kreate::update::check_in_background(move || {
-        if let Ok(proxy) = update_proxy.lock() {
-            let _ = proxy.send_event(());
-        }
-    }));
     event_loop.run_app(&mut app).expect("run");
 }
 

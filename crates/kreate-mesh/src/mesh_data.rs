@@ -537,6 +537,18 @@ impl MeshData {
         total
     }
 
+    /// Total heap bytes of topology and attribute buffers in this mesh,
+    /// regardless of `Arc` refcount (used when the caller deduplicates retired
+    /// meshes across an entire undo stack).
+    pub fn total_heap_bytes(&self) -> usize {
+        let mut total =
+            self.face_offsets.len() * 4 + self.corner_verts.len() * 4 + self.edges.len() * 8;
+        for layer in self.attributes.iter() {
+            total += layer.data.len() * layer.data.ty().size();
+        }
+        total
+    }
+
     // --- topology -----------------------------------------------------------
 
     #[inline]

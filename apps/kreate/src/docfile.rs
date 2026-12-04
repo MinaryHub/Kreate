@@ -269,10 +269,23 @@ impl DocumentFile {
             self.changed = None;
             return;
         }
-        // The instant is refreshed on every change, so the idle timer measures
-        // time since the *last* edit rather than the first — which is what makes
-        // it an idle timer and not a delay.
+        // Only refresh the idle timestamp when the document's version actually
+        // advanced; calling `touch` on camera/UI redraws must not starve the
+        // 15-second idle autosave timer.
+        if self.changed.is_some_and(|(_, v)| v == version) {
+            return;
+        }
         self.changed = Some((Instant::now(), version));
+    }
+
+    /// Starts a background autosave immediately if the document has un-autosaved
+    /// changes (e.g. when Android suspends the activity before LMK can kill it).
+    pub fn autosave_now(&mut self, document: &Document) -> bool {
+        self.touch(document);
+        let Some((_, version)) = self.changed else {
+            return false;
+        };
+        self.start_autosave(document, version)
     }
 
     /// Writes an autosave if one is due. Returns whether a write was started.
@@ -290,6 +303,14 @@ impl DocumentFile {
         let idle = changed_at.elapsed() >= self.idle_after;
         let overdue = self.last_autosave.elapsed() >= self.at_least_every;
         if !idle && !overdue {
+            return false;
+        }
+        self.start_autosave(document, version)
+    }
+
+    fn start_autosave(&mut self, document: &Document, version: u64) -> bool {
+        self.drain_replies();
+        if version == self.autosaved_version {
             return false;
         }
         // One in flight at a time. A second would race the first for the same

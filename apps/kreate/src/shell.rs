@@ -2851,33 +2851,6 @@ pub fn draw(
     // the frame, so that a panel changing a value knows whether it is
     // continuing one — see `send_edit`.
     end_gesture(state, ui.ctx().input(|i| i.pointer.any_down()));
-    let status = state.catalog.format(
-        "status-counts",
-        TextKind::Ui,
-        &[
-            ("objects", &doc.object_count().to_string()),
-            ("meshes", &doc.mesh_count().to_string()),
-            ("selected", &doc.selection.objects.len().to_string()),
-        ],
-    );
-    // Rebuilt only when the document changes, and the rows themselves only for
-    // what is on screen — see `OutlinerOrder`.
-    if state.outliner.sketch_heading.is_empty() {
-        state.outliner.sketch_heading = state.catalog.get("outliner-sketches");
-    }
-    state.outliner.sync(doc);
-    let selected: Vec<u32> = doc
-        .selection
-        .objects
-        .iter()
-        .map(|id| object_key(*id))
-        .collect();
-    let active = doc.selection.active.map(object_key);
-    // Built here rather than inside the panel: the panel edits the parameters in
-    // place, and a closure over `doc` would hold a borrow across the mutable
-    // access the command queue needs.
-    let mut modifier_rows = modifier_rows(doc, registry, &state.catalog);
-
     // A finger on the desktop's layout — a tablet's: the same arrangement,
     // at a finger's size.
     if state.touch {
@@ -2892,6 +2865,32 @@ pub fn draw(
     state.phone = state
         .layout_force
         .unwrap_or(cfg!(target_os = "android") && narrow);
+
+    let need_outliner = !state.phone || state.phone_sheet == Some(PhoneSheet::Scene);
+    if need_outliner {
+        // Rebuilt only when the document changes, and the rows themselves only for
+        // what is on screen — see `OutlinerOrder`.
+        if state.outliner.sketch_heading.is_empty() {
+            state.outliner.sketch_heading = state.catalog.get("outliner-sketches");
+        }
+        state.outliner.sync(doc);
+    }
+    let selected: Vec<u32> = doc
+        .selection
+        .objects
+        .iter()
+        .map(|id| object_key(*id))
+        .collect();
+    let active = doc.selection.active.map(object_key);
+    // Built here rather than inside the panel: the panel edits the parameters in
+    // place, and a closure over `doc` would hold a borrow across the mutable
+    // access the command queue needs. Skipped on phone unless Properties is open.
+    let mut modifier_rows = if !state.phone || state.phone_sheet == Some(PhoneSheet::Properties) {
+        modifier_rows(doc, registry, &state.catalog)
+    } else {
+        Vec::new()
+    };
+
     if state.phone {
         let rect = draw_phone(
             ui,
@@ -2929,6 +2928,16 @@ pub fn draw(
         return rect;
     }
 
+    let status = state.catalog.format(
+        "status-counts",
+        TextKind::Ui,
+        &[
+            ("objects", &doc.object_count().to_string()),
+            ("meshes", &doc.mesh_count().to_string()),
+            ("selected", &doc.selection.objects.len().to_string()),
+        ],
+    );
+
     let [inset_l, inset_t, inset_r, inset_b] = state.safe_insets;
     let base_panel_margin = egui::Frame::side_top_panel(ui.style()).inner_margin;
 
@@ -2949,8 +2958,7 @@ pub fn draw(
         ))
         .show(ui, |ui| {
             // The steps, for Edit ▸ Undo History.
-            state.history_steps = history.entries().iter().map(|e| e.label.clone()).collect();
-            state.history_at = history.cursor();
+            sync_history_steps(state, history);
             draw_top_menu_bar(ui, state, &l, history.can_undo(), history.can_redo());
         });
     // The toolbar under it: the workspace, the mode tabs, the mode's tools.
@@ -3708,8 +3716,8 @@ fn draw_search(
     if !state.palette.open {
         return;
     }
-    let entries = flatten(&searchable_menus(
-        &state.catalog,
+    let entries = flatten(&searchable_menus_with_labels(
+        l,
         mode,
         state.select_mode,
         history.can_undo(),
@@ -5686,6 +5694,23 @@ fn viewport_menus(l: &Labels, mode: kreate_ops::operator::Mode, select_mode: u32
     out
 }
 
+/// Every menu a search offers in this mode, reusing already-resolved [`Labels`].
+fn searchable_menus_with_labels(
+    l: &Labels,
+    mode: kreate_ops::operator::Mode,
+    select_mode: u32,
+    can_undo: bool,
+    can_redo: bool,
+) -> Vec<TopMenu> {
+    let mut out = top_bar_menus(l, can_undo, can_redo);
+    out.push(TopMenu {
+        label: l.menu_view.clone(),
+        nodes: view_nodes(l),
+    });
+    out.extend(viewport_menus(l, mode, select_mode));
+    out
+}
+
 /// Every menu a search offers in this mode: the top bar's, the viewport's
 /// View entries, and the viewport's menus.
 pub fn searchable_menus(
@@ -5696,13 +5721,7 @@ pub fn searchable_menus(
     can_redo: bool,
 ) -> Vec<TopMenu> {
     let l = Labels::new(catalog);
-    let mut out = top_bar_menus(&l, can_undo, can_redo);
-    out.push(TopMenu {
-        label: l.menu_view.clone(),
-        nodes: view_nodes(&l),
-    });
-    out.extend(viewport_menus(&l, mode, select_mode));
-    out
+    searchable_menus_with_labels(&l, mode, select_mode, can_undo, can_redo)
 }
 
 /// Every entry of some menus, with the path to it.
@@ -17425,6 +17444,24 @@ fn finger_sized(ui: &mut Ui) {
     spacing.item_spacing = egui::vec2(8.0, 8.0);
 }
 
+/// Updates `state.history_steps` only when the undo stack length, cursor, or
+/// latest label actually changed instead of cloning every entry on every frame.
+fn sync_history_steps(state: &mut ShellState, history: &History) {
+    let entries = history.entries();
+    let cursor = history.cursor();
+    let unchanged = state.history_at == cursor
+        && state.history_steps.len() == entries.len()
+        && state.history_steps.last().map(String::as_str)
+            == entries.last().map(|e| e.label.as_str());
+    if !unchanged {
+        state.history_steps.clear();
+        state
+            .history_steps
+            .extend(entries.iter().map(|e| e.label.clone()));
+        state.history_at = cursor;
+    }
+}
+
 /// A phone's screen: the viewport whole, a bar over it — the mode, undo and
 /// redo, search, and every menu under Menus — and along the bottom the tools to
 /// add, move, turn, scale and delete, and the tabs that raise a sheet with
@@ -17452,8 +17489,7 @@ fn draw_phone(
     let theme = kreate_ui::theme::from_ui(ui);
     let [inset_l, inset_t, inset_r, inset_b] = state.safe_insets;
     let base_panel_margin = egui::Frame::side_top_panel(ui.style()).inner_margin;
-    state.history_steps = history.entries().iter().map(|e| e.label.clone()).collect();
-    state.history_at = history.cursor();
+    sync_history_steps(state, history);
 
     // The bar: the mode on the left; undo, redo, search and the menus on
     // the right. Reserve the exact width of the right action cluster first so
@@ -17530,8 +17566,8 @@ fn draw_phone(
                         // Words, not ⋮: the interface's font has no such glyph.
                         let r_more = ui.menu_button(&more_label, |ui| {
                             finger_sized(ui);
-                            let menus = searchable_menus(
-                                &state.catalog,
+                            let menus = searchable_menus_with_labels(
+                                l,
                                 mode,
                                 state.select_mode,
                                 history.can_undo(),
@@ -18276,18 +18312,18 @@ fn draw_ribbon(
                         }
                         let menus = viewport_menus(l, mode, state.select_mode);
                         // The groups that fit; the rest behind "»" rather
-                        // than cut off at the window's edge.
+                        // than cut off at the window's edge. Precompute widths
+                        // once to avoid O(M^2) text layouts per frame.
                         let more_width = 36.0;
+                        let widths: Vec<f32> = menus
+                            .iter()
+                            .map(|m| tool_group_width(ui, l, m) + 12.0)
+                            .collect();
+                        let mut rest: f32 = widths.iter().sum();
                         let mut room = ui.available_width();
                         let mut shown = 0;
-                        for (i, menu) in menus.iter().enumerate() {
-                            let w = tool_group_width(ui, l, menu) + 12.0;
-                            let rest_fit = menus[i..]
-                                .iter()
-                                .map(|m| tool_group_width(ui, l, m) + 12.0)
-                                .sum::<f32>()
-                                <= room;
-                            if !rest_fit && w > room - more_width {
+                        for (i, (menu, &w)) in menus.iter().zip(&widths).enumerate() {
+                            if rest > room && w > room - more_width {
                                 break;
                             }
                             if i > 0 {
@@ -18295,6 +18331,7 @@ fn draw_ribbon(
                             }
                             draw_tool_group(ui, state, l, menu, &theme);
                             room -= w;
+                            rest -= w;
                             shown += 1;
                         }
                         if shown < menus.len() {

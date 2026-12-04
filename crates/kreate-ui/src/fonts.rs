@@ -117,6 +117,11 @@ pub fn text_size(style: &egui::TextStyle, egui_size: f32) -> f32 {
 /// Not the whole font — that would defeat the purpose. Just the syllables and
 /// symbols a first panel is overwhelmingly likely to contain, so opening one
 /// costs nothing visible.
+const PREWARM_ASCII: &str = concat!(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+    " .,:;!?()[]{}<>/\\|-_+=*&%#@~\"'`^$",
+);
+
 pub const PREWARM_TEXT: &str = concat!(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
     " .,:;!?()[]{}<>/\\|-_+=*&%#@~\"'`^$",
@@ -140,6 +145,17 @@ pub const PREWARM_TEXT: &str = concat!(
 /// "No fonts available until first call to Context::run()" — so this belongs at
 /// the end of the first frame, not next to [`install`] at startup.
 pub fn prewarm(ctx: &egui::Context) {
+    prewarm_for_locale(ctx, "ko");
+}
+
+/// Locale-aware variant of [`prewarm`]: skips Hangul syllables on non-Korean
+/// locales to reduce first-frame glyph rasterisation on high-DPI phones.
+pub fn prewarm_for_locale(ctx: &egui::Context, locale: &str) {
+    let text = if locale.starts_with("ko") {
+        PREWARM_TEXT
+    } else {
+        PREWARM_ASCII
+    };
     // The sizes are named explicitly rather than read from the current style,
     // because the atlas is keyed by (glyph, size): warming a size nothing draws
     // at would be wasted, and missing one leaves the hitch in place.
@@ -151,7 +167,7 @@ pub fn prewarm(ctx: &egui::Context) {
             egui::FontId::monospace(13.0),
         ] {
             // Laying the text out is what forces each glyph into the atlas.
-            let _ = fonts.layout_no_wrap(PREWARM_TEXT.to_owned(), font_id, egui::Color32::WHITE);
+            let _ = fonts.layout_no_wrap(text.to_owned(), font_id, egui::Color32::WHITE);
         }
     });
 }

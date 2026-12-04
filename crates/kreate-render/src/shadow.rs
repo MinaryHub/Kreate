@@ -759,6 +759,9 @@ pub const DEPTH_BIAS: f32 = 2.0e-4;
 /// A kilobyte square per light at `Depth32Float` is four megabytes a light,
 /// which is affordable for the handful of shadow casters a viewport shows and
 /// is the resolution below which a contact shadow starts to look like stairs.
+#[cfg(target_os = "android")]
+pub const SHADOW_RESOLUTION: u32 = 512;
+#[cfg(not(target_os = "android"))]
 pub const SHADOW_RESOLUTION: u32 = 1024;
 
 /// The depth maps, and the pass that fills them.
@@ -793,12 +796,16 @@ pub struct ShadowMaps {
 /// and a budget rather than a hundred passes.
 ///
 /// Sixteen at `Depth32Float` and a kilobyte square is sixty-four megabytes,
-/// which is the real reason this is not larger. Eight was enough while a point
-/// light took one layer and is not enough for a single lamp in a room.
+/// which is the real reason this is not larger. On Android, eight 512² layers
+/// keep the full array at 8 MiB while still fitting a 6-face point light plus
+/// the ground shadow.
 /// One draw's uniform: a model matrix, then how see-through it is and the
 /// frame's seed.
 const OBJECT_SIZE: u64 = 80;
 
+#[cfg(target_os = "android")]
+pub const MAX_SHADOWS: usize = 8;
+#[cfg(not(target_os = "android"))]
 pub const MAX_SHADOWS: usize = 16;
 
 /// The layer the ground shadow's map is drawn into: the last, kept from the

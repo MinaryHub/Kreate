@@ -276,7 +276,11 @@ impl Gpu {
                 // limit scene size for no portability gain — portability is
                 // about features, not about refusing memory that exists.
                 required_limits: adapter.limits(),
-                memory_hints: wgpu::MemoryHints::Performance,
+                memory_hints: if cfg!(target_os = "android") {
+                    wgpu::MemoryHints::MemoryUsage
+                } else {
+                    wgpu::MemoryHints::Performance
+                },
                 ..Default::default()
             })
             .await
@@ -393,8 +397,9 @@ pub fn surface_config(
         width: width.max(1),
         height: height.max(1),
         present_mode: wgpu::PresentMode::Fifo,
-        // See the module docs: the default of 2 is pure latency for a tool.
-        desired_maximum_frame_latency: 1,
+        // Desktop tools cap latency at 1; Android SurfaceFlinger + Vulkan Fifo
+        // benefits from 2 frames in flight to avoid 60→30 Hz pacing drops.
+        desired_maximum_frame_latency: if cfg!(target_os = "android") { 2 } else { 1 },
         alpha_mode: caps.alpha_modes[0],
         view_formats: vec![],
     }

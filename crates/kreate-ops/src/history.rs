@@ -214,7 +214,24 @@ impl History {
     }
 
     pub fn bytes(&self) -> usize {
-        self.entries.iter().map(HistoryEntry::bytes).sum()
+        fn collect<'a>(payload: &'a UndoPayload, docs: &mut Vec<&'a Document>, other: &mut usize) {
+            match payload {
+                UndoPayload::Snapshot(d) => docs.push(d),
+                UndoPayload::Multi(parts) => {
+                    for p in parts {
+                        collect(p, docs, other);
+                    }
+                }
+                _ => *other += payload.bytes(),
+            }
+        }
+        let mut docs = Vec::new();
+        let mut other = 0usize;
+        for entry in &self.entries {
+            other += entry.op_id.len() + entry.label.len();
+            collect(&entry.payload, &mut docs, &mut other);
+        }
+        Document::retained_bytes_across(docs) + other
     }
 
     /// The most recent applied entry, for the adjust-last-operation panel.
@@ -1518,5 +1535,34 @@ mod tests {
         history.commit_modal(modal);
         assert!(history.undo(&mut doc));
         assert_eq!(doc.mesh(mesh_id).unwrap().num_faces(), 6);
+    }
+
+    #[test]
+    fn shared_retired_snapshot_mesh_is_counted_in_budget() {
+        let mut doc = Document::new();
+        let big = kreate_mesh::primitives::uv_sphere(1.0, 32, 24);
+        let expected_bytes = big.total_heap_bytes();
+        assert!(expected_bytes > 8_000, "sphere should be non-trivial");
+        let obj = doc.add_mesh_object("Sphere", big);
+        let mesh_id = doc.object(obj).unwrap().mesh().unwrap();
+
+        // Two snapshots share the exact same retired MeshData Arc, while the
+        // live document replaces it. `retained_bytes_across` must charge its
+        // full heap size once even though strong_count == 2.
+        let snap1 = doc.clone();
+        let snap2 = doc.clone();
+        // While live `doc` still holds it (strong_count == 3 > 2), not charged.
+        let while_live = Document::retained_bytes_across([&snap1, &snap2]);
+        assert!(
+            while_live < expected_bytes,
+            "live shared mesh must not be charged: {while_live} vs {expected_bytes}"
+        );
+        // Retire the mesh in `doc`.
+        *doc.mesh_mut(mesh_id).unwrap() = kreate_mesh::primitives::cube(1.0);
+        let after_retire = Document::retained_bytes_across([&snap1, &snap2]);
+        assert!(
+            after_retire >= expected_bytes,
+            "retired mesh shared by 2 snapshots must be counted once: {after_retire} < {expected_bytes}"
+        );
     }
 }

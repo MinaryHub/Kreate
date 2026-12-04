@@ -351,7 +351,12 @@ impl Accum {
 
     /// Averages the frame into the mean as its `n`th sample, one-based.
     pub fn add(&self, encoder: &mut wgpu::CommandEncoder, region: (u32, u32), n: u32) {
-        let mut pass = Self::begin(encoder, &self.mean, "accum add");
+        let load = if n <= 1 {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let mut pass = Self::begin(encoder, &self.mean, "accum add", load);
         pass.set_viewport(0.0, 0.0, region.0 as f32, region.1 as f32, 0.0, 1.0);
         let w = 1.0 / n.max(1) as f64;
         pass.set_blend_constant(wgpu::Color {
@@ -415,7 +420,12 @@ impl Accum {
             let view = self
                 .blended
                 .create_view(&wgpu::TextureViewDescriptor::default());
-            let mut pass = Self::begin(encoder, &view, "temporal");
+            let mut pass = Self::begin(
+                encoder,
+                &view,
+                "temporal",
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            );
             pass.set_viewport(0.0, 0.0, region.0 as f32, region.1 as f32, 0.0, 1.0);
             pass.set_pipeline(&self.temporal);
             pass.set_bind_group(0, bind, &[]);
@@ -439,7 +449,12 @@ impl Accum {
         target: &wgpu::TextureView,
         region: (u32, u32),
     ) {
-        let mut pass = Self::begin(encoder, target, "accum present");
+        let mut pass = Self::begin(
+            encoder,
+            target,
+            "accum present",
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        );
         pass.set_viewport(0.0, 0.0, region.0 as f32, region.1 as f32, 0.0, 1.0);
         pass.set_pipeline(&self.present);
         pass.set_bind_group(0, &self.mean_bind, &[]);
@@ -450,6 +465,7 @@ impl Accum {
         encoder: &'a mut wgpu::CommandEncoder,
         view: &'a wgpu::TextureView,
         label: &str,
+        load: wgpu::LoadOp<wgpu::Color>,
     ) -> wgpu::RenderPass<'a> {
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(label),
@@ -458,7 +474,7 @@ impl Accum {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],

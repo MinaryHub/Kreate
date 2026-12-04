@@ -164,73 +164,118 @@ pub fn viewport_path() -> Option<PathBuf> {
 /// pixels on each side, which is already a sixteenth of the work.
 pub const MIN_RESOLUTION_SCALE: f32 = 0.25;
 
+/// Default 3D viewport resolution scale for a given display scale factor.
+///
+/// Desktops render at full native resolution (`1.0`). High-DPI Android devices
+/// (typically 3×–4×) target ~1.5× effective density for the 3D scene while
+/// keeping vector UI crisp at full native DPI, avoiding 4K-class fragment load
+/// on mobile tile GPUs.
+pub fn default_resolution_scale(scale_factor: f32) -> f32 {
+    if cfg!(target_os = "android") {
+        let dpi = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            3.0
+        };
+        (1.5 / dpi).clamp(0.45, 0.75)
+    } else {
+        1.0
+    }
+}
+
+/// Default `trace_when_still` preference: enabled on desktop, disabled by
+/// default on Android to avoid heavy path-tracing storage buffers and 512-frame
+/// thermal spin when entering Rendered view.
+pub fn default_trace_when_still() -> bool {
+    !cfg!(target_os = "android")
+}
+
+/// All viewport settings read in a single pass from `viewport.txt`.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewportPrefs {
+    pub resolution_scale: Option<f32>,
+    pub punchy: bool,
+    pub trace_when_still: bool,
+    pub room: kreate_render::studio::Preset,
+}
+
+impl Default for ViewportPrefs {
+    fn default() -> Self {
+        Self {
+            resolution_scale: None,
+            punchy: true,
+            trace_when_still: default_trace_when_still(),
+            room: kreate_render::studio::Preset::default(),
+        }
+    }
+}
+
+/// Reads `viewport.txt` once into a [`ViewportPrefs`] struct.
+pub fn load_viewport_prefs(path: &Path) -> ViewportPrefs {
+    let mut prefs = ViewportPrefs::default();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return prefs;
+    };
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "resolution_scale" => {
+                if let Ok(s) = value.parse::<f32>() {
+                    if s.is_finite() {
+                        prefs.resolution_scale = Some(s.clamp(MIN_RESOLUTION_SCALE, 1.0));
+                    }
+                }
+            }
+            "look" => prefs.punchy = value != "base",
+            "trace_when_still" => prefs.trace_when_still = value != "false",
+            "environment" => {
+                if let Some(room) = kreate_render::studio::Preset::from_name(value) {
+                    prefs.room = room;
+                }
+            }
+            _ => {}
+        }
+    }
+    prefs
+}
+
 /// The viewport's resolution scale, from its file; one when the file is
 /// missing or does not say.
 pub fn load_resolution_scale(path: &Path) -> f32 {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|l| {
-                let (key, value) = l.split_once('=')?;
-                (key.trim() == "resolution_scale").then(|| value.trim().parse::<f32>().ok())?
-            })
-        })
-        .filter(|s| s.is_finite())
-        .map_or(1.0, |s| s.clamp(MIN_RESOLUTION_SCALE, 1.0))
+    load_viewport_prefs(path).resolution_scale.unwrap_or(1.0)
 }
 
 pub fn save_resolution_scale(path: &Path, scale: f32) -> Result<(), std::io::Error> {
+    let current = load_viewport_prefs(path);
     save_viewport(
         path,
         scale,
-        load_punchy(path),
-        load_trace_when_still(path),
-        load_room(path),
+        current.punchy,
+        current.trace_when_still,
+        current.room,
     )
 }
 
 /// The room the lit views and renders show a part in, from the same file;
 /// the studio when it does not say, or names one this build does not know.
 pub fn load_room(path: &Path) -> kreate_render::studio::Preset {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|l| {
-                let (key, value) = l.split_once('=')?;
-                (key.trim() == "environment")
-                    .then(|| kreate_render::studio::Preset::from_name(value.trim()))?
-            })
-        })
-        .unwrap_or_default()
+    load_viewport_prefs(path).room
 }
 
 /// Whether the rendered view traces whenever it is still, from the same
-/// file; yes when it does not say.
+/// file; yes on desktop (no on Android) when it does not say.
 pub fn load_trace_when_still(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|l| {
-                let (key, value) = l.split_once('=')?;
-                (key.trim() == "trace_when_still").then(|| value.trim() != "false")
-            })
-        })
-        .unwrap_or(true)
+    load_viewport_prefs(path).trace_when_still
 }
 
 /// Whether the lit views use the Punchy look of AgX, from the same file; yes
 /// when the file is missing or does not say, the neutral grade having read
 /// as washed out.
 pub fn load_punchy(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| {
-            text.lines().find_map(|l| {
-                let (key, value) = l.split_once('=')?;
-                (key.trim() == "look").then(|| value.trim() != "base")
-            })
-        })
-        .unwrap_or(true)
+    load_viewport_prefs(path).punchy
 }
 
 /// The viewport preferences, all of them: a file holding one would lose the

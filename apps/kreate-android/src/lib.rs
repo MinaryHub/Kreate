@@ -43,6 +43,15 @@ fn android_main(android: AndroidApp) {
     }
     // Mobile RAM budget: cap snapshot undo history at 64 MiB.
     std::env::set_var("KREATE_UNDO_BUDGET_MB", "64");
+    // Mobile big.LITTLE CPUs: avoid spawning 8+ rayon workers across slow
+    // efficiency cores, which causes thermal throttling and UI/Vulkan contention.
+    if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let workers = (cores / 2).clamp(2, 4);
+        std::env::set_var("RAYON_NUM_THREADS", workers.to_string());
+    }
     kreate::logs::init();
     app::install_panic_hook();
     let picker = android.clone();

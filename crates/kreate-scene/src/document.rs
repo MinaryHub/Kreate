@@ -949,14 +949,91 @@ impl Document {
     /// and its true byte cost is reported to the undo budget.
     pub fn uniquely_held_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Document>()
-            + (self.objects.len() + self.meshes.len()) * std::mem::size_of::<usize>() * 8;
+            + (self.objects.len() + self.meshes.len() + self.images.len())
+                * std::mem::size_of::<usize>()
+                * 8;
         for entry in self.meshes.values() {
             if Arc::strong_count(&entry.data) == 1 {
                 total += entry.data.uniquely_held_bytes();
             }
         }
+        for image in self.images.values() {
+            if Arc::strong_count(image) == 1 {
+                total += image.uniquely_held_bytes();
+            }
+        }
         for object in self.objects.values() {
             if Arc::strong_count(object) == 1 {
+                total += std::mem::size_of::<Object>()
+                    + object
+                        .drawing
+                        .as_deref()
+                        .map_or(0, crate::drawing::Drawing::approx_bytes)
+                    + object.features.capacity() * std::mem::size_of::<crate::feature::Feature>()
+                    + object.sketch.capacity() * std::mem::size_of::<crate::sketch::Constraint>();
+            }
+        }
+        total
+    }
+
+    /// Approximate heap bytes retained solely by a set of undo snapshots.
+    ///
+    /// Counts how many references each `Arc` mesh, object, or image holds
+    /// across the undo stack; whenever `Arc::strong_count <= stack_refs`, no
+    /// live document references that datablock anymore and its full heap size
+    /// is charged exactly once — closing the blind spot where two snapshots
+    /// sharing a retired mesh both saw `strong_count == 2` and reported 0 bytes.
+    pub fn retained_bytes_across<'a>(docs: impl IntoIterator<Item = &'a Document>) -> usize {
+        let snapshots: Vec<&'a Document> = docs.into_iter().collect();
+        if snapshots.is_empty() {
+            return 0;
+        }
+        let mut mesh_refs: std::collections::HashMap<usize, (usize, &Arc<MeshData>)> =
+            std::collections::HashMap::new();
+        let mut image_refs: std::collections::HashMap<usize, (usize, &Arc<Image>)> =
+            std::collections::HashMap::new();
+        let mut object_refs: std::collections::HashMap<usize, (usize, &Arc<Object>)> =
+            std::collections::HashMap::new();
+        let mut total = 0usize;
+        for doc in &snapshots {
+            total += std::mem::size_of::<Document>()
+                + (doc.objects.len() + doc.meshes.len() + doc.images.len())
+                    * std::mem::size_of::<usize>()
+                    * 8;
+            for entry in doc.meshes.values() {
+                let ptr = Arc::as_ptr(&entry.data) as usize;
+                mesh_refs
+                    .entry(ptr)
+                    .and_modify(|(n, _)| *n += 1)
+                    .or_insert((1, &entry.data));
+            }
+            for image in doc.images.values() {
+                let ptr = Arc::as_ptr(image) as usize;
+                image_refs
+                    .entry(ptr)
+                    .and_modify(|(n, _)| *n += 1)
+                    .or_insert((1, image));
+            }
+            for object in doc.objects.values() {
+                let ptr = Arc::as_ptr(object) as usize;
+                object_refs
+                    .entry(ptr)
+                    .and_modify(|(n, _)| *n += 1)
+                    .or_insert((1, object));
+            }
+        }
+        for (refs, mesh) in mesh_refs.values() {
+            if Arc::strong_count(mesh) <= *refs {
+                total += mesh.total_heap_bytes();
+            }
+        }
+        for (refs, image) in image_refs.values() {
+            if Arc::strong_count(image) <= *refs {
+                total += image.total_tile_bytes();
+            }
+        }
+        for (refs, object) in object_refs.values() {
+            if Arc::strong_count(object) <= *refs {
                 total += std::mem::size_of::<Object>()
                     + object
                         .drawing
