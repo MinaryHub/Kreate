@@ -10,6 +10,42 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Android GPU & tile-renderer performance preset**: added a DPI-aware
+  default 3D `resolution_scale` (`0.45–0.75` on 3×–4× phones while keeping
+  UI crisp at native DPI), disabled heavy SSR/AO/contact-shadow/16-frame
+  accumulation and auto path-tracing by default on Android, cut Android
+  shadow maps from 64 MiB to 8 MiB (`512² × 8`), enabled `StoreOp::Discard`
+  on unused SSR G-buffers and `LoadOp::Clear` on full-screen resolves,
+  enabled `MemoryHints::MemoryUsage` with frame latency `2` on Android, and
+  batched per-object uniform uploads into one write per active ring.
+- **Faster startup & lower memory**: compiled `PathTracer` lazily on first
+  path-traced use, reused a single scratch ID texture in `Viewport::warm_up`
+  (eliminating a ~166–288 MiB startup spike and Hi-Z leak), loaded
+  `viewport.txt` in a single read, skipped Hangul glyph prewarming on
+  non-Korean locales, capped Android `rayon` workers to `2–4` for big.LITTLE
+  CPUs, skipped desktop MCP bridge / self-updater threads on Android, and
+  enabled Gradle R8 minification with JNI keep rules.
+- **CPU, UI & touch responsiveness**: cached `Materials::compile`,
+  `update_sketch_view`, `history_steps`, `searchable_menus` labels, and
+  `gfx.meshes` lookups; skipped `publish_mass` during drags and unused phone
+  panels; replaced `O(M²)` ribbon width layout with `O(M)`; coalesced
+  120–240 Hz drag/hover pointer moves to once per frame; skipped continuous
+  GPU ID passes during navigation and touch hover while resolving Object/Face
+  taps instantly via CPU BVH; scaled touch slop to ~8 dp and centered
+  pinch-to-zoom on the two-finger midpoint.
+
+### Fixed
+
+- **Android suspend battery drain, surface resume & undo budget**: fixed
+  `about_to_wait` spinning at 100% CPU while suspended, safely released the
+  Vulkan surface and triggered background autosave on `suspended()`, handled
+  `memory_warning` cache trimming, fixed `DocumentFile::touch` resetting the
+  15-second idle autosave timer on unchanged redraws, and deduplicated
+  shared retired meshes/images across undo snapshots so the 64 MiB mobile
+  undo cap is accurately enforced.
+
 ## [0.20.1] - 2026-12-03
 
 ### Added
