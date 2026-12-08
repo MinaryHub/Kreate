@@ -888,13 +888,39 @@ pub fn weigh_edit_selection_connected(
 /// A mesh with nothing selected contributes nothing and is skipped, but does
 /// not cancel: reaching for a tool with three objects in edit mode and elements
 /// selected in one of them is an ordinary thing to do.
-fn run_transform(
-    doc: &mut DocMut<'_>,
+/// Options controlling proportional editing, symmetry mirroring, and pivot for
+/// `run_transform`.
+#[derive(Clone, Copy, Debug, Default)]
+struct TransformOpts {
     radius: f64,
     curve: u32,
     connected: bool,
+    /// Bitmask of live Edit Mode mirror axes: bit 0 = X, bit 1 = Y, bit 2 = Z.
+    symmetry: u32,
     needs_extent: bool,
     pivot: Option<glam::DVec3>,
+}
+
+/// Returns all non-identity sign combinations for the enabled symmetry axes.
+fn symmetry_signs(mask: u32) -> Vec<glam::Vec3> {
+    let mut signs = vec![glam::Vec3::ONE];
+    for (bit, axis) in [(1u32, 0usize), (2u32, 1usize), (4u32, 2usize)] {
+        if mask & bit != 0 {
+            let n = signs.len();
+            for i in 0..n {
+                let mut s = signs[i];
+                s[axis] = -1.0;
+                signs.push(s);
+            }
+        }
+    }
+    signs.remove(0); // drop identity (+1, +1, +1)
+    signs
+}
+
+fn run_transform(
+    doc: &mut DocMut<'_>,
+    opts: TransformOpts,
     place: impl Fn(glam::DVec3, f32, glam::DVec3, glam::DQuat) -> glam::DVec3,
 ) -> Result<OpResult, OpError> {
     if edit_targets(doc.document()).is_empty() {
@@ -902,16 +928,23 @@ fn run_transform(
     }
     // The whole selection at once, because the pivot and the falloff are both
     // properties of all of it and nothing can be written until they are known.
-    let Some(weighing) = weigh_edit_selection_connected(doc.document(), radius, curve, connected)
+    let Some(weighing) =
+        weigh_edit_selection_connected(doc.document(), opts.radius, opts.curve, opts.connected)
     else {
         return Ok(OpResult::Cancelled);
     };
     // Rotate and scale refuse a selection occupying a single place: every
     // affected vertex is then the pivot, so the operation is the identity —
     // unless it turns about somewhere else, the 3D cursor.
-    if needs_extent && pivot.is_none() && weighing.one_place.is_some() {
+    if opts.needs_extent && opts.pivot.is_none() && weighing.one_place.is_some() {
         return Ok(OpResult::Cancelled);
     }
+
+    let sym_signs = if opts.symmetry & 7 != 0 {
+        symmetry_signs(opts.symmetry)
+    } else {
+        Vec::new()
+    };
 
     let mut moved_any = false;
     for part in &weighing.parts {
@@ -928,11 +961,27 @@ fn run_transform(
         let (_, frame, _) = to_world.to_scale_rotation_translation();
         let frame = frame.normalize();
 
+        // Snapshot pre-edit local positions when live symmetry is enabled so
+        // mirrored partners can be located accurately before mutation.
+        let orig_local: Vec<glam::Vec3> = if !sym_signs.is_empty() {
+            doc.document()
+                .mesh(part.target.mesh)
+                .map(|m| m.positions().to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         // `edit_positions` visits the indices in the order given, which is the
         // order the weights are in. Asserted rather than assumed: a change of
         // order there would pair each vertex with someone else’s weight, and a
         // mesh transformed by scrambled weights still looks like a mesh.
         let mut next = 0usize;
+        let mut moved_local: Vec<(u32, glam::Vec3)> = if !sym_signs.is_empty() {
+            Vec::with_capacity(part.indices.len())
+        } else {
+            Vec::new()
+        };
         doc.edit_positions(part.target.mesh, &part.indices, |index, p| {
             debug_assert_eq!(
                 index, part.indices[next],
@@ -942,13 +991,53 @@ fn run_transform(
             let placed = place(
                 world,
                 part.weights[next],
-                pivot.unwrap_or(weighing.pivot),
+                opts.pivot.unwrap_or(weighing.pivot),
                 frame,
             );
-            *p = to_local.transform_point3(placed).as_vec3();
+            let new_local = to_local.transform_point3(placed).as_vec3();
+            *p = new_local;
+            if !sym_signs.is_empty() {
+                moved_local.push((index, new_local));
+            }
             next += 1;
         })
         .map_err(|e| OpError::Failed(e.to_string()))?;
+
+        // Apply live mirrored edits to opposite vertices that were not directly
+        // selected/moved.
+        if !sym_signs.is_empty() && !orig_local.is_empty() {
+            let tree = kreate_math::PointTree::build(&orig_local);
+            let mut claimed = vec![false; orig_local.len()];
+            for &idx in &part.indices {
+                if (idx as usize) < claimed.len() {
+                    claimed[idx as usize] = true;
+                }
+            }
+            let mut mirrored: Vec<(u32, glam::Vec3)> = Vec::new();
+            for &(v, new_p) in &moved_local {
+                let old_p = orig_local[v as usize];
+                for &sign in &sym_signs {
+                    let mirror_old = old_p * sign;
+                    if let Some(hit) = tree.nearest(mirror_old, 1e-4) {
+                        let partner = hit.index;
+                        if (partner as usize) < claimed.len() && !claimed[partner as usize] {
+                            claimed[partner as usize] = true;
+                            mirrored.push((partner, new_p * sign));
+                        }
+                    }
+                }
+            }
+            if !mirrored.is_empty() {
+                mirrored.sort_unstable_by_key(|(idx, _)| *idx);
+                let mirror_indices: Vec<u32> = mirrored.iter().map(|(i, _)| *i).collect();
+                let mut mi = 0usize;
+                doc.edit_positions(part.target.mesh, &mirror_indices, |_idx, p| {
+                    *p = mirrored[mi].1;
+                    mi += 1;
+                })
+                .map_err(|e| OpError::Failed(e.to_string()))?;
+            }
+        }
         moved_any = true;
     }
     if !moved_any {
@@ -1000,6 +1089,9 @@ pub struct MeshTranslateParams {
     pub proportional_falloff: u32,
     /// Restrict proportional influence to topologically connected geometry.
     pub proportional_connected: bool,
+    /// Live Edit Mode mirror bitmask (bit 0 = X, bit 1 = Y, bit 2 = Z).
+    #[param(hidden)]
+    pub symmetry: u32,
     /// Merge each moved vertex with any other now in its place: Auto
     /// Merge, filled in by the application from its header toggle.
     #[param(hidden)]
@@ -1031,11 +1123,14 @@ impl Operator for TranslateSelection {
         let along_own = glam::DVec3::from_array(params.local_translation);
         let done = run_transform(
             doc,
-            params.proportional_size,
-            params.proportional_falloff,
-            params.proportional_connected,
-            false,
-            None,
+            TransformOpts {
+                radius: params.proportional_size,
+                curve: params.proportional_falloff,
+                connected: params.proportional_connected,
+                symmetry: params.symmetry,
+                needs_extent: false,
+                pivot: None,
+            },
             |p, weight, _, frame| {
                 // Local: along the object's own axes.
                 let offset = if params.orientation == 1 {
@@ -1409,7 +1504,7 @@ impl Operator for MedianSet {
         if !offset.is_finite() || offset.length() < 1e-12 {
             return Ok(OpResult::Cancelled);
         }
-        run_transform(doc, 0.0, 0, false, false, None, |p, weight, _, _| {
+        run_transform(doc, TransformOpts::default(), |p, weight, _, _| {
             p + offset * weight as f64
         })
     }
@@ -1447,6 +1542,9 @@ pub struct MeshRotateParams {
     pub proportional_falloff: u32,
     /// Restrict proportional influence to topologically connected geometry.
     pub proportional_connected: bool,
+    /// Live Edit Mode mirror bitmask (bit 0 = X, bit 1 = Y, bit 2 = Z).
+    #[param(hidden)]
+    pub symmetry: u32,
     /// What it turns about: the selection's median, or the 3D cursor.
     #[param(variants("median", "cursor"))]
     pub pivot: u32,
@@ -1506,11 +1604,14 @@ impl Operator for RotateSelection {
         let pivot = (params.pivot == 1).then_some(doc.document().cursor);
         let done = run_transform(
             doc,
-            params.proportional_size,
-            params.proportional_falloff,
-            params.proportional_connected,
-            true,
-            pivot,
+            TransformOpts {
+                radius: params.proportional_size,
+                curve: params.proportional_falloff,
+                connected: params.proportional_connected,
+                symmetry: params.symmetry,
+                needs_extent: true,
+                pivot,
+            },
             |p, weight, about, frame| {
                 // Custom axis (Normal/View/Cursor) > Local > Global.
                 let rotation = if let Some(rot) = custom_rotation {
@@ -1549,6 +1650,9 @@ pub struct MeshScaleParams {
     pub proportional_falloff: u32,
     /// Restrict proportional influence to topologically connected geometry.
     pub proportional_connected: bool,
+    /// Live Edit Mode mirror bitmask (bit 0 = X, bit 1 = Y, bit 2 = Z).
+    #[param(hidden)]
+    pub symmetry: u32,
     /// What it scales about: the selection's median, or the 3D cursor.
     #[param(variants("median", "cursor"))]
     pub pivot: u32,
@@ -1571,6 +1675,7 @@ impl Default for MeshScaleParams {
             proportional_size: 0.0,
             proportional_falloff: 0,
             proportional_connected: false,
+            symmetry: 0,
             pivot: 0,
             auto_merge: false,
             frame_x: [0.0; 3],
@@ -1614,11 +1719,14 @@ impl Operator for ScaleSelection {
         let custom_frame = custom_mesh_frame_quat(params.frame_x, params.frame_y);
         let done = run_transform(
             doc,
-            params.proportional_size,
-            params.proportional_falloff,
-            params.proportional_connected,
-            true,
-            pivot,
+            TransformOpts {
+                radius: params.proportional_size,
+                curve: params.proportional_falloff,
+                connected: params.proportional_connected,
+                symmetry: params.symmetry,
+                needs_extent: true,
+                pivot,
+            },
             |p, weight, about, frame| {
                 // The factor is interpolated towards one.
                 //
@@ -1720,7 +1828,7 @@ impl Operator for ExtrudeRegion {
         .any(|g| g);
         if grew && along_axis {
             let offset = direction.normalize() * params.offset;
-            run_transform(doc, 0.0, 0, false, false, None, |p, weight, _, _| {
+            run_transform(doc, TransformOpts::default(), |p, weight, _, _| {
                 p + offset * weight as f64
             })?;
         }
@@ -2492,7 +2600,7 @@ impl Operator for ExtrudeMove {
         }
         let offset = glam::DVec3::from_array(params.translation);
         if offset != glam::DVec3::ZERO {
-            run_transform(doc, 0.0, 0, false, false, None, |p, weight, _, _| {
+            run_transform(doc, TransformOpts::default(), |p, weight, _, _| {
                 p + offset * weight as f64
             })?;
         }
@@ -6855,5 +6963,60 @@ mod tests {
             before.distance(after) > 0.1,
             "vertex should slide along incident edge"
         );
+    }
+
+    #[test]
+    fn live_edit_symmetry_mirrors_opposite_vertices_across_x() {
+        let r = registry();
+        let mut h = History::new();
+        let (mut doc, mesh_id, ctx) = cube_doc();
+
+        // Pick one vertex on the +X side and locate its -X mirror partner.
+        let pos0 = doc.mesh(mesh_id).unwrap().positions().to_vec();
+        let plus_v = pos0
+            .iter()
+            .position(|p| p.x > 0.5 && p.y > 0.5 && p.z > 0.5)
+            .unwrap() as u32;
+        let minus_v = pos0
+            .iter()
+            .position(|p| {
+                (p.x + pos0[plus_v as usize].x).abs() < 1e-4
+                    && (p.y - pos0[plus_v as usize].y).abs() < 1e-4
+                    && (p.z - pos0[plus_v as usize].z).abs() < 1e-4
+            })
+            .unwrap() as u32;
+
+        h.dispatch(
+            &r,
+            &mut doc,
+            &ctx,
+            "mesh.select_set",
+            &params(&[
+                ("elements", PropertyValue::Ints(vec![plus_v])),
+                ("mode", PropertyValue::Enum(0)),
+            ]),
+        )
+        .unwrap();
+        h.dispatch(
+            &r,
+            &mut doc,
+            &ctx,
+            "mesh.translate",
+            &params(&[
+                ("translation", PropertyValue::Vec3([0.5, 0.25, 0.0])),
+                ("symmetry", PropertyValue::Int(1)), // X symmetry
+            ]),
+        )
+        .unwrap();
+
+        let pos1 = doc.mesh(mesh_id).unwrap().positions();
+        let a = pos1[plus_v as usize];
+        let b = pos1[minus_v as usize];
+        assert!((a.x - (pos0[plus_v as usize].x + 0.5)).abs() < 1e-5);
+        assert!(
+            (b.x - (pos0[minus_v as usize].x - 0.5)).abs() < 1e-5,
+            "X must mirror: a={a:?} b={b:?}"
+        );
+        assert!((b.y - a.y).abs() < 1e-5, "Y must follow: a={a:?} b={b:?}");
     }
 }

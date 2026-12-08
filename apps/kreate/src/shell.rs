@@ -1756,6 +1756,8 @@ pub struct ToolSettings {
     pub select_tool: u32,
     /// Edit mode: a vertex moved onto another merges with it.
     pub auto_merge: bool,
+    /// Edit mode: live local-axis mirroring for X, Y, Z.
+    pub edit_symmetry: [bool; 3],
     /// 0 off, 1 move, 2 rotate, 3 scale: interactive 3D gizmo over selection.
     pub transform_gizmo: u32,
     /// When looking through the camera, orbiting/panning/zooming moves the camera object.
@@ -13151,6 +13153,12 @@ fn draw_tool_settings(
             .on_hover_text(get(state, "proportional-hint"));
         ui.toggle_value(&mut tools.auto_merge, get(state, "auto-merge"))
             .on_hover_text(get(state, "auto-merge-hint"));
+        let sym_hint = get(state, "edit-symmetry-hint");
+        for (i, label) in ["X", "Y", "Z"].iter().enumerate() {
+            // i18n-exempt: coordinate axis letters X, Y, Z
+            ui.toggle_value(&mut tools.edit_symmetry[i], *label)
+                .on_hover_text(&sym_hint);
+        }
     }
 
     state.tools = tools;
@@ -19439,6 +19447,12 @@ pub struct FeatureRow {
     pub second: f64,
     pub offset: f64,
     pub taper: f64,
+    /// Shape-specific auxiliary fields (see `feature.set` `SetParams`).
+    pub aux_u32: u32,
+    pub aux_u32_b: u32,
+    pub aux_f64: f64,
+    pub aux_vec: [f64; 3],
+    pub aux_vec2: [f64; 3],
     /// Left out of its body for now.
     pub suppressed: bool,
     /// How many features its body has, for moving it among them.
@@ -19462,6 +19476,12 @@ pub struct FeatureEdit {
     pub second: f64,
     pub offset: f64,
     pub taper_deg: f64,
+    /// Unit-converted auxiliary working fields for shape-specific controls.
+    pub aux_u32: u32,
+    pub aux_u32_b: u32,
+    pub aux_f64: f64,
+    pub aux_vec: [f64; 3],
+    pub aux_vec2: [f64; 3],
     /// An expression of the parameters to hold the amount to; empty for
     /// the number alone.
     pub expression: String,
@@ -20710,6 +20730,32 @@ fn draw_feature_list(ui: &mut Ui, state: &mut ShellState) {
                                 state.queue.push(Command::EditSketch(row.label.clone()));
                             } else {
                                 let unit = state.length_unit.max(1e-12);
+                                let aux_f64 = match row.kind.as_str() {
+                                    "circular" => row.aux_f64.to_degrees(),
+                                    "sheet_metal" | "hole" => row.aux_f64 / unit,
+                                    _ => row.aux_f64,
+                                };
+                                let aux_vec = match row.kind.as_str() {
+                                    "pattern" => [
+                                        row.aux_vec[0] / unit,
+                                        row.aux_vec[1] / unit,
+                                        row.aux_vec[2] / unit,
+                                    ],
+                                    "sheet_metal" => [
+                                        row.aux_vec[0] / unit,
+                                        row.aux_vec[1],
+                                        row.aux_vec[2].to_degrees(),
+                                    ],
+                                    _ => row.aux_vec,
+                                };
+                                let aux_vec2 = match row.kind.as_str() {
+                                    "pattern" => [
+                                        row.aux_vec2[0] / unit,
+                                        row.aux_vec2[1] / unit,
+                                        row.aux_vec2[2] / unit,
+                                    ],
+                                    _ => row.aux_vec2,
+                                };
                                 state.feature_edit = Some(FeatureEdit {
                                     amount: if row.revolve {
                                         row.amount.to_degrees()
@@ -20722,6 +20768,11 @@ fn draw_feature_list(ui: &mut Ui, state: &mut ShellState) {
                                     second: row.second / unit,
                                     offset: row.offset / unit,
                                     taper_deg: row.taper.to_degrees(),
+                                    aux_u32: row.aux_u32,
+                                    aux_u32_b: row.aux_u32_b,
+                                    aux_f64,
+                                    aux_vec,
+                                    aux_vec2,
                                     expression: row.expression.clone().unwrap_or_default(),
                                     row: row.clone(),
                                 });
@@ -20779,7 +20830,28 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
                                 .speed(1.0)
                                 .suffix("°"),
                         );
-                    } else if matches!(kind, "pattern" | "circular") {
+                        if kind == "draft" {
+                            ui.end_row();
+                            ui.label(state.catalog.get("feature-pull-direction"));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.aux_vec[0])
+                                        .speed(0.05)
+                                        .prefix("X "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.aux_vec[1])
+                                        .speed(0.05)
+                                        .prefix("Y "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.aux_vec[2])
+                                        .speed(0.05)
+                                        .prefix("Z "),
+                                );
+                            });
+                        }
+                    } else if kind == "pattern" {
                         ui.label(state.catalog.get("feature-count"));
                         ui.add(
                             egui::DragValue::new(&mut edit.amount)
@@ -20787,6 +20859,93 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
                                 .range(1.0..=1000.0)
                                 .fixed_decimals(0),
                         );
+                        ui.end_row();
+                        ui.label(state.catalog.get("feature-step"));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut edit.aux_vec[0])
+                                    .speed(0.1)
+                                    .prefix("X ")
+                                    .suffix(unit_suffix),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut edit.aux_vec[1])
+                                    .speed(0.1)
+                                    .prefix("Y ")
+                                    .suffix(unit_suffix),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut edit.aux_vec[2])
+                                    .speed(0.1)
+                                    .prefix("Z ")
+                                    .suffix(unit_suffix),
+                            );
+                        });
+                        ui.end_row();
+                        ui.label(state.catalog.get("feature-count2"));
+                        let mut c2 = edit.aux_u32.max(1);
+                        ui.add(egui::DragValue::new(&mut c2).speed(0.1).range(1..=1000));
+                        edit.aux_u32 = c2;
+                        ui.end_row();
+                        ui.label(state.catalog.get("feature-step2"));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut edit.aux_vec2[0])
+                                    .speed(0.1)
+                                    .prefix("X ")
+                                    .suffix(unit_suffix),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut edit.aux_vec2[1])
+                                    .speed(0.1)
+                                    .prefix("Y ")
+                                    .suffix(unit_suffix),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut edit.aux_vec2[2])
+                                    .speed(0.1)
+                                    .prefix("Z ")
+                                    .suffix(unit_suffix),
+                            );
+                        });
+                    } else if kind == "circular" {
+                        ui.label(state.catalog.get("feature-count"));
+                        ui.add(
+                            egui::DragValue::new(&mut edit.amount)
+                                .speed(0.1)
+                                .range(1.0..=1000.0)
+                                .fixed_decimals(0),
+                        );
+                        ui.end_row();
+                        ui.label(state.catalog.get("feature-axis"));
+                        let axes = ["X", "Y", "Z"];
+                        let cur_axis = (edit.aux_u32 as usize).min(2);
+                        egui::ComboBox::from_id_salt("feature-edit-circ-axis")
+                            .selected_text(axes[cur_axis])
+                            .show_ui(ui, |ui| {
+                                for (idx, lbl) in axes.iter().enumerate() {
+                                    ui.selectable_value(&mut edit.aux_u32, idx as u32, *lbl);
+                                }
+                            });
+                        ui.end_row();
+                        ui.label(state.catalog.get("feature-spread-angle"));
+                        ui.add(
+                            egui::DragValue::new(&mut edit.aux_f64)
+                                .speed(1.0)
+                                .range(-360.0..=360.0)
+                                .suffix("°"),
+                        );
+                    } else if kind == "mirror" {
+                        ui.label(state.catalog.get("feature-axis"));
+                        let axes = ["X", "Y", "Z"];
+                        let cur_axis = (edit.aux_u32 as usize).min(2);
+                        egui::ComboBox::from_id_salt("feature-edit-mirror-axis")
+                            .selected_text(axes[cur_axis])
+                            .show_ui(ui, |ui| {
+                                for (idx, lbl) in axes.iter().enumerate() {
+                                    ui.selectable_value(&mut edit.aux_u32, idx as u32, *lbl);
+                                }
+                            });
                     } else if kind == "sweep" {
                         ui.label(state.catalog.get("feature-scale-end"));
                         ui.add(
@@ -20805,17 +20964,50 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
                                 .suffix(unit_suffix),
                         );
                         ui.end_row();
+                        ui.label(state.catalog.get("feature-thickness"));
+                        ui.add(
+                            egui::DragValue::new(&mut edit.aux_f64)
+                                .speed(0.05)
+                                .range(0.001..=1000.0)
+                                .suffix(unit_suffix),
+                        );
+                        ui.end_row();
+                        ui.label(state.catalog.get("feature-bend-radius"));
+                        ui.add(
+                            egui::DragValue::new(&mut edit.aux_vec[0])
+                                .speed(0.05)
+                                .range(0.001..=1000.0)
+                                .suffix(unit_suffix),
+                        );
+                        ui.end_row();
+                        ui.label(state.catalog.get("feature-k-factor"));
+                        ui.add(
+                            egui::DragValue::new(&mut edit.aux_vec[1])
+                                .speed(0.01)
+                                .range(0.05..=0.95),
+                        );
+                        ui.end_row();
+                        ui.label(state.catalog.get("feature-bend-angle"));
+                        ui.add(
+                            egui::DragValue::new(&mut edit.aux_vec[2])
+                                .speed(1.0)
+                                .range(-180.0..=180.0)
+                                .suffix("°"),
+                        );
+                        ui.end_row();
                         ui.label(state.catalog.get("feature-flat"));
                         ui.checkbox(&mut edit.row.symmetric, "");
-                    } else if matches!(kind, "mirror" | "loft") {
+                    } else if kind == "loft" {
                         ui.label("");
                         ui.label("");
                     } else {
-                        ui.label(state.catalog.get(if kind == "shell" {
-                            "feature-thickness"
-                        } else {
-                            "feature-distance"
-                        }));
+                        let amount_key = match kind {
+                            "shell" => "feature-thickness",
+                            "fillet" | "chamfer" => "feature-radius",
+                            "hole" => "feature-depth",
+                            _ => "feature-distance",
+                        };
+                        ui.label(state.catalog.get(amount_key));
                         ui.add(
                             egui::DragValue::new(&mut edit.amount)
                                 .speed(0.1)
@@ -20854,6 +21046,71 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
                             ui.end_row();
                             ui.label(state.catalog.get("feature-through-all"));
                             ui.checkbox(&mut edit.row.symmetric, "");
+                            ui.end_row();
+                            ui.label(state.catalog.get("feature-hole-kind"));
+                            let kinds = [
+                                state.catalog.get("feature-hole-plain"),
+                                state.catalog.get("feature-hole-cbore"),
+                                state.catalog.get("feature-hole-csink"),
+                                state.catalog.get("feature-hole-tapped"),
+                            ];
+                            let cur_kind = (edit.aux_u32 as usize).min(3);
+                            egui::ComboBox::from_id_salt("feature-edit-hole-kind")
+                                .selected_text(&kinds[cur_kind])
+                                .show_ui(ui, |ui| {
+                                    for (idx, lbl) in kinds.iter().enumerate() {
+                                        ui.selectable_value(&mut edit.aux_u32, idx as u32, lbl);
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label(state.catalog.get("feature-hole-size"));
+                            let sizes = &kreate_mesh::mech::METRIC;
+                            let cur_size = (edit.aux_u32_b as usize).min(sizes.len() - 1);
+                            egui::ComboBox::from_id_salt("feature-edit-hole-size")
+                                .selected_text(sizes[cur_size].name)
+                                .show_ui(ui, |ui| {
+                                    for (idx, sz) in sizes.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut edit.aux_u32_b,
+                                            idx as u32,
+                                            sz.name,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label(state.catalog.get("feature-hole-diameter"));
+                            ui.add(
+                                egui::DragValue::new(&mut edit.aux_f64)
+                                    .speed(0.1)
+                                    .range(0.0..=10000.0)
+                                    .suffix(unit_suffix),
+                            );
+                        } else if kind == "shell" {
+                            ui.end_row();
+                            ui.label(state.catalog.get("feature-open-side"));
+                            let sides = [
+                                state.catalog.get("feature-open-none"),
+                                "+X".to_string(),
+                                "-X".to_string(),
+                                "+Y".to_string(),
+                                "-Y".to_string(),
+                                "+Z".to_string(),
+                                "-Z".to_string(),
+                            ];
+                            let cur_side = (edit.aux_u32 as usize).min(6);
+                            egui::ComboBox::from_id_salt("feature-edit-shell-side")
+                                .selected_text(&sides[cur_side])
+                                .show_ui(ui, |ui| {
+                                    for (idx, lbl) in sides.iter().enumerate() {
+                                        ui.selectable_value(&mut edit.aux_u32, idx as u32, lbl);
+                                    }
+                                });
+                        } else if matches!(kind, "fillet" | "chamfer") {
+                            ui.end_row();
+                            ui.label(state.catalog.get("feature-chamfer"));
+                            let mut is_chamfer = edit.aux_u32 != 0;
+                            ui.checkbox(&mut is_chamfer, "");
+                            edit.aux_u32 = u32::from(is_chamfer);
                         }
                     }
                     ui.end_row();
@@ -20910,11 +21167,65 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
                     p.set("amount", V::Float(amount));
                     p.set("symmetric", V::Bool(edit.row.symmetric));
                     p.set("operation", V::Enum(edit.row.operation.min(2)));
-                    if edit.row.kind == "extrude" {
-                        p.set("through", V::Bool(edit.row.through));
-                        p.set("second", V::Float(edit.second * unit));
-                        p.set("offset", V::Float(edit.offset * unit));
-                        p.set("taper", V::Float(edit.taper_deg.to_radians()));
+                    match edit.row.kind.as_str() {
+                        "extrude" => {
+                            p.set("through", V::Bool(edit.row.through));
+                            p.set("second", V::Float(edit.second * unit));
+                            p.set("offset", V::Float(edit.offset * unit));
+                            p.set("taper", V::Float(edit.taper_deg.to_radians()));
+                        }
+                        "fillet" | "chamfer" | "shell" | "mirror" => {
+                            p.set("aux_flags", V::Int(1));
+                            p.set("aux_u32", V::Int(edit.aux_u32 as i64));
+                        }
+                        "pattern" => {
+                            p.set("aux_flags", V::Int(1 | 8 | 16));
+                            p.set("aux_u32", V::Int(edit.aux_u32 as i64));
+                            p.set(
+                                "aux_vec",
+                                V::Vec3([
+                                    edit.aux_vec[0] * unit,
+                                    edit.aux_vec[1] * unit,
+                                    edit.aux_vec[2] * unit,
+                                ]),
+                            );
+                            p.set(
+                                "aux_vec2",
+                                V::Vec3([
+                                    edit.aux_vec2[0] * unit,
+                                    edit.aux_vec2[1] * unit,
+                                    edit.aux_vec2[2] * unit,
+                                ]),
+                            );
+                        }
+                        "circular" => {
+                            p.set("aux_flags", V::Int(1 | 4));
+                            p.set("aux_u32", V::Int(edit.aux_u32 as i64));
+                            p.set("aux_f64", V::Float(edit.aux_f64.to_radians()));
+                        }
+                        "sheet_metal" => {
+                            p.set("aux_flags", V::Int(4 | 8));
+                            p.set("aux_f64", V::Float(edit.aux_f64 * unit));
+                            p.set(
+                                "aux_vec",
+                                V::Vec3([
+                                    edit.aux_vec[0] * unit,
+                                    edit.aux_vec[1],
+                                    edit.aux_vec[2].to_radians(),
+                                ]),
+                            );
+                        }
+                        "hole" => {
+                            p.set("aux_flags", V::Int(1 | 2 | 4));
+                            p.set("aux_u32", V::Int(edit.aux_u32 as i64));
+                            p.set("aux_u32_b", V::Int(edit.aux_u32_b as i64));
+                            p.set("aux_f64", V::Float(edit.aux_f64 * unit));
+                        }
+                        "draft" => {
+                            p.set("aux_flags", V::Int(8));
+                            p.set("aux_vec", V::Vec3(edit.aux_vec));
+                        }
+                        _ => {}
                     }
                     state.queue.run("feature.set", p);
                     // Then held to the parameters, or let go.

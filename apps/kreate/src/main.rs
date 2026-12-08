@@ -3260,6 +3260,10 @@ impl App {
             gesture.set_proportional(self.proportional);
             gesture.set_proportional_falloff(self.proportional_falloff);
             gesture.set_proportional_connected(self.proportional_connected);
+            let sym_mask = u32::from(self.ui.tools.edit_symmetry[0])
+                | (u32::from(self.ui.tools.edit_symmetry[1]) << 1)
+                | (u32::from(self.ui.tools.edit_symmetry[2]) << 2);
+            gesture.set_symmetry(sym_mask);
         }
         let op_id = kind.op_id(mode);
         // Started with the identity parameters, so pressing the key alone moves
@@ -3298,7 +3302,7 @@ impl App {
     /// modifier stack, an operator that changes topology, an empty selection or
     /// a missing GPU all simply drag the old way.
     fn begin_preview(&mut self, op_id: &'static str) {
-        if !dragpreview::is_previewable(op_id) {
+        if !dragpreview::is_previewable(op_id) || self.ui.tools.edit_symmetry.iter().any(|&on| on) {
             return;
         }
         let Some(mesh_id) = kreate_ops::ops::mesh::target_mesh(&self.doc) else {

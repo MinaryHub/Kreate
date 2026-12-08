@@ -1039,6 +1039,32 @@ pub struct SetParams {
     /// New regions, as x, y pairs; empty keeps them.
     #[param(hidden)]
     pub seeds: Vec<f64>,
+    /// Shape-specific auxiliary fields used by the expanded Feature Edit dialog:
+    /// - Round: `aux_u32` = chamfer (0/1)
+    /// - Shell: `aux_u32` = open side (0..=6)
+    /// - Pattern: `aux_u32` = count2, `aux_vec` = step, `aux_vec2` = step2
+    /// - Circular: `aux_u32` = axis (0..=2), `aux_f64` = spread angle (rad)
+    /// - Mirror: `aux_u32` = axis (0..=2)
+    /// - SheetMetal: `aux_f64` = thickness, `aux_vec` = [radius, k_factor, angle_rad]
+    /// - Hole: `aux_u32` = kind (0..=3), `aux_u32_b` = ISO size index, `aux_f64` = custom diameter
+    /// - Draft: `aux_vec` = pull direction
+    ///
+    /// Bitmask indicating which `aux_*` fields were explicitly provided:
+    /// bit 0 = `aux_u32`, bit 1 = `aux_u32_b`, bit 2 = `aux_f64`,
+    /// bit 3 = `aux_vec`, bit 4 = `aux_vec2`. When a bit is clear, the
+    /// feature's existing value for that field is preserved.
+    #[param(hidden)]
+    pub aux_flags: u32,
+    #[param(hidden)]
+    pub aux_u32: u32,
+    #[param(hidden)]
+    pub aux_u32_b: u32,
+    #[param(hidden)]
+    pub aux_f64: f64,
+    #[param(hidden)]
+    pub aux_vec: [f64; 3],
+    #[param(hidden)]
+    pub aux_vec2: [f64; 3],
 }
 
 /// Changes a feature: the body is built again with it, and whatever comes
@@ -1077,6 +1103,11 @@ impl Operator for Set {
             Shape::Extrude { more, .. } => *more,
             _ => Default::default(),
         };
+        let mut aux_u32 = 0u32;
+        let mut aux_u32_b = 0u32;
+        let mut aux_f64 = 0.0f64;
+        let mut aux_vec = [0.0f64; 3];
+        let mut aux_vec2 = [0.0f64; 3];
         let (amount, symmetric) = match &f.shape {
             Shape::Extrude {
                 distance,
@@ -1084,18 +1115,73 @@ impl Operator for Set {
                 ..
             } => (*distance, *symmetric),
             Shape::Revolve { angle, .. } => (*angle, false),
-            Shape::Round { radius, .. } => (*radius, false),
-            Shape::Shell { thickness, .. } => (*thickness, false),
-            Shape::Draft { angle, .. } => (*angle, false),
-            Shape::Pattern { count, .. } | Shape::Circular { count, .. } => {
+            Shape::Round {
+                radius, chamfer, ..
+            } => {
+                aux_u32 = u32::from(*chamfer);
+                (*radius, false)
+            }
+            Shape::Shell {
+                thickness, open, ..
+            } => {
+                aux_u32 = *open;
+                (*thickness, false)
+            }
+            Shape::Draft { angle, pull, .. } => {
+                aux_vec = *pull;
+                (*angle, false)
+            }
+            Shape::Pattern {
+                count,
+                step,
+                count2,
+                step2,
+            } => {
+                aux_u32 = *count2;
+                aux_vec = *step;
+                aux_vec2 = *step2;
                 (f64::from(*count), false)
+            }
+            Shape::Circular {
+                count, axis, angle, ..
+            } => {
+                aux_u32 = *axis;
+                aux_f64 = *angle;
+                (f64::from(*count), false)
+            }
+            Shape::Mirror { axis } => {
+                aux_u32 = *axis;
+                (0.0, false)
             }
             Shape::Sweep {
                 scale_end, caps, ..
             } => (*scale_end, *caps),
-            Shape::SheetMetal { height, flat, .. } => (*height, *flat),
-            Shape::Hole { depth, through, .. } => (*depth, *through),
-            Shape::Mirror { .. } | Shape::Loft { .. } => (0.0, false),
+            Shape::SheetMetal {
+                thickness,
+                radius,
+                k_factor,
+                angle,
+                height,
+                flat,
+                ..
+            } => {
+                aux_f64 = *thickness;
+                aux_vec = [*radius, *k_factor, *angle];
+                (*height, *flat)
+            }
+            Shape::Hole {
+                kind,
+                size,
+                diameter,
+                depth,
+                through,
+            } => {
+                aux_u32 = *kind;
+                aux_u32_b = *size;
+                aux_f64 = *diameter;
+                (*depth, *through)
+            }
+            Shape::Loft { .. } => (0.0, false),
         };
         Some(SetParams {
             body: name,
@@ -1112,6 +1198,12 @@ impl Operator for Set {
             taper: more.taper,
             through: more.through,
             seeds: Vec::new(),
+            aux_flags: 0,
+            aux_u32,
+            aux_u32_b,
+            aux_f64,
+            aux_vec,
+            aux_vec2,
         })
     }
     fn execute(
@@ -1127,13 +1219,20 @@ impl Operator for Set {
             return Ok(OpResult::Cancelled);
         };
         let before = f.clone();
-        if params.amount.is_finite() && params.amount != 0.0 {
-            match &mut f.shape {
-                Shape::Extrude {
-                    distance,
-                    symmetric,
-                    more,
-                } => {
+        let has_amount = params.amount.is_finite() && params.amount != 0.0;
+        let finite_vec = |v: [f64; 3]| v.iter().all(|x| x.is_finite());
+        let has_u32 = params.aux_flags & 1 != 0;
+        let has_u32_b = params.aux_flags & 2 != 0;
+        let has_f64 = params.aux_flags & 4 != 0;
+        let has_vec = params.aux_flags & 8 != 0;
+        let has_vec2 = params.aux_flags & 16 != 0;
+        match &mut f.shape {
+            Shape::Extrude {
+                distance,
+                symmetric,
+                more,
+            } => {
+                if has_amount {
                     *distance = params.amount;
                     *symmetric = params.symmetric;
                     let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
@@ -1144,29 +1243,141 @@ impl Operator for Set {
                         through: params.through,
                     };
                 }
-                Shape::Revolve { angle, .. } => *angle = params.amount,
-                Shape::Round { radius, .. } => *radius = params.amount.abs(),
-                Shape::Shell { thickness, .. } => *thickness = params.amount.abs(),
-                Shape::Draft { angle, .. } => *angle = params.amount.clamp(-1.4, 1.4),
-                Shape::Pattern { count, .. } | Shape::Circular { count, .. } => {
+            }
+            Shape::Revolve { angle, .. } => {
+                if has_amount {
+                    *angle = params.amount;
+                }
+            }
+            Shape::Round {
+                radius, chamfer, ..
+            } => {
+                if has_amount {
+                    *radius = params.amount.abs();
+                }
+                if has_u32 {
+                    *chamfer = params.aux_u32 != 0;
+                }
+            }
+            Shape::Shell {
+                thickness, open, ..
+            } => {
+                if has_amount {
+                    *thickness = params.amount.abs();
+                }
+                if has_u32 {
+                    *open = params.aux_u32.min(6);
+                }
+            }
+            Shape::Draft { angle, pull, .. } => {
+                if has_amount {
+                    *angle = params.amount.clamp(-1.4, 1.4);
+                }
+                if has_vec && finite_vec(params.aux_vec) {
+                    let v = kreate_math::DVec3::from_array(params.aux_vec);
+                    if v.length_squared() > 1e-12 {
+                        *pull = v.normalize().to_array();
+                    }
+                }
+            }
+            Shape::Pattern {
+                count,
+                step,
+                count2,
+                step2,
+            } => {
+                if has_amount {
                     *count = (params.amount.round() as i64).clamp(1, 1000) as u32;
                 }
-                Shape::Sweep {
-                    scale_end, caps, ..
-                } => {
+                if has_u32 && params.aux_u32 > 0 {
+                    *count2 = params.aux_u32.clamp(1, 1000);
+                }
+                if has_vec && finite_vec(params.aux_vec) {
+                    *step = params.aux_vec;
+                }
+                if has_vec2 && finite_vec(params.aux_vec2) {
+                    *step2 = params.aux_vec2;
+                }
+            }
+            Shape::Circular {
+                count, axis, angle, ..
+            } => {
+                if has_amount {
+                    *count = (params.amount.round() as i64).clamp(1, 1000) as u32;
+                }
+                if has_u32 {
+                    *axis = params.aux_u32.min(2);
+                }
+                if has_f64 && params.aux_f64.is_finite() && params.aux_f64 != 0.0 {
+                    *angle = params.aux_f64;
+                }
+            }
+            Shape::Mirror { axis } => {
+                if has_u32 {
+                    *axis = params.aux_u32.min(2);
+                }
+            }
+            Shape::Sweep {
+                scale_end, caps, ..
+            } => {
+                if has_amount {
                     *scale_end = params.amount.abs();
                     *caps = params.symmetric;
                 }
-                Shape::SheetMetal { height, flat, .. } => {
-                    *height = params.amount.abs();
-                    *flat = params.symmetric;
-                }
-                Shape::Hole { depth, through, .. } => {
-                    *depth = params.amount.abs();
-                    *through = params.symmetric;
-                }
-                Shape::Mirror { .. } | Shape::Loft { .. } => {}
             }
+            Shape::SheetMetal {
+                thickness,
+                radius,
+                k_factor,
+                angle,
+                height,
+                flat,
+                ..
+            } => {
+                if has_amount {
+                    *height = params.amount.abs();
+                }
+                *flat = params.symmetric;
+                if has_f64 && params.aux_f64.is_finite() && params.aux_f64 > 0.0 {
+                    *thickness = params.aux_f64;
+                }
+                if has_vec {
+                    if params.aux_vec[0].is_finite() && params.aux_vec[0] > 0.0 {
+                        *radius = params.aux_vec[0];
+                    }
+                    if params.aux_vec[1].is_finite() && params.aux_vec[1] > 0.0 {
+                        *k_factor = params.aux_vec[1].clamp(0.05, 0.95);
+                    }
+                    if params.aux_vec[2].is_finite() && params.aux_vec[2] != 0.0 {
+                        *angle =
+                            params.aux_vec[2].clamp(-std::f64::consts::PI, std::f64::consts::PI);
+                    }
+                }
+            }
+            Shape::Hole {
+                kind,
+                size,
+                diameter,
+                depth,
+                through,
+            } => {
+                if params.amount.is_finite() && params.amount > 0.0 {
+                    *depth = params.amount;
+                }
+                *through = params.symmetric;
+                if has_u32 {
+                    *kind = params.aux_u32.min(3);
+                }
+                if has_u32_b {
+                    *size = params
+                        .aux_u32_b
+                        .min(kreate_mesh::mech::METRIC.len().saturating_sub(1) as u32);
+                }
+                if has_f64 && params.aux_f64.is_finite() && params.aux_f64 >= 0.0 {
+                    *diameter = params.aux_f64;
+                }
+            }
+            Shape::Loft { .. } => {}
         }
         f.operation = match params.operation {
             1 => Operation::Cut,
@@ -2680,5 +2891,166 @@ mod tests {
         let disc = std::f64::consts::PI * 0.005f64.powi(2) * 0.01;
         assert!((v - (block - disc)).abs() < block * 5e-3, "{v}");
         assert_eq!(doc.object(body(&doc)).unwrap().features.len(), 2);
+    }
+
+    #[test]
+    fn feature_set_updates_hole_shell_pattern_and_round_parameters() {
+        let mut r = OperatorRegistry::new();
+        crate::register_builtin(&mut r);
+        let mut h = History::new();
+        let mut doc = Document::new();
+        run(&r, &mut h, &mut doc, "sketch.new", &[]).unwrap();
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "sketch.rectangle",
+            &[
+                ("a", PropertyValue::Vec3([0.0, 0.0, 0.0])),
+                ("b", PropertyValue::Vec3([0.04, 0.02, 0.0])),
+            ],
+        )
+        .unwrap();
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "feature.extrude",
+            &[
+                ("seeds", PropertyValue::Floats(vec![0.02, 0.01])),
+                ("distance", PropertyValue::Float(0.01)),
+            ],
+        )
+        .unwrap();
+        let body_id = body(&doc);
+        let body_name = doc.object(body_id).unwrap().name.clone();
+
+        // Add Shell (+Z open), then edit via feature.set to change open side to -Z (6) and thickness.
+        doc.selection.active = Some(body_id);
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "feature.shell",
+            &[
+                ("thickness", PropertyValue::Float(0.002)),
+                ("open", PropertyValue::Enum(5)),
+            ],
+        )
+        .unwrap();
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "feature.set",
+            &[
+                ("body", PropertyValue::Text(body_name.clone())),
+                ("index", PropertyValue::Int(1)),
+                ("amount", PropertyValue::Float(0.003)),
+                ("aux_flags", PropertyValue::Int(1)),
+                ("aux_u32", PropertyValue::Int(6)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            doc.object(body_id).unwrap().features[1].shape,
+            Shape::Shell {
+                thickness: 0.003,
+                open: 6,
+                open_faces: Vec::new(),
+            }
+        );
+
+        // Partial feature.set changing only amount must preserve aux_u32 (open = 6).
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "feature.set",
+            &[
+                ("body", PropertyValue::Text(body_name.clone())),
+                ("index", PropertyValue::Int(1)),
+                ("amount", PropertyValue::Float(0.0025)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            doc.object(body_id).unwrap().features[1].shape,
+            Shape::Shell {
+                thickness: 0.0025,
+                open: 6,
+                open_faces: Vec::new(),
+            }
+        );
+
+        // Add Fillet, then toggle to Chamfer via aux_u32 = 1.
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "feature.round",
+            &[("radius", PropertyValue::Float(0.001))],
+        )
+        .unwrap();
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "feature.set",
+            &[
+                ("body", PropertyValue::Text(body_name.clone())),
+                ("index", PropertyValue::Int(2)),
+                ("amount", PropertyValue::Float(0.0015)),
+                ("aux_flags", PropertyValue::Int(1)),
+                ("aux_u32", PropertyValue::Int(1)),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            doc.object(body_id).unwrap().features[2].shape,
+            Shape::Round {
+                radius,
+                chamfer: true,
+                ..
+            } if (radius - 0.0015).abs() < 1e-12
+        ));
+
+        // Add Linear Pattern, then update count2 and step/step2 via aux fields.
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "feature.pattern",
+            &[
+                ("count", PropertyValue::Int(2)),
+                ("step", PropertyValue::Vec3([0.05, 0.0, 0.0])),
+            ],
+        )
+        .unwrap();
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "feature.set",
+            &[
+                ("body", PropertyValue::Text(body_name.clone())),
+                ("index", PropertyValue::Int(3)),
+                ("amount", PropertyValue::Float(3.0)),
+                ("aux_flags", PropertyValue::Int(1 | 8 | 16)),
+                ("aux_u32", PropertyValue::Int(2)),
+                ("aux_vec", PropertyValue::Vec3([0.06, 0.0, 0.0])),
+                ("aux_vec2", PropertyValue::Vec3([0.0, 0.03, 0.0])),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            doc.object(body_id).unwrap().features[3].shape,
+            Shape::Pattern {
+                count: 3,
+                step: [0.06, 0.0, 0.0],
+                count2: 2,
+                step2: [0.0, 0.03, 0.0],
+            }
+        );
     }
 }

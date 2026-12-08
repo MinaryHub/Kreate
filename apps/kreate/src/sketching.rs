@@ -1767,30 +1767,84 @@ pub fn feature_rows(
             status(o.uid)
         };
         for (i, f) in o.features.iter().enumerate() {
-            let (revolve, amount, symmetric) = match f.shape {
+            let mut aux_u32 = 0u32;
+            let mut aux_u32_b = 0u32;
+            let mut aux_f64 = 0.0f64;
+            let mut aux_vec = [0.0f64; 3];
+            let mut aux_vec2 = [0.0f64; 3];
+            let (revolve, amount, symmetric) = match &f.shape {
                 kreate_scene::feature::Shape::Extrude {
                     distance,
                     symmetric,
                     ..
-                } => (false, distance, symmetric),
-                kreate_scene::feature::Shape::Revolve { angle, .. } => (true, angle, false),
-                kreate_scene::feature::Shape::Round { radius, .. } => (false, radius, false),
-                kreate_scene::feature::Shape::Shell { thickness, .. } => (false, thickness, false),
-                kreate_scene::feature::Shape::Draft { angle, .. } => (true, angle, false),
-                kreate_scene::feature::Shape::Pattern { count, .. }
-                | kreate_scene::feature::Shape::Circular { count, .. } => {
-                    (false, f64::from(count), false)
+                } => (false, *distance, *symmetric),
+                kreate_scene::feature::Shape::Revolve { angle, .. } => (true, *angle, false),
+                kreate_scene::feature::Shape::Round {
+                    radius, chamfer, ..
+                } => {
+                    aux_u32 = u32::from(*chamfer);
+                    (false, *radius, false)
                 }
-                kreate_scene::feature::Shape::Mirror { .. }
-                | kreate_scene::feature::Shape::Loft { .. } => (false, 0.0, false),
+                kreate_scene::feature::Shape::Shell {
+                    thickness, open, ..
+                } => {
+                    aux_u32 = *open;
+                    (false, *thickness, false)
+                }
+                kreate_scene::feature::Shape::Draft { angle, pull, .. } => {
+                    aux_vec = *pull;
+                    (true, *angle, false)
+                }
+                kreate_scene::feature::Shape::Pattern {
+                    count,
+                    step,
+                    count2,
+                    step2,
+                } => {
+                    aux_u32 = *count2;
+                    aux_vec = *step;
+                    aux_vec2 = *step2;
+                    (false, f64::from(*count), false)
+                }
+                kreate_scene::feature::Shape::Circular {
+                    count, axis, angle, ..
+                } => {
+                    aux_u32 = *axis;
+                    aux_f64 = *angle;
+                    (false, f64::from(*count), false)
+                }
+                kreate_scene::feature::Shape::Mirror { axis } => {
+                    aux_u32 = *axis;
+                    (false, 0.0, false)
+                }
+                kreate_scene::feature::Shape::Loft { .. } => (false, 0.0, false),
                 kreate_scene::feature::Shape::Sweep {
                     scale_end, caps, ..
-                } => (false, scale_end, caps),
-                kreate_scene::feature::Shape::SheetMetal { height, flat, .. } => {
-                    (false, height, flat)
+                } => (false, *scale_end, *caps),
+                kreate_scene::feature::Shape::SheetMetal {
+                    thickness,
+                    radius,
+                    k_factor,
+                    angle,
+                    height,
+                    flat,
+                    ..
+                } => {
+                    aux_f64 = *thickness;
+                    aux_vec = [*radius, *k_factor, *angle];
+                    (false, *height, *flat)
                 }
-                kreate_scene::feature::Shape::Hole { depth, through, .. } => {
-                    (false, depth, through)
+                kreate_scene::feature::Shape::Hole {
+                    kind,
+                    size,
+                    diameter,
+                    depth,
+                    through,
+                } => {
+                    aux_u32 = *kind;
+                    aux_u32_b = *size;
+                    aux_f64 = *diameter;
+                    (false, *depth, *through)
                 }
             };
             let kind = catalog.get(match f.kind_tag() {
@@ -1842,6 +1896,11 @@ pub fn feature_rows(
                 second: more.second,
                 offset: more.offset,
                 taper: more.taper,
+                aux_u32,
+                aux_u32_b,
+                aux_f64,
+                aux_vec,
+                aux_vec2,
                 suppressed: f.suppressed,
                 count: o.features.len() as u32,
                 expression: doc
@@ -1882,6 +1941,11 @@ pub fn feature_rows(
             second: 0.0,
             offset: 0.0,
             taper: 0.0,
+            aux_u32: 0,
+            aux_u32_b: 0,
+            aux_f64: 0.0,
+            aux_vec: [0.0; 3],
+            aux_vec2: [0.0; 3],
             suppressed: false,
             count: 0,
             expression: None,

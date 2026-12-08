@@ -10,6 +10,24 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **Edit Mode live X/Y/Z symmetry**: added `X` / `Y` / `Z` symmetry toggles in
+  the Edit Mode viewport header; moving, rotating, or scaling vertices in Edit
+  Mode mirrors the edit in real time across the enabled local axes without
+  needing a Mirror modifier.
+- **Node Editor `Ctrl+Right-Drag` knife wire-cut**: holding `Ctrl` and dragging
+  with the right mouse button in Shader and Geometry node editors draws a cut
+  stroke and disconnects every wire crossed on release.
+- **Expanded CAD Feature Edit dialog**: double-clicking a feature in the
+  parametric timeline now exposes full shape-specific parameters for **Hole**
+  (type, ISO metric size, custom diameter, depth, through-all), **Shell**
+  (thickness, open side), **Fillet / Chamfer** (radius/distance, chamfer
+  toggle), **Linear Pattern** (count, X/Y/Z step, 2nd count & 2nd step),
+  **Circular Pattern** (count, axis, spread angle), **Mirror** (axis),
+  **Sheet Metal** (flange height, thickness, bend radius, K-factor, bend angle,
+  flat blank), and **Draft** (angle, pull direction).
+
 ## [0.23.0] - 2026-12-08
 
 ### Added

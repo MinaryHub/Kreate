@@ -337,6 +337,8 @@ pub struct Gesture {
     falloff: u32,
     /// Restrict proportional editing to topologically connected geometry.
     proportional_connected: bool,
+    /// Live Edit Mode mirror bitmask (bit 0 = X, bit 1 = Y, bit 2 = Z).
+    symmetry: u32,
     /// Where precision mode was engaged, if it is engaged.
     precise_from: Option<(f32, f32)>,
     /// Motion accumulated before precision mode was engaged.
@@ -445,6 +447,7 @@ impl Gesture {
             proportional: None,
             falloff: 0,
             proportional_connected: false,
+            symmetry: 0,
             precise_from: None,
             coarse: (0.0, 0.0),
             numeric: String::new(),
@@ -631,6 +634,11 @@ impl Gesture {
     /// Restricts proportional editing to topologically connected geometry.
     pub fn set_proportional_connected(&mut self, connected: bool) {
         self.proportional_connected = connected;
+    }
+
+    /// Sets the live Edit Mode symmetry bitmask (bit 0 = X, bit 1 = Y, bit 2 = Z).
+    pub fn set_symmetry(&mut self, mask: u32) {
+        self.symmetry = mask & 7;
     }
 
     /// The axis a transform is held to, when it is one of the objects' own:
@@ -1206,6 +1214,9 @@ impl Gesture {
                 "proportional_connected",
                 PropertyValue::Bool(self.proportional_connected),
             );
+        }
+        if self.symmetry != 0 {
+            params.set("symmetry", PropertyValue::Int(i64::from(self.symmetry)));
         }
         params
     }

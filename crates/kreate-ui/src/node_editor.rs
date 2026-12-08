@@ -257,6 +257,10 @@ enum Drag {
         from: End,
         detached: Option<(usize, usize)>,
     },
+    /// Blender-style `Ctrl+Right-Drag` knife stroke that cuts every wire it crosses.
+    CutWire {
+        points: Vec<Pos2>,
+    },
     Pan,
 }
 
@@ -602,12 +606,59 @@ pub fn node_editor(
     // --- the pointer ---------------------------------------------------------
     let press = ui.input(|i| i.pointer.primary_pressed());
     let release = ui.input(|i| i.pointer.primary_released());
+    let sec_press = ui.input(|i| i.pointer.secondary_pressed());
+    let sec_release = ui.input(|i| i.pointer.secondary_released());
     let shift = ui.input(|i| i.modifiers.shift);
+    let ctrl = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
     // Only presses that land on the background or a node's body count here.
     // A control inside a box is a widget above the background, and egui's
     // hit test gives it the press — so the background is not "hovered" then,
     // and a click on a colour does not also start dragging its node.
     let on_panel = background.hovered();
+
+    // Blender-style Ctrl+Right-Drag: slash across wires to disconnect them.
+    if sec_press && ctrl && on_panel {
+        if let Some(p) = pointer {
+            state.drag = Drag::CutWire { points: vec![p] };
+        }
+    }
+    if let Drag::CutWire { ref mut points } = state.drag {
+        if let Some(p) = pointer {
+            if points.last().is_none_or(|&last| last.distance(p) > 3.0) {
+                points.push(p);
+            }
+        }
+        if points.len() >= 2 {
+            painter.add(egui::Shape::line(
+                points.clone(),
+                Stroke::new(2.0, Color32::from_rgb(235, 72, 72)),
+            ));
+        }
+        if sec_release {
+            let cut = match std::mem::take(&mut state.drag) {
+                Drag::CutWire { points } => points,
+                _ => Vec::new(),
+            };
+            if cut.len() >= 2 {
+                for link in &view.links {
+                    let (Some(a), Some(b)) = (
+                        socket_position(view, End::Output(link.from.0, link.from.1)),
+                        socket_position(view, End::Input(link.to.0, link.to.1)),
+                    ) else {
+                        continue;
+                    };
+                    let sa = camera.to_screen(a + shown(link.from.0));
+                    let sb = camera.to_screen(b + shown(link.to.0));
+                    if wire_crosses_stroke(sa, sb, camera.zoom, &cut) {
+                        out.push(NodeEdit::Unlink {
+                            to_node: link.to.0 as u32,
+                            to_socket: link.to.1 as u32,
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     if press && on_panel {
         if let Some(p) = pointer {
@@ -815,7 +866,7 @@ pub fn node_editor(
             state.zoom = zoom;
         }
     }
-    if background.secondary_clicked() {
+    if background.secondary_clicked() && !ctrl {
         state.add_at = pointer.map(|p| camera.to_graph(p).to_vec2());
         state.add_filter.clear();
         state.add_just_opened = true;
@@ -921,6 +972,60 @@ fn wire(painter: &egui::Painter, a: Pos2, b: Pos2, colour: Color32, zoom: f32) {
         Stroke::new(2.0 * zoom.max(0.6), colour),
     );
     painter.add(curve);
+}
+
+/// Evaluates whether any segment of the knife polyline `stroke` intersects the
+/// cubic Bezier wire from `a` to `b`.
+fn wire_crosses_stroke(a: Pos2, b: Pos2, zoom: f32, stroke: &[Pos2]) -> bool {
+    let reach = ((b.x - a.x).abs() * 0.5).max(40.0 * zoom);
+    let p0 = a;
+    let p1 = a + Vec2::new(reach, 0.0);
+    let p2 = b - Vec2::new(reach, 0.0);
+    let p3 = b;
+    const STEPS: usize = 16;
+    let eval = |t: f32| -> Pos2 {
+        let u = 1.0 - t;
+        let v = p0.to_vec2() * (u * u * u)
+            + p1.to_vec2() * (3.0 * u * u * t)
+            + p2.to_vec2() * (3.0 * u * t * t)
+            + p3.to_vec2() * (t * t * t);
+        v.to_pos2()
+    };
+    let mut prev = p0;
+    for i in 1..=STEPS {
+        let cur = eval(i as f32 / STEPS as f32);
+        for seg in stroke.windows(2) {
+            if segments_intersect(prev, cur, seg[0], seg[1]) {
+                return true;
+            }
+        }
+        prev = cur;
+    }
+    false
+}
+
+/// Inclusive 2D segment intersection test for knife wire-cutting (handles
+/// strokes passing directly through a polyline sample vertex).
+fn segments_intersect(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
+    let r = b - a;
+    let s = d - c;
+    let denom = r.x * s.y - r.y * s.x;
+    if denom.abs() > 1e-6 {
+        let q = c - a;
+        let t = (q.x * s.y - q.y * s.x) / denom;
+        let u = (q.x * r.y - q.y * r.x) / denom;
+        (-1e-5..=1.0 + 1e-5).contains(&t) && (-1e-5..=1.0 + 1e-5).contains(&u)
+    } else {
+        // Collinear overlap check.
+        let q = c - a;
+        if (q.x * r.y - q.y * r.x).abs() > 1e-4 {
+            return false;
+        }
+        let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| {
+            a0.min(a1) <= b0.max(b1) && b0.min(b1) <= a0.max(a1)
+        };
+        overlap(a.x, b.x, c.x, d.x) && overlap(a.y, b.y, c.y, d.y)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1628,6 +1733,91 @@ mod tests {
             )),
             "the field did not change: {edits:?}"
         );
+    }
+
+    #[test]
+    fn ctrl_right_drag_cuts_crossed_wires() {
+        let mut view = two();
+        view.links.push(LinkView {
+            from: (0, 0),
+            to: (1, 2),
+        });
+        view.nodes[1].inputs[2].connected = true;
+        let mut rig = Rig::new(view);
+        // Link from output (0, 0) to input (1, 2) runs horizontally across the gap.
+        let a = rig.screen(End::Output(0, 0));
+        let b = rig.screen(End::Input(1, 2));
+        let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+        let top = Pos2::new(mid.x, mid.y - 60.0);
+        let bot = Pos2::new(mid.x, mid.y + 60.0);
+
+        // Sanity check the geometry helper directly.
+        assert!(wire_crosses_stroke(a, b, rig.camera().zoom, &[top, bot]));
+        assert!(!wire_crosses_stroke(
+            a,
+            b,
+            rig.camera().zoom,
+            &[
+                Pos2::new(mid.x, mid.y - 120.0),
+                Pos2::new(mid.x, mid.y - 80.0)
+            ]
+        ));
+
+        // Drive the full Ctrl+Right-Drag sequence through the node editor UI.
+        let mods = egui::Modifiers::CTRL;
+        let run_ctrl = |rig: &mut Rig, events: Vec<egui::Event>| -> Vec<NodeEdit> {
+            rig.time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                time: Some(rig.time),
+                modifiers: mods,
+                events,
+                ..Default::default()
+            };
+            let text = NodeText {
+                no_graph: String::new(),
+                use_nodes: String::new(),
+                add: String::new(),
+                no_image: String::new(),
+                open_image: String::new(),
+            };
+            let mut out = Vec::new();
+            let (state, view) = (&mut rig.state, &rig.view);
+            let _ = rig.ctx.run_ui(raw, |ui| {
+                let mut asked = false;
+                out = node_editor(ui, Some(view), state, &text, &mut asked);
+            });
+            out
+        };
+        run_ctrl(&mut rig, vec![egui::Event::PointerMoved(top)]);
+        run_ctrl(
+            &mut rig,
+            vec![egui::Event::PointerButton {
+                pos: top,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: mods,
+            }],
+        );
+        run_ctrl(&mut rig, vec![egui::Event::PointerMoved(bot)]);
+        let edits = run_ctrl(
+            &mut rig,
+            vec![egui::Event::PointerButton {
+                pos: bot,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: mods,
+            }],
+        );
+        assert_eq!(
+            edits,
+            vec![NodeEdit::Unlink {
+                to_node: 1,
+                to_socket: 2,
+            }]
+        );
+        // Ctrl+RMB must not open the Add menu.
+        assert!(rig.state.add_at.is_none());
     }
 
     impl Camera {

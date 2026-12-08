@@ -2110,6 +2110,7 @@ op-object-add-sheet-metal-location = Location
 op-object-add-sheet-metal-rotation = Rotation
 auto-merge = Auto Merge
 auto-merge-hint = A vertex moved, rotated or scaled onto another merges with it, in the same step.
+edit-symmetry-hint = Live Edit Mode mirror symmetry along the object's local X, Y or Z axis.
 boolean-too-complex = A boolean has too many faces to finish, and is shown without its cut: reduce the faces (fewer segments, no subdivision before it), or cut a simpler shape.
 sketch-plane-face = On a Face (click it)
 sketch-pick-face = Click a flat face to sketch on it. Right-click to cancel.
@@ -2788,6 +2789,25 @@ korchestra-status-saved = KOrchestra settings saved.
 korchestra-status-syncing = Syncing with KOrchestra...
 korchestra-status-synced = KOrchestra sync done: { $patched } patched, { $orphaned } orphaned
 korchestra-status-sync-error = KOrchestra sync errors ({ $count }): { $detail }
+feature-depth = Depth
+feature-hole-kind = Hole Type
+feature-hole-plain = Plain
+feature-hole-cbore = Counterbore
+feature-hole-csink = Countersink
+feature-hole-tapped = Tapped
+feature-hole-size = ISO Size
+feature-hole-diameter = Diameter (0 = ISO)
+feature-open-side = Open Side
+feature-open-none = None (Closed)
+feature-step = Step
+feature-count2 = 2nd Count
+feature-step2 = 2nd Step
+feature-spread-angle = Spread Angle
+feature-bend-radius = Bend Radius
+feature-k-factor = K-Factor
+feature-bend-angle = Bend Angle
+feature-pull-direction = Pull Direction
+feature-radius = Radius
 
 
 

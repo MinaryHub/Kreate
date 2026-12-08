@@ -2254,6 +2254,11 @@ fn generate_screenshots() {
                         second: 0.0,
                         offset: 0.0,
                         taper_deg: 0.0,
+                        aux_u32: ext_row.aux_u32,
+                        aux_u32_b: ext_row.aux_u32_b,
+                        aux_f64: ext_row.aux_f64,
+                        aux_vec: ext_row.aux_vec,
+                        aux_vec2: ext_row.aux_vec2,
                         expression: "width / 6".into(),
                         row: ext_row,
                     });
