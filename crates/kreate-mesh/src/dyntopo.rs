@@ -16,6 +16,8 @@
 //! Like [`crate::sculpt::StrokeCache`] a [`DynCache`] picks up where the
 //! stroke stopped, so a growing stroke costs its new dabs.
 
+use std::collections::HashMap;
+
 use kreate_math::Vec3;
 
 use crate::sculpt::{displace, Brush, Dab, Stroke};
@@ -26,6 +28,9 @@ const COLLAPSE: f32 = 0.4;
 /// At most this many vertices are made by one dab, so a detail size set
 /// absurdly small slows the stroke rather than eating the memory.
 const MAX_NEW: usize = 20_000;
+/// Triangles spanning more than this many hash cells go into `oversized` so a
+/// huge coarse face never floods the spatial grid.
+const MAX_CELLS_PER_TRI: i64 = 64;
 
 /// What a stroke with dynamic topology would throw away from `mesh`, by
 /// layer name: its UVs, colours and materials, a mask or face sets in use.
@@ -80,6 +85,15 @@ pub struct DynCache {
     vtris: Vec<Vec<u32>>,
     /// The triangles splits have changed or made since it was last taken.
     changed: Vec<u32>,
+    /// Spatial hash grid accelerating local brush queries from O(N) to O(k).
+    cell_size: f32,
+    grid: HashMap<(i32, i32, i32), Vec<u32>>,
+    /// Per-triangle indexed cell span (`None` if dead or in `oversized`).
+    tri_cells: Vec<Option<([i32; 3], [i32; 3])>>,
+    /// Large triangles spanning more than `MAX_CELLS_PER_TRI` grid cells.
+    oversized: Vec<u32>,
+    /// Whether `t` is currently listed in `oversized`.
+    in_oversized: Vec<bool>,
 }
 
 impl DynCache {
@@ -93,18 +107,142 @@ impl DynCache {
                 vtris[*v as usize].push(i as u32);
             }
         }
-        Self {
+        // Choose a cell size proportional to the brush detail & mesh extent so
+        // typical brush spheres touch a small constant number of cells.
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for &p in &pos {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let diag = if pos.is_empty() {
+            1.0
+        } else {
+            (hi - lo).length().max(1e-3)
+        };
+        let target_cells = (t.len().max(1) as f32).cbrt().clamp(4.0, 64.0);
+        let cell_size = (detail * 6.0).max(diag / target_cells).max(1e-3);
+        let n_tris = t.len();
+        let mut cache = Self {
             original: pos.clone(),
             corners: mesh.corner_verts().to_vec(),
             key: (Self::key(stroke), detail.to_bits()),
             applied: Vec::new(),
             born: pos.clone(),
             pos,
-            alive: vec![true; t.len()],
+            alive: vec![true; n_tris],
             tris: t.to_vec(),
             vtris,
             changed: Vec::new(),
+            cell_size,
+            grid: HashMap::new(),
+            tri_cells: vec![None; n_tris],
+            oversized: Vec::new(),
+            in_oversized: vec![false; n_tris],
+        };
+        for i in 0..n_tris as u32 {
+            cache.reindex_tri(i);
         }
+        cache
+    }
+
+    #[inline]
+    fn cell_of(&self, p: Vec3) -> [i32; 3] {
+        let inv = 1.0 / self.cell_size;
+        [
+            (p.x * inv).floor() as i32,
+            (p.y * inv).floor() as i32,
+            (p.z * inv).floor() as i32,
+        ]
+    }
+
+    fn unindex_tri(&mut self, t: u32) {
+        let ti = t as usize;
+        if let Some((lo, hi)) = self.tri_cells[ti].take() {
+            for x in lo[0]..=hi[0] {
+                for y in lo[1]..=hi[1] {
+                    for z in lo[2]..=hi[2] {
+                        if let Some(bucket) = self.grid.get_mut(&(x, y, z)) {
+                            if let Some(pos) = bucket.iter().position(|&id| id == t) {
+                                bucket.swap_remove(pos);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.in_oversized[ti] {
+            if let Some(pos) = self.oversized.iter().position(|&id| id == t) {
+                self.oversized.swap_remove(pos);
+            }
+            self.in_oversized[ti] = false;
+        }
+    }
+
+    fn reindex_tri(&mut self, t: u32) {
+        let ti = t as usize;
+        if ti >= self.tri_cells.len() {
+            self.tri_cells.resize(ti + 1, None);
+            self.in_oversized.resize(ti + 1, false);
+        }
+        if !self.alive[ti] {
+            self.unindex_tri(t);
+            return;
+        }
+        let [a, b, c] = self.tris[ti].map(|v| self.pos[v as usize]);
+        let lo = self.cell_of(a.min(b).min(c));
+        let hi = self.cell_of(a.max(b).max(c));
+        if self.tri_cells[ti] == Some((lo, hi)) && !self.in_oversized[ti] {
+            return;
+        }
+        self.unindex_tri(t);
+        let span = (i64::from(hi[0]) - i64::from(lo[0]) + 1)
+            .saturating_mul(i64::from(hi[1]) - i64::from(lo[1]) + 1)
+            .saturating_mul(i64::from(hi[2]) - i64::from(lo[2]) + 1);
+        if span <= 0 || span > MAX_CELLS_PER_TRI {
+            self.oversized.push(t);
+            self.in_oversized[ti] = true;
+            return;
+        }
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    self.grid.entry((x, y, z)).or_default().push(t);
+                }
+            }
+        }
+        self.tri_cells[ti] = Some((lo, hi));
+    }
+
+    /// Returns deduplicated candidate living triangles overlapping the sphere
+    /// `(centre, radius)`.
+    fn query_candidates(&self, centre: Vec3, radius: f32) -> Vec<u32> {
+        let r = Vec3::splat(radius);
+        let lo = self.cell_of(centre - r);
+        let hi = self.cell_of(centre + r);
+        let span = (i64::from(hi[0]) - i64::from(lo[0]) + 1)
+            .saturating_mul(i64::from(hi[1]) - i64::from(lo[1]) + 1)
+            .saturating_mul(i64::from(hi[2]) - i64::from(lo[2]) + 1);
+        // If the brush sphere is huge relative to the grid, fall back to a
+        // linear pass instead of iterating thousands of empty cells.
+        if span <= 0 || span > 4096 {
+            return (0..self.tris.len() as u32)
+                .filter(|&t| self.alive[t as usize])
+                .collect();
+        }
+        let mut out = Vec::with_capacity(self.oversized.len() + 64);
+        out.extend_from_slice(&self.oversized);
+        for x in lo[0]..=hi[0] {
+            for y in lo[1]..=hi[1] {
+                for z in lo[2]..=hi[2] {
+                    if let Some(bucket) = self.grid.get(&(x, y, z)) {
+                        out.extend_from_slice(bucket);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     fn key(stroke: &Stroke) -> Stroke {
@@ -180,6 +318,8 @@ impl DynCache {
             for v in second {
                 self.vtris[v as usize].push(new);
             }
+            self.reindex_tri(t);
+            self.reindex_tri(new);
         }
         true
     }
@@ -245,6 +385,7 @@ impl DynCache {
         }
         for t in &shared {
             self.alive[*t as usize] = false;
+            self.unindex_tri(*t);
         }
         let moving: Vec<u32> = self.vtris[b as usize]
             .iter()
@@ -262,6 +403,14 @@ impl DynCache {
         self.vtris[b as usize].clear();
         self.born[a as usize] = (self.born[a as usize] + self.born[b as usize]) * 0.5;
         self.pos[a as usize] = mid;
+        let affected: Vec<u32> = self.vtris[a as usize]
+            .iter()
+            .copied()
+            .filter(|t| self.alive[*t as usize])
+            .collect();
+        for t in affected {
+            self.reindex_tri(t);
+        }
         true
     }
 
@@ -330,7 +479,8 @@ impl DynCache {
         // new ones are looked at as they come. Every later look is over
         // those alone — on a dense surface it was all of a frame's cost.
         let first = self.tris.len() as u32;
-        let mut nearby = self.reaching(0..first, dab.centre, reach);
+        let candidates = self.query_candidates(dab.centre, reach);
+        let mut nearby = self.reaching(candidates.into_iter(), dab.centre, reach);
         // A round splits every long edge in reach, so the next has only
         // the triangles those splits changed to look at.
         let mut look = nearby.clone();
@@ -443,6 +593,20 @@ impl DynCache {
             &normal,
             |i| neighbours.get(&i).map_or(empty, |n| n.as_slice()),
         );
+        // Keep the spatial grid synced with every triangle whose vertex moved.
+        let mut moved_tris: Vec<u32> = Vec::with_capacity(under.len() * 6);
+        for (v, _) in &under {
+            for &t in &self.vtris[*v] {
+                if self.alive[t as usize] {
+                    moved_tris.push(t);
+                }
+            }
+        }
+        moved_tris.sort_unstable();
+        moved_tris.dedup();
+        for t in moved_tris {
+            self.reindex_tri(t);
+        }
         true
     }
 

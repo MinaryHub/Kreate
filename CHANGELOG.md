@@ -22,6 +22,14 @@ use; `scripts/release.sh` turns that section into the next release.
   non-destructive exploded view slider in the Design panel & Mechanical menu
   that offsets viewport draw/pick transforms without altering authored part
   transforms).
+- **Connected-Only proportional editing, Vertex Bevel & Vertex Slide**:
+  - Added geodesic Dijkstra **Connected Only** toggle inside the viewport
+    Proportional Editing dropdown (matching GPU deform preview and committed
+    `mesh.translate`/`mesh.rotate`/`mesh.scale` edits) so disconnected mesh
+    islands stay untouched.
+  - Added `vertex_only` mode on `mesh.bevel` (`bevel_verts`, watertight corner
+    caps with preserved face/corner attributes) and `mesh.vertex_slide`
+    (`vertex_slide`) for sliding vertices cleanly along incident edges.
 
 ### Changed
 
@@ -34,6 +42,12 @@ use; `scripts/release.sh` turns that section into the next release.
   per-vertex adjacency allocations with linear counting-sort CSR arrays and
   `MeshData::from_flat_faces`, and removed per-vertex heap allocations in
   `vertex_point`.
+- **Dyntopo spatial hash grid & PathTracer parallel BLAS**:
+  - Replaced per-dab O(N) full-mesh triangle scans in `DynCache` with an
+    incrementally maintained 3D spatial hash grid (updated in O(1) on edge
+    splits, collapses, and brush displacement).
+  - Parallelized per-mesh BLAS BVH construction in `PathTracer::set_scene` with
+    Rayon for faster multi-object path-tracing scene updates.
 - **Exact OpenCASCADE (B-rep) CAD kernel & Windows/macOS builds**:
   - Enabled prebuilt OpenCASCADE (`occt`) on Windows and macOS release builds
     (with runtime library bundling and safe fallback) and added MSVC `/EHsc`

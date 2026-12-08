@@ -927,6 +927,261 @@ pub fn bevel_selected_segments(
     bevel_edges_segments(mesh, &edges, width, segments)
 }
 
+/// Bevels the selected vertices (`Ctrl+Shift+B` / Vertex Bevel), replacing each
+/// manifold vertex of valence >= 3 with a flat polygon cap while trimming its
+/// incident faces and preserving face/corner attributes.
+pub fn bevel_selected_verts(mesh: &mut BMesh, width: f32) -> Result<Bevel, BmError> {
+    let verts = mesh.selected_verts();
+    bevel_verts(mesh, &verts, width)
+}
+
+/// Bevels the given vertices by `width` measured along each incident edge.
+pub fn bevel_verts(mesh: &mut BMesh, verts: &[VertId], width: f32) -> Result<Bevel, BmError> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut out = Bevel::default();
+    if width <= 0.0 || !width.is_finite() || verts.is_empty() {
+        return Ok(out);
+    }
+
+    // Keep only manifold interior vertices of valence >= 3 (every incident edge
+    // has 2 faces and the vertex has at least 3 incident faces).
+    let mut valid_set: HashSet<VertId> = HashSet::new();
+    let mut valid_verts: Vec<VertId> = Vec::new();
+    for &v in verts {
+        if valid_set.contains(&v) || mesh.position(v).is_none() {
+            continue;
+        }
+        let edges = mesh.vert_edges(v);
+        if edges.len() < 3 || edges.iter().any(|&e| mesh.edge_faces(e).len() != 2) {
+            out.skipped += 1;
+            continue;
+        }
+        valid_set.insert(v);
+        valid_verts.push(v);
+    }
+    if valid_verts.is_empty() {
+        return Ok(out);
+    }
+
+    // Clamp width so cut points never cross on shared edges.
+    let mut eff_width = width;
+    for &v in &valid_verts {
+        let pv = mesh.position(v).unwrap();
+        for e in mesh.vert_edges(v) {
+            let Some(other) = mesh.edge_other_vert(e, v) else {
+                continue;
+            };
+            let Some(po) = mesh.position(other) else {
+                continue;
+            };
+            let len = pv.distance(po);
+            let limit = if valid_set.contains(&other) {
+                len * 0.45
+            } else {
+                len * 0.90
+            };
+            if limit < eff_width {
+                eff_width = limit;
+                out.clamped = true;
+            }
+        }
+    }
+    if eff_width <= 1e-6 {
+        return Ok(out);
+    }
+
+    // Snapshot every face touching at least one bevelled vertex.
+    struct SavedFace {
+        face: FaceId,
+        verts: Vec<VertId>,
+        edges: Vec<EdgeId>,
+        face_vals: ElementValues,
+        placed: Vec<(Vec3, ElementValues)>,
+        normal: Vec3,
+    }
+    let mut touched_set: HashSet<FaceId> = HashSet::new();
+    let mut saved_faces: Vec<SavedFace> = Vec::new();
+    for &v in &valid_verts {
+        for f in mesh.vert_faces(v) {
+            if !touched_set.insert(f) {
+                continue;
+            }
+            let loops = mesh.face_loops(f);
+            let mut fverts = Vec::with_capacity(loops.len());
+            let mut fedges = Vec::with_capacity(loops.len());
+            for l in loops {
+                if let (Some(lv), Some(le)) = (mesh.loop_vert(l), mesh.loop_edge(l)) {
+                    fverts.push(lv);
+                    fedges.push(le);
+                }
+            }
+            let placed = mesh
+                .face_corner_values(f)
+                .into_iter()
+                .filter_map(|(cv, vals)| Some((mesh.position(cv)?, vals)))
+                .collect();
+            saved_faces.push(SavedFace {
+                face: f,
+                verts: fverts,
+                edges: fedges,
+                face_vals: mesh.face_values(f),
+                placed,
+                normal: mesh.face_normal(f).normalize_or_zero(),
+            });
+        }
+    }
+
+    // Create one cut vertex per (bevelled vertex, incident edge).
+    let mut cut_vert: HashMap<(VertId, EdgeId), VertId> = HashMap::new();
+    let mut vert_normal: HashMap<VertId, Vec3> = HashMap::new();
+    let mut vert_cap_pairs: HashMap<VertId, Vec<(VertId, VertId)>> = HashMap::new();
+    let mut stale_edges: Vec<EdgeId> = Vec::new();
+    for &v in &valid_verts {
+        let pv = mesh.position(v).unwrap();
+        let n_sum: Vec3 = mesh
+            .vert_faces(v)
+            .into_iter()
+            .map(|f| mesh.face_normal(f))
+            .sum();
+        vert_normal.insert(v, n_sum.normalize_or_zero());
+        for e in mesh.vert_edges(v) {
+            stale_edges.push(e);
+            let Some(other) = mesh.edge_other_vert(e, v) else {
+                continue;
+            };
+            let Some(po) = mesh.position(other) else {
+                continue;
+            };
+            let dir = (po - pv).normalize_or_zero();
+            let nv = mesh.add_vert(pv + dir * eff_width);
+            cut_vert.insert((v, e), nv);
+            out.verts.push(nv);
+        }
+    }
+
+    // Record cyclic cap edges around each bevelled vertex from its original
+    // incident face corners: in face `f`, corner `v` has incoming edge `e_in`
+    // and outgoing edge `e_out`, so reversing `cut(v, e_in) -> cut(v, e_out)`
+    // walks the cap boundary with consistent outward winding.
+    for sf in &saved_faces {
+        let n = sf.verts.len();
+        for i in 0..n {
+            let v = sf.verts[i];
+            if !valid_set.contains(&v) {
+                continue;
+            }
+            let e_in = sf.edges[(i + n - 1) % n];
+            let e_out = sf.edges[i];
+            if let (Some(&c_in), Some(&c_out)) =
+                (cut_vert.get(&(v, e_in)), cut_vert.get(&(v, e_out)))
+            {
+                vert_cap_pairs.entry(v).or_default().push((c_out, c_in));
+            }
+        }
+    }
+
+    // Remove the original touched faces, stale wire edges, and old vertices.
+    for sf in &saved_faces {
+        mesh.remove_face(sf.face);
+    }
+    stale_edges.sort_unstable_by_key(|e| e.index());
+    stale_edges.dedup();
+    for e in stale_edges {
+        if mesh.edge(e).is_some() && mesh.is_wire_edge(e) {
+            mesh.remove_edge(e);
+        }
+    }
+    for &v in &valid_verts {
+        if mesh.vert(v).is_some() && mesh.vert_faces(v).is_empty() {
+            mesh.remove_vert(v);
+        }
+    }
+
+    // Rebuild trimmed original faces with barycentrically interpolated corner UVs.
+    for sf in &saved_faces {
+        let n = sf.verts.len();
+        let mut new_ring: Vec<VertId> = Vec::with_capacity(n + 2);
+        for i in 0..n {
+            let v = sf.verts[i];
+            if valid_set.contains(&v) {
+                let prev_i = (i + n - 1) % n;
+                let e_in = sf.edges[prev_i];
+                let e_out = sf.edges[i];
+                new_ring.push(cut_vert[&(v, e_in)]);
+                new_ring.push(cut_vert[&(v, e_out)]);
+            } else {
+                new_ring.push(v);
+            }
+        }
+        if new_ring.len() >= 3 {
+            let corners: Vec<(VertId, ElementValues)> = new_ring
+                .iter()
+                .map(|&rv| {
+                    let vals = mesh
+                        .position(rv)
+                        .map(|p| super::values_inside(&sf.placed, sf.normal, p))
+                        .unwrap_or_default();
+                    (rv, vals)
+                })
+                .collect();
+            let nf = mesh.add_face(&new_ring)?;
+            mesh.set_face_values(nf, &sf.face_vals);
+            mesh.set_face_corner_values(nf, &corners);
+        }
+    }
+
+    // Build cap polygon for each bevelled vertex by chaining directed pairs.
+    for &v in &valid_verts {
+        let Some(pairs) = vert_cap_pairs.get(&v) else {
+            continue;
+        };
+        if pairs.len() < 3 {
+            continue;
+        }
+        let mut next_map: HashMap<VertId, VertId> = HashMap::with_capacity(pairs.len());
+        for &(a, b) in pairs {
+            next_map.insert(a, b);
+        }
+        let start = pairs[0].0;
+        let mut ring = Vec::with_capacity(pairs.len());
+        let mut cur = start;
+        for _ in 0..pairs.len() {
+            ring.push(cur);
+            match next_map.get(&cur) {
+                Some(&nxt) if nxt != start => cur = nxt,
+                _ => break,
+            }
+        }
+        if ring.len() < 3 {
+            continue;
+        }
+        // Ensure outward winding matches the original vertex normal.
+        let expected_n = vert_normal.get(&v).copied().unwrap_or(Vec3::Z);
+        let p0 = mesh.position(ring[0]).unwrap_or(Vec3::ZERO);
+        let p1 = mesh.position(ring[1]).unwrap_or(Vec3::ZERO);
+        let p2 = mesh.position(ring[2]).unwrap_or(Vec3::ZERO);
+        if (p1 - p0).cross(p2 - p0).dot(expected_n) < 0.0 {
+            ring.reverse();
+        }
+        let cap = mesh.add_face(&ring)?;
+        out.caps.push(cap);
+        out.faces.push(cap);
+    }
+
+    let caps = out.caps.clone();
+    for f in &caps {
+        mesh.carry_from_neighbours(*f, &caps);
+    }
+
+    mesh.select_none();
+    for &f in &out.faces {
+        mesh.set_face_selected(f, true);
+    }
+    mesh.flush_selection(SelectMode::Face);
+    Ok(out)
+}
+
 /// The points strictly between `from` and `to` on a round profile about
 /// `corner`, for `segments` strips.
 ///
@@ -1436,5 +1691,37 @@ mod tests {
         assert!(watertight(&m));
         assert_eq!(euler(&m), 2);
         assert!(strips_face_out(&m, &out.faces));
+    }
+
+    #[test]
+    fn vertex_bevel_cuts_one_corner_and_all_corners_watertight() {
+        // Single corner of a cube becomes a watertight triangle cap + 3 pentagons.
+        let mut one = cube();
+        let v0 = one.vert_ids().next().unwrap();
+        let out = bevel_verts(&mut one, &[v0], 0.3).unwrap();
+        one.assert_valid();
+        assert_eq!(out.caps.len(), 1);
+        assert_eq!(one.num_verts(), 10);
+        assert_eq!(one.num_faces(), 7);
+        assert!(watertight(&one));
+        assert_eq!(euler(&one), 2);
+        let cap_mid: Vec3 = one
+            .face_verts(out.caps[0])
+            .iter()
+            .filter_map(|v| one.position(*v))
+            .sum::<Vec3>()
+            / 3.0;
+        assert!(one.face_normal(out.caps[0]).dot(cap_mid) > 0.0);
+
+        // All 8 corners become a watertight truncated cube (6 octagons + 8 triangles).
+        let mut all = cube();
+        let verts: Vec<VertId> = all.vert_ids().collect();
+        let out_all = bevel_verts(&mut all, &verts, 0.3).unwrap();
+        all.assert_valid();
+        assert_eq!(out_all.caps.len(), 8);
+        assert_eq!(all.num_verts(), 24);
+        assert_eq!(all.num_faces(), 14);
+        assert!(watertight(&all));
+        assert_eq!(euler(&all), 2);
     }
 }

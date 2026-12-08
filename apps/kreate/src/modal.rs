@@ -335,6 +335,8 @@ pub struct Gesture {
     pub proportional: Option<f64>,
     /// Its falloff curve.
     falloff: u32,
+    /// Restrict proportional editing to topologically connected geometry.
+    proportional_connected: bool,
     /// Where precision mode was engaged, if it is engaged.
     precise_from: Option<(f32, f32)>,
     /// Motion accumulated before precision mode was engaged.
@@ -442,6 +444,7 @@ impl Gesture {
             viewport,
             proportional: None,
             falloff: 0,
+            proportional_connected: false,
             precise_from: None,
             coarse: (0.0, 0.0),
             numeric: String::new(),
@@ -623,6 +626,11 @@ impl Gesture {
     /// `kreate_ops::ops::mesh::FALLOFF_CURVES`.
     pub fn set_proportional_falloff(&mut self, curve: u32) {
         self.falloff = curve;
+    }
+
+    /// Restricts proportional editing to topologically connected geometry.
+    pub fn set_proportional_connected(&mut self, connected: bool) {
+        self.proportional_connected = connected;
     }
 
     /// The axis a transform is held to, when it is one of the objects' own:
@@ -1194,6 +1202,10 @@ impl Gesture {
         if let Some(radius) = self.proportional {
             params.set("proportional_size", PropertyValue::Float(radius));
             params.set("proportional_falloff", PropertyValue::Enum(self.falloff));
+            params.set(
+                "proportional_connected",
+                PropertyValue::Bool(self.proportional_connected),
+            );
         }
         params
     }

@@ -1746,6 +1746,8 @@ pub struct ToolSettings {
     /// An index into `crate::snap::Mode::ALL`.
     pub snap_mode: u32,
     pub proportional: bool,
+    /// Restrict proportional editing to topologically connected geometry.
+    pub proportional_connected: bool,
     /// An index into `kreate_ops::ops::mesh::FALLOFF_CURVES`.
     pub falloff: u32,
     /// 0 global, 1 local: what the first X, Y or Z press constrains to.
@@ -13135,6 +13137,10 @@ fn draw_tool_settings(
             .selected_text(lit(get(state, "proportional-toggle"), tools.proportional))
             .show_ui(ui, |ui| {
                 ui.checkbox(&mut tools.proportional, get(state, "proportional-on"));
+                ui.checkbox(
+                    &mut tools.proportional_connected,
+                    get(state, "proportional-connected"),
+                );
                 ui.separator();
                 for (i, name) in curves.iter().enumerate() {
                     ui.selectable_value(&mut tools.falloff, i as u32, name.as_str());

@@ -639,8 +639,121 @@ pub fn weigh_edit_selection(doc: &Document, radius: f64) -> Option<EditWeighting
     weigh_edit_selection_with(doc, radius, 0)
 }
 
+/// Geodesic (Connected-Only) proportional editing: runs Dijkstra shortest-path
+/// over mesh edges from `selected` in world space, stopping at `radius`, so
+/// disconnected islands or nearby non-connected geometry are untouched.
+fn weigh_connected_neighbourhood(
+    mesh: &kreate_mesh::MeshData,
+    positions: &[glam::Vec3],
+    selected: &[u32],
+    radius: f64,
+    curve: u32,
+) -> (Vec<u32>, Vec<f32>) {
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+
+    #[derive(Clone, Copy)]
+    struct Entry {
+        dist: f64,
+        v: u32,
+    }
+    impl PartialEq for Entry {
+        fn eq(&self, other: &Self) -> bool {
+            self.dist.to_bits() == other.dist.to_bits() && self.v == other.v
+        }
+    }
+    impl Eq for Entry {}
+    impl PartialOrd for Entry {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Entry {
+        fn cmp(&self, other: &Self) -> Ordering {
+            // Min-heap by distance.
+            other
+                .dist
+                .total_cmp(&self.dist)
+                .then_with(|| other.v.cmp(&self.v))
+        }
+    }
+
+    let n = positions.len();
+    if selected.is_empty() || n == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    // Build undirected vertex adjacency from mesh faces.
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for face in mesh.faces() {
+        let m = face.len();
+        if m < 2 {
+            continue;
+        }
+        for i in 0..m {
+            let a = face[i];
+            let b = face[(i + 1) % m];
+            if (a as usize) < n && (b as usize) < n && a != b {
+                adj[a as usize].push(b);
+                adj[b as usize].push(a);
+            }
+        }
+    }
+
+    let mut dist = vec![f64::INFINITY; n];
+    let mut is_sel = vec![false; n];
+    let mut heap = BinaryHeap::with_capacity(selected.len() * 4);
+    for &v in selected {
+        if (v as usize) < n {
+            dist[v as usize] = 0.0;
+            is_sel[v as usize] = true;
+            heap.push(Entry { dist: 0.0, v });
+        }
+    }
+
+    while let Some(Entry { dist: d, v }) = heap.pop() {
+        if d > dist[v as usize] || d >= radius {
+            continue;
+        }
+        let pv = positions[v as usize];
+        for &nb in &adj[v as usize] {
+            let nd = d + pv.distance(positions[nb as usize]) as f64;
+            if nd < dist[nb as usize] && nd < radius {
+                dist[nb as usize] = nd;
+                heap.push(Entry { dist: nd, v: nb });
+            }
+        }
+    }
+
+    let mut indices = Vec::with_capacity(selected.len());
+    let mut weights = Vec::with_capacity(selected.len());
+    for (v, &d) in dist.iter().enumerate() {
+        if is_sel[v] {
+            indices.push(v as u32);
+            weights.push(1.0);
+        } else if d < radius {
+            let w = falloff(d, radius, curve);
+            if w > 0.0 {
+                indices.push(v as u32);
+                weights.push(w);
+            }
+        }
+    }
+    (indices, weights)
+}
+
 /// [`weigh_edit_selection`], with one of [`FALLOFF_CURVES`].
 pub fn weigh_edit_selection_with(doc: &Document, radius: f64, curve: u32) -> Option<EditWeighting> {
+    weigh_edit_selection_connected(doc, radius, curve, false)
+}
+
+/// [`weigh_edit_selection_with`], optionally restricted to topologically
+/// connected vertices (`connected = true`, geodesic distance along edges).
+pub fn weigh_edit_selection_connected(
+    doc: &Document,
+    radius: f64,
+    curve: u32,
+    connected: bool,
+) -> Option<EditWeighting> {
     let targets = edit_targets(doc);
     if targets.is_empty() {
         return None;
@@ -668,13 +781,8 @@ pub fn weigh_edit_selection_with(doc: &Document, radius: f64, curve: u32) -> Opt
         };
         let selected = selection_vertices(mesh);
         // A mesh with nothing selected is still gathered when there is a
-        // falloff, because the falloff may reach *into* it from a neighbour:
-        // that is what dragging a seam between two touching objects means, and
-        // skipping it here is the bug
-        // `the_proportional_falloff_does_not_reach_across_objects` was written
-        // to catch. With no falloff there is nothing to reach with, and it is
-        // dropped.
-        if selected.is_empty() && radius <= 0.0 {
+        // falloff (unless connected-only, which cannot cross disconnected meshes).
+        if selected.is_empty() && (radius <= 0.0 || connected) {
             continue;
         }
         let local = mesh.positions();
@@ -705,28 +813,24 @@ pub fn weigh_edit_selection_with(doc: &Document, radius: f64, curve: u32) -> Opt
     }
 
     let pivot = sum / count as f64;
-    // Over the anchors, which are already in world space and already the whole
-    // selection. The `f32` they were narrowed to for the tree is fine here: the
-    // quantisation is a micrometre and the question is only whether two
-    // vertices are in the same place.
     let one = one_place(anchors.iter().map(|p| p.as_dvec3()));
 
-    // One tree for the whole selection. Building one per mesh is what let the
-    // falloff stop at an object boundary, and it is also more work: the tree's
-    // cost is logarithmic in the anchors, so N trees over S/N anchors each is
-    // slower than one over S as well as wrong.
-    let tree = (radius > 0.0).then(|| kreate_math::PointTree::build(&anchors));
+    let tree = (radius > 0.0 && !connected).then(|| kreate_math::PointTree::build(&anchors));
 
     let mut parts = Vec::with_capacity(gathered.len());
     for g in gathered {
-        let (indices, weights) = match &tree {
-            Some(tree) => weigh_neighbourhood(tree, &g.world, &g.selected, radius, curve),
-            // Proportional editing off, which is the default and the common
-            // case: nothing outside the selection moves.
-            None => {
-                let weights = vec![1.0; g.selected.len()];
-                (g.selected, weights)
+        let (indices, weights) = if radius > 0.0 && connected {
+            match doc.mesh(g.target.mesh) {
+                Some(mesh) => {
+                    weigh_connected_neighbourhood(mesh, &g.world, &g.selected, radius, curve)
+                }
+                None => (Vec::new(), Vec::new()),
             }
+        } else if let Some(tree) = &tree {
+            weigh_neighbourhood(tree, &g.world, &g.selected, radius, curve)
+        } else {
+            let weights = vec![1.0; g.selected.len()];
+            (g.selected, weights)
         };
         if indices.is_empty() {
             continue;
@@ -788,6 +892,7 @@ fn run_transform(
     doc: &mut DocMut<'_>,
     radius: f64,
     curve: u32,
+    connected: bool,
     needs_extent: bool,
     pivot: Option<glam::DVec3>,
     place: impl Fn(glam::DVec3, f32, glam::DVec3, glam::DQuat) -> glam::DVec3,
@@ -797,7 +902,8 @@ fn run_transform(
     }
     // The whole selection at once, because the pivot and the falloff are both
     // properties of all of it and nothing can be written until they are known.
-    let Some(weighing) = weigh_edit_selection_with(doc.document(), radius, curve) else {
+    let Some(weighing) = weigh_edit_selection_connected(doc.document(), radius, curve, connected)
+    else {
         return Ok(OpResult::Cancelled);
     };
     // Rotate and scale refuse a selection occupying a single place: every
@@ -892,6 +998,8 @@ pub struct MeshTranslateParams {
     /// The shape the influence falls off in. See [`FALLOFF_CURVES`].
     #[param(variants("smooth", "sphere", "root", "sharp", "linear", "constant"))]
     pub proportional_falloff: u32,
+    /// Restrict proportional influence to topologically connected geometry.
+    pub proportional_connected: bool,
     /// Merge each moved vertex with any other now in its place: Auto
     /// Merge, filled in by the application from its header toggle.
     #[param(hidden)]
@@ -925,6 +1033,7 @@ impl Operator for TranslateSelection {
             doc,
             params.proportional_size,
             params.proportional_falloff,
+            params.proportional_connected,
             false,
             None,
             |p, weight, _, frame| {
@@ -1300,7 +1409,7 @@ impl Operator for MedianSet {
         if !offset.is_finite() || offset.length() < 1e-12 {
             return Ok(OpResult::Cancelled);
         }
-        run_transform(doc, 0.0, 0, false, None, |p, weight, _, _| {
+        run_transform(doc, 0.0, 0, false, false, None, |p, weight, _, _| {
             p + offset * weight as f64
         })
     }
@@ -1336,6 +1445,8 @@ pub struct MeshRotateParams {
     /// The shape the influence falls off in. See [`FALLOFF_CURVES`].
     #[param(variants("smooth", "sphere", "root", "sharp", "linear", "constant"))]
     pub proportional_falloff: u32,
+    /// Restrict proportional influence to topologically connected geometry.
+    pub proportional_connected: bool,
     /// What it turns about: the selection's median, or the 3D cursor.
     #[param(variants("median", "cursor"))]
     pub pivot: u32,
@@ -1397,6 +1508,7 @@ impl Operator for RotateSelection {
             doc,
             params.proportional_size,
             params.proportional_falloff,
+            params.proportional_connected,
             true,
             pivot,
             |p, weight, about, frame| {
@@ -1435,6 +1547,8 @@ pub struct MeshScaleParams {
     /// The shape the influence falls off in. See [`FALLOFF_CURVES`].
     #[param(variants("smooth", "sphere", "root", "sharp", "linear", "constant"))]
     pub proportional_falloff: u32,
+    /// Restrict proportional influence to topologically connected geometry.
+    pub proportional_connected: bool,
     /// What it scales about: the selection's median, or the 3D cursor.
     #[param(variants("median", "cursor"))]
     pub pivot: u32,
@@ -1456,6 +1570,7 @@ impl Default for MeshScaleParams {
             orientation: 0,
             proportional_size: 0.0,
             proportional_falloff: 0,
+            proportional_connected: false,
             pivot: 0,
             auto_merge: false,
             frame_x: [0.0; 3],
@@ -1501,6 +1616,7 @@ impl Operator for ScaleSelection {
             doc,
             params.proportional_size,
             params.proportional_falloff,
+            params.proportional_connected,
             true,
             pivot,
             |p, weight, about, frame| {
@@ -1604,7 +1720,7 @@ impl Operator for ExtrudeRegion {
         .any(|g| g);
         if grew && along_axis {
             let offset = direction.normalize() * params.offset;
-            run_transform(doc, 0.0, 0, false, None, |p, weight, _, _| {
+            run_transform(doc, 0.0, 0, false, false, None, |p, weight, _, _| {
                 p + offset * weight as f64
             })?;
         }
@@ -1790,6 +1906,8 @@ pub struct BevelParams {
     /// Strips across each edge: one is a flat chamfer, more round it off.
     #[param(min = 1, max = 64, unit = "count")]
     pub segments: u32,
+    /// Bevel selected vertices instead of edges (`Ctrl+Shift+B`).
+    pub vertex_only: bool,
 }
 
 impl Default for BevelParams {
@@ -1797,11 +1915,12 @@ impl Default for BevelParams {
         Self {
             width: 0.1,
             segments: 1,
+            vertex_only: false,
         }
     }
 }
 
-/// Chamfers the selected edges.
+/// Chamfers the selected edges (or vertices when `vertex_only` is set).
 pub struct BevelEdges;
 
 impl Operator for BevelEdges {
@@ -1823,8 +1942,12 @@ impl Operator for BevelEdges {
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
         let built: usize = each_bmesh(doc, |bm| {
-            edit::bevel_selected_segments(bm, params.width as f32, params.segments)
-                .map(|out| out.faces.len())
+            let res = if params.vertex_only {
+                edit::bevel_selected_verts(bm, params.width as f32)
+            } else {
+                edit::bevel_selected_segments(bm, params.width as f32, params.segments)
+            };
+            res.map(|out| out.faces.len())
                 .map_err(|e| OpError::Failed(e.to_string()))
         })?
         .into_iter()
@@ -2369,7 +2492,7 @@ impl Operator for ExtrudeMove {
         }
         let offset = glam::DVec3::from_array(params.translation);
         if offset != glam::DVec3::ZERO {
-            run_transform(doc, 0.0, 0, false, None, |p, weight, _, _| {
+            run_transform(doc, 0.0, 0, false, false, None, |p, weight, _, _| {
                 p + offset * weight as f64
             })?;
         }
@@ -4079,6 +4202,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<InsetFaces>();
     registry.register::<LoopCut>();
     registry.register::<EdgeSlide>();
+    registry.register::<VertexSlide>();
     registry.register::<Symmetrize>();
     registry.register::<MarkSharp>();
     registry.register::<MergeVerts>();
@@ -4243,6 +4367,49 @@ impl Operator for EdgeSlide {
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
         let moved = with_bmesh(doc, |bm| Ok(edit::edge_slide(bm, params.factor as f32)))?;
+        Ok(if moved == 0 {
+            OpResult::Cancelled
+        } else {
+            OpResult::Finished
+        })
+    }
+}
+
+// --- vertex slide ------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct VertexSlideParams {
+    /// How far along the incident edge toward the neighbour (`-1..=1`).
+    #[param(min = -1.0, max = 1.0, unit = "factor")]
+    pub factor: f64,
+    /// Preferred slide direction in local space (zero picks the longest edge).
+    pub direction: [f64; 3],
+}
+
+/// Blender's `Shift+V`: slides the selected vertices along their incident edges
+/// without leaving the surface.
+pub struct VertexSlide;
+
+impl Operator for VertexSlide {
+    type Params = VertexSlideParams;
+    fn id() -> &'static str {
+        "mesh.vertex_slide"
+    }
+    fn label() -> &'static str {
+        "Vertex Slide"
+    }
+    fn poll(ctx: &Context, doc: &Document) -> bool {
+        can_edit(ctx, doc)
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let dir = glam::DVec3::from_array(params.direction).as_vec3();
+        let moved = with_bmesh(doc, |bm| {
+            Ok(edit::vertex_slide(bm, params.factor as f32, dir))
+        })?;
         Ok(if moved == 0 {
             OpResult::Cancelled
         } else {
@@ -6558,6 +6725,135 @@ mod tests {
             h.entries().len(),
             depth,
             "an empty step reached the history"
+        );
+    }
+
+    #[test]
+    fn connected_proportional_editing_leaves_disconnected_island_untouched() {
+        let r = registry();
+        let mut h = History::new();
+        let mut doc = Document::new();
+        // Two separate quads 0.2m apart in one mesh: island A (verts 0..4) and
+        // island B (verts 4..8).
+        let positions = vec![
+            glam::Vec3::new(0.0, 0.0, 0.0),
+            glam::Vec3::new(1.0, 0.0, 0.0),
+            glam::Vec3::new(1.0, 1.0, 0.0),
+            glam::Vec3::new(0.0, 1.0, 0.0),
+            glam::Vec3::new(0.2, 0.0, 0.0),
+            glam::Vec3::new(1.2, 0.0, 0.0),
+            glam::Vec3::new(1.2, 1.0, 0.0),
+            glam::Vec3::new(0.2, 1.0, 0.0),
+        ];
+        let mesh =
+            kreate_mesh::MeshData::from_faces(positions, &[vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
+        let mesh_id = doc.add_mesh(mesh);
+        let obj = doc.add_object(kreate_scene::Object::new(
+            "TwoIslands",
+            kreate_scene::ObjectData::Mesh(mesh_id),
+        ));
+        doc.selection.active = Some(obj);
+        doc.selection.objects.push(obj);
+        let ctx = Context {
+            mode: crate::Mode::EditMesh,
+        };
+        h.dispatch(
+            &r,
+            &mut doc,
+            &ctx,
+            "mesh.select_set",
+            &params(&[
+                ("elements", PropertyValue::Ints(vec![0])),
+                ("mode", PropertyValue::Enum(0)),
+            ]),
+        )
+        .unwrap();
+
+        h.dispatch(
+            &r,
+            &mut doc,
+            &ctx,
+            "mesh.translate",
+            &params(&[
+                ("translation", PropertyValue::Vec3([0.0, 0.0, 1.0])),
+                ("proportional_size", PropertyValue::Float(1.5)),
+                ("proportional_connected", PropertyValue::Bool(true)),
+            ]),
+        )
+        .unwrap();
+
+        let pos = doc.mesh(mesh_id).unwrap().positions();
+        // Vertex 0 moved full 1.0; connected neighbour 1 (distance 1.0 < 1.5) moved partially.
+        assert!((pos[0].z - 1.0).abs() < 1e-5);
+        assert!(
+            pos[1].z > 0.05,
+            "connected neighbour should follow, got {}",
+            pos[1].z
+        );
+        // Disconnected island vertex 4 (Euclidean distance 0.2!) MUST stay at z=0.
+        assert!(
+            pos[4].z.abs() < 1e-6,
+            "disconnected island must not move, got {}",
+            pos[4].z
+        );
+    }
+
+    #[test]
+    fn vertex_bevel_and_vertex_slide_operators_work() {
+        let r = registry();
+        let mut h = History::new();
+        let (mut doc, mesh_id, ctx) = cube_doc();
+
+        // Select vertex 0 and run mesh.bevel with vertex_only = true.
+        h.dispatch(
+            &r,
+            &mut doc,
+            &ctx,
+            "mesh.select_set",
+            &params(&[
+                ("elements", PropertyValue::Ints(vec![0])),
+                ("mode", PropertyValue::Enum(0)),
+            ]),
+        )
+        .unwrap();
+        h.dispatch(
+            &r,
+            &mut doc,
+            &ctx,
+            "mesh.bevel",
+            &params(&[
+                ("width", PropertyValue::Float(0.25)),
+                ("vertex_only", PropertyValue::Bool(true)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(doc.mesh(mesh_id).unwrap().num_faces(), 7);
+
+        // Select vertex 0 and slide it with mesh.vertex_slide.
+        h.dispatch(
+            &r,
+            &mut doc,
+            &ctx,
+            "mesh.select_set",
+            &params(&[
+                ("elements", PropertyValue::Ints(vec![0])),
+                ("mode", PropertyValue::Enum(0)),
+            ]),
+        )
+        .unwrap();
+        let before = doc.mesh(mesh_id).unwrap().positions()[0];
+        h.dispatch(
+            &r,
+            &mut doc,
+            &ctx,
+            "mesh.vertex_slide",
+            &params(&[("factor", PropertyValue::Float(0.5))]),
+        )
+        .unwrap();
+        let after = doc.mesh(mesh_id).unwrap().positions()[0];
+        assert!(
+            before.distance(after) > 0.1,
+            "vertex should slide along incident edge"
         );
     }
 }

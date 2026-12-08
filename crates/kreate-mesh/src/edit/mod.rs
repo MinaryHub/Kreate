@@ -33,7 +33,8 @@ pub mod uv_unwrap;
 pub mod walk;
 
 pub use bevel::{
-    bevel_edges, bevel_edges_segments, bevel_selected, bevel_selected_segments, Bevel,
+    bevel_edges, bevel_edges_segments, bevel_selected, bevel_selected_segments,
+    bevel_selected_verts, bevel_verts, Bevel,
 };
 pub use bridge::{bridge_loops, bridge_selected, open_borders, Bridge, BridgeError};
 pub use delete::{delete, dissolve_edges, dissolve_faces, dissolve_verts, DeleteMode, Dissolution};
@@ -55,7 +56,7 @@ pub use normals::{
     Recalculation,
 };
 pub use region::Region;
-pub use slide::{edge_slide, rails as slide_rails, Rail};
+pub use slide::{edge_slide, rails as slide_rails, vertex_slide, Rail};
 pub use spin::{close_spin, spin, spin_selected, Spin};
 pub use split::{rip_selected_edges, split_edges, split_region, split_selected_faces, Split};
 pub use subdivide::{subdivide_faces, subdivide_selected, Subdivision};

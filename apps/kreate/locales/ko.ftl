@@ -363,6 +363,7 @@ snap-face = 면
 snap-face-centre = 면 중심
 proportional-toggle = 비례
 proportional-on = 비례 편집 켜기
+proportional-connected = 연결된 영역만
 proportional-hint = 비례 편집 (O): 선택한 것이 주변까지 끌고 갑니다. 휠로 범위를 정합니다
 falloff-smooth = 부드럽게
 falloff-sphere = 구

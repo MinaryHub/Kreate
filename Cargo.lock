@@ -1758,6 +1758,7 @@ dependencies = [
  "meshopt",
  "naga",
  "pollster",
+ "rayon",
  "thiserror 2.0.20",
  "tracing",
  "wgpu",

@@ -1251,6 +1251,8 @@ struct App {
     proportional: Option<f64>,
     /// Its falloff curve, one of `kreate_ops::ops::mesh::FALLOFF_CURVES`.
     proportional_falloff: u32,
+    /// Restrict proportional editing to topologically connected geometry.
+    proportional_connected: bool,
     /// Whether circle select is on because the header's tool is Circle, and
     /// so goes off when the tool changes.
     circle_from_tool: bool,
@@ -1405,6 +1407,7 @@ impl App {
             snap: kreate::modal::Snap::default(),
             proportional: None,
             proportional_falloff: 0,
+            proportional_connected: false,
             circle_from_tool: false,
             gesture: None,
             file: DocumentFile::new(),
@@ -3256,6 +3259,7 @@ impl App {
         if mode.edits_elements() && kind.transforms() {
             gesture.set_proportional(self.proportional);
             gesture.set_proportional_falloff(self.proportional_falloff);
+            gesture.set_proportional_connected(self.proportional_connected);
         }
         let op_id = kind.op_id(mode);
         // Started with the identity parameters, so pressing the key alone moves
@@ -3340,10 +3344,11 @@ impl App {
         // the mesh moving at the end of every drag.
         let radius = self.proportional.unwrap_or(0.0);
         let to_world = self.doc.world_transform(active);
-        let Some(weighing) = kreate_ops::ops::mesh::weigh_edit_selection_with(
+        let Some(weighing) = kreate_ops::ops::mesh::weigh_edit_selection_connected(
             &self.doc,
             radius,
             self.proportional_falloff,
+            self.proportional_connected,
         ) else {
             return;
         };
@@ -3478,10 +3483,11 @@ impl App {
         let to_world = kreate_ops::ops::mesh::target_object(&self.doc)
             .map(|id| self.doc.world_transform(id))
             .unwrap_or(kreate_math::glam::DAffine3::IDENTITY);
-        let weighing = kreate_ops::ops::mesh::weigh_edit_selection_with(
+        let weighing = kreate_ops::ops::mesh::weigh_edit_selection_connected(
             &self.doc,
             radius,
             self.proportional_falloff,
+            self.proportional_connected,
         );
         let Some(gfx) = self.gfx.as_mut() else { return };
         // A wider radius can reach a *second* mesh, and one `Deform` cannot
@@ -13908,6 +13914,7 @@ impl App {
             (true, radius) => radius,
         };
         self.proportional_falloff = t.falloff;
+        self.proportional_connected = t.proportional_connected;
         // Circle select that the Circle tool turned on goes off with it.
         if t.select_tool != 2 && self.circle_from_tool {
             self.circle_from_tool = false;
@@ -16321,6 +16328,7 @@ impl App {
             .position(|m| *m == self.snap.mode)
             .unwrap_or(0) as u32;
         self.ui.tools.proportional = self.proportional.is_some();
+        self.ui.tools.proportional_connected = self.proportional_connected;
         self.ui.tools.falloff = self.proportional_falloff;
         if self.egui_ctx.egui_wants_keyboard_input() {
             if let (Some(tool), Some(dlg)) = (&mut self.fillet_tool, &self.ui.fillet_dialog) {

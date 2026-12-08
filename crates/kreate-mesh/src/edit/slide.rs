@@ -203,6 +203,61 @@ pub fn edge_slide(mesh: &mut BMesh, factor: f32) -> usize {
     moved
 }
 
+/// Slides each selected vertex along one of its incident edges without leaving
+/// the surface (Blender's `Shift+V` Vertex Slide).
+///
+/// `factor` in `0.0..=1.0` interpolates from the vertex toward the neighbour
+/// along the incident edge best aligned with `direction` (or the longest
+/// incident edge when `direction` is zero). Negative `factor` reverses the
+/// preferred direction so interactive drags can slide in either direction.
+pub fn vertex_slide(mesh: &mut BMesh, factor: f32, direction: Vec3) -> usize {
+    let amount = factor.abs().clamp(0.0, 1.0);
+    if amount == 0.0 {
+        return 0;
+    }
+    let dir = if factor < 0.0 { -direction } else { direction }.normalize_or_zero();
+    let selected = mesh.selected_verts();
+    if selected.is_empty() {
+        return 0;
+    }
+    let mut moves: Vec<(VertId, Vec3)> = Vec::with_capacity(selected.len());
+    for v in selected {
+        let Some(from) = mesh.position(v) else {
+            continue;
+        };
+        let mut best: Option<(f32, Vec3)> = None;
+        for e in mesh.vert_edges(v) {
+            let Some(other) = mesh.edge_other_vert(e, v) else {
+                continue;
+            };
+            let Some(to) = mesh.position(other) else {
+                continue;
+            };
+            let delta = to - from;
+            let len = delta.length();
+            if len < 1e-8 {
+                continue;
+            }
+            let score = if dir != Vec3::ZERO {
+                delta.dot(dir) / len
+            } else {
+                len
+            };
+            if best.is_none_or(|(s, _)| score > s) {
+                best = Some((score, to));
+            }
+        }
+        if let Some((_, to)) = best {
+            moves.push((v, from.lerp(to, amount)));
+        }
+    }
+    let moved = moves.len();
+    for (v, p) in moves {
+        mesh.set_position(v, p);
+    }
+    moved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +314,19 @@ mod tests {
         let mut bm = BMesh::from_mesh_data(&primitives::grid(2.0, 2, 2));
         assert!(rails(&bm).is_empty());
         assert_eq!(edge_slide(&mut bm, 0.5), 0);
+    }
+
+    #[test]
+    fn vertex_slide_moves_selected_vertex_along_aligned_incident_edge() {
+        let mut bm = BMesh::from_mesh_data(&primitives::grid(4.0, 2, 2));
+        let centre = bm
+            .vert_ids()
+            .find(|v| bm.position(*v).is_some_and(|p| p.length() < 1e-4))
+            .unwrap();
+        bm.set_vert_selected(centre, true);
+        assert_eq!(vertex_slide(&mut bm, 0.5, Vec3::X), 1);
+        let pos = bm.position(centre).unwrap();
+        assert!((pos.x - 1.0).abs() < 1e-5, "expected x=1.0, got {pos:?}");
+        assert!(pos.y.abs() < 1e-5 && pos.z.abs() < 1e-5);
     }
 }

@@ -1519,10 +1519,11 @@ impl PathTracer {
             .iter()
             .map(|t| [t[0], t[1], t[2]])
             .collect();
-        // A tree per stored run, over its own triangles.
+        // A tree per stored run, over its own triangles (built in parallel).
+        use rayon::prelude::*;
         let trees: Vec<kreate_math::Bvh> = layout
             .stored
-            .iter()
+            .par_iter()
             .map(|run| {
                 let first = run.first_triangle as usize;
                 kreate_math::Bvh::build(

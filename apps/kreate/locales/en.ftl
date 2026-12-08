@@ -363,6 +363,7 @@ snap-face = Face
 snap-face-centre = Face Centre
 proportional-toggle = Proportional
 proportional-on = Proportional Editing
+proportional-connected = Connected Only
 proportional-hint = Proportional editing (O): the selection pulls its neighbours along; the wheel sets how far
 falloff-smooth = Smooth
 falloff-sphere = Sphere
