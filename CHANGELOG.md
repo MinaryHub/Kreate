@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.21.1] - 2026-12-08
+
 ### Fixed
 
 - **Check for Updates race (`os error 2`)**: serialized startup background
@@ -1498,7 +1500,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.21.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.21.1...HEAD
+[0.21.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.21.1
 [0.21.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.21.0
 [0.20.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.20.2
 [0.20.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.20.1
