@@ -10,6 +10,14 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Check for Updates race (`os error 2`)**: serialized startup background
+  update downloads with manual **Help ▸ Check for Updates** checks, staged
+  archives in isolated per-attempt work folders, and used unique per-call
+  temporary filenames in atomic writes and HTTP downloads so concurrent checks
+  no longer collide and fail with `ERROR_FILE_NOT_FOUND` on Windows.
+
 ## [0.21.0] - 2026-12-08
 
 ### Added

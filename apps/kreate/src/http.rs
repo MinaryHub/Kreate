@@ -289,20 +289,30 @@ pub fn download_to_file_with_headers(
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let partial = dest.with_extension("part");
+    static PART_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = PART_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut partial_name = dest
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("download"))
+        .to_os_string();
+    partial_name.push(format!(".{}.{}.part", std::process::id(), seq));
+    let partial = dest.with_file_name(partial_name);
     let write_res = (|| -> Result<(), String> {
         let mut req = download_agent().get(url);
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
         let mut resp = req.call().map_err(|e| format_error(url, e))?;
-        let mut out = std::fs::File::create(&partial).map_err(|e| e.to_string())?;
+        let mut out = std::fs::File::create(&partial)
+            .map_err(|e| format!("creating {}: {e}", partial.display()))?;
         let mut limited = resp.body_mut().as_reader().take(max_bytes + 1);
-        let written = std::io::copy(&mut limited, &mut out).map_err(|e| e.to_string())?;
+        let written =
+            std::io::copy(&mut limited, &mut out).map_err(|e| format!("downloading {url}: {e}"))?;
         if written > max_bytes {
             return Err(format!("response from {url} exceeded {max_bytes} bytes"));
         }
-        out.flush().map_err(|e| e.to_string())
+        out.flush()
+            .map_err(|e| format!("flushing {}: {e}", partial.display()))
     })();
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&partial);
@@ -310,7 +320,7 @@ pub fn download_to_file_with_headers(
     }
     std::fs::rename(&partial, dest).map_err(|e| {
         let _ = std::fs::remove_file(&partial);
-        e.to_string()
+        format!("finalizing {}: {e}", dest.display())
     })
 }
 

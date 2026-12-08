@@ -99,7 +99,14 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<(), std::io::Error> {
     // Beside the target, not in the system temp directory: `rename` is only
     // atomic within one filesystem, and a temp directory can be on another
     // volume, where it quietly degrades to a copy.
-    let temporary = path.with_extension("tmp");
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("file"))
+        .to_os_string();
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let temporary = path.with_file_name(tmp_name);
     let written = std::fs::File::create(&temporary).and_then(|mut file| {
         file.write_all(contents.as_bytes())?;
         file.sync_all()

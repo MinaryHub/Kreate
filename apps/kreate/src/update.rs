@@ -224,6 +224,12 @@ pub enum Found {
     Nothing,
 }
 
+/// Serialises update staging between startup `check_in_background` and manual
+/// `check_now` so two threads never race over the same version directory
+/// (`remove_dir_all` / `download.zip` / `staged.txt` -> OS error 2).
+static STAGE_LOCK: Mutex<()> = Mutex::new(());
+static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// [`fetch_and_stage`], saying what it found.
 pub fn look_and_stage(root: &Path, repo: &str, current: &str) -> Result<Found, String> {
     let api = format!("https://api.github.com/repos/{repo}/releases/latest");
@@ -235,23 +241,51 @@ pub fn look_and_stage(root: &Path, repo: &str, current: &str) -> Result<Found, S
     if !is_newer(&release.version, current) {
         return Ok(Found::Latest(release.version));
     };
-    if staged(root).is_some_and(|(v, _)| v == release.version) {
-        return Ok(Found::Waiting(release.version));
+    stage_release_with(root, &release.version, |zip_path| {
+        crate::http::download_to_file(&release.url, zip_path, 1_073_741_824)
+    })
+}
+
+/// Downloads (via `fetch_zip`) and stages `version` under `root` safely even
+/// when multiple threads or processes check for updates concurrently.
+fn stage_release_with(
+    root: &Path,
+    version: &str,
+    fetch_zip: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<Found, String> {
+    let _guard = STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if staged(root).is_some_and(|(v, _)| v == version) {
+        return Ok(Found::Waiting(version.to_string()));
     }
-    let dir = root.join(&release.version);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let zip_path = dir.join("download.zip");
-    crate::http::download_to_file(&release.url, &zip_path, 1_073_741_824)?;
-    let files = dir.join("files");
-    extract(&zip_path, &files)?;
-    if !files.join(exe_file_name()).is_file() {
-        return Err(format!("the release has no {}", exe_file_name()));
+    std::fs::create_dir_all(root).map_err(|e| format!("creating {}: {e}", root.display()))?;
+    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let work = root.join(format!("{version}.work.{}.{seq}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| format!("creating {}: {e}", work.display()))?;
+
+    let staged_res = (|| -> Result<Found, String> {
+        let zip_path = work.join("download.zip");
+        fetch_zip(&zip_path)?;
+        let files = work.join("files");
+        extract(&zip_path, &files).map_err(|e| format!("extracting update archive: {e}"))?;
+        if !files.join(exe_file_name()).is_file() {
+            return Err(format!("the release has no {}", exe_file_name()));
+        }
+        let _ = std::fs::remove_file(&zip_path);
+
+        let dir = root.join(version);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::rename(&work, &dir)
+            .map_err(|e| format!("moving staged update into {}: {e}", dir.display()))?;
+        crate::prefs::write_atomic(&root.join("staged.txt"), version)
+            .map_err(|e| format!("writing staged.txt: {e}"))?;
+        Ok(Found::Staged(version.to_string()))
+    })();
+
+    if staged_res.is_err() {
+        let _ = std::fs::remove_dir_all(&work);
     }
-    let _ = std::fs::remove_file(&zip_path);
-    crate::prefs::write_atomic(&root.join("staged.txt"), &release.version)
-        .map_err(|e| e.to_string())?;
-    Ok(Found::Staged(release.version))
+    staged_res
 }
 
 /// Why this copy does not update itself, as a catalog key: a developer's
@@ -885,6 +919,56 @@ mod tests {
         }
         assert!(extract(&bad, &root.join("out2")).is_err());
         assert!(!root.join("escape.exe").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Startup `check_in_background` and manual `Help -> Check for Updates`
+    /// running at the same time must serialize cleanly instead of racing on
+    /// `remove_dir_all` / `download.zip` (`os error 2` on Windows).
+    #[test]
+    fn concurrent_update_checks_never_collide() {
+        let root = scratch("concurrent");
+        let make_zip = |zip_path: &Path| -> Result<(), String> {
+            let mut w =
+                zip::ZipWriter::new(std::fs::File::create(zip_path).map_err(|e| e.to_string())?);
+            w.start_file(exe_file_name(), zip::write::SimpleFileOptions::default())
+                .map_err(|e| e.to_string())?;
+            w.write_all(b"new-binary").map_err(|e| e.to_string())?;
+            w.finish().map_err(|e| e.to_string())?;
+            Ok(())
+        };
+
+        let r1 = root.clone();
+        let r2 = root.clone();
+        let t1 = std::thread::spawn(move || {
+            stage_release_with(&r1, "9.9.9", |p| {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                make_zip(p)
+            })
+        });
+        let t2 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            stage_release_with(&r2, "9.9.9", make_zip)
+        });
+
+        let mut results = vec![
+            t1.join().expect("thread 1").expect("stage 1 ok"),
+            t2.join().expect("thread 2").expect("stage 2 ok"),
+        ];
+        results.sort_by_key(|f| matches!(f, Found::Waiting(_)));
+        assert_eq!(
+            results,
+            vec![
+                Found::Staged("9.9.9".into()),
+                Found::Waiting("9.9.9".into())
+            ]
+        );
+        let (ver, files) = staged(&root).expect("staged");
+        assert_eq!(ver, "9.9.9");
+        assert_eq!(
+            std::fs::read(files.join(exe_file_name())).unwrap(),
+            b"new-binary"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
