@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-08
+
 ### Added
 
 - **Edit Mode live X/Y/Z symmetry**: added `X` / `Y` / `Z` symmetry toggles in
@@ -1622,7 +1624,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.24.0
 [0.23.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.23.0
 [0.22.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.22.0
 [0.21.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.21.1
