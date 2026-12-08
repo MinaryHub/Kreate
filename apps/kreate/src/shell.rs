@@ -2188,7 +2188,6 @@ struct Labels {
     menu_help: String,
     help_report_issue: String,
     help_ask: String,
-    help_donate: String,
     file_collab: String,
     help_about: String,
     help_updates: String,
@@ -2607,7 +2606,6 @@ impl Labels {
             menu_help: t("menu-help"),
             help_report_issue: t("help-report-issue"),
             help_ask: t("help-ask"),
-            help_donate: t("help-donate"),
             file_collab: t("menu-file-collab"),
             help_about: t("help-about"),
             help_updates: t("help-updates"),
@@ -5321,7 +5319,6 @@ fn top_bar_menus(l: &Labels, can_undo: bool, can_redo: bool) -> Vec<TopMenu> {
                     &l.help_ask,
                     Run::Command(Command::OpenContact { kind: 1 }),
                 ),
-                entry("help.donate", &l.help_donate, Run::Command(Command::Donate)),
                 entry(
                     "help.logs",
                     &l.help_logs,
@@ -8655,17 +8652,14 @@ fn draw_help_windows(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
         title: l.about_title.clone(),
         version: l.about_version.clone(),
         close: l.contact_close.clone(),
-        donate: l.help_donate.clone(),
     };
-    if kreate_ui::contact::about_window(
+    kreate_ui::contact::about_window(
         ctx,
         &about,
         &mut state.about_open,
         &crate::version::describe(),
         &crate::version::platform(),
-    ) {
-        state.queue.push(Command::Donate);
-    }
+    );
     draw_update_check(ctx, state, l);
     draw_render_result(ctx, state, l);
     draw_render_progress(ctx, state);
@@ -22522,7 +22516,6 @@ mod tests {
             "menu-help",
             "help-report-issue",
             "help-ask",
-            "help-donate",
             "help-logs",
             "chat-history",
             "chat-export",

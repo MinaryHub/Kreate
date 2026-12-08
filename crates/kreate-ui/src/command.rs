@@ -298,8 +298,6 @@ pub enum Command {
     /// A scene to start from — a cube, a lamp and a camera — in place of
     /// the document, as File ▸ New would with something in it.
     OpenSample,
-    /// Help ▸ Support Kreate: the sponsors' page, in the browser.
-    Donate,
     /// A field naming an object — a boolean's cutter, a path — is filled by
     /// the next click on an object in the viewport: `op_id` run with
     /// `params` and the object's name as `object`.

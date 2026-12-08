@@ -79,12 +79,6 @@ cargo test --workspace
 Every change is recorded in [CHANGELOG.md](CHANGELOG.md); how versions are
 numbered and cut is in [RELEASING.md](RELEASING.md).
 
-## Supporting the work
-
-Kreate is made by [MinaryHub](https://github.com/MinaryHub). If it is useful to
-you, you can [sponsor the work](https://github.com/sponsors/MinaryHub) — no
-features are locked behind it.
-
 ## License
 
 Licensed under either of

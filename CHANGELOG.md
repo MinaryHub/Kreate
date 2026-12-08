@@ -10,6 +10,11 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Removed
+
+- Removed GitHub Sponsors / Donate menu items, About dialog button, command,
+  translations, and README section.
+
 ## [0.20.2] - 2026-12-07
 
 ### Changed

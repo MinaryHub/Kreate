@@ -16,9 +16,6 @@ pub fn open(path: &Path) {
     let _ = crate::claude::quiet_command(program).arg(path).spawn();
 }
 
-/// Where Kreate's development can be supported.
-pub const SPONSORS_URL: &str = "https://github.com/sponsors/MinaryHub";
-
 /// Opens a web address in the system's browser.
 pub fn open_url(url: &str) {
     // Not `cmd /C start`: cmd reads the `&` between a link's parameters as

@@ -10166,11 +10166,6 @@ impl App {
                 Command::OpenWelcome => self.ui.welcome_open = true,
                 Command::CloseWelcome => self.close_welcome(),
                 Command::OpenSample => self.open_sample(),
-                Command::Donate => {
-                    kreate::desktop::open_url(kreate::desktop::SPONSORS_URL);
-                    let message = self.ui.catalog.get("donate-opened");
-                    self.status(&message);
-                }
                 Command::ContactSend {
                     kind,
                     title,
