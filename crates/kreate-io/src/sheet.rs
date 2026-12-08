@@ -795,6 +795,86 @@ pub fn compose(parts: &[(&MeshData, DAffine3)], spec: &SheetSpec) -> Sheet {
                 &length(y - lo.y),
             );
         }
+        // Cylinder axis centerlines when seen side-on: pair coaxial rims of
+        // matching radius whose axis projects nearly in the view plane.
+        let mut drawn_axes: Vec<(DVec2, DVec2)> = Vec::new();
+        for i in 0..rounds.len() {
+            let ri = &rounds[i];
+            let along_i = DVec2::from(v.project(ri.axis));
+            if along_i.length() < 0.95 {
+                continue;
+            }
+            for rj in rounds.iter().skip(i + 1) {
+                if (ri.radius - rj.radius).abs() > 1e-4 {
+                    continue;
+                }
+                if ri.axis.dot(rj.axis).abs() < 0.99 {
+                    continue;
+                }
+                let diff = rj.centre - ri.centre;
+                let axial = diff.dot(ri.axis);
+                if axial.abs() < 1e-5 {
+                    continue;
+                }
+                let radial = (diff - ri.axis * axial).length();
+                if radial > 1e-4 {
+                    continue;
+                }
+                let pa = to_paper(v.project(ri.centre));
+                let pb = to_paper(v.project(rj.centre));
+                let span = pb - pa;
+                let slen = span.length();
+                if slen < 1.0 {
+                    continue;
+                }
+                let dup = drawn_axes.iter().any(|(a, b)| {
+                    (a.distance(pa) < 0.5 && b.distance(pb) < 0.5)
+                        || (a.distance(pb) < 0.5 && b.distance(pa) < 0.5)
+                });
+                if dup {
+                    continue;
+                }
+                drawn_axes.push((pa, pb));
+                let dir = span / slen;
+                pen.centerline(layers.dim, pa - dir * 2.5, pb + dir * 2.5);
+                if drawn_axes.len() >= MAX_ROUNDS {
+                    break;
+                }
+            }
+            if drawn_axes.len() >= MAX_ROUNDS {
+                break;
+            }
+        }
+        // Part callout balloons on the Front view for multi-part assemblies:
+        // numbered circles matching the Parts List with leader arrows to each
+        // part's projected center.
+        if v == View::Front && parts.len() > 1 && !spec.parts.is_empty() {
+            let balloon_r = 2.75;
+            let count = parts.len().min(spec.parts.len()).min(12);
+            let step_x = (size.x / count.max(1) as f64).max(balloon_r * 2.6);
+            let start_x = origin.x + (size.x - step_x * (count.saturating_sub(1)) as f64) * 0.5;
+            let balloon_y = tr.y + 8.0;
+            for (idx, (mesh, place)) in parts.iter().take(count).enumerate() {
+                let b = mesh.bounds();
+                let mid_world = place.transform_point3(((b.min + b.max) * 0.5).as_dvec3());
+                let target = to_paper(v.project(mid_world));
+                let bc = DVec2::new(start_x + idx as f64 * step_x, balloon_y);
+                let to_target = (target - bc).normalize_or_zero();
+                if to_target != DVec2::ZERO {
+                    let rim = bc + to_target * balloon_r;
+                    pen.line(layers.dim, rim, target);
+                    pen.arrow(layers.dim, target, to_target);
+                }
+                pen.circle(layers.dim, bc, balloon_r);
+                pen.text(
+                    layers.text,
+                    bc - DVec2::new(0.0, SMALL * 0.45),
+                    SMALL,
+                    &(idx + 1).to_string(),
+                    TextAlign::Center,
+                );
+            }
+        }
     }
     // The section, in the corner the grid leaves: the cut outline, hatched
     // at 45°, at the views' scale where it fits.
@@ -1056,6 +1136,36 @@ impl Pen<'_> {
             a: a * MM,
             b: b * MM,
         });
+    }
+
+    fn circle(&mut self, layer: LayerId, c: DVec2, r: f64) {
+        if r <= 1e-6 {
+            return;
+        }
+        self.d.current_layer = layer;
+        self.d.add_curve(Curve2D::Circle {
+            c: c * MM,
+            r: r * MM,
+        });
+    }
+
+    /// ISO long-dash short-dot centerline from `a` to `b` (in mm).
+    fn centerline(&mut self, layer: LayerId, a: DVec2, b: DVec2) {
+        let delta = b - a;
+        let len = delta.length();
+        if len < 1e-6 {
+            return;
+        }
+        let dir = delta / len;
+        let mut s = 0.0;
+        let mut long = true;
+        while s < len {
+            let dash = if long { 6.0 } else { 1.2 };
+            let end = (s + dash).min(len);
+            self.line(layer, a + dir * s, a + dir * end);
+            s = end + 1.5;
+            long = !long;
+        }
     }
 
     fn rect(&mut self, layer: LayerId, a: [f64; 2], b: [f64; 2]) {
@@ -1547,6 +1657,51 @@ mod tests {
             d.entities.len() >= 10,
             "expected frame borders, dividers, and leader"
         );
+    }
+
+    #[test]
+    fn multi_part_sheet_draws_callout_balloons_and_cylinder_centerlines() {
+        let shaft = kreate_mesh::primitives::cylinder(0.015, 0.08, 24);
+        let block = kreate_mesh::primitives::cube(0.04);
+        let parts: Vec<(&MeshData, DAffine3)> = vec![
+            (
+                &shaft,
+                DAffine3::from_translation(kreate_math::DVec3::new(-0.04, 0.0, 0.0)),
+            ),
+            (
+                &block,
+                DAffine3::from_translation(kreate_math::DVec3::new(0.04, 0.0, 0.0)),
+            ),
+        ];
+        let spec = SheetSpec {
+            parts: vec![
+                PartRow {
+                    name: "Shaft".into(),
+                    count: 1,
+                    material: "Steel".into(),
+                },
+                PartRow {
+                    name: "Block".into(),
+                    count: 1,
+                    material: "Aluminum".into(),
+                },
+            ],
+            ..SheetSpec::default()
+        };
+        let sheet = compose(&parts, &spec);
+        let circle_count = sheet
+            .drawing
+            .entities
+            .iter()
+            .filter(|e| matches!(e.kind, EntityKind::Curve(Curve2D::Circle { .. })))
+            .count();
+        assert!(
+            circle_count >= 2,
+            "expected at least 2 callout balloon circles on multi-part front view, got {circle_count}"
+        );
+        let labels = texts(&sheet);
+        assert!(labels.iter().any(|t| t == "1"));
+        assert!(labels.iter().any(|t| t == "2"));
     }
 }
 

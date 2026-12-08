@@ -2699,6 +2699,7 @@ fn features_json(doc: &Document, id: kreate_scene::ObjectId, body: &str) -> serd
                 Shape::Revolve { angle, .. } => (Some(*angle), "angle in radians"),
                 Shape::Round { radius, .. } => (Some(*radius), "radius in metres"),
                 Shape::Shell { thickness, .. } => (Some(*thickness), "wall thickness in metres"),
+                Shape::Draft { angle, .. } => (Some(*angle), "draft angle in radians"),
                 Shape::Pattern { count, .. } | Shape::Circular { count, .. } => {
                     (Some(f64::from(*count)), "count")
                 }
@@ -2735,6 +2736,10 @@ fn features_json(doc: &Document, id: kreate_scene::ObjectId, body: &str) -> serd
                 }
                 Shape::Shell { open, .. } => {
                     v["open_side"] = json!(kreate_scene::feature::SHELL_SIDES.get(*open as usize));
+                }
+                Shape::Draft { pull, neutral, .. } => {
+                    v["pull"] = json!(pull);
+                    v["neutral"] = json!(neutral);
                 }
                 Shape::Pattern { count2, step, step2, .. } => {
                     v["step"] = json!(step);

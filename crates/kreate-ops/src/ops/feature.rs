@@ -31,6 +31,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<HoleFeature>();
     registry.register::<Rename>();
     registry.register::<ShellFeature>();
+    registry.register::<DraftFeature>();
     registry.register::<PatternFeature>();
     registry.register::<CircularFeature>();
     registry.register::<SweepFeature>();
@@ -128,6 +129,74 @@ impl Operator for ShellFeature {
                 thickness: params.thickness,
                 open: params.open.min(6),
                 open_faces: Vec::new(),
+            },
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, OpParams)]
+pub struct DraftParams {
+    pub body: String,
+    /// Draft angle in radians (typically 1°–5° for injection molding/casting).
+    #[param(unit = "angle", soft_min = -0.5, soft_max = 0.5)]
+    pub angle: f64,
+    /// Pull direction in body space (defaults to +Z).
+    pub pull: [f64; 3],
+    /// Point on the neutral plane in body space (defaults to origin).
+    #[param(unit = "length")]
+    pub neutral: [f64; 3],
+}
+
+impl Default for DraftParams {
+    fn default() -> Self {
+        Self {
+            body: String::new(),
+            angle: 3.0_f64.to_radians(),
+            pull: [0.0, 0.0, 1.0],
+            neutral: [0.0, 0.0, 0.0],
+        }
+    }
+}
+
+/// Applies a parametric mold/casting draft angle to vertical walls of a body
+/// relative to a pull direction and neutral plane.
+pub struct DraftFeature;
+
+impl Operator for DraftFeature {
+    type Params = DraftParams;
+    fn id() -> &'static str {
+        "feature.draft"
+    }
+    fn label() -> &'static str {
+        "Draft"
+    }
+    fn poll(_ctx: &Context, doc: &Document) -> bool {
+        doc.selection.active.is_some()
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let body = body_for(doc.document(), &params.body)?;
+        if !params.angle.is_finite() || params.angle.abs() < 1e-6 || params.angle.abs() >= 1.4 {
+            return Ok(OpResult::Cancelled);
+        }
+        let pull = glam::DVec3::from_array(params.pull)
+            .normalize_or(glam::DVec3::Z)
+            .to_array();
+        let neutral = if params.neutral.iter().all(|v| v.is_finite()) {
+            params.neutral
+        } else {
+            [0.0; 3]
+        };
+        add_on_body(
+            doc,
+            body,
+            Shape::Draft {
+                angle: params.angle,
+                pull,
+                neutral,
             },
         )
     }
@@ -1017,6 +1086,7 @@ impl Operator for Set {
             Shape::Revolve { angle, .. } => (*angle, false),
             Shape::Round { radius, .. } => (*radius, false),
             Shape::Shell { thickness, .. } => (*thickness, false),
+            Shape::Draft { angle, .. } => (*angle, false),
             Shape::Pattern { count, .. } | Shape::Circular { count, .. } => {
                 (f64::from(*count), false)
             }
@@ -1077,6 +1147,7 @@ impl Operator for Set {
                 Shape::Revolve { angle, .. } => *angle = params.amount,
                 Shape::Round { radius, .. } => *radius = params.amount.abs(),
                 Shape::Shell { thickness, .. } => *thickness = params.amount.abs(),
+                Shape::Draft { angle, .. } => *angle = params.amount.clamp(-1.4, 1.4),
                 Shape::Pattern { count, .. } | Shape::Circular { count, .. } => {
                     *count = (params.amount.round() as i64).clamp(1, 1000) as u32;
                 }

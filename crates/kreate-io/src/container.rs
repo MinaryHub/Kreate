@@ -3866,6 +3866,7 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
     };
     let points = match &f.shape {
         Shape::Round { edges, .. } => edges.clone(),
+        Shape::Draft { neutral, .. } => vec![*neutral],
         Shape::Pattern { count2, step2, .. } if *count2 > 1 => vec![*step2],
         _ => Vec::new(),
     };
@@ -3918,6 +3919,7 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
         Shape::Shell {
             thickness, open, ..
         } => (*thickness, false, [0, 0], 0.0, 0, [0.0; 3], *open),
+        Shape::Draft { angle, pull, .. } => (0.0, false, [0, 0], *angle, 0, *pull, 0),
         // A grid's second direction: its count in `axis[0]`, its step in
         // `points`. A ring's angle in `angle`, its axis object in `path`.
         Shape::Pattern {
@@ -4082,6 +4084,20 @@ fn feature_from(r: &FeatureRecord) -> Option<kreate_scene::feature::Feature> {
                     surface_kind: fr.surface_kind,
                 })
                 .collect(),
+        },
+        "draft" if r.angle.is_finite() && r.step.iter().all(|v| v.is_finite()) => Shape::Draft {
+            angle: r.angle.clamp(-1.4, 1.4),
+            pull: if r.step == [0.0; 3] {
+                [0.0, 0.0, 1.0]
+            } else {
+                r.step
+            },
+            neutral: r
+                .points
+                .first()
+                .copied()
+                .filter(|p| p.iter().all(|v| v.is_finite()))
+                .unwrap_or([0.0; 3]),
         },
         "pattern" if r.step.iter().all(|v| v.is_finite()) => Shape::Pattern {
             count: r.count.clamp(1, 1000),

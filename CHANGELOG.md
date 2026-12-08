@@ -30,6 +30,13 @@ use; `scripts/release.sh` turns that section into the next release.
   - Added `vertex_only` mode on `mesh.bevel` (`bevel_verts`, watertight corner
     caps with preserved face/corner attributes) and `mesh.vertex_slide`
     (`vertex_slide`) for sliding vertices cleanly along incident edges.
+- **Parametric Draft feature (`feature.draft`)**: added `Shape::Draft` wired to
+  OpenCASCADE `kocc_draft` (plus mesh fallback, `.kreate` persistence,
+  parameter expression binding, timeline editing, and Mechanical menu entry).
+- **2D drawing cylinder axis centerlines & part callout balloons**: generated
+  2D sheets now draw ISO dash-dot centerlines for cylinders viewed side-on and
+  numbered callout balloons with leader arrows on the Front view for multi-part
+  assemblies.
 
 ### Changed
 
@@ -48,6 +55,14 @@ use; `scripts/release.sh` turns that section into the next release.
     splits, collapses, and brush displacement).
   - Parallelized per-mesh BLAS BVH construction in `PathTracer::set_scene` with
     Rayon for faster multi-object path-tracing scene updates.
+- **Stage-cached exact OCCT solids & sparse zero-alloc 2D sketch solver**:
+  - Added a thread-safe LRU stage cache in `feature::exact` keyed by
+    feature-prefix hash so editing the final feature skips rebuilding earlier
+    OCCT stages and STEP/HLR exports reuse the cached exact `Solid` in O(1).
+  - Removed per-iteration Jacobian vector clones in `drawing_solve`, switched
+    `J^T J` assembly to sparse per-relation column subsets, and added
+    `PieceSolve::conflicts` to identify entities involved in over-constrained
+    sketch conflicts.
 - **Exact OpenCASCADE (B-rep) CAD kernel & Windows/macOS builds**:
   - Enabled prebuilt OpenCASCADE (`occt`) on Windows and macOS release builds
     (with runtime library bundling and safe fallback) and added MSVC `/EHsc`

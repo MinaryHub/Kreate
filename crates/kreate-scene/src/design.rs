@@ -306,6 +306,7 @@ impl Document {
                         Shape::Revolve { angle, .. } => (angle, v.to_radians()),
                         Shape::Round { radius, .. } => (radius, v * unit),
                         Shape::Shell { thickness, .. } => (thickness, v * unit),
+                        Shape::Draft { angle, .. } => (angle, v.to_radians()),
                         _ => continue,
                     };
                     if (*slot.0 - slot.1).abs() > 1e-12 {

@@ -362,36 +362,118 @@ fn largest_sketch_face(
     face.transformed(rows(to_body * sketch_world))
 }
 
-/// `piece` joined to or cut from `out`; the first piece starts the body.
-fn combine(out: Option<Solid>, piece: &Solid, op: Operation) -> Option<Option<Solid>> {
-    Some(match (out, op) {
-        (None, Operation::Join) => Some(piece.transformed(rows(DAffine3::IDENTITY))?),
-        (None, Operation::Cut | Operation::Intersect) => None,
-        (Some(o), Operation::Join) => Some(o.boolean(piece, Boolean::Join)?),
-        (Some(o), Operation::Cut) => Some(o.boolean(piece, Boolean::Cut)?),
-        (Some(o), Operation::Intersect) => Some(o.boolean(piece, Boolean::Common)?),
+/// Bounded thread-safe LRU cache of intermediate and final exact OCCT solids
+/// keyed by feature-prefix hash (`super::key(doc, &features[..=i], body_world)`).
+///
+/// Editing the final feature of a 25-feature body skips rebuilding stages 0..24
+/// and replays only stage 25; STEP / HLR export hits the final stage in O(1).
+type LastPiece = (std::sync::Arc<Solid>, Operation);
+
+struct StageEntry {
+    solid: std::sync::Arc<Solid>,
+    last: Option<LastPiece>,
+    tick: u64,
+}
+
+struct StageCache {
+    entries: std::collections::HashMap<u64, StageEntry>,
+    tick: u64,
+}
+
+impl StageCache {
+    const MAX_ENTRIES: usize = 128;
+
+    fn get(&mut self, key: u64) -> Option<(std::sync::Arc<Solid>, Option<LastPiece>)> {
+        self.tick += 1;
+        let t = self.tick;
+        let e = self.entries.get_mut(&key)?;
+        e.tick = t;
+        Some((std::sync::Arc::clone(&e.solid), e.last.clone()))
+    }
+
+    fn insert(&mut self, key: u64, solid: std::sync::Arc<Solid>, last: Option<LastPiece>) {
+        self.tick += 1;
+        let t = self.tick;
+        self.entries.insert(
+            key,
+            StageEntry {
+                solid,
+                last,
+                tick: t,
+            },
+        );
+        if self.entries.len() > Self::MAX_ENTRIES {
+            if let Some((&oldest_k, _)) = self.entries.iter().min_by_key(|(_, v)| v.tick) {
+                self.entries.remove(&oldest_k);
+            }
+        }
+    }
+}
+
+static STAGE_CACHE: std::sync::OnceLock<std::sync::Mutex<StageCache>> = std::sync::OnceLock::new();
+static STAGE_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn stage_cache() -> &'static std::sync::Mutex<StageCache> {
+    STAGE_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(StageCache {
+            entries: std::collections::HashMap::new(),
+            tick: 0,
+        })
     })
 }
 
-/// A body as an exact solid, in its own space: its extrudes (including
-/// through-all), revolves, ISO metric holes, fillets, chamfers, shells,
-/// sweeps, lofts, patterns, and mirrors. `None` for a body with a feature this
-/// does not build yet, or one the kernel gives up on.
-pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) -> Option<Solid> {
+/// Number of exact B-rep stage cache hits since process start (for diagnostics & tests).
+pub fn stage_cache_hits() -> u64 {
+    STAGE_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Evaluates a body as an exact B-rep solid using the prefix stage cache.
+/// Returns `Arc<Solid>` directly so STEP/HLR/meshing can reuse the cached solid
+/// without re-evaluating the feature history.
+pub fn body_solid_cached(
+    doc: &Document,
+    features: &[Feature],
+    body_world: DAffine3,
+) -> Option<std::sync::Arc<Solid>> {
+    if !enabled() || features.is_empty() {
+        return None;
+    }
+    let prefix_keys: Vec<u64> = (0..features.len())
+        .map(|i| super::key(doc, &features[..=i], body_world))
+        .collect();
+
+    let mut start_idx = 0usize;
+    let mut out: Option<std::sync::Arc<Solid>> = None;
+    let mut last: Option<(std::sync::Arc<Solid>, Operation)> = None;
+
+    if let Ok(mut cache) = stage_cache().lock() {
+        for i in (0..features.len()).rev() {
+            if let Some((hit_solid, hit_last)) = cache.get(prefix_keys[i]) {
+                STAGE_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i + 1 == features.len() {
+                    return Some(hit_solid);
+                }
+                out = Some(hit_solid);
+                last = hit_last;
+                start_idx = i + 1;
+                break;
+            }
+        }
+    }
+
     let to_body = body_world.inverse();
-    let mut out: Option<Solid> = None;
-    let mut last: Option<(Solid, Operation)> = None;
-    for f in features {
+    for (idx, f) in features.iter().enumerate().skip(start_idx) {
         match &f.shape {
             Shape::Extrude { .. } | Shape::Revolve { .. } => {
                 let sketch_world = doc
                     .object_by_uid(f.sketch)
                     .map(|id| doc.world_transform(id))
                     .unwrap_or(DAffine3::IDENTITY);
-                let reach = sketch_reach(out.as_ref(), to_body, sketch_world);
+                let reach = sketch_reach(out.as_deref(), to_body, sketch_world);
                 let piece = solid(doc, f, reach)?;
-                let piece = piece.transformed(rows(to_body * sketch_world))?;
-                out = combine(out, &piece, f.operation)?;
+                let piece = std::sync::Arc::new(piece.transformed(rows(to_body * sketch_world))?);
+                let combined = combine_arc(out, &piece, f.operation)?;
+                out = combined;
                 last = Some((piece, f.operation));
             }
             Shape::Hole {
@@ -408,7 +490,7 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
                     continue;
                 }
                 let eff_depth = if *through {
-                    let reach = sketch_reach(out.as_ref(), to_body, sketch_world)?;
+                    let reach = sketch_reach(out.as_deref(), to_body, sketch_world)?;
                     reach * 1.01 + 1e-3
                 } else {
                     *depth
@@ -426,8 +508,8 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
                         Some(acc) => acc.boolean(&shifted, Boolean::Join)?,
                     });
                 }
-                let piece = combined_cutter?;
-                out = combine(out, &piece, f.operation)?;
+                let piece = std::sync::Arc::new(combined_cutter?);
+                out = combine_arc(out, &piece, f.operation)?;
                 last = Some((piece, f.operation));
             }
             Shape::Round {
@@ -436,7 +518,7 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
                 edges,
                 edge_refs,
             } => {
-                let current = out.as_ref()?;
+                let current = out.as_deref()?;
                 let resolved_edges = if !edge_refs.is_empty() {
                     let sigs = current.edge_signatures();
                     crate::topo::resolve_edge_points(edge_refs, edges, &sigs)
@@ -448,14 +530,14 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
                 } else {
                     current.fillet(*radius, &resolved_edges)?
                 };
-                out = Some(rounded);
+                out = Some(std::sync::Arc::new(rounded));
             }
             Shape::Shell {
                 thickness,
                 open,
                 open_faces,
             } => {
-                let current = out.as_ref()?;
+                let current = out.as_deref()?;
                 let open_pts = if !open_faces.is_empty() {
                     let sigs = current.face_signatures();
                     crate::topo::resolve_face_centers(open_faces, &sigs)
@@ -468,7 +550,18 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
                     None
                 };
                 let hollowed = current.shell(*thickness, &open_pts, dir)?;
-                out = Some(hollowed);
+                out = Some(std::sync::Arc::new(hollowed));
+            }
+            Shape::Draft {
+                angle,
+                pull,
+                neutral,
+            } => {
+                let current = out.as_deref()?;
+                if angle.abs() > 1e-9 {
+                    let drafted = current.draft(*angle, *pull, *neutral)?;
+                    out = Some(std::sync::Arc::new(drafted));
+                }
             }
             Shape::Sweep {
                 path,
@@ -501,8 +594,8 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
                         Some(acc) => acc.boolean(&swept, Boolean::Join)?,
                     });
                 }
-                let piece = piece?;
-                out = combine(out, &piece, f.operation)?;
+                let piece = std::sync::Arc::new(piece?);
+                out = combine_arc(out, &piece, f.operation)?;
                 last = Some((piece, f.operation));
             }
             Shape::Loft { sections } => {
@@ -512,15 +605,15 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
                     profiles.push(largest_sketch_face(doc, uid, to_body)?);
                 }
                 let refs: Vec<&Solid> = profiles.iter().collect();
-                let piece = Solid::loft(&refs, true, false)?;
-                out = combine(out, &piece, f.operation)?;
+                let piece = std::sync::Arc::new(Solid::loft(&refs, true, false)?);
+                out = combine_arc(out, &piece, f.operation)?;
                 last = Some((piece, f.operation));
             }
             Shape::Pattern { .. } | Shape::Circular { .. } => {
                 if let Some((piece, op)) = &last {
                     for m in super::pattern_moves(doc, &f.shape, to_body) {
                         let copy = piece.transformed(rows(m))?;
-                        out = combine(out, &copy, *op)?;
+                        out = combine_arc(out, &copy, *op)?;
                     }
                 }
             }
@@ -529,14 +622,48 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
                     let mut scale = DVec3::ONE;
                     scale[(*axis as usize).min(2)] = -1.0;
                     let copy = piece.transformed(rows(DAffine3::from_scale(scale)))?;
-                    out = combine(out, &copy, *op)?;
+                    out = combine_arc(out, &copy, *op)?;
                 }
             }
             // SheetMetal still falls back to the mesh kernel.
             Shape::SheetMetal { .. } => return None,
         }
+        if let Some(ref cur) = out {
+            if cur.is_valid() {
+                if let Ok(mut cache) = stage_cache().lock() {
+                    cache.insert(prefix_keys[idx], std::sync::Arc::clone(cur), last.clone());
+                }
+            }
+        }
     }
     out.filter(|s| s.is_valid())
+}
+
+fn combine_arc(
+    out: Option<std::sync::Arc<Solid>>,
+    piece: &Solid,
+    op: Operation,
+) -> Option<Option<std::sync::Arc<Solid>>> {
+    Some(match (out, op) {
+        (None, Operation::Join) => Some(std::sync::Arc::new(
+            piece.transformed(rows(DAffine3::IDENTITY))?,
+        )),
+        (None, Operation::Cut | Operation::Intersect) => None,
+        (Some(o), Operation::Join) => Some(std::sync::Arc::new(o.boolean(piece, Boolean::Join)?)),
+        (Some(o), Operation::Cut) => Some(std::sync::Arc::new(o.boolean(piece, Boolean::Cut)?)),
+        (Some(o), Operation::Intersect) => {
+            Some(std::sync::Arc::new(o.boolean(piece, Boolean::Common)?))
+        }
+    })
+}
+
+/// A body as an exact solid, in its own space: its extrudes (including
+/// through-all), revolves, ISO metric holes, fillets, chamfers, shells,
+/// drafts, sweeps, lofts, patterns, and mirrors. `None` for a body with a
+/// feature this does not build yet, or one the kernel gives up on.
+pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) -> Option<Solid> {
+    let cached = body_solid_cached(doc, features, body_world)?;
+    cached.transformed(rows(DAffine3::IDENTITY))
 }
 
 /// An object's active feature body as an exact B-rep solid placed in world
@@ -561,7 +688,7 @@ pub fn world_solid(doc: &Document, id: crate::document::ObjectId) -> Option<Soli
         return None;
     }
     let world = doc.world_transform(id);
-    let local = body_solid(doc, &active, world)?;
+    let local = body_solid_cached(doc, &active, world)?;
     local.transformed(rows(world))
 }
 
@@ -572,7 +699,7 @@ pub fn body_mesh(doc: &Document, features: &[Feature], body_world: DAffine3) -> 
     if !enabled() {
         return None;
     }
-    let solid = body_solid(doc, features, body_world)?;
+    let solid = body_solid_cached(doc, features, body_world)?;
     let mesh = solid.mesh(DEFLECTION, ANGLE)?;
     if mesh.triangles.is_empty() {
         return None;
@@ -950,5 +1077,85 @@ mod tests {
             name: String::new(),
         }];
         assert!(body_solid(&doc, &features, DAffine3::IDENTITY).is_none());
+    }
+
+    #[test]
+    fn stage_cache_and_parametric_draft_stay_exact_occt() {
+        if !enabled() {
+            return;
+        }
+        let mut doc = Document::new();
+        let mut d = crate::drawing::Drawing::new();
+        let corners = [[0.0, 0.0], [0.04, 0.0], [0.04, 0.04], [0.0, 0.04]];
+        for i in 0..4 {
+            d.add_curve(Curve2D::Line {
+                a: DVec2::from(corners[i]),
+                b: DVec2::from(corners[(i + 1) % 4]),
+            });
+        }
+        let mesh = doc.add_mesh(MeshData::empty());
+        let mut sk = Object::new("Sketch", ObjectData::Mesh(mesh));
+        sk.drawing = Some(Box::new(d));
+        let sketch = doc.add_object(sk);
+        let uid = doc.object_uid(sketch).unwrap();
+        let extrude = Feature {
+            shape: Shape::Extrude {
+                distance: 0.03,
+                symmetric: false,
+                more: Default::default(),
+            },
+            sketch: uid,
+            seeds: vec![[0.02, 0.02]],
+            operation: Operation::Join,
+            order: 1,
+            suppressed: false,
+            name: "Base".into(),
+        };
+        let draft1 = Feature {
+            shape: Shape::Draft {
+                angle: 3.0_f64.to_radians(),
+                pull: [0.0, 0.0, 1.0],
+                neutral: [0.0, 0.0, 0.0],
+            },
+            sketch: kreate_reflect::Uid::from_raw(0),
+            seeds: Vec::new(),
+            operation: Operation::Join,
+            order: 2,
+            suppressed: false,
+            name: "Draft".into(),
+        };
+        let features1 = vec![extrude.clone(), draft1];
+        let solid1 = body_solid(&doc, &features1, DAffine3::IDENTITY).expect("drafted solid");
+        assert!(solid1.is_valid());
+        // Undrafted box is 0.04*0.04*0.03 = 4.8e-5 m^3; drafted volume must differ.
+        let box_vol = 0.04 * 0.04 * 0.03;
+        assert!(
+            (solid1.volume() - box_vol).abs() > 1e-7,
+            "draft should change volume from {box_vol}, got {}",
+            solid1.volume()
+        );
+
+        // Second evaluation of identical features hits the final stage cache.
+        let hits_before = stage_cache_hits();
+        let _mesh = body_mesh(&doc, &features1, DAffine3::IDENTITY).expect("cached mesh");
+        assert!(
+            stage_cache_hits() > hits_before,
+            "body_mesh should hit cached final solid"
+        );
+
+        // Tweaking ONLY the draft angle hits stage 0 (extrude) in the cache.
+        let hits_before_edit = stage_cache_hits();
+        let mut features2 = features1;
+        features2[1].shape = Shape::Draft {
+            angle: 5.0_f64.to_radians(),
+            pull: [0.0, 0.0, 1.0],
+            neutral: [0.0, 0.0, 0.0],
+        };
+        let solid2 = body_solid(&doc, &features2, DAffine3::IDENTITY).expect("redrafted solid");
+        assert!(solid2.is_valid());
+        assert!(
+            stage_cache_hits() > hits_before_edit,
+            "editing final feature should hit stage 0 cache"
+        );
     }
 }

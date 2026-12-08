@@ -129,6 +129,13 @@ pub enum Shape {
         /// Persistent topological face references for arbitrary/multi-face shells.
         open_faces: Vec<crate::topo::FaceRef>,
     },
+    /// Parametric mold/casting draft: tapers side faces parallel to `pull` by
+    /// `angle` radians about the neutral plane passing through `neutral`.
+    Draft {
+        angle: f64,
+        pull: [f64; 3],
+        neutral: [f64; 3],
+    },
     /// The feature before it repeated `count` times in all, each `step`
     /// further along in the body's space — and each of those `count2`
     /// times `step2` along a second direction, a grid; one is a row —
@@ -237,6 +244,7 @@ impl Feature {
             Shape::Round { chamfer: false, .. } => "fillet",
             Shape::Round { chamfer: true, .. } => "chamfer",
             Shape::Shell { .. } => "shell",
+            Shape::Draft { .. } => "draft",
             Shape::Pattern { .. } => "pattern",
             Shape::Circular { .. } => "circular",
             Shape::Mirror { .. } => "mirror",
@@ -615,6 +623,7 @@ pub fn solid_reaching(doc: &Document, feature: &Feature, reach: Option<f64>) -> 
             }
             Shape::Round { .. }
             | Shape::Shell { .. }
+            | Shape::Draft { .. }
             | Shape::Pattern { .. }
             | Shape::Circular { .. }
             | Shape::Mirror { .. }
@@ -1095,6 +1104,35 @@ pub fn body_with_status(
                             .unwrap_or_default()
                     };
                     out = kreate_mesh::mech::shell(&out, &open_idx, thickness as f32);
+                }
+                continue;
+            }
+            Shape::Draft {
+                angle,
+                pull,
+                neutral,
+            } => {
+                if out.num_faces() > 0 && angle.abs() > 1e-9 && angle.abs() < 1.4 {
+                    let pull_dir =
+                        kreate_math::DVec3::from_array(pull).normalize_or(kreate_math::DVec3::Z);
+                    let neutral_pt = kreate_math::DVec3::from_array(neutral);
+                    let tan_a = angle.tan();
+                    // Compute bounding centroid in the plane perpendicular to pull.
+                    let b = out.bounds();
+                    let mid = ((b.min + b.max) * 0.5).as_dvec3();
+                    let mut next = out.clone();
+                    for p in next.positions_mut() {
+                        let v = p.as_dvec3();
+                        let h = (v - neutral_pt).dot(pull_dir);
+                        let rel = v - mid;
+                        let radial = rel - pull_dir * rel.dot(pull_dir);
+                        let r_len = radial.length();
+                        if r_len > 1e-6 && h.abs() > 1e-9 {
+                            let shift = radial / r_len * (h * tan_a);
+                            *p = (v - shift).as_vec3();
+                        }
+                    }
+                    out = next;
                 }
                 continue;
             }

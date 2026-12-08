@@ -6240,6 +6240,7 @@ const MECH_MENU: &[(&str, &[MechEntry])] = &[
             ("mech-fillet", "app.fillet_edges", MechArg::Tool(0)),
             ("mech-chamfer", "app.chamfer_edges", MechArg::Tool(0)),
             ("mech-shell-feature", "feature.shell", MechArg::None),
+            ("mech-draft-feature", "feature.draft", MechArg::None),
             ("mech-pattern", "feature.pattern", MechArg::None),
             ("mech-circular", "feature.circular", MechArg::None),
             ("mech-mirror", "feature.mirror", MechArg::None),

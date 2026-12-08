@@ -37,6 +37,9 @@ pub struct PieceSolve {
     pub error: f64,
     /// What can still move: zero when fully held.
     pub freedom: usize,
+    /// Entities participating in unsatisfied/conflicting constraints when
+    /// `!converged`, for over-constrained diagnostics and UI highlighting.
+    pub conflicts: Vec<EntityId>,
 }
 
 /// A point the user is dragging, and where to.
@@ -691,70 +694,102 @@ fn levenberg_marquardt(
 ) -> (Vec<f64>, PieceSolve) {
     let mut x = start;
     let n = x.len();
-    // Which variables each relation's residuals depend on.
+    // Deduplicated variable columns each relation depends on.
     let deps: Vec<Vec<usize>> = relations
         .iter()
-        .map(|r| r.entities().iter().flat_map(|e| layout.range(*e)).collect())
+        .map(|r| {
+            let mut cols: Vec<usize> = r.entities().iter().flat_map(|e| layout.range(*e)).collect();
+            cols.sort_unstable();
+            cols.dedup();
+            cols
+        })
         .collect();
-    let residuals = |x: &[f64]| -> Vec<Vec<f64>> {
-        relations
-            .iter()
-            .map(|r| {
-                let mut out = Vec::new();
-                r.residuals(layout, x, scale, &mut out);
-                out
-            })
-            .collect()
+    let eval_flat = |xv: &[f64], out: &mut Vec<f64>, counts: &mut Vec<usize>| {
+        out.clear();
+        counts.clear();
+        for rel in relations {
+            let before = out.len();
+            rel.residuals(layout, xv, scale, out);
+            counts.push(out.len() - before);
+        }
     };
-    let flat = |r: &[Vec<f64>]| -> Vec<f64> { r.iter().flatten().copied().collect() };
     let norm = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>().sqrt();
     let tolerance = scale * 1e-10;
-    let mut r = residuals(&x);
+    let mut rf = Vec::with_capacity(relations.len() * 2);
+    let mut counts = Vec::with_capacity(relations.len());
+    eval_flat(&x, &mut rf, &mut counts);
+
     let mut lambda = 1e-3;
     let h = scale * 1e-7;
-    let jacobian = |x: &[f64], r0: &[Vec<f64>]| -> (Vec<f64>, usize) {
-        let m: usize = r0.iter().map(|v| v.len()).sum();
-        let mut jac = vec![0.0; m * n];
-        let mut row = 0;
-        for (k, rel) in relations.iter().enumerate() {
-            let rows = r0[k].len();
-            for &j in &deps[k] {
-                let mut xp = x.to_vec();
-                let mut xm = x.to_vec();
-                xp[j] += h;
-                xm[j] -= h;
-                let (mut rp, mut rm) = (Vec::new(), Vec::new());
-                rel.residuals(layout, &xp, scale, &mut rp);
-                rel.residuals(layout, &xm, scale, &mut rm);
-                for i in 0..rows.min(rp.len()).min(rm.len()) {
-                    jac[(row + i) * n + j] = (rp[i] - rm[i]) / (2.0 * h);
-                }
-            }
-            row += rows;
-        }
-        (jac, m)
-    };
+    let inv_2h = 0.5 / h;
+
+    // Reusable scratch buffers (eliminating O(iters * relations * vars) heap clones).
+    let mut x_work = x.clone();
+    let mut rp = Vec::with_capacity(8);
+    let mut rm = Vec::with_capacity(8);
+    let mut trial = vec![0.0; n];
+    let mut rt = Vec::with_capacity(rf.len());
+    let mut rt_counts = Vec::with_capacity(relations.len());
+    let mut a = vec![0.0; n * n];
+    let mut g = vec![0.0; n];
+    let mut block_j = Vec::<f64>::new();
+
     for _ in 0..100 {
-        let rf = flat(&r);
-        if norm(&rf) <= tolerance {
+        let rf_norm = norm(&rf);
+        if rf_norm <= tolerance {
             break;
         }
-        let (jac, m) = jacobian(&x, &r);
-        // (JᵀJ + λ diag) δ = -Jᵀr
-        let mut a = vec![0.0; n * n];
-        let mut g = vec![0.0; n];
-        for i in 0..m {
-            for j in 0..n {
-                let jij = jac[i * n + j];
-                if jij == 0.0 {
-                    continue;
-                }
-                g[j] -= jij * rf[i];
-                for k in 0..n {
-                    a[j * n + k] += jij * jac[i * n + k];
+        // Build J^T J and -J^T r directly from each relation's tiny sparse
+        // column subset `deps[k]`, never materialising a dense m x n matrix.
+        a.fill(0.0);
+        g.fill(0.0);
+        x_work.copy_from_slice(&x);
+        let mut row_off = 0usize;
+        for (k, rel) in relations.iter().enumerate() {
+            let rows = counts[k];
+            let cols = &deps[k];
+            let dlen = cols.len();
+            if rows == 0 || dlen == 0 {
+                row_off += rows;
+                continue;
+            }
+            block_j.resize(rows * dlen, 0.0);
+            block_j.fill(0.0);
+            for (ci, &j) in cols.iter().enumerate() {
+                let orig = x_work[j];
+                x_work[j] = orig + h;
+                rp.clear();
+                rel.residuals(layout, &x_work, scale, &mut rp);
+                x_work[j] = orig - h;
+                rm.clear();
+                rel.residuals(layout, &x_work, scale, &mut rm);
+                x_work[j] = orig;
+                let n_r = rows.min(rp.len()).min(rm.len());
+                for i in 0..n_r {
+                    block_j[i * dlen + ci] = (rp[i] - rm[i]) * inv_2h;
                 }
             }
+            for i in 0..rows {
+                let r_i = rf[row_off + i];
+                let row_slice = &block_j[i * dlen..(i + 1) * dlen];
+                for (ci, &col_j) in cols.iter().enumerate() {
+                    let jij = row_slice[ci];
+                    if jij == 0.0 {
+                        continue;
+                    }
+                    g[col_j] -= jij * r_i;
+                    for (ck, &col_k) in cols.iter().enumerate().skip(ci) {
+                        let prod = jij * row_slice[ck];
+                        a[col_j * n + col_k] += prod;
+                        if ci != ck {
+                            a[col_k * n + col_j] += prod;
+                        }
+                    }
+                }
+            }
+            row_off += rows;
         }
+
         let mut improved = false;
         for _ in 0..12 {
             let mut damped = a.clone();
@@ -765,11 +800,14 @@ fn levenberg_marquardt(
                 lambda *= 10.0;
                 continue;
             };
-            let trial: Vec<f64> = x.iter().zip(&step).map(|(a, b)| a + b).collect();
-            let rt = residuals(&trial);
-            if norm(&flat(&rt)) < norm(&rf) {
-                x = trial;
-                r = rt;
+            for j in 0..n {
+                trial[j] = x[j] + step[j];
+            }
+            eval_flat(&trial, &mut rt, &mut rt_counts);
+            if norm(&rt) < rf_norm {
+                x.copy_from_slice(&trial);
+                std::mem::swap(&mut rf, &mut rt);
+                std::mem::swap(&mut counts, &mut rt_counts);
                 lambda = (lambda / 3.0).max(1e-12);
                 improved = true;
                 break;
@@ -780,6 +818,7 @@ fn levenberg_marquardt(
             break;
         }
     }
+
     // What is left, and how much can still move. Drags are wishes and do
     // not hold anything, so they are left out of both.
     let held: Vec<&Relation> = relations
@@ -788,38 +827,63 @@ fn levenberg_marquardt(
         .filter(|r| !matches!(r, Relation::Drag(_)))
         .collect();
     let mut rest = Vec::new();
+    let mut per_rel_err: Vec<f64> = Vec::with_capacity(held.len());
     for rel in &held {
+        let start = rest.len();
         rel.residuals(layout, &x, scale, &mut rest);
+        per_rel_err.push(norm(&rest[start..]));
     }
     let error = norm(&rest);
-    let held_layout_relations: Vec<&Relation> = held.clone();
+    let conv_eps = tolerance.max(scale * 1e-9);
+    let converged = error <= conv_eps;
+    let mut conflicts: Vec<EntityId> = Vec::new();
+    if !converged {
+        for (rel, &err) in held.iter().zip(&per_rel_err) {
+            if err > conv_eps * 10.0 {
+                for e in rel.entities() {
+                    if !conflicts.contains(&e) {
+                        conflicts.push(e);
+                    }
+                }
+            }
+        }
+    }
+
     let rank = {
-        let deps: Vec<Vec<usize>> = held_layout_relations
-            .iter()
-            .map(|r| r.entities().iter().flat_map(|e| layout.range(*e)).collect())
-            .collect();
+        x_work.copy_from_slice(&x);
         let mut rows: Vec<Vec<f64>> = Vec::new();
-        for (k, rel) in held_layout_relations.iter().enumerate() {
-            let mut r0 = Vec::new();
-            rel.residuals(layout, &x, scale, &mut r0);
-            let mut block = vec![vec![0.0; n]; r0.len()];
-            for &j in &deps[k] {
-                let mut xp = x.clone();
-                let mut xm = x.clone();
-                xp[j] += h;
-                xm[j] -= h;
-                let (mut rp, mut rm) = (Vec::new(), Vec::new());
-                rel.residuals(layout, &xp, scale, &mut rp);
-                rel.residuals(layout, &xm, scale, &mut rm);
-                for i in 0..block.len().min(rp.len()).min(rm.len()) {
-                    block[i][j] = (rp[i] - rm[i]) / (2.0 * h);
+        for rel in &held {
+            rp.clear();
+            rel.residuals(layout, &x_work, scale, &mut rp);
+            let n_rows = rp.len();
+            if n_rows == 0 {
+                continue;
+            }
+            let mut block = vec![vec![0.0; n]; n_rows];
+            let mut cols: Vec<usize> = rel
+                .entities()
+                .iter()
+                .flat_map(|e| layout.range(*e))
+                .collect();
+            cols.sort_unstable();
+            cols.dedup();
+            for j in cols {
+                let orig = x_work[j];
+                x_work[j] = orig + h;
+                rp.clear();
+                rel.residuals(layout, &x_work, scale, &mut rp);
+                x_work[j] = orig - h;
+                rm.clear();
+                rel.residuals(layout, &x_work, scale, &mut rm);
+                x_work[j] = orig;
+                for i in 0..n_rows.min(rp.len()).min(rm.len()) {
+                    block[i][j] = (rp[i] - rm[i]) * inv_2h;
                 }
             }
             rows.extend(block);
         }
         rank(rows, n)
     };
-    let converged = error <= tolerance.max(scale * 1e-9);
     (
         x,
         PieceSolve {
@@ -827,6 +891,7 @@ fn levenberg_marquardt(
             converged,
             error,
             freedom: n.saturating_sub(rank),
+            conflicts,
         },
     )
 }
@@ -1045,6 +1110,11 @@ mod tests {
         d.add(dim(DimKind::Aligned, vec![R::whole(l)], 0.03));
         let out = d.solve();
         assert!(!out[0].converged, "{out:?}");
+        assert!(
+            out[0].conflicts.contains(&l),
+            "conflicting line should be reported in conflicts, got {:?}",
+            out[0].conflicts
+        );
     }
 
     #[test]

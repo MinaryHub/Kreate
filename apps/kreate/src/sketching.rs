@@ -1776,6 +1776,7 @@ pub fn feature_rows(
                 kreate_scene::feature::Shape::Revolve { angle, .. } => (true, angle, false),
                 kreate_scene::feature::Shape::Round { radius, .. } => (false, radius, false),
                 kreate_scene::feature::Shape::Shell { thickness, .. } => (false, thickness, false),
+                kreate_scene::feature::Shape::Draft { angle, .. } => (true, angle, false),
                 kreate_scene::feature::Shape::Pattern { count, .. }
                 | kreate_scene::feature::Shape::Circular { count, .. } => {
                     (false, f64::from(count), false)
@@ -1797,6 +1798,7 @@ pub fn feature_rows(
                 "fillet" => "feature-fillet",
                 "chamfer" => "feature-chamfer",
                 "shell" => "feature-shell",
+                "draft" => "feature-draft",
                 "pattern" => "feature-pattern",
                 "circular" => "feature-circular",
                 "mirror" => "feature-mirror",

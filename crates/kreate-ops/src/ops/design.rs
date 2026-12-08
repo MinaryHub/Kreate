@@ -241,6 +241,7 @@ impl Operator for Bind {
                         | Shape::Revolve { .. }
                         | Shape::Round { .. }
                         | Shape::Shell { .. }
+                        | Shape::Draft { .. }
                 ) {
                     return Err(OpError::Failed(
                         "a parameter can drive an extrude's distance, a revolve's angle, \
