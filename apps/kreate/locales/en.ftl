@@ -2738,6 +2738,35 @@ prefs-tab-interface = Interface
 prefs-tab-viewport = Viewport
 prefs-tab-ai = AI & API Keys
 prefs-tab-keymap = Keymap
+prefs-tab-korchestra = KOrchestra
+korchestra-title = KOrchestra Live Hub
+korchestra-desc = Sync mechanical objects with engineering metadata to KOrchestra on Save or manual sync (never while dragging). Deleting a synced object calls twin.orphan_entity to protect electrical and control layers.
+korchestra-hub-url = Hub URL
+korchestra-project-id = Project ID
+korchestra-bearer-token = Bearer Token
+korchestra-save = Save Settings
+korchestra-sync-now = Sync Now
+korchestra-not-configured = Enter Hub URL and a numeric Project ID (> 0) to enable sync.
+panel-korchestra = KOrchestra / Engineering
+korchestra-eng-kind = Engineering Kind
+korchestra-entity-uid = Entity UID
+korchestra-stroke-mm = Stroke (mm)
+korchestra-power-kw = Power (kW)
+korchestra-material = Material
+korchestra-kynex-template = Kynex Template
+korchestra-apply = Apply
+korchestra-twin-status = Cross-Department Twin Status
+korchestra-twin-orphaned = Orphaned in Hub (protected for downstream layers)
+korchestra-twin-empty = No CAE / Elec / Sim status received yet.
+korchestra-layer-cae = CAE
+korchestra-layer-elec = Elec
+korchestra-layer-sim = Sim
+korchestra-layer-ctrl = Control
+korchestra-layer-doc = Doc
+korchestra-status-saved = KOrchestra settings saved.
+korchestra-status-syncing = Syncing with KOrchestra...
+korchestra-status-synced = KOrchestra sync done: { $patched } patched, { $orphaned } orphaned
+korchestra-status-sync-error = KOrchestra sync errors ({ $count }): { $detail }
 
 
 

@@ -478,6 +478,49 @@ pub fn tools() -> Value {
                 "properties": { "path": { "type": "string", "description": "An absolute path." } },
                 "required": ["path"]
             }
+        },
+        {
+            "name": "mhub.info",
+            "description": "MinaryHub KOrchestra common profile: reports app name, version, open document path, busy state, and supported Zero-Copy capabilities.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "mhub.artifact_export",
+            "description": "MinaryHub KOrchestra common profile: exports a single object (by numeric uid or entity_uid) or the full scene to STEP (or another CAD/mesh format) at out_path and returns the artifact URI, SHA-256 checksum, and geometry metrics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "default": "step", "description": "Output format (default: \"step\")." },
+                    "out_path": { "type": "string", "description": "Absolute destination file path." },
+                    "object_uid": {
+                        "type": ["integer", "string"],
+                        "description": "Optional single object identifier (numeric uid, entity_uid such as \"ent:cyl_stopper_01\", or object name)."
+                    }
+                },
+                "required": ["out_path"]
+            }
+        },
+        {
+            "name": "mhub.snapshot",
+            "description": "MinaryHub KOrchestra common profile: captures the current 3D viewport (or a named orthographic view) as a PNG at out_path and returns image_uri and SHA-256 checksum.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "out_path": { "type": "string", "description": "Absolute destination PNG file path." },
+                    "view": {
+                        "type": "string",
+                        "enum": ["user", "front", "back", "left", "right", "top", "bottom"],
+                        "default": "user",
+                        "description": "Viewport angle to capture."
+                    }
+                },
+                "required": ["out_path"]
+            },
+            "annotations": { "readOnlyHint": true }
         }
     ])
 }
@@ -487,6 +530,16 @@ pub fn handle(message: &Value, app: &mut dyn App) -> Option<Value> {
     let id = message.get("id").cloned();
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     // A notification has no id and gets no answer, whatever it says.
+    // KAgent pushes cross-department digital-twin updates via
+    // `notifications/twin_patch`: forward them into the running Kreate app so
+    // the Object Inspector reflects CAE/ELEC/SIM states in real time.
+    if id.is_none() {
+        if method == "notifications/twin_patch" {
+            let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+            let _ = app.call("twin_patch", params);
+        }
+        return None;
+    }
     let id = id?;
     let result = match method {
         "initialize" => {
@@ -600,6 +653,9 @@ fn method_of(tool: &str) -> Option<&'static str> {
         "generate_height_map" => "height_map",
         "check_rig" => "rig_check",
         "generate_model" => "generate",
+        "mhub.info" => "mhub_info",
+        "mhub.artifact_export" => "mhub_artifact_export",
+        "mhub.snapshot" => "mhub_snapshot",
         _ => return None,
     })
 }
@@ -902,6 +958,7 @@ fn reads_only(method: &str) -> bool {
             | "silhouette"
             | "analyze_mesh"
             | "rig_check"
+            | "mhub_info"
     )
 }
 
@@ -1003,6 +1060,65 @@ mod tests {
             &mut app
         )
         .is_none());
+    }
+
+    #[test]
+    fn twin_patch_notification_forwards_to_app_without_reply() {
+        let mut app = fake(Ok(json!({"ok": true})));
+        let params = json!({
+            "project_id": "proj-1",
+            "entity_uid": "ent:cyl_1",
+            "layer": "cae",
+            "op": "patch_layer",
+            "patch_json": {"safety_factor": 2.4, "verdict": "pass"}
+        });
+        let reply = handle(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/twin_patch",
+                "params": params,
+            }),
+            &mut app,
+        );
+        assert!(
+            reply.is_none(),
+            "notifications must not produce a JSON-RPC reply"
+        );
+        assert_eq!(app.asked.len(), 1);
+        assert_eq!(app.asked[0].0, "twin_patch");
+        assert_eq!(app.asked[0].1["entity_uid"], "ent:cyl_1");
+        assert_eq!(app.asked[0].1["layer"], "cae");
+    }
+
+    #[test]
+    fn mhub_tools_dispatch_to_expected_bridge_methods() {
+        let mut app = fake(Ok(json!({"app": "Kreate", "ok": true})));
+        let info = handle(
+            &json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mhub.info","arguments":{}}}),
+            &mut app,
+        )
+        .unwrap();
+        assert_eq!(info["result"]["isError"], false);
+        assert_eq!(app.asked[0].0, "mhub_info");
+
+        let export = handle(
+            &json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"mhub.artifact_export","arguments":{"object_uid":"42","out_path":"/tmp/part.step","format":"step"}}}),
+            &mut app,
+        )
+        .unwrap();
+        assert_eq!(export["result"]["isError"], false);
+        assert_eq!(app.asked[1].0, "mhub_artifact_export");
+        assert_eq!(app.asked[1].1["object_uid"], "42");
+        assert_eq!(app.asked[1].1["out_path"], "/tmp/part.step");
+
+        let snap = handle(
+            &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"mhub.snapshot","arguments":{"out_path":"/tmp/view.png","width":800,"height":600}}}),
+            &mut app,
+        )
+        .unwrap();
+        assert_eq!(snap["result"]["isError"], false);
+        assert_eq!(app.asked[2].0, "mhub_snapshot");
+        assert_eq!(app.asked[2].1["out_path"], "/tmp/view.png");
     }
 
     #[test]

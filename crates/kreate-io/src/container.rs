@@ -409,6 +409,15 @@ pub struct ObjectRecord {
     /// Persistent toponaming reference to the host body face this sketch or datum rides on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_face: Option<FaceRefRecord>,
+    /// Persistent KOrchestra shared-entity identifier (e.g. `ent:cyl_stopper_01`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_uid: Option<String>,
+    /// Mechanical/engineering kind (e.g. `cylinder`, `motor`, `conveyor`, `robot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engineering_kind: Option<String>,
+    /// Engineering parameters synchronized to KOrchestra `layer:mech`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engineering_props: Option<EngineeringPropsRecord>,
     /// Per-slot materials that win over the mesh's, as indices into
     /// [`SceneFile::materials`].
     ///
@@ -453,6 +462,25 @@ pub struct ObjectRecord {
     pub linked: Option<[String; 2]>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Mechanical / engineering metadata stored inside `.kreate` `ObjectRecord`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EngineeringPropsRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_kw: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kynex_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_kg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount_points: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
 }
 
 /// Persistent toponaming reference to a host face (`kreate_scene::topo::FaceRef`).
@@ -2599,6 +2627,19 @@ pub fn write_to<W: Write + Seek>(
                     area: hf.area,
                     surface_kind: hf.surface_kind,
                 }),
+                entity_uid: object.entity_uid.clone(),
+                engineering_kind: object.engineering_kind.clone(),
+                engineering_props: (!object.engineering_props.is_empty()).then(|| {
+                    EngineeringPropsRecord {
+                        stroke_mm: object.engineering_props.stroke_mm,
+                        power_kw: object.engineering_props.power_kw,
+                        material: object.engineering_props.material.clone(),
+                        kynex_template: object.engineering_props.kynex_template.clone(),
+                        mass_kg: object.engineering_props.mass_kg,
+                        mount_points: object.engineering_props.mount_points.clone(),
+                        extra: object.engineering_props.extra.clone(),
+                    }
+                }),
                 material_overrides: object
                     .material_overrides
                     .iter()
@@ -3529,6 +3570,19 @@ fn read_as_written_inner<R: Read + Seek>(
                 area: hf.area,
                 surface_kind: hf.surface_kind,
             });
+        object.entity_uid = record.entity_uid.clone();
+        object.engineering_kind = record.engineering_kind.clone();
+        if let Some(ep) = &record.engineering_props {
+            object.engineering_props = kreate_scene::document::EngineeringProps {
+                stroke_mm: ep.stroke_mm.filter(|v| v.is_finite()),
+                power_kw: ep.power_kw.filter(|v| v.is_finite()),
+                material: ep.material.clone(),
+                kynex_template: ep.kynex_template.clone(),
+                mass_kg: ep.mass_kg.filter(|v| v.is_finite()),
+                mount_points: ep.mount_points.clone(),
+                extra: ep.extra.clone(),
+            };
+        }
         object.curve = record.curve.as_ref().map(CurveObjectRecord::read);
         object.path = record
             .path

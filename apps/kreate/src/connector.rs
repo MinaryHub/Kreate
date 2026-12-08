@@ -884,8 +884,253 @@ impl App {
                 self.export_to(std::path::Path::new(&path))
                     .map(|m| json!({ "message": m }))
             }
+            "twin_patch" => {
+                let uid = kreate::korchestra::apply_twin_patch(&mut self.ui.twin_states, params);
+                self.redraw.set(RedrawReason::UI);
+                Ok(json!({
+                    "ok": uid.is_some(),
+                    "entity_uid": uid,
+                }))
+            }
+            "mhub_info" => Ok(json!({
+                "app": "kreate",
+                "version": kreate::version::VERSION,
+                "open_file": self.file.path().map(|p| p.display().to_string()),
+                "busy": self.render_job.is_some() || self.ui.chat_busy,
+                "object_count": self.doc.object_count(),
+                "capabilities": [
+                    "step_export",
+                    "single_object_step_export",
+                    "snapshot",
+                    "twin_patch",
+                    "layer:mech"
+                ],
+            })),
+            "mhub_artifact_export" => self.mhub_artifact_export(params),
+            "mhub_snapshot" => self.mhub_snapshot(params),
             other => Err(format!("unknown method `{other}`")),
         }
+    }
+
+    /// Exports either one object (by numeric uid, entity_uid, or name) or the
+    /// whole scene to `out_path` (STEP by default), returning URI + SHA-256 + metrics.
+    fn mhub_artifact_export(
+        &mut self,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let out_path_str = params
+            .get("out_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("`out_path` is required")?;
+        let out_path = std::path::PathBuf::from(out_path_str);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let format = params
+            .get("format")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                out_path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_else(|| "step".to_string())
+            });
+        let object_uid_query: Option<String> = match params.get("object_uid") {
+            Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
+                Some(s.trim().to_string())
+            }
+            _ => None,
+        };
+
+        let mut metrics = serde_json::Map::new();
+        if let Some(query) = object_uid_query {
+            let (id, object_name, raw_uid, entity_uid) = self
+                .find_object_for_uid_query(&query)
+                .ok_or_else(|| format!("no object matching object_uid `{query}`"))?;
+            let mesh = self
+                .evaluated_mesh_for(id)
+                .or_else(|| {
+                    self.doc
+                        .object(id)
+                        .and_then(|o| o.mesh())
+                        .and_then(|mid| self.doc.mesh(mid).cloned().map(std::sync::Arc::new))
+                })
+                .ok_or_else(|| format!("object `{object_name}` has no mesh geometry"))?;
+            let world = self.doc.world_transform(id);
+            let mut exact_brep = false;
+            match format.as_str() {
+                "step" | "stp" => {
+                    let millimetres = (self.doc.design.length_unit.metres() - 0.001).abs() < 1e-6;
+                    if kreate_scene::feature::exact::enabled() {
+                        if let Some(solid) =
+                            kreate_scene::feature::exact::world_solid(&self.doc, id)
+                        {
+                            let refs = [(object_name.as_str(), &solid)];
+                            if kreate_occt::write_step_named(&refs, &out_path, millimetres, false) {
+                                exact_brep = true;
+                            }
+                        }
+                    }
+                    if !exact_brep {
+                        let stem = out_path
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| object_name.clone());
+                        let parts = [(object_name.clone(), &*mesh, world)];
+                        let step_text = kreate_io::step::write_step(
+                            &stem,
+                            &parts,
+                            self.doc.design.length_unit.metres(),
+                        );
+                        std::fs::write(&out_path, step_text)
+                            .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+                    }
+                }
+                _ => {
+                    // Export single object via temporary selection isolation for other formats.
+                    let saved_sel = self.doc.selection.clone();
+                    self.doc.selection.clear();
+                    self.doc.selection.add(id);
+                    self.doc.selection.active = Some(id);
+                    let res =
+                        self.export_to_opts(&out_path, true, self.doc.design.length_unit.metres());
+                    self.doc.selection = saved_sel;
+                    res?;
+                }
+            }
+            metrics.insert("object_count".into(), json!(1));
+            metrics.insert("object_name".into(), json!(object_name));
+            metrics.insert("object_uid".into(), json!(raw_uid));
+            if let Some(euid) = entity_uid {
+                metrics.insert("entity_uid".into(), json!(euid));
+            }
+            metrics.insert("verts".into(), json!(mesh.num_verts()));
+            metrics.insert("faces".into(), json!(mesh.num_faces()));
+            metrics.insert("exact_brep".into(), json!(exact_brep));
+        } else {
+            self.export_to(&out_path)?;
+            metrics.insert("object_count".into(), json!(self.doc.object_count()));
+        }
+
+        let bytes = std::fs::read(&out_path)
+            .map_err(|e| format!("cannot read exported {}: {e}", out_path.display()))?;
+        let sha256 = kreate::korchestra::sha256_hex(&bytes);
+        metrics.insert("bytes".into(), json!(bytes.len()));
+
+        let uri = out_path.display().to_string();
+        Ok(json!({
+            "ok": true,
+            "uri": uri,
+            "out_path": out_path.display().to_string(),
+            "format": format,
+            "sha256": sha256,
+            "metrics": serde_json::Value::Object(metrics),
+        }))
+    }
+
+    fn find_object_for_uid_query(
+        &self,
+        query: &str,
+    ) -> Option<(kreate_scene::ObjectId, String, u64, Option<String>)> {
+        let trimmed = query.trim();
+        let parsed_num = trimmed.parse::<u64>().ok().or_else(|| {
+            trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+        });
+        for (id, o) in self.doc.objects() {
+            let euid = o.resolved_entity_uid();
+            let matched = o.entity_uid.as_deref() == Some(trimmed)
+                || euid.as_deref() == Some(trimmed)
+                || parsed_num.is_some_and(|n| n != 0 && o.uid.raw() == n)
+                || o.name == trimmed;
+            if matched {
+                return Some((id, o.name.clone(), o.uid.raw(), euid));
+            }
+        }
+        None
+    }
+
+    /// Captures a PNG of the 3D viewport to `out_path` for `mhub.snapshot`.
+    fn mhub_snapshot(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let out_path_str = params
+            .get("out_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("`out_path` is required")?;
+        let out_path = std::path::PathBuf::from(out_path_str);
+        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let view = params
+            .get("view")
+            .and_then(|v| v.as_str())
+            .unwrap_or("user")
+            .trim()
+            .to_ascii_lowercase();
+
+        let (w, h, png) = if view == "user" || view.is_empty() {
+            self.capture_png()?
+        } else {
+            let axis = match view.as_str() {
+                "front" => kreate_render::ViewAxis::NegY,
+                "back" => kreate_render::ViewAxis::PosY,
+                "right" => kreate_render::ViewAxis::PosX,
+                "left" => kreate_render::ViewAxis::NegX,
+                "top" => kreate_render::ViewAxis::PosZ,
+                "bottom" => kreate_render::ViewAxis::NegZ,
+                other => {
+                    return Err(format!(
+                        "unsupported view `{other}` (use user, front, back, left, right, top, bottom)"
+                    ));
+                }
+            };
+            let saved = (
+                self.camera,
+                self.motion,
+                self.camera_view,
+                self.camera_view_object,
+            );
+            self.motion.interrupt(&self.camera);
+            self.camera_view = None;
+            self.camera_view_object = None;
+            self.camera = saved.0.looking_along(axis);
+            self.camera.projection = kreate_render::Projection::Orthographic;
+            self.frame_all();
+            self.motion.target = self.camera;
+            let shot = self.capture_png();
+            (
+                self.camera,
+                self.motion,
+                self.camera_view,
+                self.camera_view_object,
+            ) = saved;
+            self.redraw.set(RedrawReason::CAMERA_MOVED);
+            shot?
+        };
+        std::fs::write(&out_path, &png)
+            .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+        let sha256 = kreate::korchestra::sha256_hex(&png);
+        Ok(json!({
+            "ok": true,
+            "image_uri": out_path.display().to_string(),
+            "out_path": out_path.display().to_string(),
+            "view": view,
+            "width": w,
+            "height": h,
+            "sha256": sha256,
+        }))
     }
 
     /// Pictures from named sides — front, back, left, right, top, bottom,
@@ -1723,15 +1968,31 @@ impl App {
                     ObjectData::Light(_) => "light",
                     ObjectData::Armature(_) => "armature",
                 };
+                let (world_pos_mm, world_rot_deg) = doc
+                    .object_world_pose_mm_deg(id)
+                    .unwrap_or(([0.0; 3], [0.0; 3]));
                 if compact {
                     let mut v = json!({
                         "name": o.name,
                         "type": kind,
+                        "uid": doc.object_uid(id).map(|u| u.raw()),
                         "location": t.translation.to_array(),
+                        "world_position_mm": world_pos_mm,
+                        "rotation_deg": world_rot_deg,
                         "visible": doc.is_shown(id),
                         "selected": doc.selection.contains(id),
                         "parent": o.parent.and_then(|p| doc.object(p)).map(|p| p.name.clone()),
                     });
+                    if let Some(entity_uid) = o.resolved_entity_uid() {
+                        v["entity_uid"] = json!(entity_uid);
+                    }
+                    if let Some(ek) = &o.engineering_kind {
+                        v["engineering_kind"] = json!(ek);
+                    }
+                    if !o.engineering_props.is_empty() {
+                        v["engineering_props"] =
+                            kreate::korchestra::engineering_props_to_json(&o.engineering_props);
+                    }
                     let shown = self.evaluated_mesh_for(id);
                     if let Some(m) = shown.as_deref() {
                         let local = m.bounds();
@@ -1749,10 +2010,12 @@ impl App {
                     "name": o.name,
                     "type": kind,
                     "location": t.translation.to_array(),
+                    "world_position_mm": world_pos_mm,
                     // In radians, as every operator takes it, so a value read
                     // here goes back unchanged; and in degrees, to read.
                     "rotation": [r.x, r.y, r.z],
                     "rotation_degrees": [r.x.to_degrees(), r.y.to_degrees(), r.z.to_degrees()],
+                    "rotation_deg": world_rot_deg,
                     "scale": t.scale.to_array(),
                     "visible": doc.is_shown(id),
                     "selected": doc.selection.contains(id),
@@ -1760,6 +2023,16 @@ impl App {
                     "parent": o.parent.and_then(|p| doc.object(p)).map(|p| p.name.clone()),
                     "uid": doc.object_uid(id).map(|u| u.raw()),
                 });
+                if let Some(entity_uid) = o.resolved_entity_uid() {
+                    v["entity_uid"] = json!(entity_uid);
+                }
+                if let Some(ek) = &o.engineering_kind {
+                    v["engineering_kind"] = json!(ek);
+                }
+                if !o.engineering_props.is_empty() {
+                    v["engineering_props"] =
+                        kreate::korchestra::engineering_props_to_json(&o.engineering_props);
+                }
                 match o.data {
                     ObjectData::Mesh(mesh) => {
                         let evaluated = self.evaluated_mesh_for(id);

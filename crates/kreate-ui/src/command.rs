@@ -298,6 +298,25 @@ pub enum Command {
     /// A scene to start from — a cube, a lamp and a camera — in place of
     /// the document, as File ▸ New would with something in it.
     OpenSample,
+    /// Save KOrchestra Live Hub connection settings (`hub_url`, `project_id`, `bearer_token`).
+    KOrchestraSaveConfig {
+        hub_url: String,
+        project_id: u64,
+        bearer_token: String,
+    },
+    /// Manually push all engineering-tagged objects (`layer:mech`) and any
+    /// deleted synced entities (`twin.orphan_entity`) to KOrchestra.
+    KOrchestraSync,
+    /// Update KOrchestra engineering metadata on the active object.
+    SetObjectEngineering {
+        object_key: u32,
+        entity_uid: Option<String>,
+        engineering_kind: Option<String>,
+        stroke_mm: Option<f64>,
+        power_kw: Option<f64>,
+        material: Option<String>,
+        kynex_template: Option<String>,
+    },
     /// A field naming an object — a boolean's cutter, a path — is filled by
     /// the next click on an object in the viewport: `op_id` run with
     /// `params` and the object's name as `object`.

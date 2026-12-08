@@ -22,12 +22,12 @@ const USAGE: &str = "\
 kreatec — Kreate command-line tools
 
 USAGE:
-    kreatec inspect  [--json] <file>         Summarise a file's contents
-    kreatec validate [--json] <file>         Check structural invariants
-    kreatec convert  <in> <out>              Read and rewrite through the IR
-    kreatec gen      <shape> <out>           Write a synthetic test mesh
-    kreatec diff     <a> <b>                 Semantic diff of two files
-    kreatec textconv <file>                  Stable text rendering, for git
+    kreatec inspect  [--json] <file>            Summarise a file's contents
+    kreatec validate [--json] <file>            Check structural invariants
+    kreatec convert  [--uid <uid>] <in> <out>   Read and rewrite through the IR
+    kreatec gen      <shape> <out>              Write a synthetic test mesh
+    kreatec diff     <a> <b>                    Semantic diff of two files
+    kreatec textconv <file>                     Stable text rendering, for git
 
 FORMATS:
     Read & write: .kreate, .obj, .stl, .gltf, .glb, .usd, .usda, .usdc, .usdz,
@@ -59,6 +59,7 @@ OPTIONS:
     --z-up            Treat the source as Z-up (default for OBJ is Y-up)
     --scale <metres>  Metres per source unit (default 1.0)
     --json            Emit machine-readable JSON for `inspect` and `validate`
+    --uid <uid>       Export only one object (numeric uid or entity_uid) in `convert`
 ";
 
 fn main() -> ExitCode {
@@ -75,6 +76,7 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<(), String> {
     let mut opts = ObjOptions::default();
     let mut json_out = false;
+    let mut uid_filter: Option<String> = None;
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -84,6 +86,18 @@ fn run(args: &[String]) -> Result<(), String> {
                 i += 1;
                 let v = args.get(i).ok_or("--scale needs a value")?;
                 opts.unit_scale = v.parse().map_err(|_| format!("bad --scale '{v}'"))?;
+            }
+            "--uid" => {
+                i += 1;
+                let v = args.get(i).ok_or("--uid needs a value")?;
+                uid_filter = Some(v.clone());
+            }
+            arg if arg.starts_with("--uid=") => {
+                let v = arg.trim_start_matches("--uid=");
+                if v.is_empty() {
+                    return Err("--uid needs a value".into());
+                }
+                uid_filter = Some(v.to_string());
             }
             "--json" => json_out = true,
             "-h" | "--help" => {
@@ -98,7 +112,12 @@ fn run(args: &[String]) -> Result<(), String> {
     match positional.split_first() {
         Some((&"inspect", [path])) => inspect(Path::new(path), opts, json_out),
         Some((&"validate", [path])) => validate(Path::new(path), opts, json_out),
-        Some((&"convert", [src, dst])) => convert(Path::new(src), &PathBuf::from(dst), opts),
+        Some((&"convert", [src, dst])) => convert(
+            Path::new(src),
+            &PathBuf::from(dst),
+            opts,
+            uid_filter.as_deref(),
+        ),
         Some((&"gen", [shape, dst])) => gen(shape, &PathBuf::from(dst), opts),
         Some((&"diff", [a, b])) => diff(Path::new(a), Path::new(b), opts),
         Some((&"textconv", [path])) => textconv(Path::new(path), opts),
@@ -417,8 +436,13 @@ fn inspect(path: &Path, opts: ObjOptions, json_out: bool) -> Result<(), String> 
                     ObjectData::Light(_) => "light",
                     ObjectData::Armature(_) => "armature",
                 };
-                Some(serde_json::json!({
+                let (world_position_mm, rotation_deg) = opened
+                    .document
+                    .object_world_pose_mm_deg(id)
+                    .unwrap_or(([0.0; 3], [0.0; 3]));
+                let mut entry = serde_json::json!({
                     "name": object.name,
+                    "uid": object.uid.raw(),
                     "kind": kind,
                     "depth": depth,
                     "visible": object.visible,
@@ -430,8 +454,45 @@ fn inspect(path: &Path, opts: ObjOptions, json_out: bool) -> Result<(), String> 
                         object.transform.rotation.w,
                     ],
                     "scale": object.transform.scale.to_array(),
+                    "world_position_mm": world_position_mm,
+                    "rotation_deg": rotation_deg,
                     "features": object.features.len(),
-                }))
+                });
+                if let Some(euid) = object.resolved_entity_uid() {
+                    entry["entity_uid"] = serde_json::json!(euid);
+                }
+                if let Some(ekind) = &object.engineering_kind {
+                    entry["engineering_kind"] = serde_json::json!(ekind);
+                }
+                if !object.engineering_props.is_empty() {
+                    let mut props = serde_json::Map::new();
+                    if let Some(v) = object.engineering_props.stroke_mm {
+                        props.insert("stroke_mm".into(), serde_json::json!(v));
+                    }
+                    if let Some(v) = object.engineering_props.power_kw {
+                        props.insert("power_kw".into(), serde_json::json!(v));
+                    }
+                    if let Some(v) = &object.engineering_props.material {
+                        props.insert("material".into(), serde_json::json!(v));
+                    }
+                    if let Some(v) = &object.engineering_props.kynex_template {
+                        props.insert("kynex_template".into(), serde_json::json!(v));
+                    }
+                    if let Some(v) = object.engineering_props.mass_kg {
+                        props.insert("mass_kg".into(), serde_json::json!(v));
+                    }
+                    if !object.engineering_props.mount_points.is_empty() {
+                        props.insert(
+                            "mount_points".into(),
+                            serde_json::json!(object.engineering_props.mount_points),
+                        );
+                    }
+                    for (k, v) in &object.engineering_props.extra {
+                        props.insert(k.clone(), serde_json::json!(v));
+                    }
+                    entry["engineering_props"] = serde_json::Value::Object(props);
+                }
+                Some(entry)
             })
             .collect();
         let mesh_json: Vec<serde_json::Value> = meshes
@@ -904,14 +965,47 @@ fn write_sidecars(dst: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String>
     Ok(())
 }
 
-fn convert(src: &Path, dst: &Path, opts: ObjOptions) -> Result<(), String> {
+fn matches_uid_filter(object: &Object, filter: &str) -> bool {
+    let trimmed = filter.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if object.entity_uid.as_deref() == Some(trimmed)
+        || object.resolved_entity_uid().as_deref() == Some(trimmed)
+    {
+        return true;
+    }
+    if let Ok(raw) = trimmed.parse::<u64>() {
+        if raw != 0 && object.uid.raw() == raw {
+            return true;
+        }
+    }
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if let Ok(raw) = u64::from_str_radix(hex, 16) {
+            if raw != 0 && object.uid.raw() == raw {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn convert(
+    src: &Path,
+    dst: &Path,
+    opts: ObjOptions,
+    uid_filter: Option<&str>,
+) -> Result<(), String> {
     let opened = open(src, opts, false)?;
 
     // Native to native keeps the whole document — hierarchy, shared datablocks,
     // unrecognised entries and the source manifest. Going out through the mesh
     // list would silently flatten a scene into a pile of unparented objects,
     // which is a conversion nobody asked for.
-    if is_kreate(dst) {
+    if is_kreate(dst) && uid_filter.is_none() {
         let manifest = opened.manifest.clone().unwrap_or_default();
         save_document(dst, &opened.document, &manifest, &opened.unknown)?;
         println!(
@@ -925,7 +1019,7 @@ fn convert(src: &Path, dst: &Path, opts: ObjOptions) -> Result<(), String> {
 
     // Full-scene glTF/GLB export preserves materials, textures, hierarchy,
     // cameras, lights, armatures, and animations.
-    if is_gltf(dst) {
+    if is_gltf(dst) && uid_filter.is_none() {
         let (scene, mut notes) = scene_from_document(&opened.document);
         let gltf = GltfExportOptions {
             binary: dst
@@ -949,7 +1043,7 @@ fn convert(src: &Path, dst: &Path, opts: ObjOptions) -> Result<(), String> {
     }
 
     // Full-scene USD export (.usd, .usda, .usdc, .usdz).
-    if is_usda(dst) || is_usdc(dst) || is_usdz(dst) {
+    if (is_usda(dst) || is_usdc(dst) || is_usdz(dst)) && uid_filter.is_none() {
         let (scene, mut notes) = scene_from_document(&opened.document);
         if is_usdz(dst) {
             let (bytes, more) = kreate_io::usd::write_usdz(&scene);
@@ -982,7 +1076,7 @@ fn convert(src: &Path, dst: &Path, opts: ObjOptions) -> Result<(), String> {
     }
 
     // URDF robot description + sidecar mesh files.
-    if is_urdf(dst) {
+    if is_urdf(dst) && uid_filter.is_none() {
         let stem = dst
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1007,8 +1101,21 @@ fn convert(src: &Path, dst: &Path, opts: ObjOptions) -> Result<(), String> {
         let mut parts: Vec<(String, &MeshData, kreate_math::DAffine3)> = Vec::new();
         let mut exact_solids: Vec<(String, kreate_occt::Shape)> = Vec::new();
         let mut all_exact = kreate_scene::feature::exact::enabled();
+        let mut matched_any = false;
         for (id, object) in opened.document.objects() {
+            if let Some(filter) = uid_filter {
+                if !matches_uid_filter(object, filter) {
+                    continue;
+                }
+                matched_any = true;
+            }
             let Some(mesh_id) = object.mesh() else {
+                if let Some(filter) = uid_filter {
+                    return Err(format!(
+                        "object '{}' matching --uid '{filter}' has no mesh geometry",
+                        object.name
+                    ));
+                }
                 continue;
             };
             let Some(mesh) = opened.document.mesh(mesh_id) else {
@@ -1023,6 +1130,11 @@ fn convert(src: &Path, dst: &Path, opts: ObjOptions) -> Result<(), String> {
                 } else {
                     all_exact = false;
                 }
+            }
+        }
+        if let Some(filter) = uid_filter {
+            if !matched_any {
+                return Err(format!("no object matching --uid '{filter}'"));
             }
         }
         if is_step(dst) {
@@ -1056,8 +1168,35 @@ fn convert(src: &Path, dst: &Path, opts: ObjOptions) -> Result<(), String> {
         }
     }
 
-    let meshes = named_meshes(&opened.document);
-    if opened.manifest.is_some() && opened.document.object_count() > meshes.len() {
+    let meshes: Vec<(String, &MeshData)> = if let Some(filter) = uid_filter {
+        let mut filtered = Vec::new();
+        let mut matched_any = false;
+        for (_, object) in opened.document.objects() {
+            if !matches_uid_filter(object, filter) {
+                continue;
+            }
+            matched_any = true;
+            let Some(mesh_id) = object.mesh() else {
+                return Err(format!(
+                    "object '{}' matching --uid '{filter}' has no mesh geometry",
+                    object.name
+                ));
+            };
+            if let Some(mesh) = opened.document.mesh(mesh_id) {
+                filtered.push((object.name.clone(), mesh));
+            }
+        }
+        if !matched_any {
+            return Err(format!("no object matching --uid '{filter}'"));
+        }
+        filtered
+    } else {
+        named_meshes(&opened.document)
+    };
+    if opened.manifest.is_some()
+        && uid_filter.is_none()
+        && opened.document.object_count() > meshes.len()
+    {
         // Said rather than left to be discovered: the interchange formats have
         // no scene, so everything that is not geometry has nowhere to go.
         println!(
@@ -1113,4 +1252,93 @@ fn gen(shape: &str, dst: &Path, opts: ObjOptions) -> Result<(), String> {
         mesh.num_faces()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kreate_scene::document::EngineeringProps;
+
+    #[test]
+    fn convert_uid_extracts_single_part_step_by_numeric_and_entity_uid() {
+        let dir = std::env::temp_dir().join(format!("kreatec-uid-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut doc = Document::new();
+        let m1 = doc.add_mesh(kreate_mesh::primitives::cube(0.1));
+        let mut obj1 = Object::new("StopperCylinder", ObjectData::Mesh(m1));
+        obj1.transform.translation = glam::DVec3::new(0.25, 0.20, 0.0);
+        obj1.entity_uid = Some("ent:cyl_stopper_01".into());
+        obj1.engineering_kind = Some("cylinder".into());
+        obj1.engineering_props = EngineeringProps {
+            stroke_mm: Some(80.0),
+            material: Some("SUS304".into()),
+            ..Default::default()
+        };
+        let id1 = doc.add_object(obj1);
+        let uid1 = doc.object(id1).unwrap().uid.raw();
+
+        let m2 = doc.add_mesh(kreate_mesh::primitives::cube(0.2));
+        let obj2 = Object::new("BaseFrame", ObjectData::Mesh(m2));
+        doc.add_object(obj2);
+
+        let src = dir.join("cell.kreate");
+        save_document(&src, &doc, &Manifest::default(), &[]).unwrap();
+
+        // Reload and verify engineering metadata survived `.kreate` round-trip.
+        let opened = open(&src, ObjOptions::default(), true).unwrap();
+        let reloaded = opened
+            .document
+            .objects()
+            .find(|(_, o)| o.name == "StopperCylinder")
+            .unwrap()
+            .1;
+        assert_eq!(reloaded.entity_uid.as_deref(), Some("ent:cyl_stopper_01"));
+        assert_eq!(reloaded.engineering_kind.as_deref(), Some("cylinder"));
+        assert_eq!(reloaded.engineering_props.stroke_mm, Some(80.0));
+        assert_eq!(
+            reloaded.engineering_props.material.as_deref(),
+            Some("SUS304")
+        );
+
+        // Extract single part by numeric UID.
+        let step_num = dir.join("by_num.step");
+        convert(
+            &src,
+            &step_num,
+            ObjOptions::default(),
+            Some(&uid1.to_string()),
+        )
+        .unwrap();
+        let text_num = std::fs::read_to_string(&step_num).unwrap();
+        assert!(text_num.contains("ISO-10303-21;"));
+        assert!(text_num.contains("StopperCylinder"));
+        assert!(!text_num.contains("BaseFrame"));
+
+        // Extract single part by KOrchestra entity_uid.
+        let step_ent = dir.join("by_ent.step");
+        convert(
+            &src,
+            &step_ent,
+            ObjOptions::default(),
+            Some("ent:cyl_stopper_01"),
+        )
+        .unwrap();
+        let text_ent = std::fs::read_to_string(&step_ent).unwrap();
+        assert!(text_ent.contains("StopperCylinder"));
+        assert!(!text_ent.contains("BaseFrame"));
+
+        // Unknown UID fails cleanly.
+        let err = convert(
+            &src,
+            &dir.join("bad.step"),
+            ObjOptions::default(),
+            Some("999999"),
+        )
+        .unwrap_err();
+        assert!(err.contains("no object matching --uid"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

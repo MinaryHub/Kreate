@@ -1274,6 +1274,14 @@ struct App {
     /// Setting a window title is a system call that can repaint the frame, and
     /// doing it every frame is a visible flicker on some window managers.
     shown_title: String,
+    /// Entity UIDs already synced with (or loaded from a saved file containing)
+    /// KOrchestra, so deleting one calls `twin.orphan_entity`.
+    korchestra_synced: std::collections::BTreeSet<String>,
+    /// Persistent background channel for KOrchestra sync/orphan results.
+    korchestra_sync: (
+        std::sync::mpsc::Sender<kreate::korchestra::SyncReport>,
+        std::sync::mpsc::Receiver<kreate::korchestra::SyncReport>,
+    ),
 }
 
 impl App {
@@ -1306,6 +1314,11 @@ impl App {
         app.ui.recent_files = kreate::prefs::recent_path()
             .map(|p| kreate::prefs::load_recent(&p))
             .unwrap_or_default();
+        if let Some(kp) = kreate::prefs::korchestra_path() {
+            app.ui
+                .set_korchestra_config(kreate::korchestra::load_config(&kp));
+        }
+        app.seed_korchestra_synced();
         app.load_keymap();
         app.load_workspaces();
         // The welcome card, until it has been closed once on this computer.
@@ -1466,6 +1479,8 @@ impl App {
             circle: None,
             autokey: false,
             shown_title: String::new(),
+            korchestra_synced: std::collections::BTreeSet::new(),
+            korchestra_sync: std::sync::mpsc::channel(),
         }
     }
 
@@ -1504,6 +1519,22 @@ impl App {
             }
         }
         let params = self.app_params().apply(op_id, &params);
+        // Snapshot already-synced KOrchestra entity UIDs currently in the
+        // document so committed deletions immediately trigger
+        // `twin.orphan_entity` and protect downstream electrical/control layers.
+        let before_synced: Vec<String> = if self.gesture.is_none()
+            && self.gizmo_drag.is_none()
+            && self.ui.korchestra_config.is_configured()
+            && !self.korchestra_synced.is_empty()
+        {
+            self.doc
+                .objects()
+                .filter_map(|(_, o)| o.resolved_entity_uid())
+                .filter(|uid| self.korchestra_synced.contains(uid))
+                .collect()
+        } else {
+            Vec::new()
+        };
         // Recorded before it runs, not after. The operator that panics is the one
         // most worth having in the report, and an entry written on success would
         // be missing exactly that one.
@@ -1529,6 +1560,20 @@ impl App {
             Ok(kreate_ops::OpResult::Finished) => {
                 if let Some(entry) = self.history.last() {
                     println!("{}", entry.to_script_preview(kreate::shell::SCRIPT_PREVIEW));
+                }
+                if !before_synced.is_empty() {
+                    let after_uids: std::collections::BTreeSet<String> = self
+                        .doc
+                        .objects()
+                        .filter_map(|(_, o)| o.resolved_entity_uid())
+                        .collect();
+                    let removed: Vec<String> = before_synced
+                        .into_iter()
+                        .filter(|uid| !after_uids.contains(uid))
+                        .collect();
+                    if !removed.is_empty() {
+                        self.spawn_korchestra_sync(Vec::new(), removed, "Deleted in Kreate");
+                    }
                 }
                 self.redraw.set(RedrawReason::SCENE_CHANGED);
             }
@@ -10173,6 +10218,52 @@ impl App {
                 Command::OpenWelcome => self.ui.welcome_open = true,
                 Command::CloseWelcome => self.close_welcome(),
                 Command::OpenSample => self.open_sample(),
+                Command::KOrchestraSaveConfig {
+                    hub_url,
+                    project_id,
+                    bearer_token,
+                } => {
+                    let cfg = kreate::korchestra::KOrchestraConfig {
+                        hub_url,
+                        project_id,
+                        bearer_token,
+                    };
+                    if let Some(path) = kreate::prefs::korchestra_path() {
+                        if let Err(e) = kreate::korchestra::save_config(&path, &cfg) {
+                            tracing::warn!(error = %e, "could not save korchestra.json");
+                        }
+                    }
+                    self.ui.set_korchestra_config(cfg);
+                    let msg = self.ui.catalog.get("korchestra-status-saved");
+                    self.ui.korchestra_status = Some(msg.clone());
+                    self.status(&msg);
+                    self.redraw.set(RedrawReason::UI);
+                }
+                Command::KOrchestraSync => {
+                    self.sync_korchestra_now();
+                    self.redraw.set(RedrawReason::UI);
+                }
+                Command::SetObjectEngineering {
+                    object_key,
+                    entity_uid,
+                    engineering_kind,
+                    stroke_mm,
+                    power_kw,
+                    material,
+                    kynex_template,
+                } => {
+                    if let Some(id) = shell::object_from_key(&self.doc, object_key) {
+                        if let Some(obj) = self.doc.object_mut(id) {
+                            obj.entity_uid = entity_uid;
+                            obj.engineering_kind = engineering_kind;
+                            obj.engineering_props.stroke_mm = stroke_mm;
+                            obj.engineering_props.power_kw = power_kw;
+                            obj.engineering_props.material = material;
+                            obj.engineering_props.kynex_template = kynex_template;
+                        }
+                        self.redraw.set(RedrawReason::UI);
+                    }
+                }
                 Command::ContactSend {
                     kind,
                     title,
@@ -10989,6 +11080,7 @@ impl App {
             name.push(".kreate");
             std::path::PathBuf::from(name)
         };
+        kreate::korchestra::ensure_entity_uids(&mut self.doc);
         self.file.set_view(&self.camera);
         match self.file.save(&path, &self.doc) {
             Ok(()) => {
@@ -10998,6 +11090,9 @@ impl App {
                 self.remember_recent(&path);
                 let message = format!("saved {}", path.display());
                 self.status(&message);
+                if self.ui.korchestra_config.is_configured() {
+                    self.sync_korchestra_now();
+                }
                 Ok(message)
             }
             Err(e) => {
@@ -11005,6 +11100,117 @@ impl App {
                 self.status(&message);
                 Err(message)
             }
+        }
+    }
+
+    /// Seeds `korchestra_synced` from objects that already carry persisted
+    /// `engineering_kind` + `entity_uid` metadata (e.g. when reopening a
+    /// `.kreate` document) so deleting one protects downstream elec/ctrl layers.
+    fn seed_korchestra_synced(&mut self) {
+        self.korchestra_synced = self
+            .doc
+            .objects()
+            .filter_map(|(_, o)| {
+                let has_kind = o
+                    .engineering_kind
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty());
+                if !has_kind {
+                    return None;
+                }
+                o.entity_uid
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .collect();
+    }
+
+    fn spawn_korchestra_sync(
+        &mut self,
+        items: Vec<kreate::korchestra::MechSyncItem>,
+        orphans: Vec<String>,
+        orphan_reason: &'static str,
+    ) {
+        if !self.ui.korchestra_config.is_configured() {
+            return;
+        }
+        if items.is_empty() && orphans.is_empty() {
+            return;
+        }
+        let cfg = self.ui.korchestra_config.clone();
+        let tx = self.korchestra_sync.0.clone();
+        let wake = self.import_wake.clone();
+        let syncing = self.ui.catalog.get("korchestra-status-syncing");
+        self.ui.korchestra_status = Some(syncing);
+        std::thread::spawn(move || {
+            let report = kreate::korchestra::push_mech_sync(&cfg, &items, &orphans, orphan_reason);
+            let _ = tx.send(report);
+            if let Some(wake) = wake {
+                wake();
+            }
+        });
+    }
+
+    /// Pushes all engineering-tagged objects (`layer="mech"`) and any removed
+    /// previously-synced entities (`twin.orphan_entity`) to KOrchestra.
+    /// Never runs while an interactive viewport drag/gesture is active.
+    fn sync_korchestra_now(&mut self) {
+        if self.gesture.is_some()
+            || self.gizmo_drag.is_some()
+            || self.uv_gesture.is_some()
+            || !self.ui.korchestra_config.is_configured()
+        {
+            return;
+        }
+        kreate::korchestra::ensure_entity_uids(&mut self.doc);
+        let items = kreate::korchestra::collect_mech_sync_items(&self.doc);
+        let current_uids: std::collections::BTreeSet<String> =
+            items.iter().map(|i| i.entity_uid.clone()).collect();
+        let orphans: Vec<String> = self
+            .korchestra_synced
+            .difference(&current_uids)
+            .cloned()
+            .collect();
+        self.spawn_korchestra_sync(items, orphans, "Removed in Kreate");
+    }
+
+    /// Drains finished background KOrchestra sync reports and updates UI state.
+    fn poll_korchestra_sync(&mut self) {
+        while let Ok(report) = self.korchestra_sync.1.try_recv() {
+            for uid in &report.patched {
+                self.korchestra_synced.insert(uid.clone());
+            }
+            for uid in &report.orphaned {
+                self.korchestra_synced.remove(uid);
+                if let Some(state) = self.ui.twin_states.get_mut(uid) {
+                    state.orphaned = true;
+                }
+            }
+            let msg = if report.errors.is_empty() {
+                self.ui.catalog.format(
+                    "korchestra-status-synced",
+                    kreate_i18n::TextKind::Ui,
+                    &[
+                        ("patched", &report.patched.len().to_string()),
+                        ("orphaned", &report.orphaned.len().to_string()),
+                    ],
+                )
+            } else {
+                let detail = report.errors.first().map(String::as_str).unwrap_or("");
+                self.ui.catalog.format(
+                    "korchestra-status-sync-error",
+                    kreate_i18n::TextKind::Ui,
+                    &[
+                        ("count", &report.errors.len().to_string()),
+                        ("detail", detail),
+                    ],
+                )
+            };
+            self.ui.korchestra_status = Some(msg.clone());
+            self.status(&msg);
+            self.redraw.set(RedrawReason::UI);
         }
     }
 
@@ -12341,6 +12547,7 @@ impl App {
         self.sketch_drag_session = None;
         self.sketching = Default::default();
         self.doc = document;
+        self.seed_korchestra_synced();
         // Local view named objects of the scene that went; in the new one the
         // same numbers are other objects, or none.
         self.local_view = None;
@@ -20033,6 +20240,7 @@ impl ApplicationHandler for App {
         self.collab_tick();
         self.poll_bake();
         self.publish_imports();
+        self.poll_korchestra_sync();
         let downloaded = self
             .update_ready
             .as_ref()
@@ -25160,6 +25368,152 @@ kreate.ops.object.add_primitive(size=2.0)" }),
         assert!(
             exported.objects().any(|(_, o)| o.name == "Rig"),
             "selected_only export must include the mesh's skin armature"
+        );
+    }
+
+    #[test]
+    fn korchestra_scene_twin_patch_and_mhub_artifact_export() {
+        let mut app = app();
+        let cube = kreate_mesh::primitives::cube(0.2);
+        let obj_id = app.doc.add_mesh_object("Cyl_Clamp_01", cube);
+        let uid_raw = {
+            let obj = app.doc.object_mut(obj_id).unwrap();
+            obj.transform.translation = DVec3::new(1.2, 0.5, 0.3);
+            obj.engineering_kind = Some("cylinder".into());
+            obj.entity_uid = Some("ent:cyl_clamp_01".into());
+            obj.engineering_props.stroke_mm = Some(150.0);
+            obj.engineering_props.power_kw = Some(0.25);
+            obj.engineering_props.material = Some("AL6061".into());
+            obj.engineering_props.kynex_template = Some("pneumatic_cylinder".into());
+            obj.uid.raw()
+        };
+
+        // 1. get_scene exposes world_position_mm, rotation_deg, entity_uid, engineering_kind, engineering_props
+        let scene = app
+            .bridge_call("scene", &serde_json::json!({"names": ["Cyl_Clamp_01"]}))
+            .expect("scene call");
+        let obj_json = &scene["objects"][0];
+        assert_eq!(obj_json["uid"], uid_raw);
+        assert_eq!(obj_json["entity_uid"], "ent:cyl_clamp_01");
+        assert_eq!(obj_json["engineering_kind"], "cylinder");
+        assert_eq!(obj_json["engineering_props"]["stroke_mm"], 150.0);
+        assert_eq!(obj_json["engineering_props"]["material"], "AL6061");
+        let pos_mm = obj_json["world_position_mm"].as_array().unwrap();
+        assert!((pos_mm[0].as_f64().unwrap() - 1200.0).abs() < 1e-6);
+        assert!((pos_mm[1].as_f64().unwrap() - 500.0).abs() < 1e-6);
+        assert!((pos_mm[2].as_f64().unwrap() - 300.0).abs() < 1e-6);
+        assert_eq!(obj_json["rotation_deg"].as_array().unwrap().len(), 3);
+
+        // 2. notifications/twin_patch populates cross-department CAE / Elec / Sim states
+        app.bridge_call(
+            "twin_patch",
+            &serde_json::json!({
+                "entity_uid": "ent:cyl_clamp_01",
+                "layer": "cae",
+                "op": "patch_layer",
+                "patch_json": {"safety_factor": 1.85, "verdict": "pass"}
+            }),
+        )
+        .expect("cae twin_patch");
+        app.bridge_call(
+            "twin_patch",
+            &serde_json::json!({
+                "entity_uid": "ent:cyl_clamp_01",
+                "layer": "elec",
+                "op": "patch_layer",
+                "patch_json": {"plc_channel": "Y02", "terminal": "TB1-04"}
+            }),
+        )
+        .expect("elec twin_patch");
+        app.bridge_call(
+            "twin_patch",
+            &serde_json::json!({
+                "entity_uid": "ent:cyl_clamp_01",
+                "layer": "sim",
+                "op": "patch_layer",
+                "patch_json": {"collisions": 0, "uph": 240.0}
+            }),
+        )
+        .expect("sim twin_patch");
+        let twin = app
+            .ui
+            .twin_states
+            .get("ent:cyl_clamp_01")
+            .expect("twin state stored");
+        assert_eq!(
+            twin.cae.as_ref().unwrap().get_f64("safety_factor"),
+            Some(1.85)
+        );
+        assert_eq!(
+            twin.elec.as_ref().unwrap().get_str("plc_channel"),
+            Some("Y02")
+        );
+        assert_eq!(
+            twin.elec.as_ref().unwrap().get_str("terminal"),
+            Some("TB1-04")
+        );
+        assert_eq!(twin.sim.as_ref().unwrap().get_u64("collisions"), Some(0));
+
+        // 3. mhub.info reports app identity & capabilities
+        let info = app
+            .bridge_call("mhub_info", &serde_json::json!({}))
+            .expect("mhub_info");
+        assert_eq!(info["app"], "kreate");
+        assert!(info["object_count"].as_u64().unwrap() >= 1);
+
+        // 4. mhub.artifact_export writes a single-object STEP and returns exact sha256
+        let tmp = std::env::temp_dir().join(format!(
+            "kreate-mhub-export-test-{}.step",
+            std::process::id()
+        ));
+        let exported = app
+            .bridge_call(
+                "mhub_artifact_export",
+                &serde_json::json!({
+                    "object_uid": "ent:cyl_clamp_01",
+                    "out_path": tmp.to_string_lossy(),
+                    "format": "step"
+                }),
+            )
+            .expect("mhub_artifact_export");
+        assert_eq!(exported["ok"], true);
+        assert_eq!(exported["metrics"]["entity_uid"], "ent:cyl_clamp_01");
+        assert_eq!(exported["metrics"]["object_uid"], uid_raw);
+        let bytes = std::fs::read(&tmp).expect("step written");
+        assert!(
+            std::str::from_utf8(&bytes)
+                .unwrap_or("")
+                .starts_with("ISO-10303-21;"),
+            "exported file must be a valid STEP document"
+        );
+        let expected_sha = kreate::korchestra::sha256_hex(&bytes);
+        assert_eq!(exported["sha256"].as_str(), Some(expected_sha.as_str()));
+        let _ = std::fs::remove_file(&tmp);
+
+        // 5. .kreate container round-trip preserves entity_uid, engineering_kind, engineering_props
+        let buf =
+            kreate_io::container::write(&app.doc, &kreate_io::container::Manifest::default(), &[])
+                .expect("write .kreate");
+        let reloaded =
+            kreate_io::container::read(std::io::Cursor::new(&buf)).expect("read .kreate");
+        let reloaded_obj = reloaded
+            .document
+            .objects()
+            .find(|(_, o)| o.name == "Cyl_Clamp_01")
+            .map(|(_, o)| o)
+            .expect("reloaded cylinder");
+        assert_eq!(reloaded_obj.uid.raw(), uid_raw);
+        assert_eq!(reloaded_obj.entity_uid.as_deref(), Some("ent:cyl_clamp_01"));
+        assert_eq!(reloaded_obj.engineering_kind.as_deref(), Some("cylinder"));
+        assert_eq!(reloaded_obj.engineering_props.stroke_mm, Some(150.0));
+        assert_eq!(reloaded_obj.engineering_props.power_kw, Some(0.25));
+        assert_eq!(
+            reloaded_obj.engineering_props.material.as_deref(),
+            Some("AL6061")
+        );
+        assert_eq!(
+            reloaded_obj.engineering_props.kynex_template.as_deref(),
+            Some("pneumatic_cylinder")
         );
     }
 }

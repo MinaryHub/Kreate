@@ -594,6 +594,22 @@ pub struct ShellState {
     /// and the status bar is the wrong place for it: the user is looking at
     /// the model, not at the bottom of the window.
     pub modal: Option<ModalHeader>,
+    /// Saved KOrchestra Live Hub connection settings (`hub_url`, `project_id`, `bearer_token`).
+    pub korchestra_config: crate::korchestra::KOrchestraConfig,
+    /// Editable text buffer for KOrchestra `project_id` in Preferences.
+    korchestra_project_id_buf: String,
+    /// Latest KOrchestra sync status or error shown in Preferences & Object Inspector.
+    pub korchestra_status: Option<String>,
+    /// Cross-department digital-twin state pushed via `notifications/twin_patch`, keyed by `entity_uid`.
+    pub twin_states: std::collections::BTreeMap<String, crate::korchestra::TwinEntityState>,
+    /// Local editing buffers for the active object's engineering metadata in the Object Inspector.
+    eng_edit_object_uid: Option<u64>,
+    eng_edit_entity_uid: String,
+    eng_edit_kind: String,
+    eng_edit_stroke_mm: String,
+    eng_edit_power_kw: String,
+    eng_edit_material: String,
+    eng_edit_kynex_template: String,
 }
 
 /// One autosave the user is being offered back.
@@ -1211,7 +1227,31 @@ impl Default for ShellState {
             timeline: Default::default(),
             uv: None,
             modal: None,
+            korchestra_config: crate::korchestra::KOrchestraConfig::default(),
+            korchestra_project_id_buf: String::new(),
+            korchestra_status: None,
+            twin_states: std::collections::BTreeMap::new(),
+            eng_edit_object_uid: None,
+            eng_edit_entity_uid: String::new(),
+            eng_edit_kind: String::new(),
+            eng_edit_stroke_mm: String::new(),
+            eng_edit_power_kw: String::new(),
+            eng_edit_material: String::new(),
+            eng_edit_kynex_template: String::new(),
         }
+    }
+}
+
+impl ShellState {
+    /// Updates the cached KOrchestra settings and keeps the Preferences text
+    /// buffer for `project_id` synchronized.
+    pub fn set_korchestra_config(&mut self, cfg: crate::korchestra::KOrchestraConfig) {
+        self.korchestra_project_id_buf = if cfg.project_id > 0 {
+            cfg.project_id.to_string()
+        } else {
+            String::new()
+        };
+        self.korchestra_config = cfg;
     }
 }
 
@@ -14057,6 +14097,7 @@ fn draw_object_tab(
     draw_mate_panel(ui, state, doc, registry, l, active);
     draw_robot_panel(ui, state, doc, object);
     draw_physical_panel(ui, state, doc, registry);
+    draw_korchestra_panel(ui, state, object, active);
     draw_mesh_check_panel(ui, state, doc, object);
     draw_nla_panel(ui, state, doc, registry, object);
     // What the object hangs from and what bends it: Blender's Relations
@@ -14111,6 +14152,337 @@ fn draw_object_tab(
             });
         });
     }
+}
+
+/// Engineering metadata (`engineering_kind`, `entity_uid`, `engineering_props`)
+/// and live cross-department KOrchestra digital-twin overlays (`cae`, `elec`,
+/// `sim`, `ctrl`, `doc`) pushed via `notifications/twin_patch`.
+fn draw_korchestra_panel(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    object: ObjectId,
+    active: &kreate_scene::document::Object,
+) {
+    let uid_raw = active.uid.raw();
+    if state.eng_edit_object_uid != Some(uid_raw) {
+        state.eng_edit_object_uid = Some(uid_raw);
+        state.eng_edit_entity_uid = active.entity_uid.clone().unwrap_or_default();
+        state.eng_edit_kind = active.engineering_kind.clone().unwrap_or_default();
+        state.eng_edit_stroke_mm = active
+            .engineering_props
+            .stroke_mm
+            .map(|v| format!("{v}"))
+            .unwrap_or_default();
+        state.eng_edit_power_kw = active
+            .engineering_props
+            .power_kw
+            .map(|v| format!("{v}"))
+            .unwrap_or_default();
+        state.eng_edit_material = active
+            .engineering_props
+            .material
+            .clone()
+            .unwrap_or_default();
+        state.eng_edit_kynex_template = active
+            .engineering_props
+            .kynex_template
+            .clone()
+            .unwrap_or_default();
+    }
+
+    let twin = crate::korchestra::twin_state_for_object(&state.twin_states, active).cloned();
+    let default_open = active
+        .engineering_kind
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || twin.is_some();
+    let title = state.catalog.get("panel-korchestra");
+    let theme = kreate_ui::theme::from_ui(ui);
+
+    kreate_ui::panel::section(ui, &title, default_open, |ui| {
+        let mut commit = false;
+        egui::Grid::new("korchestra-engineering-grid")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(state.catalog.get("korchestra-eng-kind"));
+                ui.horizontal(|ui| {
+                    let current = if state.eng_edit_kind.trim().is_empty() {
+                        "-"
+                    } else {
+                        state.eng_edit_kind.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("korchestra-eng-kind-combo")
+                        .selected_text(current)
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for &kind in crate::korchestra::ENGINEERING_KINDS {
+                                let label = if kind.is_empty() { "-" } else { kind };
+                                if ui
+                                    .selectable_label(state.eng_edit_kind == kind, label)
+                                    .clicked()
+                                {
+                                    state.eng_edit_kind = kind.to_string();
+                                    commit = true;
+                                }
+                            }
+                        });
+                });
+                ui.end_row();
+
+                ui.label(state.catalog.get("korchestra-entity-uid"));
+                let placeholder = active
+                    .resolved_entity_uid()
+                    .unwrap_or_else(|| format!("ent:part_{uid_raw:x}"));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.eng_edit_entity_uid)
+                        .hint_text(placeholder)
+                        .desired_width(150.0),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+                ui.end_row();
+
+                ui.label(state.catalog.get("korchestra-stroke-mm"));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.eng_edit_stroke_mm)
+                        .hint_text("150")
+                        .desired_width(150.0),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+                ui.end_row();
+
+                ui.label(state.catalog.get("korchestra-power-kw"));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.eng_edit_power_kw)
+                        .hint_text("1.5")
+                        .desired_width(150.0),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+                ui.end_row();
+
+                ui.label(state.catalog.get("korchestra-material"));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.eng_edit_material)
+                        .hint_text("AL6061")
+                        .desired_width(150.0),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+                ui.end_row();
+
+                ui.label(state.catalog.get("korchestra-kynex-template"));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.eng_edit_kynex_template)
+                        .hint_text("pneumatic_cylinder")
+                        .desired_width(150.0),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    commit = true;
+                }
+                ui.end_row();
+            });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button(state.catalog.get("korchestra-apply")).clicked() {
+                commit = true;
+            }
+            let can_sync = state.korchestra_config.is_configured();
+            if ui
+                .add_enabled(
+                    can_sync,
+                    egui::Button::new(state.catalog.get("korchestra-sync-now")),
+                )
+                .clicked()
+            {
+                commit = true;
+                state.queue.push(Command::KOrchestraSync);
+            }
+        });
+
+        if commit {
+            let opt_str = |s: &str| {
+                let t = s.trim();
+                (!t.is_empty()).then(|| t.to_string())
+            };
+            let opt_f64 = |s: &str| s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+            state.queue.push(Command::SetObjectEngineering {
+                object_key: object_key(object),
+                entity_uid: opt_str(&state.eng_edit_entity_uid),
+                engineering_kind: opt_str(&state.eng_edit_kind),
+                stroke_mm: opt_f64(&state.eng_edit_stroke_mm),
+                power_kw: opt_f64(&state.eng_edit_power_kw),
+                material: opt_str(&state.eng_edit_material),
+                kynex_template: opt_str(&state.eng_edit_kynex_template),
+            });
+        }
+
+        if let Some(status) = &state.korchestra_status {
+            ui.add_space(2.0);
+            // i18n-exempt: runtime sync status summary
+            ui.label(egui::RichText::new(status).small().color(theme.text_dim));
+        }
+
+        ui.separator();
+        ui.label(egui::RichText::new(state.catalog.get("korchestra-twin-status")).strong());
+
+        let Some(twin) = twin else {
+            ui.label(
+                egui::RichText::new(state.catalog.get("korchestra-twin-empty"))
+                    .small()
+                    .color(theme.text_dim),
+            );
+            return;
+        };
+
+        let warn_color = egui::Color32::from_rgb(235, 110, 90);
+        let ok_color = egui::Color32::from_rgb(100, 200, 130);
+
+        if twin.orphaned {
+            ui.label(
+                egui::RichText::new(state.catalog.get("korchestra-twin-orphaned"))
+                    .small()
+                    .color(warn_color),
+            );
+        }
+
+        egui::Grid::new("korchestra-twin-grid")
+            .num_columns(2)
+            .spacing([8.0, 3.0])
+            .show(ui, |ui| {
+                if let Some(cae) = &twin.cae {
+                    ui.label(
+                        egui::RichText::new(state.catalog.get("korchestra-layer-cae")).strong(),
+                    );
+                    let mut parts = Vec::new();
+                    let sf = cae.get_f64("safety_factor");
+                    if let Some(v) = sf {
+                        parts.push(format!("SF {v:.2}"));
+                    }
+                    if let Some(v) = cae.get_f64("max_von_mises_mpa") {
+                        parts.push(format!("{v:.1} MPa"));
+                    }
+                    if let Some(v) = cae.get_f64("max_disp_mm") {
+                        parts.push(format!("{v:.3} mm"));
+                    }
+                    if let Some(v) = cae.get_str("verdict") {
+                        parts.push(v.to_string());
+                    }
+                    let summary = if parts.is_empty() {
+                        serde_json::to_string(&cae.fields).unwrap_or_default()
+                    } else {
+                        parts.join(" | ")
+                    };
+                    let failed = sf.is_some_and(|v| v < 1.5)
+                        || cae
+                            .get_str("verdict")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("fail"));
+                    let color = if failed { warn_color } else { ok_color };
+                    // i18n-exempt: live CAE metric telemetry from KOrchestra
+                    ui.label(egui::RichText::new(summary).small().color(color));
+                    ui.end_row();
+                }
+
+                if let Some(elec) = &twin.elec {
+                    ui.label(
+                        egui::RichText::new(state.catalog.get("korchestra-layer-elec")).strong(),
+                    );
+                    let mut parts = Vec::new();
+                    if let Some(v) = elec.get_str("plc_channel") {
+                        parts.push(format!("PLC {v}"));
+                    }
+                    if let Some(v) = elec.get_str("terminal") {
+                        parts.push(format!("Term {v}"));
+                    }
+                    if let Some(v) = elec.get_str("voltage") {
+                        parts.push(v.to_string());
+                    }
+                    if let Some(v) = elec.get_str("breaker") {
+                        parts.push(v.to_string());
+                    }
+                    if let Some(v) = elec.get_str("erc_status") {
+                        parts.push(format!("ERC {v}"));
+                    }
+                    let summary = if parts.is_empty() {
+                        serde_json::to_string(&elec.fields).unwrap_or_default()
+                    } else {
+                        parts.join(" | ")
+                    };
+                    let erc_bad = elec.get_str("erc_status").is_some_and(|v| {
+                        !v.eq_ignore_ascii_case("ok") && !v.eq_ignore_ascii_case("pass")
+                    });
+                    let color = if erc_bad { warn_color } else { theme.text };
+                    // i18n-exempt: live electrical PLC/terminal telemetry from KOrchestra
+                    ui.label(egui::RichText::new(summary).small().color(color));
+                    ui.end_row();
+                }
+
+                if let Some(sim) = &twin.sim {
+                    ui.label(
+                        egui::RichText::new(state.catalog.get("korchestra-layer-sim")).strong(),
+                    );
+                    let mut parts = Vec::new();
+                    let collisions = sim.get_u64("collisions");
+                    if let Some(c) = collisions {
+                        parts.push(format!("Collisions {c}"));
+                    }
+                    if let Some(v) = sim.get_f64("uph") {
+                        parts.push(format!("{v:.0} UPH"));
+                    }
+                    if let Some(v) = sim.get_f64("cycle_time_s") {
+                        parts.push(format!("{v:.2} s"));
+                    }
+                    let summary = if parts.is_empty() {
+                        serde_json::to_string(&sim.fields).unwrap_or_default()
+                    } else {
+                        parts.join(" | ")
+                    };
+                    let has_collision = collisions.is_some_and(|c| c > 0);
+                    let color = if has_collision { warn_color } else { ok_color };
+                    // i18n-exempt: live simulation telemetry from KOrchestra
+                    ui.label(egui::RichText::new(summary).small().color(color));
+                    ui.end_row();
+                }
+
+                if let Some(ctrl) = &twin.ctrl {
+                    ui.label(
+                        egui::RichText::new(state.catalog.get("korchestra-layer-ctrl")).strong(),
+                    );
+                    let mut parts = Vec::new();
+                    if let Some(v) = ctrl.get_str("plc_symbol") {
+                        parts.push(v.to_string());
+                    }
+                    if let Some(v) = ctrl.get_str("protocol") {
+                        parts.push(v.to_string());
+                    }
+                    let summary = if parts.is_empty() {
+                        serde_json::to_string(&ctrl.fields).unwrap_or_default()
+                    } else {
+                        parts.join(" | ")
+                    };
+                    // i18n-exempt: live control telemetry from KOrchestra
+                    ui.label(egui::RichText::new(summary).small().color(theme.text));
+                    ui.end_row();
+                }
+
+                if let Some(doc_layer) = &twin.doc {
+                    ui.label(
+                        egui::RichText::new(state.catalog.get("korchestra-layer-doc")).strong(),
+                    );
+                    let summary = serde_json::to_string(&doc_layer.fields).unwrap_or_default();
+                    // i18n-exempt: live documentation telemetry from KOrchestra
+                    ui.label(egui::RichText::new(summary).small().color(theme.text_dim));
+                    ui.end_row();
+                }
+            });
+    });
 }
 
 /// The robot the active object belongs to, joint by joint: a slider each,
@@ -20787,11 +21159,12 @@ fn draw_preferences_contents(
     preset: kreate_input::Preset,
     overrides: &std::collections::BTreeMap<kreate_input::BindingId, kreate_input::Override>,
 ) {
-    let tabs: [(u8, &str); 4] = [
+    let tabs: [(u8, &str); 5] = [
         (0, "prefs-tab-interface"),
         (1, "prefs-tab-viewport"),
         (2, "prefs-tab-ai"),
         (3, "prefs-tab-keymap"),
+        (4, "prefs-tab-korchestra"),
     ];
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
@@ -21030,7 +21403,7 @@ fn draw_preferences_contents(
                             kreate_ui::chat::api_keys_editor(ui, &labels, &keys, &mut state.queue);
                         });
                 }
-                _ => {
+                3 => {
                     let conflicts = keymap.conflicts();
                     let text = keymap_text(
                         &state.catalog,
@@ -21052,6 +21425,119 @@ fn draw_preferences_contents(
                     );
                     state.keymap_edits = edits;
                     state.keymap_editor_shown = true;
+                }
+                _ => {
+                    let theme = kreate_ui::theme::from_ui(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("prefs-korchestra-scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(state.catalog.get("korchestra-title")).strong(),
+                            );
+                            ui.label(
+                                egui::RichText::new(state.catalog.get("korchestra-desc"))
+                                    .small()
+                                    .color(theme.text_dim),
+                            );
+                            ui.add_space(8.0);
+                            if state.korchestra_project_id_buf.is_empty()
+                                && state.korchestra_config.project_id > 0
+                            {
+                                state.korchestra_project_id_buf =
+                                    state.korchestra_config.project_id.to_string();
+                            }
+                            egui::Grid::new("prefs-korchestra-grid")
+                                .num_columns(2)
+                                .spacing([10.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label(state.catalog.get("korchestra-hub-url"));
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut state.korchestra_config.hub_url,
+                                        )
+                                        .hint_text("http://127.0.0.1:8080")
+                                        .desired_width(280.0),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label(state.catalog.get("korchestra-project-id"));
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut state.korchestra_project_id_buf,
+                                            )
+                                            .hint_text("1")
+                                            .desired_width(280.0),
+                                        )
+                                        .changed()
+                                    {
+                                        state.korchestra_config.project_id = state
+                                            .korchestra_project_id_buf
+                                            .trim()
+                                            .parse::<u64>()
+                                            .unwrap_or(0);
+                                    }
+                                    ui.end_row();
+
+                                    ui.label(state.catalog.get("korchestra-bearer-token"));
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut state.korchestra_config.bearer_token,
+                                        )
+                                        .password(true)
+                                        .desired_width(280.0),
+                                    );
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if ui.button(state.catalog.get("korchestra-save")).clicked() {
+                                    let project_id = state
+                                        .korchestra_project_id_buf
+                                        .trim()
+                                        .parse::<u64>()
+                                        .unwrap_or(0);
+                                    state.korchestra_config.project_id = project_id;
+                                    state.queue.push(Command::KOrchestraSaveConfig {
+                                        hub_url: state.korchestra_config.hub_url.trim().to_string(),
+                                        project_id,
+                                        bearer_token: state
+                                            .korchestra_config
+                                            .bearer_token
+                                            .trim()
+                                            .to_string(),
+                                    });
+                                }
+                                let ready = state.korchestra_config.is_configured();
+                                if ui
+                                    .add_enabled(
+                                        ready,
+                                        egui::Button::new(state.catalog.get("korchestra-sync-now")),
+                                    )
+                                    .clicked()
+                                {
+                                    state.queue.push(Command::KOrchestraSync);
+                                }
+                            });
+
+                            if !state.korchestra_config.is_configured() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        state.catalog.get("korchestra-not-configured"),
+                                    )
+                                    .small()
+                                    .color(theme.text_dim),
+                                );
+                            }
+                            if let Some(status) = &state.korchestra_status {
+                                ui.add_space(6.0);
+                                // i18n-exempt: runtime sync status summary
+                                ui.label(egui::RichText::new(status).small().color(theme.accent));
+                            }
+                        });
                 }
             }
         });

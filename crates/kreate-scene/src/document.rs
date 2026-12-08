@@ -160,6 +160,36 @@ pub struct Mate {
     pub angle: f64,
 }
 
+/// Mechanical / engineering metadata attached to an object for KOrchestra
+/// Zero-Copy digital-twin synchronization (`layer:mech`) and downstream CAE,
+/// electrical, control, and simulation tools.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EngineeringProps {
+    pub stroke_mm: Option<f64>,
+    pub power_kw: Option<f64>,
+    pub material: Option<String>,
+    pub kynex_template: Option<String>,
+    pub mass_kg: Option<f64>,
+    pub mount_points: Vec<String>,
+    /// Additional free-form key/value parameters preserved across `.kreate` saves.
+    pub extra: std::collections::BTreeMap<String, String>,
+}
+
+impl EngineeringProps {
+    pub fn is_empty(&self) -> bool {
+        self.stroke_mm.is_none()
+            && self.power_kw.is_none()
+            && self.material.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self
+                .kynex_template
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && self.mass_kg.is_none()
+            && self.mount_points.is_empty()
+            && self.extra.is_empty()
+    }
+}
+
 /// One object.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
@@ -274,6 +304,14 @@ pub struct Object {
     /// Persistent reference to the host body face this sketch or datum is
     /// attached to, so editing an upstream extrude/feature moves it automatically.
     pub host_face: Option<crate::topo::FaceRef>,
+    /// Persistent KOrchestra shared-entity identifier (e.g. `ent:cyl_stopper_01`),
+    /// preserved across saves and geometry edits.
+    pub entity_uid: Option<String>,
+    /// Engineering component kind (e.g. `cylinder`, `motor`, `conveyor`,
+    /// `robot`, `sensor`, `valve`, `panel`, `bracket`).
+    pub engineering_kind: Option<String>,
+    /// Engineering properties synchronized into KOrchestra `layer:mech`.
+    pub engineering_props: EngineeringProps,
 }
 
 impl Object {
@@ -315,6 +353,9 @@ impl Object {
             mate: None,
             generator: None,
             host_face: None,
+            entity_uid: None,
+            engineering_kind: None,
+            engineering_props: EngineeringProps::default(),
         }
     }
 
@@ -322,6 +363,54 @@ impl Object {
         match self.data {
             ObjectData::Mesh(id) => Some(id),
             _ => None,
+        }
+    }
+
+    /// Resolves the persistent KOrchestra `entity_uid` for this object.
+    ///
+    /// Uses the explicit `entity_uid` when non-empty; otherwise derives a
+    /// deterministic `ent:<kind>_<uid>` identifier from `engineering_kind` and
+    /// the object's persistent [`Uid`].
+    pub fn resolved_entity_uid(&self) -> Option<String> {
+        if let Some(uid) = self
+            .entity_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(uid.to_string());
+        }
+        let kind = self
+            .engineering_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let clean_kind: String = kind
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let raw = self.uid.raw();
+        if raw != 0 {
+            Some(format!("ent:{clean_kind}_{raw:x}"))
+        } else {
+            let clean_name: String = self
+                .name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            Some(format!("ent:{clean_kind}_{clean_name}"))
         }
     }
 }
@@ -1560,6 +1649,46 @@ impl Document {
             };
         }
         world
+    }
+
+    /// World-space position in millimetres and XYZ Euler rotation in degrees.
+    ///
+    /// Kreate stores scene coordinates in metres; multiplying by `1000.0`
+    /// gives the millimetres expected by KOrchestra `layer:mech`, `get_scene`,
+    /// and `kreatec inspect --json`.
+    pub fn object_world_pose_mm_deg(&self, id: ObjectId) -> Option<([f64; 3], [f64; 3])> {
+        let obj = self.object(id)?;
+        let world = self.world_transform(id);
+        let trans = world.translation;
+        let rot = glam::DMat4::from(world).to_scale_rotation_translation().1;
+        let rot = if rot.is_finite() && rot.length_squared() > 1e-12 {
+            rot.normalize()
+        } else {
+            obj.transform.rotation
+        };
+        let euler = crate::animation::to_euler(rot);
+        let pos_mm = [trans.x * 1000.0, trans.y * 1000.0, trans.z * 1000.0];
+        let rot_deg = [
+            euler.x.to_degrees(),
+            euler.y.to_degrees(),
+            euler.z.to_degrees(),
+        ];
+        Some((pos_mm, rot_deg))
+    }
+
+    /// Slash-delimited hierarchy path from the root down to `id` (e.g. `"AssyCell/Stopper01"`).
+    pub fn object_hierarchy_path(&self, id: ObjectId) -> Option<String> {
+        self.object(id)?;
+        let mut names = Vec::new();
+        let mut current = Some(id);
+        for _ in 0..=self.objects.slot_count() {
+            let Some(next) = current else { break };
+            let Some(obj) = self.object(next) else { break };
+            names.push(obj.name.as_str());
+            current = obj.parent;
+        }
+        names.reverse();
+        Some(names.join("/"))
     }
 
     /// Depth-first traversal from the roots, parents before children.

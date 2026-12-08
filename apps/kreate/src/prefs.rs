@@ -80,6 +80,11 @@ pub fn keymap_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("keymap.toml"))
 }
 
+/// The KOrchestra integration settings file's path (`korchestra.json`).
+pub fn korchestra_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("korchestra.json"))
+}
+
 /// Writes `contents` to `path` atomically.
 ///
 /// Returns what went wrong, for the caller to report. The old file is never

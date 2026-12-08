@@ -3107,6 +3107,35 @@ prefs-tab-interface = 인터페이스
 prefs-tab-viewport = 뷰포트
 prefs-tab-ai = AI · API 키
 prefs-tab-keymap = 단축키
+prefs-tab-korchestra = KOrchestra
+korchestra-title = KOrchestra Live Hub 연동
+korchestra-desc = 공학 메타데이터가 지정된 기구 오브젝트를 파일 저장 또는 수동 동기화 시 KOrchestra로 전송합니다(드래그 중에는 전송하지 않음). 이미 동기화된 오브젝트를 삭제하면 전장 및 제어 레이어를 보호하기 위해 twin.orphan_entity를 호출합니다.
+korchestra-hub-url = 허브 URL
+korchestra-project-id = 프로젝트 ID
+korchestra-bearer-token = 인증 토큰 (Bearer)
+korchestra-save = 설정 저장
+korchestra-sync-now = 지금 동기화
+korchestra-not-configured = 동기화를 사용하려면 허브 URL과 0보다 큰 프로젝트 ID를 입력하세요.
+panel-korchestra = KOrchestra / 공학 속성
+korchestra-eng-kind = 공학 종류
+korchestra-entity-uid = 엔티티 UID
+korchestra-stroke-mm = 스트로크 (mm)
+korchestra-power-kw = 출력 (kW)
+korchestra-material = 재질 규격
+korchestra-kynex-template = Kynex 템플릿
+korchestra-apply = 적용
+korchestra-twin-status = 타 부서 트윈 상태
+korchestra-twin-orphaned = 허브에서 고아 상태 (전장/제어 레이어 보호 중)
+korchestra-twin-empty = 아직 수신된 CAE / 전장 / 시뮬레이션 상태가 없습니다.
+korchestra-layer-cae = 해석(CAE)
+korchestra-layer-elec = 전장(Elec)
+korchestra-layer-sim = 시뮬레이션(Sim)
+korchestra-layer-ctrl = 제어(Ctrl)
+korchestra-layer-doc = 문서(Doc)
+korchestra-status-saved = KOrchestra 설정을 저장했습니다.
+korchestra-status-syncing = KOrchestra와 동기화 중...
+korchestra-status-synced = KOrchestra 동기화 완료: 반영 { $patched }건, 보호 { $orphaned }건
+korchestra-status-sync-error = KOrchestra 동기화 오류 ({ $count }건): { $detail }
 
 
 

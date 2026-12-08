@@ -10,6 +10,27 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **KOrchestra Zero-Copy digital-twin integration**:
+  - Added optional `entity_uid`, `engineering_kind`, and `engineering_props`
+    (`stroke_mm`, `power_kw`, `material`, `kynex_template`, `mass_kg`,
+    `mount_points`, `extra`) to scene `Object`s with backward-compatible
+    `.kreate` serialization, exposed alongside `world_position_mm` and
+    `rotation_deg` in `kreate-mcp`'s `get_scene` and `kreatec inspect --json`.
+  - Added KOrchestra Live Hub preferences (`hub_url`, `project_id`,
+    `bearer_token`) and automatic `POST <hub>/mcp/design`
+    `twin.patch_layer(layer="mech")` synchronization on file save or manual
+    sync (never during interactive drags), plus `twin.orphan_entity` protection
+    when deleting previously synced objects.
+  - Added JSON-RPC `notifications/twin_patch` handling in `kreate-mcp` and a
+    live **KOrchestra / Engineering** section in the Object Inspector displaying
+    cross-department CAE safety factors, electrical PLC/terminal assignments,
+    and simulation collision counts.
+  - Added `mhub.info`, `mhub.artifact_export` (single-part STEP export with
+    SHA-256), and `mhub.snapshot` (PNG export) MCP tools to `kreate-mcp`.
+  - Added `--uid <uid>` single-part STEP extraction option to `kreatec convert`.
+
 ### Fixed
 
 - **Android mobile chat input & keyboard layout shake**: replaced the dummy
