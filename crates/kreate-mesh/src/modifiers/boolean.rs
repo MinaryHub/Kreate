@@ -24,7 +24,9 @@
 //! top of it tore. [`assemble`] puts that right: pieces are welded, every
 //! vertex lying on another piece's edge is put into that edge, and the pieces
 //! of one input face are merged back into as few polygons as stay simple.
-//! Attributes (UVs, materials) are not carried; the result is geometry.
+//! Face attributes (such as materials and smoothing) and corner attributes
+//! (such as UVs and vertex colours) are carried from each polygon's source face
+//! and barycentrically interpolated across clipped edges.
 //!
 //! Everything is in `f64` — a plane test in `f32` misclassifies points near a
 //! face, and a boolean is nothing but plane tests.
@@ -690,7 +692,7 @@ fn try_boolean_at_size(
         }
         Method::Auto => arrangement(a, b, op, &mut Budget::new())?,
     };
-    Ok(assemble(polygons, &untouched))
+    Ok(assemble(polygons, &untouched, a, b))
 }
 
 /// The polygons of `a` combined with `b` by binary space partitioning:
@@ -987,7 +989,12 @@ fn arrangement(
 const WELD: f64 = 1e-5;
 
 /// The BSP's polygons to a closed mesh: see the module docs.
-fn assemble(polygons: Vec<Polygon>, untouched: &[Option<Vec<DVec3>>]) -> MeshData {
+fn assemble(
+    polygons: Vec<Polygon>,
+    untouched: &[Option<Vec<DVec3>>],
+    a: &MeshData,
+    b: &MeshData,
+) -> MeshData {
     let mut welder = Welder::default();
     let mut pieces: Vec<(u32, Vec<u32>)> = Vec::with_capacity(polygons.len());
     // A face the other mesh comes nowhere near goes back as it came, once,
@@ -1028,9 +1035,11 @@ fn assemble(polygons: Vec<Polygon>, untouched: &[Option<Vec<DVec3>>]) -> MeshDat
     let positions = welder.positions;
     split_t_junctions(&positions, &mut pieces);
 
-    // The pieces of each input face, merged back together.
+    // The pieces of each input face, merged back together while preserving
+    // which input face they originated from so materials, smoothing, and UVs
+    // survive the cut.
     pieces.sort_by_key(|(source, _)| *source);
-    let mut faces: Vec<Vec<u32>> = Vec::new();
+    let mut sourced_faces: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut at = 0;
     while at < pieces.len() {
         let source = pieces[at].0;
@@ -1040,17 +1049,19 @@ fn assemble(polygons: Vec<Polygon>, untouched: &[Option<Vec<DVec3>>]) -> MeshDat
                 .take_while(|(s, _)| *s == source)
                 .count();
         let group: Vec<Vec<u32>> = pieces[at..end].iter().map(|(_, r)| r.clone()).collect();
-        faces.extend(merge_pieces(group));
+        for merged in merge_pieces(group) {
+            sourced_faces.push((source, merged));
+        }
         at = end;
     }
 
-    dissolve_straight_vertices(&positions, &mut faces);
-    let mut faces = simple_loops(faces);
+    dissolve_straight_vertices(&positions, &mut sourced_faces);
+    let mut sourced_faces = simple_loops(sourced_faces);
 
     // Only the vertices still in use, renumbered in the order faces meet them.
     let mut renumber = vec![u32::MAX; positions.len()];
     let mut kept: Vec<Vec3> = Vec::new();
-    for face in &mut faces {
+    for (_, face) in &mut sourced_faces {
         for v in face.iter_mut() {
             if renumber[*v as usize] == u32::MAX {
                 renumber[*v as usize] = kept.len() as u32;
@@ -1059,7 +1070,18 @@ fn assemble(polygons: Vec<Polygon>, untouched: &[Option<Vec<DVec3>>]) -> MeshDat
             *v = renumber[*v as usize];
         }
     }
-    let mesh = MeshData::from_faces(kept, &faces);
+    let mut face_sources: Vec<u32> = Vec::with_capacity(sourced_faces.len());
+    let mut face_offsets: Vec<u32> = Vec::with_capacity(sourced_faces.len() + 1);
+    let mut corner_verts: Vec<u32> = Vec::new();
+    face_offsets.push(0);
+    for (source, ring) in sourced_faces {
+        face_sources.push(source);
+        corner_verts.extend_from_slice(&ring);
+        face_offsets.push(corner_verts.len() as u32);
+    }
+    let mut mesh = MeshData::from_flat_faces(kept, face_offsets, corner_verts);
+    transfer_attributes(&mut mesh, &face_sources, a, b);
+
     // Pieces of different faces that came to lie in one plane — the shared
     // top of two boxes joined — merged, so the result is as tidy as it is
     // correct. Left as it was when the tidying cannot be done cleanly.
@@ -1103,10 +1125,10 @@ fn unmatched_edges(m: &MeshData) -> usize {
 /// point. A face may not name a vertex twice, so a repeat right after itself
 /// is dropped, and a ring that comes back to a vertex further on is cut there
 /// into the two rings it is.
-fn simple_loops(faces: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+fn simple_loops(faces: Vec<(u32, Vec<u32>)>) -> Vec<(u32, Vec<u32>)> {
     let mut out = Vec::with_capacity(faces.len());
     let mut work = faces;
-    while let Some(mut ring) = work.pop() {
+    while let Some((source, mut ring)) = work.pop() {
         ring.dedup();
         while ring.len() > 1 && ring.first() == ring.last() {
             ring.pop();
@@ -1121,13 +1143,13 @@ fn simple_loops(faces: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
                 .map(|d| (i, i + 1 + d))
         });
         match repeat {
-            None => out.push(ring),
+            None => out.push((source, ring)),
             Some((i, j)) => {
                 let inner = ring[i..j].to_vec();
                 let mut outer = ring[j..].to_vec();
                 outer.extend_from_slice(&ring[..i]);
-                work.push(inner);
-                work.push(outer);
+                work.push((source, inner));
+                work.push((source, outer));
             }
         }
     }
@@ -1357,9 +1379,9 @@ fn merge_two(p: &[u32], q: &[u32]) -> Option<Vec<u32>> {
 /// merge then made unnecessary. A vertex with exactly two neighbours, in line
 /// with them, is on one edge between two faces, so taking it out of both
 /// keeps the mesh closed.
-fn dissolve_straight_vertices(positions: &[DVec3], faces: &mut [Vec<u32>]) {
+fn dissolve_straight_vertices(positions: &[DVec3], faces: &mut [(u32, Vec<u32>)]) {
     let mut neighbours: Vec<Vec<u32>> = vec![Vec::new(); positions.len()];
-    for face in faces.iter() {
+    for (_, face) in faces.iter() {
         let n = face.len();
         for k in 0..n {
             let (a, b) = (face[k], face[(k + 1) % n]);
@@ -1383,16 +1405,411 @@ fn dissolve_straight_vertices(positions: &[DVec3], faces: &mut [Vec<u32>]) {
         .collect();
     // Out of every face or none: a face left too few corners keeps its own,
     // and the face across the edge has to keep them too.
-    for face in faces.iter() {
+    for (_, face) in faces.iter() {
         if face.iter().filter(|v| !straight[**v as usize]).count() < 3 {
             for v in face {
                 straight[*v as usize] = false;
             }
         }
     }
-    for face in faces.iter_mut() {
+    for (_, face) in faces.iter_mut() {
         face.retain(|v| !straight[*v as usize]);
     }
+}
+
+/// Transfers Face-domain attributes (such as `MATERIAL_INDEX` and `SMOOTH`)
+/// and Corner-domain attributes (such as `UV` and vertex colours) from the two
+/// operand meshes onto the boolean output using each output face's `source`
+/// face index.
+fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, b: &MeshData) {
+    use crate::attribute::{names, AttrData, AttrType, Domain};
+    use kreate_math::{Vec2, Vec4};
+    use std::sync::Arc;
+
+    let nf = mesh.num_faces() as usize;
+    let nc = mesh.num_corners() as usize;
+    if nf == 0 {
+        return;
+    }
+    let a_faces = a.num_faces();
+
+    // --- Face-domain attributes --------------------------------------------
+    let mut face_layers: Vec<(Box<str>, AttrType)> = Vec::new();
+    for src in [a, b] {
+        for layer in src.attributes().iter_domain(Domain::Face) {
+            if layer.name.as_ref() == names::SELECT_FACE {
+                continue;
+            }
+            if !face_layers.iter().any(|(n, _)| n == &layer.name) {
+                face_layers.push((layer.name.clone(), layer.data.ty()));
+            }
+        }
+    }
+
+    for (name, ty) in &face_layers {
+        let la = a.attributes().get(name.as_ref()).map(|l| &l.data);
+        let lb = b.attributes().get(name.as_ref()).map(|l| &l.data);
+        let data = match ty {
+            AttrType::F32 => {
+                let mut out = vec![0.0f32; nf];
+                for (out_f, &src) in face_sources.iter().enumerate() {
+                    let (layer, idx) = if src < a_faces {
+                        (la, src as usize)
+                    } else {
+                        (lb, (src - a_faces) as usize)
+                    };
+                    if let Some(AttrData::F32(v)) = layer {
+                        if let Some(&val) = v.get(idx) {
+                            out[out_f] = val;
+                        }
+                    }
+                }
+                AttrData::F32(Arc::new(out))
+            }
+            AttrType::F32x2 => {
+                let mut out = vec![Vec2::ZERO; nf];
+                for (out_f, &src) in face_sources.iter().enumerate() {
+                    let (layer, idx) = if src < a_faces {
+                        (la, src as usize)
+                    } else {
+                        (lb, (src - a_faces) as usize)
+                    };
+                    if let Some(AttrData::F32x2(v)) = layer {
+                        if let Some(&val) = v.get(idx) {
+                            out[out_f] = val;
+                        }
+                    }
+                }
+                AttrData::F32x2(Arc::new(out))
+            }
+            AttrType::F32x3 => {
+                let mut out = vec![Vec3::ZERO; nf];
+                for (out_f, &src) in face_sources.iter().enumerate() {
+                    let (layer, idx) = if src < a_faces {
+                        (la, src as usize)
+                    } else {
+                        (lb, (src - a_faces) as usize)
+                    };
+                    if let Some(AttrData::F32x3(v)) = layer {
+                        if let Some(&val) = v.get(idx) {
+                            out[out_f] = val;
+                        }
+                    }
+                }
+                AttrData::F32x3(Arc::new(out))
+            }
+            AttrType::F32x4 => {
+                let mut out = vec![Vec4::ZERO; nf];
+                for (out_f, &src) in face_sources.iter().enumerate() {
+                    let (layer, idx) = if src < a_faces {
+                        (la, src as usize)
+                    } else {
+                        (lb, (src - a_faces) as usize)
+                    };
+                    if let Some(AttrData::F32x4(v)) = layer {
+                        if let Some(&val) = v.get(idx) {
+                            out[out_f] = val;
+                        }
+                    }
+                }
+                AttrData::F32x4(Arc::new(out))
+            }
+            AttrType::I32 => {
+                let mut out = vec![0i32; nf];
+                for (out_f, &src) in face_sources.iter().enumerate() {
+                    let (layer, idx) = if src < a_faces {
+                        (la, src as usize)
+                    } else {
+                        (lb, (src - a_faces) as usize)
+                    };
+                    if let Some(AttrData::I32(v)) = layer {
+                        if let Some(&val) = v.get(idx) {
+                            out[out_f] = val;
+                        }
+                    }
+                }
+                AttrData::I32(Arc::new(out))
+            }
+            AttrType::Bool => {
+                let mut out = vec![false; nf];
+                for (out_f, &src) in face_sources.iter().enumerate() {
+                    let (layer, idx) = if src < a_faces {
+                        (la, src as usize)
+                    } else {
+                        (lb, (src - a_faces) as usize)
+                    };
+                    if let Some(AttrData::Bool(v)) = layer {
+                        if let Some(&val) = v.get(idx) {
+                            out[out_f] = val;
+                        }
+                    }
+                }
+                AttrData::Bool(Arc::new(out))
+            }
+            AttrType::U8x4 => {
+                let mut out = vec![[0u8; 4]; nf];
+                for (out_f, &src) in face_sources.iter().enumerate() {
+                    let (layer, idx) = if src < a_faces {
+                        (la, src as usize)
+                    } else {
+                        (lb, (src - a_faces) as usize)
+                    };
+                    if let Some(AttrData::U8x4(v)) = layer {
+                        if let Some(&val) = v.get(idx) {
+                            out[out_f] = val;
+                        }
+                    }
+                }
+                AttrData::U8x4(Arc::new(out))
+            }
+        };
+        mesh.attributes_mut()
+            .insert(name.as_ref(), Domain::Face, data);
+    }
+
+    // --- Corner-domain attributes (UVs, colours, etc.) ---------------------
+    let mut corner_layers: Vec<(Box<str>, AttrType)> = Vec::new();
+    for src in [a, b] {
+        for layer in src.attributes().iter_domain(Domain::Corner) {
+            if !corner_layers.iter().any(|(n, _)| n == &layer.name) {
+                corner_layers.push((layer.name.clone(), layer.data.ty()));
+            }
+        }
+    }
+    if corner_layers.is_empty() {
+        return;
+    }
+
+    // Precompute per-output-corner barycentric source samples once, then
+    // evaluate every corner attribute layer from them.
+    #[derive(Clone, Copy)]
+    struct CornerSample {
+        from_b: bool,
+        c0: usize,
+        c1: usize,
+        c2: usize,
+        w0: f32,
+        w1: f32,
+        w2: f32,
+    }
+
+    let out_positions = mesh.positions();
+    let mut samples: Vec<CornerSample> = Vec::with_capacity(nc);
+    for (out_f, &src) in face_sources.iter().enumerate() {
+        let from_b = src >= a_faces;
+        let (src_mesh, src_face) = if from_b { (b, src - a_faces) } else { (a, src) };
+        let src_ring = src_mesh.face_verts(src_face);
+        let src_corners = src_mesh.face_corner_range(src_face);
+        let src_pos = src_mesh.positions();
+        let out_ring = mesh.face_verts(out_f as u32);
+        for &v in out_ring {
+            let p = out_positions[v as usize];
+            let (c0, c1, c2, w0, w1, w2) =
+                barycentric_on_face(p, src_ring, src_pos, src_corners.start);
+            samples.push(CornerSample {
+                from_b,
+                c0,
+                c1,
+                c2,
+                w0,
+                w1,
+                w2,
+            });
+        }
+    }
+
+    for (name, ty) in &corner_layers {
+        let la = a.attributes().get(name.as_ref()).map(|l| &l.data);
+        let lb = b.attributes().get(name.as_ref()).map(|l| &l.data);
+        let data = match ty {
+            AttrType::F32 => {
+                let mut out = vec![0.0f32; nc];
+                for (i, s) in samples.iter().enumerate() {
+                    if let Some(AttrData::F32(v)) = if s.from_b { lb } else { la } {
+                        if s.c0 < v.len() && s.c1 < v.len() && s.c2 < v.len() {
+                            out[i] = v[s.c0] * s.w0 + v[s.c1] * s.w1 + v[s.c2] * s.w2;
+                        }
+                    }
+                }
+                AttrData::F32(Arc::new(out))
+            }
+            AttrType::F32x2 => {
+                let mut out = vec![Vec2::ZERO; nc];
+                for (i, s) in samples.iter().enumerate() {
+                    if let Some(AttrData::F32x2(v)) = if s.from_b { lb } else { la } {
+                        if s.c0 < v.len() && s.c1 < v.len() && s.c2 < v.len() {
+                            out[i] = v[s.c0] * s.w0 + v[s.c1] * s.w1 + v[s.c2] * s.w2;
+                        }
+                    }
+                }
+                AttrData::F32x2(Arc::new(out))
+            }
+            AttrType::F32x3 => {
+                let mut out = vec![Vec3::ZERO; nc];
+                for (i, s) in samples.iter().enumerate() {
+                    if let Some(AttrData::F32x3(v)) = if s.from_b { lb } else { la } {
+                        if s.c0 < v.len() && s.c1 < v.len() && s.c2 < v.len() {
+                            out[i] = v[s.c0] * s.w0 + v[s.c1] * s.w1 + v[s.c2] * s.w2;
+                        }
+                    }
+                }
+                AttrData::F32x3(Arc::new(out))
+            }
+            AttrType::F32x4 => {
+                let mut out = vec![Vec4::ZERO; nc];
+                for (i, s) in samples.iter().enumerate() {
+                    if let Some(AttrData::F32x4(v)) = if s.from_b { lb } else { la } {
+                        if s.c0 < v.len() && s.c1 < v.len() && s.c2 < v.len() {
+                            out[i] = v[s.c0] * s.w0 + v[s.c1] * s.w1 + v[s.c2] * s.w2;
+                        }
+                    }
+                }
+                AttrData::F32x4(Arc::new(out))
+            }
+            AttrType::I32 => {
+                let mut out = vec![0i32; nc];
+                for (i, s) in samples.iter().enumerate() {
+                    if let Some(AttrData::I32(v)) = if s.from_b { lb } else { la } {
+                        let pick = dominant_corner(s.c0, s.c1, s.c2, s.w0, s.w1, s.w2);
+                        if let Some(&val) = v.get(pick) {
+                            out[i] = val;
+                        }
+                    }
+                }
+                AttrData::I32(Arc::new(out))
+            }
+            AttrType::Bool => {
+                let mut out = vec![false; nc];
+                for (i, s) in samples.iter().enumerate() {
+                    if let Some(AttrData::Bool(v)) = if s.from_b { lb } else { la } {
+                        let pick = dominant_corner(s.c0, s.c1, s.c2, s.w0, s.w1, s.w2);
+                        if let Some(&val) = v.get(pick) {
+                            out[i] = val;
+                        }
+                    }
+                }
+                AttrData::Bool(Arc::new(out))
+            }
+            AttrType::U8x4 => {
+                let mut out = vec![[0u8; 4]; nc];
+                for (i, s) in samples.iter().enumerate() {
+                    if let Some(AttrData::U8x4(v)) = if s.from_b { lb } else { la } {
+                        if s.c0 < v.len() && s.c1 < v.len() && s.c2 < v.len() {
+                            let (a0, a1, a2) = (v[s.c0], v[s.c1], v[s.c2]);
+                            out[i] = std::array::from_fn(|ch| {
+                                (a0[ch] as f32 * s.w0 + a1[ch] as f32 * s.w1 + a2[ch] as f32 * s.w2)
+                                    .round()
+                                    .clamp(0.0, 255.0) as u8
+                            });
+                        }
+                    }
+                }
+                AttrData::U8x4(Arc::new(out))
+            }
+        };
+        mesh.attributes_mut()
+            .insert(name.as_ref(), Domain::Corner, data);
+    }
+}
+
+fn dominant_corner(c0: usize, c1: usize, c2: usize, w0: f32, w1: f32, w2: f32) -> usize {
+    if w0 >= w1 && w0 >= w2 {
+        c0
+    } else if w1 >= w2 {
+        c1
+    } else {
+        c2
+    }
+}
+
+/// Computes barycentric corner indices and weights `(c0, c1, c2, w0, w1, w2)`
+/// for a 3D point `p` lying on (or near) a source n-gon face.
+fn barycentric_on_face(
+    p: Vec3,
+    ring: &[u32],
+    positions: &[Vec3],
+    corner_start: usize,
+) -> (usize, usize, usize, f32, f32, f32) {
+    let n = ring.len();
+    if n == 0 {
+        return (0, 0, 0, 1.0, 0.0, 0.0);
+    }
+    // Fast exact match for original / welded vertices so untouched corners keep
+    // bit-exact UVs.
+    let mut nearest_k = 0usize;
+    let mut nearest_d2 = f32::INFINITY;
+    for (k, &v) in ring.iter().enumerate() {
+        let d2 = positions[v as usize].distance_squared(p);
+        if d2 <= 1e-8 {
+            let c = corner_start + k;
+            return (c, c, c, 1.0, 0.0, 0.0);
+        }
+        if d2 < nearest_d2 {
+            nearest_d2 = d2;
+            nearest_k = k;
+        }
+    }
+    if n < 3 {
+        let c = corner_start + nearest_k;
+        return (c, c, c, 1.0, 0.0, 0.0);
+    }
+
+    let p0 = positions[ring[0] as usize].as_dvec3();
+    let pd = p.as_dvec3();
+    let mut best = (
+        corner_start + nearest_k,
+        corner_start + nearest_k,
+        corner_start + nearest_k,
+        1.0f32,
+        0.0f32,
+        0.0f32,
+    );
+    let mut best_err = f64::INFINITY;
+
+    for t in 1..n - 1 {
+        let p1 = positions[ring[t] as usize].as_dvec3();
+        let p2 = positions[ring[t + 1] as usize].as_dvec3();
+        let v0 = p1 - p0;
+        let v1 = p2 - p0;
+        let v2 = pd - p0;
+        let d00 = v0.dot(v0);
+        let d01 = v0.dot(v1);
+        let d11 = v1.dot(v1);
+        let denom = d00 * d11 - d01 * d01;
+        if denom.abs() < 1e-16 {
+            continue;
+        }
+        let d20 = v2.dot(v0);
+        let d21 = v2.dot(v1);
+        let w1 = (d11 * d20 - d01 * d21) / denom;
+        let w2 = (d00 * d21 - d01 * d20) / denom;
+        let w0 = 1.0 - w1 - w2;
+        let err = (-w0).max(0.0) + (-w1).max(0.0) + (-w2).max(0.0);
+        if err < best_err {
+            best_err = err;
+            let cw0 = w0.clamp(0.0, 1.0);
+            let cw1 = w1.clamp(0.0, 1.0);
+            let cw2 = w2.clamp(0.0, 1.0);
+            let sum = cw0 + cw1 + cw2;
+            let (nw0, nw1, nw2) = if sum > 1e-12 {
+                ((cw0 / sum) as f32, (cw1 / sum) as f32, (cw2 / sum) as f32)
+            } else {
+                (1.0, 0.0, 0.0)
+            };
+            best = (
+                corner_start,
+                corner_start + t,
+                corner_start + t + 1,
+                nw0,
+                nw1,
+                nw2,
+            );
+            if err <= 1e-5 {
+                break;
+            }
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -1604,11 +2021,15 @@ mod tests {
     #[test]
     fn a_ring_through_one_vertex_twice_becomes_two_faces() {
         // A bow tie through vertex 0, and a doubled corner.
-        let mut loops = simple_loops(vec![vec![0, 1, 2, 0, 3, 4], vec![5, 6, 6, 7, 5]]);
-        for l in &mut loops {
-            let at = l.iter().position(|v| v == l.iter().min().unwrap()).unwrap();
-            l.rotate_left(at);
-        }
+        let mut loops: Vec<Vec<u32>> =
+            simple_loops(vec![(0, vec![0, 1, 2, 0, 3, 4]), (1, vec![5, 6, 6, 7, 5])])
+                .into_iter()
+                .map(|(_, mut l)| {
+                    let at = l.iter().position(|v| v == l.iter().min().unwrap()).unwrap();
+                    l.rotate_left(at);
+                    l
+                })
+                .collect();
         loops.sort();
         assert_eq!(loops, vec![vec![0, 1, 2], vec![0, 3, 4], vec![5, 6, 7]]);
     }
@@ -1934,5 +2355,76 @@ mod tests {
         assert!((volume(&out) - 12.0).abs() < 1e-3, "{}", volume(&out));
         assert_eq!(out.num_faces(), 6, "a box has six sides");
         assert_eq!(out.validate(), Vec::new());
+    }
+
+    #[test]
+    fn boolean_preserves_uv_material_and_smooth_attributes() {
+        use crate::attribute::{names, AttrData, Domain};
+        use std::sync::Arc;
+
+        let mut a = primitives::cube(2.0);
+        let na = a.num_faces() as usize;
+        a.attributes_mut().insert(
+            names::MATERIAL_INDEX,
+            Domain::Face,
+            AttrData::I32(Arc::new(vec![0; na])),
+        );
+        a.attributes_mut().insert(
+            names::SHADE_SMOOTH,
+            Domain::Face,
+            AttrData::Bool(Arc::new(vec![false; na])),
+        );
+
+        let mut b = moved(primitives::cube(1.0), Vec3::new(0.75, 0.0, 0.0));
+        let nb = b.num_faces() as usize;
+        b.attributes_mut().insert(
+            names::MATERIAL_INDEX,
+            Domain::Face,
+            AttrData::I32(Arc::new(vec![1; nb])),
+        );
+        b.attributes_mut().insert(
+            names::SHADE_SMOOTH,
+            Domain::Face,
+            AttrData::Bool(Arc::new(vec![true; nb])),
+        );
+
+        let diff = boolean(&a, &b, BooleanOp::Difference);
+        assert_eq!(diff.validate(), Vec::new());
+
+        let mats = diff
+            .attributes()
+            .get_i32(names::MATERIAL_INDEX)
+            .expect("MATERIAL_INDEX preserved");
+        assert_eq!(mats.len(), diff.num_faces() as usize);
+        assert!(mats.contains(&0), "A faces keep material 0");
+        assert!(mats.contains(&1), "cut wall faces from B keep material 1");
+
+        let smooths = diff
+            .attributes()
+            .get_bool(names::SHADE_SMOOTH)
+            .expect("SHADE_SMOOTH preserved");
+        assert_eq!(smooths.len(), diff.num_faces() as usize);
+        assert!(smooths.contains(&false));
+        assert!(smooths.contains(&true));
+
+        let uvs = diff
+            .attributes()
+            .get_f32x2(names::UV)
+            .expect("UV preserved");
+        assert_eq!(uvs.len(), diff.num_corners() as usize);
+        // Every corner UV is finite and within [0, 1] (interpolated from unit square faces).
+        assert!(
+            uvs.iter().all(|uv| uv.is_finite()
+                && uv.x >= -1e-4
+                && uv.x <= 1.0001
+                && uv.y >= -1e-4
+                && uv.y <= 1.0001),
+            "UVs must stay interpolated within [0, 1]"
+        );
+        // Must not be collapsed to all zeros.
+        assert!(
+            uvs.iter().any(|uv| uv.x > 0.2 && uv.y > 0.2),
+            "UVs must preserve non-trivial coordinates"
+        );
     }
 }

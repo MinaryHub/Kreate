@@ -21605,7 +21605,7 @@ fn draw_export_dialog(ctx: &egui::Context, state: &mut ShellState, doc: &Documen
     let supports_scope = !matches!(ext, Some("urdf" | "csv" | "dxf"));
     let supports_unit = !matches!(
         ext,
-        Some("glb" | "gltf" | "usd" | "usda" | "usdc" | "usdz" | "urdf" | "csv")
+        Some("glb" | "gltf" | "fbx" | "usd" | "usda" | "usdc" | "usdz" | "urdf" | "csv")
     );
     let scope_lbl = state.catalog.get("export-scope");
     let scope_vis = state.catalog.get("export-scope-visible");

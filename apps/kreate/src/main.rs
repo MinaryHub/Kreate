@@ -11738,6 +11738,11 @@ impl App {
                     Err(e) => Err(e),
                 }
             }
+            "fbx" => {
+                let (bytes, more) = kreate_io::write_fbx(&scene);
+                notes.extend(more);
+                Ok(bytes)
+            }
             "usdz" => {
                 let (bytes, more) = kreate_io::usd::write_usdz(&scene);
                 notes.extend(more);

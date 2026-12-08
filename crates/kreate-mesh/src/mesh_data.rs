@@ -157,6 +157,32 @@ impl MeshData {
         mesh
     }
 
+    /// Builds a mesh from flat CSR face arrays (`face_offsets`, `corner_verts`)
+    /// without allocating an intermediate `Vec<u32>` per face.
+    pub fn from_flat_faces(
+        positions: Vec<Vec3>,
+        face_offsets: Vec<u32>,
+        corner_verts: Vec<u32>,
+    ) -> Self {
+        let mut attributes = AttributeStore::new();
+        let num_verts = positions.len() as u32;
+        attributes.insert(
+            names::POSITION,
+            Domain::Point,
+            AttrData::F32x3(Arc::new(positions)),
+        );
+
+        let mut mesh = Self {
+            num_verts,
+            face_offsets: Arc::new(face_offsets),
+            corner_verts: Arc::new(corner_verts),
+            edges: Arc::new(Vec::new()),
+            attributes,
+        };
+        mesh.rebuild_edges();
+        mesh
+    }
+
     /// Builds a mesh straight from its CSR arrays, validating them first.
     ///
     /// What a deserialiser needs. The alternative, going through

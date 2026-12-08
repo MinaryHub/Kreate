@@ -30,9 +30,16 @@ pub fn limited_dissolve(mesh: &mut BMesh, angle: f32) -> Result<usize, BmError> 
             .and_then(|m| m.get(slot(f)).copied())
             .unwrap_or(0)
     };
+    let smooth = |f: FaceId| {
+        mesh.attributes()
+            .get_bool(names::SHADE_SMOOTH)
+            .and_then(|s| s.get(slot(f)).copied())
+            .unwrap_or(false)
+    };
     let cos = angle.cos();
 
-    // Union-find over the faces, joined only across flat edges.
+    // Union-find over the faces, joined only across flat edges that agree on
+    // material and smoothing.
     let mut parent: Vec<usize> = (0..slots).collect();
     fn root(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -50,7 +57,7 @@ pub fn limited_dissolve(mesh: &mut BMesh, angle: f32) -> Result<usize, BmError> 
         if na == kreate_math::Vec3::ZERO || nb == kreate_math::Vec3::ZERO {
             continue;
         }
-        if na.dot(nb) >= cos && material(a) == material(b) {
+        if na.dot(nb) >= cos && material(a) == material(b) && smooth(a) == smooth(b) {
             let (ra, rb) = (root(&mut parent, slot(a)), root(&mut parent, slot(b)));
             if ra != rb {
                 parent[ra] = rb;

@@ -10,6 +10,25 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **Binary FBX 7.4 export (`.fbx`)**: added full-scene Binary FBX 7.4 export
+  (with n-gons, normals, UVs, per-polygon materials, embedded PNG diffuse
+  textures, node hierarchy, cameras, lights, skinning clusters, and keyframe
+  animations) across **File ▸ Export** and `kreatec convert`.
+
+### Changed
+
+- **Boolean UV, material & smoothing preservation**: `boolean` (`Union`,
+  `Difference`, `Intersect`) now carries face attributes (`material_index`,
+  `shade_smooth`) and barycentrically interpolates corner attributes (`uv`,
+  vertex colour) across cut polygons instead of discarding them.
+- **Parallel zero-alloc Catmull–Clark subdivision**: parallelized face, edge,
+  and vertex evaluation with Rayon, replaced `Vec<Vec<u32>>` per-quad and
+  per-vertex adjacency allocations with linear counting-sort CSR arrays and
+  `MeshData::from_flat_faces`, and removed per-vertex heap allocations in
+  `vertex_point`.
+
 ## [0.22.0] - 2026-12-08
 
 ### Added

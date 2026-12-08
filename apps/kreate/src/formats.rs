@@ -83,6 +83,10 @@ pub const EXPORT: &[Format] = &[
         extensions: &["gltf"],
     },
     Format {
+        name: "FBX (binary 7.4)",
+        extensions: &["fbx"],
+    },
+    Format {
         name: "Wavefront OBJ",
         extensions: &["obj"],
     },

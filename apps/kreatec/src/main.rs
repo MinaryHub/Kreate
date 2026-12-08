@@ -30,9 +30,9 @@ USAGE:
     kreatec textconv <file>                     Stable text rendering, for git
 
 FORMATS:
-    Read & write: .kreate, .obj, .stl, .gltf, .glb, .usd, .usda, .usdc, .usdz,
-                  .step, .stp, .3mf, .urdf
-    Read:         .fbx, .dxf, .ply, .off, .dae
+    Read & write: .kreate, .obj, .stl, .gltf, .glb, .fbx, .usd, .usda, .usdc,
+                  .usdz, .step, .stp, .3mf, .urdf
+    Read:         .dxf, .ply, .off, .dae
 
     .kreate is the native format and carries the full scene: objects,
     hierarchy, transforms, CAD features, 2D drawings and shared datablocks.
@@ -1028,6 +1028,28 @@ fn convert(
             ..GltfExportOptions::default()
         };
         let (bytes, more) = write_gltf_scene(&scene, &gltf);
+        notes.extend(more);
+        for note in &notes {
+            println!("  note: {note:?}");
+        }
+        std::fs::write(dst, bytes).map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
+        println!(
+            "wrote {} ({} object(s), {} mesh(es))",
+            dst.display(),
+            opened.document.object_count(),
+            named_meshes(&opened.document).len()
+        );
+        return Ok(());
+    }
+
+    // Full-scene Binary FBX 7.4 export (.fbx).
+    if dst
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("fbx"))
+        && uid_filter.is_none()
+    {
+        let (scene, mut notes) = scene_from_document(&opened.document);
+        let (bytes, more) = kreate_io::write_fbx(&scene);
         notes.extend(more);
         for note in &notes {
             println!("  note: {note:?}");

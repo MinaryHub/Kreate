@@ -57,9 +57,14 @@
 //!   texture distortion lower on curved surfaces and is worth having later.
 
 use kreate_math::Vec3;
+use rayon::prelude::*;
 
 use crate::attribute::{names, Domain};
 use crate::MeshData;
+
+/// Face count threshold above which subdivision passes fan out across Rayon
+/// worker threads. Below this, serial loops avoid scheduling overhead.
+const PAR_THRESHOLD: usize = 2048;
 
 /// How many levels a crease just under 1 stays sharp for. A crease of `c`
 /// below 1 has a sharpness of `c * CREASE_LEVELS`, and each level of
@@ -95,7 +100,9 @@ pub fn subdivide_once(input: &MeshData) -> MeshData {
     }
 
     let positions = input.positions();
+    let edges = input.edges();
     let topology = Topology::of(input);
+    let parallel = nf >= PAR_THRESHOLD;
 
     // Output vertices in three blocks: the moved originals, then one per edge,
     // then one per face. A fixed layout rather than an incremental push, because
@@ -103,40 +110,53 @@ pub fn subdivide_once(input: &MeshData) -> MeshData {
     // "vertex 7's edge point" has to mean the same thing everywhere.
     let face_base = nv + ne;
 
-    let face_points: Vec<Vec3> = (0..nf)
-        .map(|f| {
-            let ring = input.face_verts(f as u32);
-            if ring.is_empty() {
-                return Vec3::ZERO;
-            }
-            ring.iter().map(|v| positions[*v as usize]).sum::<Vec3>() / ring.len() as f32
-        })
-        .collect();
+    let compute_face_point = |f: usize| -> Vec3 {
+        let ring = input.face_verts(f as u32);
+        if ring.is_empty() {
+            return Vec3::ZERO;
+        }
+        ring.iter().map(|v| positions[*v as usize]).sum::<Vec3>() / ring.len() as f32
+    };
+    let face_points: Vec<Vec3> = if parallel {
+        (0..nf).into_par_iter().map(compute_face_point).collect()
+    } else {
+        (0..nf).map(compute_face_point).collect()
+    };
 
-    let edge_points: Vec<Vec3> = (0..ne)
-        .map(|e| {
-            let [a, b] = input.edges()[e];
-            let midpoint = (positions[a as usize] + positions[b as usize]) * 0.5;
-            // A sharp or boundary edge takes the midpoint: its point must lie on
-            // the polyline, or the crease is not a crease. An interior smooth
-            // edge is pulled toward the two faces it joins; a partly sharp one
-            // goes part of the way.
-            let sharpness = topology.sharpness[e];
-            if sharpness >= 1.0 || topology.edge_face_count[e] != 2 {
-                return midpoint;
-            }
-            let smooth = (positions[a as usize]
-                + positions[b as usize]
-                + face_points[topology.edge_faces[e][0] as usize]
-                + face_points[topology.edge_faces[e][1] as usize])
-                * 0.25;
-            smooth.lerp(midpoint, sharpness)
-        })
-        .collect();
+    let compute_edge_point = |e: usize| -> Vec3 {
+        let [a, b] = edges[e];
+        let midpoint = (positions[a as usize] + positions[b as usize]) * 0.5;
+        // A sharp or boundary edge takes the midpoint: its point must lie on
+        // the polyline, or the crease is not a crease. An interior smooth
+        // edge is pulled toward the two faces it joins; a partly sharp one
+        // goes part of the way.
+        let sharpness = topology.sharpness[e];
+        if sharpness >= 1.0 || topology.edge_face_count[e] != 2 {
+            return midpoint;
+        }
+        let smooth = (positions[a as usize]
+            + positions[b as usize]
+            + face_points[topology.edge_faces[e][0] as usize]
+            + face_points[topology.edge_faces[e][1] as usize])
+            * 0.25;
+        smooth.lerp(midpoint, sharpness)
+    };
+    let edge_points: Vec<Vec3> = if parallel {
+        (0..ne).into_par_iter().map(compute_edge_point).collect()
+    } else {
+        (0..ne).map(compute_edge_point).collect()
+    };
 
-    let vertex_points: Vec<Vec3> = (0..nv)
-        .map(|v| vertex_point(input, &topology, &face_points, v))
-        .collect();
+    let vertex_points: Vec<Vec3> = if parallel {
+        (0..nv)
+            .into_par_iter()
+            .map(|v| vertex_point(input, &topology, &face_points, v))
+            .collect()
+    } else {
+        (0..nv)
+            .map(|v| vertex_point(input, &topology, &face_points, v))
+            .collect()
+    };
 
     let mut out_positions = Vec::with_capacity(nv + ne + nf);
     out_positions.extend(vertex_points);
@@ -146,12 +166,53 @@ pub fn subdivide_once(input: &MeshData) -> MeshData {
     // Every n-gon becomes n quads, each spanning a corner: the vertex, the edge
     // point ahead of it, the face point, and the edge point behind. Wound in that
     // order so the quads keep the original face's orientation.
-    let mut faces: Vec<Vec<u32>> = Vec::with_capacity(input.num_corners() as usize);
+    let has_corner_attrs = input
+        .attributes()
+        .iter_domain(Domain::Corner)
+        .next()
+        .is_some();
+    let has_face_attrs = input
+        .attributes()
+        .iter_domain(Domain::Face)
+        .next()
+        .is_some();
+
+    let mut total_quads = 0usize;
+    let mut total_corner_sources = 0usize;
+    for f in 0..nf {
+        let n = input.face_verts(f as u32).len();
+        if n >= 3 {
+            total_quads += n;
+            if has_corner_attrs {
+                // Per quad: 1 + 2 + n + 2 = n + 5 source entries.
+                total_corner_sources += n * (n + 5);
+            }
+        }
+    }
+
+    let mut face_offsets: Vec<u32> = Vec::with_capacity(total_quads + 1);
+    let mut corner_verts: Vec<u32> = Vec::with_capacity(total_quads * 4);
+    face_offsets.push(0);
+
     // Source corners per output corner, for interpolating corner data.
-    let mut corner_offsets: Vec<u32> = vec![0];
-    let mut corner_sources: Vec<u32> = Vec::new();
+    let mut corner_offsets: Vec<u32> = if has_corner_attrs {
+        let mut v = Vec::with_capacity(total_quads * 4 + 1);
+        v.push(0);
+        v
+    } else {
+        Vec::new()
+    };
+    let mut corner_sources: Vec<u32> = if has_corner_attrs {
+        Vec::with_capacity(total_corner_sources)
+    } else {
+        Vec::new()
+    };
     // Source face per output face.
-    let mut face_order: Vec<u32> = Vec::with_capacity(faces.capacity());
+    let mut face_order: Vec<u32> = if has_face_attrs {
+        Vec::with_capacity(total_quads)
+    } else {
+        Vec::new()
+    };
 
     for f in 0..nf {
         let ring = input.face_verts(f as u32);
@@ -160,6 +221,7 @@ pub fn subdivide_once(input: &MeshData) -> MeshData {
         if n < 3 {
             continue;
         }
+        let face_pt = (face_base + f) as u32;
         #[allow(clippy::needless_range_loop)]
         for i in 0..n {
             // The index is the subject here, not the vertex: the body also walks
@@ -168,34 +230,46 @@ pub fn subdivide_once(input: &MeshData) -> MeshData {
             let next = (i + 1) % n;
             let ahead = topology.corner_edge[corners.start + i] as usize;
             let behind = topology.corner_edge[corners.start + previous] as usize;
-            faces.push(vec![
+            corner_verts.extend_from_slice(&[
                 ring[i],
                 (nv + ahead) as u32,
-                (face_base + f) as u32,
+                face_pt,
                 (nv + behind) as u32,
             ]);
-            face_order.push(f as u32);
+            face_offsets.push(corner_verts.len() as u32);
 
-            let c = |k: usize| (corners.start + k) as u32;
-            // The corner sitting on an original vertex takes that corner's value
-            // exactly; the two on edge points take the mean of the corners either
-            // side; the one at the centre takes the mean of the whole face.
-            let quad: [&[u32]; 4] = [&[c(i)], &[c(i), c(next)], &[], &[c(previous), c(i)]];
-            for (slot, sources) in quad.iter().enumerate() {
-                if slot == 2 {
-                    corner_sources.extend((0..n).map(c));
-                } else {
-                    corner_sources.extend_from_slice(sources);
-                }
+            if has_face_attrs {
+                face_order.push(f as u32);
+            }
+
+            if has_corner_attrs {
+                let c = |k: usize| (corners.start + k) as u32;
+                // The corner sitting on an original vertex takes that corner's value
+                // exactly; the two on edge points take the mean of the corners either
+                // side; the one at the centre takes the mean of the whole face.
+                corner_sources.push(c(i));
+                corner_offsets.push(corner_sources.len() as u32);
+
+                corner_sources.extend_from_slice(&[c(i), c(next)]);
+                corner_offsets.push(corner_sources.len() as u32);
+
+                corner_sources.extend((0..n).map(c));
+                corner_offsets.push(corner_sources.len() as u32);
+
+                corner_sources.extend_from_slice(&[c(previous), c(i)]);
                 corner_offsets.push(corner_sources.len() as u32);
             }
         }
     }
 
-    let mut out = MeshData::from_faces(out_positions, &faces);
+    let mut out = MeshData::from_flat_faces(out_positions, face_offsets, corner_verts);
     carry_point_data(&mut out, input, &topology);
-    carry_corner_data(&mut out, input, &corner_offsets, &corner_sources);
-    carry_face_data(&mut out, input, &face_order);
+    if has_corner_attrs {
+        carry_corner_data(&mut out, input, &corner_offsets, &corner_sources);
+    }
+    if has_face_attrs {
+        carry_face_data(&mut out, input, &face_order);
+    }
     carry_edge_data(&mut out, input, nv, ne);
     // A partial crease spends a level's worth of its sharpness.
     if let Some(crease) = out.attributes_mut().make_mut_f32(names::CREASE) {
@@ -213,18 +287,25 @@ fn vertex_point(input: &MeshData, topology: &Topology, face_points: &[Vec3], v: 
     let edges = topology.vertex_edges(v);
     let valence = edges.len();
 
+    let mut sharp_count = 0usize;
+    let mut sharp_two = [0u32; 2];
+    let mut sharpness_sum = 0.0f32;
+    for &e in edges {
+        if topology.creased(e as usize) {
+            if sharp_count < 2 {
+                sharp_two[sharp_count] = e;
+            }
+            sharp_count += 1;
+            sharpness_sum += topology.edge_sharpness(e as usize);
+        }
+    }
+
     // A vertex with fewer than three edges has no neighbourhood to average over
     // — a wire end, or a lone point. Leaving it alone is the only answer that is
     // not arbitrary.
-    if valence < 3 && topology.sharp_at(v) < 2 {
+    if valence < 3 && sharp_count < 2 {
         return here;
     }
-
-    let sharp: Vec<u32> = edges
-        .iter()
-        .copied()
-        .filter(|e| topology.creased(*e as usize))
-        .collect();
 
     // Three or more creases meeting is a corner: it stays put. Anything else
     // rounds it off, and a cube whose corners have been creased on all three
@@ -233,12 +314,12 @@ fn vertex_point(input: &MeshData, topology: &Topology, face_points: &[Vec3], v: 
     // Exactly two: the vertex lies along a crease or a boundary, and follows the
     // cubic B-spline curve through its two neighbours. Without this an open mesh
     // shrinks away from its own border on every level.
-    let rule = match sharp.len() {
+    let rule = match sharp_count {
         0 | 1 => None,
         2 => {
             let mut sum = here * 6.0;
-            for e in &sharp {
-                let [a, b] = input.edges()[*e as usize];
+            for e in sharp_two {
+                let [a, b] = input.edges()[e as usize];
                 let other = if a as usize == v { b } else { a };
                 sum += positions[other as usize];
             }
@@ -248,14 +329,10 @@ fn vertex_point(input: &MeshData, topology: &Topology, face_points: &[Vec3], v: 
     };
     // How sharp the vertex is: its creased edges' average, where a boundary or
     // a full crease is sharp outright.
-    let sharpness = if sharp.is_empty() {
+    let sharpness = if sharp_count == 0 {
         0.0
     } else {
-        sharp
-            .iter()
-            .map(|e| topology.edge_sharpness(*e as usize))
-            .sum::<f32>()
-            / sharp.len() as f32
+        sharpness_sum / sharp_count as f32
     };
     match rule {
         Some(rule) if sharpness >= 1.0 => return rule,
@@ -318,42 +395,19 @@ impl Topology {
         let ne = input.num_edges() as usize;
         let nf = input.num_faces() as usize;
 
-        // Edges by sorted vertex pair, with binary search rather than a hash
-        // map: the output geometry depends on this lookup, and a hasher with a
-        // per-run seed would make the result depend on which run it was.
-        let mut by_pair: Vec<([u32; 2], u32)> = input
-            .edges()
-            .iter()
-            .enumerate()
-            .map(|(i, [a, b])| {
-                let mut key = [*a, *b];
-                key.sort_unstable();
-                (key, i as u32)
-            })
-            .collect();
-        by_pair.sort_unstable();
-        let find = |a: u32, b: u32| -> Option<u32> {
-            let mut key = [a, b];
-            key.sort_unstable();
-            by_pair
-                .binary_search_by_key(&key, |(k, _)| *k)
-                .ok()
-                .map(|i| by_pair[i].1)
-        };
-
-        let mut corner_edge = vec![u32::MAX; input.num_corners() as usize];
+        // Linear counting-sort corner-to-edge lookup (O(V + E + C)) instead of
+        // sorting edge pairs and binary searching per corner.
+        let corner_edge = input.corner_edges();
         let mut edge_faces = vec![[u32::MAX; 2]; ne];
         let mut edge_face_count = vec![0u32; ne];
-        let mut vertex_edges: Vec<Vec<u32>> = vec![Vec::new(); nv];
-        let mut vertex_faces: Vec<Vec<u32>> = vec![Vec::new(); nv];
+        let mut vertex_face_offsets = vec![0u32; nv + 1];
 
         for f in 0..nf {
             let ring = input.face_verts(f as u32);
             let corners = input.face_corner_range(f as u32);
-            for (i, v) in ring.iter().enumerate() {
-                let next = ring[(i + 1) % ring.len()];
-                if let Some(e) = find(*v, next) {
-                    corner_edge[corners.start + i] = e;
+            for (i, &v) in ring.iter().enumerate() {
+                let e = corner_edge[corners.start + i];
+                if e != u32::MAX {
                     let slot = edge_face_count[e as usize] as usize;
                     // A third face on one edge is non-manifold. The smoothing
                     // rules have no meaning there — "the two adjacent faces" is
@@ -364,12 +418,39 @@ impl Topology {
                     }
                     edge_face_count[e as usize] += 1;
                 }
-                vertex_faces[*v as usize].push(f as u32);
+                vertex_face_offsets[v as usize + 1] += 1;
             }
         }
-        for (e, [a, b]) in input.edges().iter().enumerate() {
-            vertex_edges[*a as usize].push(e as u32);
-            vertex_edges[*b as usize].push(e as u32);
+        for i in 1..vertex_face_offsets.len() {
+            vertex_face_offsets[i] += vertex_face_offsets[i - 1];
+        }
+        let mut vertex_face_cursor = vertex_face_offsets.clone();
+        let mut vertex_face_list = vec![0u32; vertex_face_offsets[nv] as usize];
+        for f in 0..nf {
+            for &v in input.face_verts(f as u32) {
+                let slot = &mut vertex_face_cursor[v as usize];
+                vertex_face_list[*slot as usize] = f as u32;
+                *slot += 1;
+            }
+        }
+
+        let mut vertex_edge_offsets = vec![0u32; nv + 1];
+        for &[a, b] in input.edges() {
+            vertex_edge_offsets[a as usize + 1] += 1;
+            vertex_edge_offsets[b as usize + 1] += 1;
+        }
+        for i in 1..vertex_edge_offsets.len() {
+            vertex_edge_offsets[i] += vertex_edge_offsets[i - 1];
+        }
+        let mut vertex_edge_cursor = vertex_edge_offsets.clone();
+        let mut vertex_edge_list = vec![0u32; vertex_edge_offsets[nv] as usize];
+        for (e, &[a, b]) in input.edges().iter().enumerate() {
+            let sa = &mut vertex_edge_cursor[a as usize];
+            vertex_edge_list[*sa as usize] = e as u32;
+            *sa += 1;
+            let sb = &mut vertex_edge_cursor[b as usize];
+            vertex_edge_list[*sb as usize] = e as u32;
+            *sb += 1;
         }
 
         let crease = input.attributes().get_f32(names::CREASE);
@@ -387,8 +468,6 @@ impl Topology {
             })
             .collect();
 
-        let (vertex_edge_offsets, vertex_edge_list) = flatten(&vertex_edges);
-        let (vertex_face_offsets, vertex_face_list) = flatten(&vertex_faces);
         Self {
             corner_edge,
             edge_faces,
@@ -423,25 +502,6 @@ impl Topology {
             self.sharpness[e]
         }
     }
-
-    /// How many sharp or boundary edges meet at a vertex.
-    fn sharp_at(&self, v: usize) -> usize {
-        self.vertex_edges(v)
-            .iter()
-            .filter(|e| self.creased(**e as usize))
-            .count()
-    }
-}
-
-fn flatten(lists: &[Vec<u32>]) -> (Vec<u32>, Vec<u32>) {
-    let mut offsets = Vec::with_capacity(lists.len() + 1);
-    let mut flat = Vec::new();
-    offsets.push(0);
-    for list in lists {
-        flat.extend_from_slice(list);
-        offsets.push(flat.len() as u32);
-    }
-    (offsets, flat)
 }
 
 fn slice_of<'a>(offsets: &[u32], flat: &'a [u32], i: usize) -> &'a [u32] {
@@ -452,12 +512,21 @@ fn slice_of<'a>(offsets: &[u32], flat: &'a [u32], i: usize) -> &'a [u32] {
 
 /// Point layers: originals keep their value, edge and face points blend.
 fn carry_point_data(out: &mut MeshData, input: &MeshData, topology: &Topology) {
+    let _ = topology;
+    let has_extra_points = input
+        .attributes()
+        .iter_domain(Domain::Point)
+        .any(|l| l.name.as_ref() != names::POSITION);
+    if !has_extra_points {
+        return;
+    }
+
     let nv = input.num_verts() as usize;
     let ne = input.num_edges() as usize;
     let nf = input.num_faces() as usize;
 
     let mut offsets: Vec<u32> = Vec::with_capacity(nv + ne + nf + 1);
-    let mut sources: Vec<u32> = Vec::new();
+    let mut sources: Vec<u32> = Vec::with_capacity(nv + ne * 2 + input.num_corners() as usize);
     offsets.push(0);
     for v in 0..nv {
         sources.push(v as u32);
@@ -472,13 +541,12 @@ fn carry_point_data(out: &mut MeshData, input: &MeshData, topology: &Topology) {
         sources.extend_from_slice(input.face_verts(f as u32));
         offsets.push(sources.len() as u32);
     }
-    let _ = topology;
 
-    let mut source = input.attributes().clone();
-    // Position is what the rules just computed; it must not be blended over the
-    // top of them.
-    source.remove(names::POSITION);
-    for layer in source.iter_domain(Domain::Point) {
+    for layer in input
+        .attributes()
+        .iter_domain(Domain::Point)
+        .filter(|l| l.name.as_ref() != names::POSITION)
+    {
         let blended = layer.data.interpolate(&offsets, &sources);
         out.attributes_mut()
             .insert(&layer.name, Domain::Point, blended);
