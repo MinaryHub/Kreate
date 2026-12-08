@@ -164,8 +164,112 @@ fn faces(doc: &Document, f: &Feature) -> Option<Vec<Solid>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Computes how far `body` extends along the sketch's Z axis (in sketch space)
+/// so `Through-All` extrudes and holes pass cleanly through the entire body.
+fn sketch_reach(body: Option<&Solid>, to_body: DAffine3, sketch_world: DAffine3) -> Option<f64> {
+    let (lo, hi) = body?.bbox()?;
+    let to_sketch = (to_body * sketch_world).inverse();
+    let mut reach = 0.0f64;
+    for &x in &[lo[0], hi[0]] {
+        for &y in &[lo[1], hi[1]] {
+            for &z in &[lo[2], hi[2]] {
+                let p = to_sketch.transform_point3(DVec3::new(x, y, z));
+                reach = reach.max(p.z.abs());
+            }
+        }
+    }
+    (reach > 1e-9).then_some(reach)
+}
+
+/// Builds a single exact revolved B-rep hole cutter at the sketch origin,
+/// drilled downward along `-Z`, matching `kreate_mesh::mech::hole_cutter`
+/// dimensions (plain, counterbore, 90° countersink, tapped, and 118° drill tip).
+fn exact_hole_cutter(
+    kind: u32,
+    size_idx: u32,
+    diameter: f64,
+    depth: f64,
+    through: bool,
+) -> Option<Solid> {
+    use kreate_mesh::mech::{HoleKind, METRIC};
+    let hole_kind = match kind {
+        1 => HoleKind::Counterbore,
+        2 => HoleKind::Countersink,
+        3 => HoleKind::Tapped,
+        _ => HoleKind::Simple,
+    };
+    let size = METRIC.get(size_idx as usize)?;
+    let mm = 0.001;
+    let r = 0.5
+        * mm
+        * match hole_kind {
+            HoleKind::Tapped => size.tap_drill(),
+            _ => {
+                if diameter > 0.0 {
+                    diameter / mm
+                } else {
+                    size.clearance
+                }
+            }
+        };
+    if r <= 1e-6 {
+        return None;
+    }
+    let above = (r * 0.5).max(0.0005);
+    let depth = depth.max(1e-5);
+
+    // 2D axial half-section in XY plane (X = radius >= 0, Y = axial Z), revolved
+    // 2*pi around the Y axis, then rotated +90 deg around X so Y -> +Z.
+    let mut pts: Vec<[f64; 2]> = Vec::new();
+    if through {
+        pts.push([0.0, -depth]);
+    } else {
+        let tip = r * (31f64.to_radians()).tan();
+        pts.push([0.0, -depth - tip]);
+    }
+    pts.push([r, -depth]);
+    match hole_kind {
+        HoleKind::Counterbore => {
+            let (cr, cd) = (size.cbore_d * 0.5 * mm, size.cbore_depth * mm);
+            if cr > r + 1e-6 && cd > 1e-6 && cd < depth {
+                pts.push([r, -cd]);
+                pts.push([cr, -cd]);
+                pts.push([cr, above]);
+            } else {
+                pts.push([r, above]);
+            }
+        }
+        HoleKind::Countersink => {
+            let cr = size.csink_d * 0.5 * mm;
+            if cr > r + 1e-6 {
+                pts.push([r, -(cr - r)]);
+                pts.push([cr, 0.0]);
+                pts.push([cr + above, above]);
+            } else {
+                pts.push([r, above]);
+            }
+        }
+        _ => pts.push([r, above]),
+    }
+    let top = pts.last().map(|p| p[1]).unwrap_or(above);
+    pts.push([0.0, top]);
+
+    let mut loop_pieces: Loop = Vec::with_capacity(pts.len());
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        if (a[0] - b[0]).hypot(a[1] - b[1]) > 1e-9 {
+            loop_pieces.push(Piece::Line { a, b });
+        }
+    }
+    let face = Solid::face(&loop_pieces, &[])?;
+    let revolved = face.revolve([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], std::f64::consts::TAU)?;
+    // Map (x, y, z) -> (x, -z, y) so axial +Y becomes sketch +Z.
+    revolved.transformed(rows(DAffine3::from_rotation_x(std::f64::consts::FRAC_PI_2)))
+}
+
 /// The solid an extrude or a revolve makes, in its sketch's space.
-fn solid(doc: &Document, f: &Feature) -> Option<Solid> {
+fn solid(doc: &Document, f: &Feature, reach: Option<f64>) -> Option<Solid> {
     let sketch = doc.object_by_uid(f.sketch)?;
     let mut made: Option<Solid> = None;
     for face in faces(doc, f)? {
@@ -175,10 +279,13 @@ fn solid(doc: &Document, f: &Feature) -> Option<Solid> {
                 symmetric,
                 more,
             } => {
-                if more.through {
-                    return None;
-                }
-                let (z0, z1) = more.span(distance, symmetric);
+                let effective_distance = if more.through {
+                    let r = reach?;
+                    more.through_distance(distance, symmetric, r)
+                } else {
+                    distance
+                };
+                let (z0, z1) = more.span(effective_distance, symmetric);
                 let (lo, hi) = (z0.min(z1), z0.max(z1));
                 let face = if lo != 0.0 {
                     face.transformed(rows(DAffine3::from_translation(DVec3::new(0.0, 0.0, lo))))?
@@ -266,10 +373,10 @@ fn combine(out: Option<Solid>, piece: &Solid, op: Operation) -> Option<Option<So
     })
 }
 
-/// A body as an exact solid, in its own space: its extrudes, revolves,
-/// fillets, chamfers, shells, sweeps, lofts, patterns, and mirrors.
-/// `None` for a body with a feature this does not build yet, or one the
-/// kernel gives up on.
+/// A body as an exact solid, in its own space: its extrudes (including
+/// through-all), revolves, ISO metric holes, fillets, chamfers, shells,
+/// sweeps, lofts, patterns, and mirrors. `None` for a body with a feature this
+/// does not build yet, or one the kernel gives up on.
 pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) -> Option<Solid> {
     let to_body = body_world.inverse();
     let mut out: Option<Solid> = None;
@@ -277,12 +384,49 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
     for f in features {
         match &f.shape {
             Shape::Extrude { .. } | Shape::Revolve { .. } => {
-                let piece = solid(doc, f)?;
                 let sketch_world = doc
                     .object_by_uid(f.sketch)
                     .map(|id| doc.world_transform(id))
                     .unwrap_or(DAffine3::IDENTITY);
+                let reach = sketch_reach(out.as_ref(), to_body, sketch_world);
+                let piece = solid(doc, f, reach)?;
                 let piece = piece.transformed(rows(to_body * sketch_world))?;
+                out = combine(out, &piece, f.operation)?;
+                last = Some((piece, f.operation));
+            }
+            Shape::Hole {
+                kind,
+                size,
+                diameter,
+                depth,
+                through,
+            } => {
+                let sketch_id = doc.object_by_uid(f.sketch)?;
+                let sketch_world = doc.world_transform(sketch_id);
+                let points = super::hole_points(doc, sketch_id);
+                if points.is_empty() {
+                    continue;
+                }
+                let eff_depth = if *through {
+                    let reach = sketch_reach(out.as_ref(), to_body, sketch_world)?;
+                    reach * 1.01 + 1e-3
+                } else {
+                    *depth
+                };
+                let base_cutter = exact_hole_cutter(*kind, *size, *diameter, eff_depth, *through)?;
+                let mut combined_cutter: Option<Solid> = None;
+                for pt in &points {
+                    let shifted = base_cutter.transformed(rows(
+                        to_body
+                            * sketch_world
+                            * DAffine3::from_translation(DVec3::new(pt.x, pt.y, 0.0)),
+                    ))?;
+                    combined_cutter = Some(match combined_cutter {
+                        None => shifted,
+                        Some(acc) => acc.boolean(&shifted, Boolean::Join)?,
+                    });
+                }
+                let piece = combined_cutter?;
                 out = combine(out, &piece, f.operation)?;
                 last = Some((piece, f.operation));
             }
@@ -290,19 +434,40 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
                 radius,
                 chamfer,
                 edges,
+                edge_refs,
             } => {
                 let current = out.as_ref()?;
-                let rounded = if *chamfer {
-                    current.chamfer(*radius, edges)?
+                let resolved_edges = if !edge_refs.is_empty() {
+                    let sigs = current.edge_signatures();
+                    crate::topo::resolve_edge_points(edge_refs, edges, &sigs)
                 } else {
-                    current.fillet(*radius, edges)?
+                    edges.clone()
+                };
+                let rounded = if *chamfer {
+                    current.chamfer(*radius, &resolved_edges)?
+                } else {
+                    current.fillet(*radius, &resolved_edges)?
                 };
                 out = Some(rounded);
             }
-            Shape::Shell { thickness, open } => {
+            Shape::Shell {
+                thickness,
+                open,
+                open_faces,
+            } => {
                 let current = out.as_ref()?;
-                let dir = super::side_direction(*open).map(|d| [d.x, d.y, d.z]);
-                let hollowed = current.shell(*thickness, &[], dir)?;
+                let open_pts = if !open_faces.is_empty() {
+                    let sigs = current.face_signatures();
+                    crate::topo::resolve_face_centers(open_faces, &sigs)
+                } else {
+                    Vec::new()
+                };
+                let dir = if open_pts.is_empty() {
+                    super::side_direction(*open).map(|d| [d.x, d.y, d.z])
+                } else {
+                    None
+                };
+                let hollowed = current.shell(*thickness, &open_pts, dir)?;
                 out = Some(hollowed);
             }
             Shape::Sweep {
@@ -367,8 +532,8 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
                     out = combine(out, &copy, *op)?;
                 }
             }
-            // SheetMetal and multi-step Hole still fall back to the mesh kernel.
-            Shape::SheetMetal { .. } | Shape::Hole { .. } => return None,
+            // SheetMetal still falls back to the mesh kernel.
+            Shape::SheetMetal { .. } => return None,
         }
     }
     out.filter(|s| s.is_valid())
@@ -622,6 +787,7 @@ mod tests {
                     radius: 0.006,
                     chamfer: false,
                     edges: vec![[0.03, 0.0, 0.0]],
+                    edge_refs: Vec::new(),
                 },
                 sketch: uid,
                 seeds: Vec::new(),
@@ -634,6 +800,7 @@ mod tests {
                 shape: Shape::Shell {
                     thickness: 0.003,
                     open: 5, // +Z top face open
+                    open_faces: Vec::new(),
                 },
                 sketch: uid,
                 seeds: Vec::new(),
@@ -646,6 +813,119 @@ mod tests {
         let solid = body_solid(&doc, &features, DAffine3::IDENTITY).expect("exact fillet+shell");
         assert!(solid.is_valid());
         assert!(solid.volume() > 0.0 && solid.volume() < 0.06 * 0.06 * 0.04);
+    }
+
+    /// Through-All Extrude Cut + ISO Metric Counterbore Hole both build as 100%
+    /// exact OCCT B-rep solids without falling back to the mesh kernel.
+    #[test]
+    fn through_all_extrude_and_iso_hole_stay_exact_occt() {
+        let mut doc = Document::new();
+        // Base plate sketch: 80mm x 60mm.
+        let mut base_d = crate::drawing::Drawing::new();
+        let c = [[0.0, 0.0], [0.08, 0.0], [0.08, 0.06], [0.0, 0.06]];
+        for i in 0..4 {
+            base_d.add_curve(Curve2D::Line {
+                a: DVec2::from(c[i]),
+                b: DVec2::from(c[(i + 1) % 4]),
+            });
+        }
+        let m1 = doc.add_mesh(MeshData::empty());
+        let mut s1 = Object::new("PlateSketch", ObjectData::Mesh(m1));
+        s1.drawing = Some(Box::new(base_d));
+        let id1 = doc.add_object(s1);
+        let uid1 = doc.object_uid(id1).unwrap();
+
+        // Through-cut pocket sketch: 15mm x 15mm slot on the top face (z = 0.015).
+        let mut cut_d = crate::drawing::Drawing::new();
+        let sc = [[0.05, 0.02], [0.065, 0.02], [0.065, 0.035], [0.05, 0.035]];
+        for i in 0..4 {
+            cut_d.add_curve(Curve2D::Line {
+                a: DVec2::from(sc[i]),
+                b: DVec2::from(sc[(i + 1) % 4]),
+            });
+        }
+        let m2 = doc.add_mesh(MeshData::empty());
+        let mut s2 = Object::new("SlotSketch", ObjectData::Mesh(m2));
+        s2.drawing = Some(Box::new(cut_d));
+        s2.transform.translation = DVec3::new(0.0, 0.0, 0.015);
+        let id2 = doc.add_object(s2);
+        let uid2 = doc.object_uid(id2).unwrap();
+
+        // Hole centers sketch on top face (z = 0.015) with 2 M6 counterbore points.
+        let mut hole_d = crate::drawing::Drawing::new();
+        hole_d.add_curve(Curve2D::Circle {
+            c: DVec2::new(0.02, 0.02),
+            r: 0.003,
+        });
+        hole_d.add_curve(Curve2D::Circle {
+            c: DVec2::new(0.02, 0.04),
+            r: 0.003,
+        });
+        let m3 = doc.add_mesh(MeshData::empty());
+        let mut s3 = Object::new("HoleSketch", ObjectData::Mesh(m3));
+        s3.drawing = Some(Box::new(hole_d));
+        s3.transform.translation = DVec3::new(0.0, 0.0, 0.015);
+        let id3 = doc.add_object(s3);
+        let uid3 = doc.object_uid(id3).unwrap();
+
+        let features = vec![
+            Feature {
+                shape: Shape::Extrude {
+                    distance: 0.015,
+                    symmetric: false,
+                    more: Default::default(),
+                },
+                sketch: uid1,
+                seeds: vec![[0.04, 0.03]],
+                operation: Operation::Join,
+                order: 1,
+                suppressed: false,
+                name: "BasePlate".into(),
+            },
+            Feature {
+                shape: Shape::Extrude {
+                    distance: -0.005,
+                    symmetric: false,
+                    more: crate::feature::ExtrudeMore {
+                        through: true,
+                        ..Default::default()
+                    },
+                },
+                sketch: uid2,
+                seeds: vec![[0.055, 0.025]],
+                operation: Operation::Cut,
+                order: 2,
+                suppressed: false,
+                name: "ThroughSlot".into(),
+            },
+            Feature {
+                shape: Shape::Hole {
+                    kind: 1, // Counterbore
+                    size: 4, // M6
+                    diameter: 0.0,
+                    depth: 0.015,
+                    through: true,
+                },
+                sketch: uid3,
+                seeds: Vec::new(),
+                operation: Operation::Cut,
+                order: 3,
+                suppressed: false,
+                name: "M6Cbore".into(),
+            },
+        ];
+
+        let solid =
+            body_solid(&doc, &features, DAffine3::IDENTITY).expect("exact plate + through + holes");
+        assert!(solid.is_valid());
+        let full_vol = 0.08 * 0.06 * 0.015;
+        let slot_vol = 0.015 * 0.015 * 0.015;
+        // Must have removed the through-slot AND both counterbored holes.
+        assert!(
+            solid.volume() < full_vol - slot_vol - 1e-7 && solid.volume() > full_vol * 0.5,
+            "unexpected volume: {}",
+            solid.volume()
+        );
     }
 
     /// What the kernel does not build yet makes the body come from meshes.

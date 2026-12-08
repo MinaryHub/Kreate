@@ -127,6 +127,7 @@ impl Operator for ShellFeature {
             Shape::Shell {
                 thickness: params.thickness,
                 open: params.open.min(6),
+                open_faces: Vec::new(),
             },
         )
     }
@@ -1321,11 +1322,45 @@ impl Operator for Round {
             })
             .filter(|p| p.iter().all(|v| v.is_finite()))
             .collect();
+        // Capture persistent topological edge references from the current body
+        // geometry so upstream dimension edits keep the fillet/chamfer bound
+        // to the same edges.
+        let edge_refs: Vec<kreate_scene::topo::EdgeRef> = if !edges.is_empty() {
+            let body_world = d.world_transform(body);
+            let eval_mesh = d
+                .object(body)
+                .map(|o| feature::body(d, &o.features, body_world));
+            let sigs = eval_mesh
+                .as_ref()
+                .map(kreate_scene::topo::edge_signatures_from_mesh)
+                .unwrap_or_default();
+            let birth_order = d
+                .object(body)
+                .and_then(|o| o.features.last().map(|f| f.order))
+                .unwrap_or(0);
+            edges
+                .iter()
+                .filter_map(|&pt| {
+                    let p = kreate_math::DVec3::from_array(pt);
+                    sigs.iter()
+                        .copied()
+                        .min_by(|a, b| {
+                            let da = kreate_math::DVec3::from_array(a.mid).distance_squared(p);
+                            let db = kreate_math::DVec3::from_array(b.mid).distance_squared(p);
+                            da.total_cmp(&db)
+                        })
+                        .map(|sig| kreate_scene::topo::EdgeRef::from_signature(birth_order, sig))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let f = Feature {
             shape: Shape::Round {
                 radius: params.radius,
                 chamfer: params.chamfer,
                 edges,
+                edge_refs,
             },
             sketch: kreate_scene::Uid::NONE,
             seeds: Vec::new(),
@@ -2498,7 +2533,8 @@ mod tests {
             o.features[1].shape,
             Shape::Shell {
                 thickness: 0.002,
-                open: 5
+                open: 5,
+                open_faces: Vec::new(),
             }
         );
     }

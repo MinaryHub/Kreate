@@ -392,6 +392,59 @@ impl ExplodedState {
     }
 }
 
+/// Solves all multi-part constraints stored in `doc.design.assembly_mates`
+/// (holding `doc.design.grounded` fixed) and writes the converged world poses
+/// back into each moving object's local transform.
+pub fn solve_document_assembly(doc: &mut Document) -> SolveReport {
+    let mates = doc.design.assembly_mates.clone();
+    let grounded = doc.design.grounded.clone();
+    let mut initial: HashMap<Uid, RigidPose> = HashMap::new();
+    for m in &mates {
+        for uid in [m.body_a, m.body_b] {
+            if let Some(id) = doc.object_by_uid(uid) {
+                initial.entry(uid).or_insert_with(|| {
+                    let w = doc.world_transform(id);
+                    let (_, r, t) = w.to_scale_rotation_translation();
+                    RigidPose {
+                        translation: t,
+                        rotation: r.normalize(),
+                    }
+                });
+            }
+        }
+    }
+    let report = solve_assembly(&initial, &grounded, &mates, 60);
+    // Apply solved world poses back into each free object's local transform.
+    for (&uid, &pose) in &report.poses {
+        if grounded.contains(&uid) {
+            continue;
+        }
+        let Some(id) = doc.object_by_uid(uid) else {
+            continue;
+        };
+        let Some(obj) = doc.object(id) else {
+            continue;
+        };
+        let scale = obj.transform.scale;
+        let above = doc.world_transform(id) * obj.transform.to_affine().inverse();
+        let target_world = DAffine3::from_scale_rotation_translation(
+            scale,
+            pose.rotation.normalize(),
+            pose.translation,
+        );
+        let local = above.inverse() * target_world;
+        let (ls, lr, lt) = local.to_scale_rotation_translation();
+        if lt.is_finite() && lr.is_finite() {
+            if let Some(o) = doc.object_mut(id) {
+                o.transform.translation = lt;
+                o.transform.rotation = lr.normalize();
+                o.transform.scale = ls;
+            }
+        }
+    }
+    report
+}
+
 /// One row of an indented hierarchical Bill of Materials (BOM).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BomRow {
@@ -405,9 +458,42 @@ pub struct BomRow {
     pub size_mm: [f64; 3],
     /// Estimated single-part volume in cubic centimetres.
     pub volume_cm3: f64,
+    /// Estimated single-part mass in kilograms (using `doc.design.density`).
+    pub mass_kg: f64,
 }
 
-/// Builds an indented hierarchical Bill of Materials from the visible scene tree.
+/// Returns true if `id` is a real physical mesh part (not a camera, light,
+/// sketch/drawing, or empty helper).
+fn is_bom_part(doc: &Document, id: ObjectId) -> bool {
+    let Some(obj) = doc.object(id) else {
+        return false;
+    };
+    obj.visible
+        && obj.mesh().is_some()
+        && obj.drawing.is_none()
+        && obj.sketch_lines.is_empty()
+        && obj.curve.is_none()
+}
+
+/// Returns true if `id` is either a physical part or an assembly node that
+/// contains at least one physical part descendant.
+fn has_bom_content(doc: &Document, id: ObjectId) -> bool {
+    let Some(obj) = doc.object(id) else {
+        return false;
+    };
+    if !obj.visible {
+        return false;
+    }
+    if is_bom_part(doc, id) {
+        return true;
+    }
+    doc.objects()
+        .filter(|(_, o)| o.parent == Some(id))
+        .any(|(cid, _)| has_bom_content(doc, cid))
+}
+
+/// Builds an indented hierarchical Bill of Materials from the visible scene tree,
+/// excluding cameras, lights, sketches, and empty helper nodes.
 pub fn build_bom(doc: &Document) -> Vec<BomRow> {
     fn visit(
         doc: &Document,
@@ -420,16 +506,17 @@ pub fn build_bom(doc: &Document) -> Vec<BomRow> {
         let mut idx = 0u32;
         let mut emitted_mesh: HashMap<(Option<Uid>, String), usize> = HashMap::new();
         for &id in children {
+            if !has_bom_content(doc, id) {
+                continue;
+            }
             let Some(obj) = doc.object(id) else {
                 continue;
             };
-            if !obj.visible {
-                continue;
-            }
             let kids: Vec<ObjectId> = doc
                 .objects()
                 .filter(|(_, o)| o.parent == Some(id))
                 .map(|(cid, _)| cid)
+                .filter(|&cid| has_bom_content(doc, cid))
                 .collect();
             let mat_name = doc
                 .material_at(id, 0)
@@ -462,6 +549,7 @@ pub fn build_bom(doc: &Document) -> Vec<BomRow> {
                         ([s.x as f64, s.y as f64, s.z as f64], vol_m3 * 1e6)
                     })
                     .unwrap_or(([0.0; 3], 0.0));
+                let mass_kg = volume_cm3 * 1e-6 * doc.density_of(id).max(0.0);
                 let row_idx = out.len();
                 out.push(BomRow {
                     item_no,
@@ -471,6 +559,7 @@ pub fn build_bom(doc: &Document) -> Vec<BomRow> {
                     material: mat_name.clone(),
                     size_mm,
                     volume_cm3,
+                    mass_kg,
                 });
                 if let Some(muid) = mesh_uid {
                     emitted_mesh.insert((Some(muid), mat_name), row_idx);
@@ -482,6 +571,7 @@ pub fn build_bom(doc: &Document) -> Vec<BomRow> {
                 } else {
                     format!("{prefix}.{idx}")
                 };
+                let sub_row_idx = out.len();
                 out.push(BomRow {
                     item_no: item_no.clone(),
                     depth,
@@ -490,8 +580,20 @@ pub fn build_bom(doc: &Document) -> Vec<BomRow> {
                     material: mat_name,
                     size_mm: [0.0; 3],
                     volume_cm3: 0.0,
+                    mass_kg: 0.0,
                 });
                 visit(doc, &kids, &item_no, depth + 1, out);
+                // Roll up descendant volume and mass onto the sub-assembly row.
+                let mut sub_vol = 0.0;
+                let mut sub_mass = 0.0;
+                for child_row in &out[sub_row_idx + 1..] {
+                    if child_row.depth == depth + 1 {
+                        sub_vol += child_row.volume_cm3 * child_row.quantity as f64;
+                        sub_mass += child_row.mass_kg * child_row.quantity as f64;
+                    }
+                }
+                out[sub_row_idx].volume_cm3 = sub_vol;
+                out[sub_row_idx].mass_kg = sub_mass;
             }
         }
     }
@@ -508,14 +610,15 @@ pub fn build_bom(doc: &Document) -> Vec<BomRow> {
 
 /// Formats an indented BOM as RFC-4180 CSV.
 pub fn format_bom_csv(rows: &[BomRow]) -> String {
-    let mut csv = String::from("Item,Name,Qty,Material,SizeX_mm,SizeY_mm,SizeZ_mm,Volume_cm3\n");
+    let mut csv =
+        String::from("Item,Name,Qty,Material,SizeX_mm,SizeY_mm,SizeZ_mm,Volume_cm3,Mass_kg\n");
     for r in rows {
         let name = r.name.replace('"', "\"\"");
         let mat = r.material.replace('"', "\"\"");
         use std::fmt::Write as _;
         let _ = writeln!(
             csv,
-            "{},\"{}\",{},\"{}\",{:.2},{:.2},{:.2},{:.3}",
+            "{},\"{}\",{},\"{}\",{:.2},{:.2},{:.2},{:.3},{:.4}",
             r.item_no,
             name,
             r.quantity,
@@ -523,7 +626,8 @@ pub fn format_bom_csv(rows: &[BomRow]) -> String {
             r.size_mm[0],
             r.size_mm[1],
             r.size_mm[2],
-            r.volume_cm3
+            r.volume_cm3,
+            r.mass_kg
         );
     }
     csv
@@ -633,5 +737,99 @@ mod tests {
         assert!((w_b1.translation.x - 0.12).abs() < 1e-6);
         // Authored transform stays untouched.
         assert!((doc.object(b1_id).unwrap().transform.translation.x - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bom_excludes_cameras_lights_sketches_and_rolls_up_mass() {
+        let mut doc = Document::new();
+        doc.design.density = 7850.0; // Steel kg/m^3
+        let cam_id = doc.add_camera(crate::Camera::default());
+        let _cam = doc.add_object(crate::Object::new(
+            "Camera",
+            crate::ObjectData::Camera(cam_id),
+        ));
+        let light_id = doc.add_light(crate::Light::default());
+        let _light = doc.add_object(crate::Object::new(
+            "Sun",
+            crate::ObjectData::Light(light_id),
+        ));
+        let _empty = doc.add_object(crate::Object::new("Helper", crate::ObjectData::Empty));
+
+        let sub = doc.add_object(crate::Object::new("Frame", crate::ObjectData::Empty));
+        // 10 cm cube = 0.001 m^3 => 7.85 kg in steel.
+        let m = doc.add_mesh(kreate_mesh::primitives::cube(0.1));
+        let p1 = doc.add_object(crate::Object::new("Block", crate::ObjectData::Mesh(m)));
+        let p2 = doc.add_object(crate::Object::new("Block", crate::ObjectData::Mesh(m)));
+        doc.set_parent(p1, Some(sub)).unwrap();
+        doc.set_parent(p2, Some(sub)).unwrap();
+
+        let bom = build_bom(&doc);
+        assert_eq!(
+            bom.len(),
+            2,
+            "only Frame + Block should appear, got {bom:?}"
+        );
+        assert_eq!(bom[0].name, "Frame");
+        assert_eq!(bom[1].name, "Block");
+        assert_eq!(bom[1].quantity, 2);
+        assert!(
+            (bom[1].mass_kg - 7.85).abs() < 0.05,
+            "got {}",
+            bom[1].mass_kg
+        );
+        assert!(
+            (bom[0].mass_kg - 15.70).abs() < 0.1,
+            "sub-assembly should roll up qty*mass, got {}",
+            bom[0].mass_kg
+        );
+        let csv = format_bom_csv(&bom);
+        assert!(
+            csv.starts_with("Item,Name,Qty,Material,SizeX_mm,SizeY_mm,SizeZ_mm,Volume_cm3,Mass_kg")
+        );
+    }
+
+    #[test]
+    fn solve_document_assembly_writes_converged_poses_back() {
+        let mut doc = Document::new();
+        let m = doc.add_mesh(kreate_mesh::primitives::cube(0.02));
+        let base_id = doc.add_object(crate::Object::new("Base", crate::ObjectData::Mesh(m)));
+        let mut plate = crate::Object::new("Plate", crate::ObjectData::Mesh(m));
+        plate.transform.translation = DVec3::new(0.05, -0.02, 0.09);
+        let plate_id = doc.add_object(plate);
+
+        let base_uid = doc.object_uid(base_id).unwrap();
+        let plate_uid = doc.object_uid(plate_id).unwrap();
+        doc.design.grounded.push(base_uid);
+        doc.design.assembly_mates.push(AssemblyMate {
+            body_a: plate_uid,
+            anchor_a: DVec3::ZERO,
+            axis_a: -DVec3::Z,
+            body_b: base_uid,
+            anchor_b: DVec3::new(0.0, 0.0, 0.02),
+            axis_b: DVec3::Z,
+            kind: AssemblyMateKind::Planar {
+                offset: 0.0,
+                flip: true,
+            },
+        });
+        doc.design.assembly_mates.push(AssemblyMate {
+            body_a: plate_uid,
+            anchor_a: DVec3::ZERO,
+            axis_a: DVec3::Z,
+            body_b: base_uid,
+            anchor_b: DVec3::ZERO,
+            axis_b: DVec3::Z,
+            kind: AssemblyMateKind::Concentric { axial_offset: None },
+        });
+
+        let report = solve_document_assembly(&mut doc);
+        assert!(report.converged, "residual={}", report.max_residual);
+        let plate_t = doc.world_transform(plate_id).translation;
+        assert!(
+            plate_t.distance(DVec3::new(0.0, 0.0, 0.02)) < 1e-4,
+            "plate should land at (0, 0, 0.02), got {plate_t:?}"
+        );
+        // Base stays grounded at origin.
+        assert!(doc.world_transform(base_id).translation.length() < 1e-9);
     }
 }

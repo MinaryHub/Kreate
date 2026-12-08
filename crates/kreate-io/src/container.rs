@@ -496,6 +496,20 @@ pub struct FaceRefRecord {
     pub surface_kind: u8,
 }
 
+/// Persistent toponaming reference to a body edge (`kreate_scene::topo::EdgeRef`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EdgeRefRecord {
+    #[serde(default)]
+    pub feature_order: u64,
+    pub start: [f64; 3],
+    pub mid: [f64; 3],
+    pub end: [f64; 3],
+    #[serde(default)]
+    pub length: f64,
+    #[serde(default)]
+    pub curve_kind: u8,
+}
+
 /// An armature: its bones at rest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArmatureRecord {
@@ -3815,6 +3829,12 @@ pub struct FeatureRecord {
     /// none for every sharp edge.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<[f64; 3]>,
+    /// Persistent toponaming edge references for `Round` (fillet/chamfer).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_refs: Vec<EdgeRefRecord>,
+    /// Persistent toponaming open-face references for `Shell`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_faces: Vec<FaceRefRecord>,
     /// Left out of the body for now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suppressed: bool,
@@ -3849,6 +3869,33 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
         Shape::Pattern { count2, step2, .. } if *count2 > 1 => vec![*step2],
         _ => Vec::new(),
     };
+    let edge_refs = match &f.shape {
+        Shape::Round { edge_refs, .. } => edge_refs
+            .iter()
+            .map(|r| EdgeRefRecord {
+                feature_order: r.feature_order,
+                start: r.start,
+                mid: r.mid,
+                end: r.end,
+                length: r.length,
+                curve_kind: r.curve_kind,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let open_faces = match &f.shape {
+        Shape::Shell { open_faces, .. } => open_faces
+            .iter()
+            .map(|r| FaceRefRecord {
+                feature_order: r.feature_order,
+                normal: r.normal,
+                center: r.center,
+                area: r.area,
+                surface_kind: r.surface_kind,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let (distance, symmetric, axis, angle, count, step, open) = match &f.shape {
         // An extrude's second side, start offset and taper in `step`, and
         // through all in `open`: nought and nought for the plain push, which
@@ -3868,7 +3915,9 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
         ),
         Shape::Revolve { axis, angle } => (0.0, false, *axis, *angle, 0, [0.0; 3], 0),
         Shape::Round { radius, .. } => (*radius, false, [0, 0], 0.0, 0, [0.0; 3], 0),
-        Shape::Shell { thickness, open } => (*thickness, false, [0, 0], 0.0, 0, [0.0; 3], *open),
+        Shape::Shell {
+            thickness, open, ..
+        } => (*thickness, false, [0, 0], 0.0, 0, [0.0; 3], *open),
         // A grid's second direction: its count in `axis[0]`, its step in
         // `points`. A ring's angle in `angle`, its axis object in `path`.
         Shape::Pattern {
@@ -3933,6 +3982,8 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
         sections,
         edges,
         points,
+        edge_refs,
+        open_faces,
         suppressed: f.suppressed,
         name: f.name.clone(),
         extra: BTreeMap::new(),
@@ -4004,10 +4055,33 @@ fn feature_from(r: &FeatureRecord) -> Option<kreate_scene::feature::Feature> {
                 .copied()
                 .filter(|p| p.iter().all(|v| v.is_finite()))
                 .collect(),
+            edge_refs: r
+                .edge_refs
+                .iter()
+                .map(|er| kreate_scene::topo::EdgeRef {
+                    feature_order: er.feature_order,
+                    start: er.start,
+                    mid: er.mid,
+                    end: er.end,
+                    length: er.length,
+                    curve_kind: er.curve_kind,
+                })
+                .collect(),
         },
         "shell" if r.distance.is_finite() => Shape::Shell {
             thickness: r.distance,
             open: r.open.min(6),
+            open_faces: r
+                .open_faces
+                .iter()
+                .map(|fr| kreate_scene::topo::FaceRef {
+                    feature_order: fr.feature_order,
+                    normal: fr.normal,
+                    center: fr.center,
+                    area: fr.area,
+                    surface_kind: fr.surface_kind,
+                })
+                .collect(),
         },
         "pattern" if r.step.iter().all(|v| v.is_finite()) => Shape::Pattern {
             count: r.count.clamp(1, 1000),

@@ -16,6 +16,12 @@ use; `scripts/release.sh` turns that section into the next release.
   (with n-gons, normals, UVs, per-polygon materials, embedded PNG diffuse
   textures, node hierarchy, cameras, lights, skinning clusters, and keyframe
   animations) across **File ▸ Export** and `kreatec convert`.
+- **Multi-constraint assembly solver, grounding & non-destructive exploded view**:
+  added `assembly.solve` (simultaneous Levenberg–Marquardt multi-mate solver),
+  `assembly.ground` (pin/unpin fixed parts), and `assembly.explode_view` (live
+  non-destructive exploded view slider in the Design panel & Mechanical menu
+  that offsets viewport draw/pick transforms without altering authored part
+  transforms).
 
 ### Changed
 
@@ -28,6 +34,28 @@ use; `scripts/release.sh` turns that section into the next release.
   per-vertex adjacency allocations with linear counting-sort CSR arrays and
   `MeshData::from_flat_faces`, and removed per-vertex heap allocations in
   `vertex_point`.
+- **Exact OpenCASCADE (B-rep) CAD kernel & Windows/macOS builds**:
+  - Enabled prebuilt OpenCASCADE (`occt`) on Windows and macOS release builds
+    (with runtime library bundling and safe fallback) and added MSVC `/EHsc`
+    support in `kreate-occt`.
+  - Extended exact B-rep evaluation in `kreate-scene` to support Through-All
+    Extrude (`more.through`) and exact revolved ISO `Hole` (`Simple`,
+    `Counterbore`, `Countersink`, `Tapped`) instead of dropping to mesh
+    booleans.
+  - Upgraded STEP export to wrap mesh-only sibling parts via
+    `Shape::from_triangles` so exact B-rep bodies in mixed assemblies keep true
+    analytic surfaces; upgraded HLR DXF drawings to fuse assemblies into a
+    single OCCT `Shape::compound` for accurate inter-part occlusion and
+    assigned dashed `HIDDEN` linetypes.
+- **Persistent topological naming (`EdgeRef` / `FaceRef`) & tilted face-attached sketches**:
+  `Round` (fillet/chamfer) and `Shell` features now capture persistent
+  geometric edge/face references (backward-compatible in `.kreate` files) that
+  re-resolve across upstream topology changes, and face-attached sketches now
+  track both face translation and tilt rotation.
+- **Hierarchical BOM cleanup & mass rollup**: `build_bom` now excludes cameras,
+  lights, sketches, and empty helper nodes, calculates per-part mass from each
+  part's material density, rolls up sub-assembly volume and mass, and outputs a
+  `Mass_kg` column in CSV exports.
 
 ## [0.22.0] - 2026-12-08
 

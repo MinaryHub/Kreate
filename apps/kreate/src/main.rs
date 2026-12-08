@@ -5147,20 +5147,38 @@ impl App {
                 .filter(|(id, mesh)| self.doc.is_shown(*id) && !mesh.is_empty())
                 .map(|(id, _)| *id)
                 .collect();
-            let exact_solids: Option<Vec<kreate_occt::Shape>> = (!shown_ids.is_empty())
-                .then(|| {
-                    shown_ids
-                        .iter()
-                        .map(|id| kreate_scene::feature::exact::world_solid(&self.doc, *id))
-                        .collect()
-                })
-                .flatten();
-            if let Some(solids) = exact_solids {
+            let mut solids: Vec<kreate_occt::Shape> = Vec::new();
+            let mut has_exact = false;
+            for id in &shown_ids {
+                if let Some(s) = kreate_scene::feature::exact::world_solid(&self.doc, *id) {
+                    solids.push(s);
+                    has_exact = true;
+                } else if let Some((_, mesh)) = self.evaluated.iter().find(|(eid, _)| eid == id) {
+                    let world = self.doc.world_transform(*id);
+                    if let Some(s) = mesh_to_occt_shape(mesh, world) {
+                        solids.push(s);
+                    }
+                }
+            }
+            if has_exact && !solids.is_empty() {
+                let solid_refs: Vec<&kreate_occt::Shape> = solids.iter().collect();
+                let compound = if solid_refs.len() > 1 {
+                    kreate_occt::Shape::compound(&solid_refs)
+                } else {
+                    None
+                };
                 let mut d = kreate_scene::drawing::Drawing::new();
                 let visible_layer = d.add_layer("VISIBLE");
                 let hidden_layer = d.add_layer("HIDDEN");
+                if let Some(layer) = d.layers.iter_mut().find(|l| l.id == hidden_layer) {
+                    layer.linetype = "HIDDEN".into();
+                }
                 let mut count = 0usize;
-                for solid in &solids {
+                let targets: Vec<&kreate_occt::Shape> = match compound.as_ref() {
+                    Some(c) => vec![c],
+                    None => solid_refs,
+                };
+                for solid in targets {
                     if let Some(edges) = kreate_io::drawing::project_solid_hlr(solid, view) {
                         for e in edges {
                             d.current_layer = if e.hidden {
@@ -11631,23 +11649,34 @@ impl App {
                     })
                     .map(|(id, _)| *id)
                     .collect();
-                let exact_solids: Option<Vec<(String, kreate_occt::Shape)>> =
-                    if !target_ids.is_empty() && kreate_scene::feature::exact::enabled() {
-                        target_ids
-                            .iter()
-                            .map(|id| {
-                                let name = self
-                                    .doc
-                                    .object(*id)
-                                    .map(|o| o.name.clone())
-                                    .unwrap_or_else(|| "Part".into());
-                                kreate_scene::feature::exact::world_solid(&self.doc, *id)
-                                    .map(|s| (name, s))
-                            })
-                            .collect()
-                    } else {
-                        None
-                    };
+                let exact_solids: Option<Vec<(String, kreate_occt::Shape)>> = if !target_ids
+                    .is_empty()
+                    && kreate_scene::feature::exact::enabled()
+                {
+                    let mut solids = Vec::with_capacity(target_ids.len());
+                    let mut has_exact = false;
+                    for id in &target_ids {
+                        let name = self
+                            .doc
+                            .object(*id)
+                            .map(|o| o.name.clone())
+                            .unwrap_or_else(|| "Part".into());
+                        if let Some(s) = kreate_scene::feature::exact::world_solid(&self.doc, *id) {
+                            solids.push((name, s));
+                            has_exact = true;
+                        } else if let Some((_, mesh)) =
+                            self.evaluated.iter().find(|(eid, _)| eid == id)
+                        {
+                            let world = self.doc.world_transform(*id);
+                            if let Some(s) = mesh_to_occt_shape(mesh, world) {
+                                solids.push((name, s));
+                            }
+                        }
+                    }
+                    (has_exact && solids.len() == target_ids.len()).then_some(solids)
+                } else {
+                    None
+                };
                 if let Some(solids) = exact_solids {
                     let refs: Vec<(&str, &kreate_occt::Shape)> =
                         solids.iter().map(|(n, s)| (n.as_str(), s)).collect();
@@ -16746,7 +16775,7 @@ impl App {
                 // whole wireframe going orange would drown out the element
                 // selection, which is the only thing the user is looking at.
                 draws.push(
-                    Draw::new(gpu_mesh, self.doc.world_transform(*id))
+                    Draw::new(gpu_mesh, self.doc.design.exploded.world_transform(&self.doc, *id))
                         // The painted mesh, by its weights.
                         .weights(
                             self.op_ctx.mode.acts_on() == kreate_ops::mode::ActsOn::Weights
@@ -25635,6 +25664,31 @@ fn save_render_image(
     } else {
         image::save_buffer(path, rgba, w, h, image::ColorType::Rgba8)
     }
+}
+
+/// Converts a tessellated `MeshData` placed by `world` into a faceted OCCT
+/// `Shape` so mesh-only parts can be combined with exact analytical B-rep
+/// parts during mixed-assembly STEP export and assembly-wide HLR projection.
+fn mesh_to_occt_shape(mesh: &MeshData, world: glam::DAffine3) -> Option<kreate_occt::Shape> {
+    if !kreate_occt::available() || mesh.num_faces() == 0 {
+        return None;
+    }
+    let positions: Vec<[f64; 3]> = mesh
+        .positions()
+        .iter()
+        .map(|p| world.transform_point3(p.as_dvec3()).to_array())
+        .collect();
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+    for f in 0..mesh.num_faces() {
+        let ring = mesh.face_verts(f);
+        if ring.len() < 3 {
+            continue;
+        }
+        for i in 1..ring.len() - 1 {
+            tris.push([ring[0], ring[i], ring[i + 1]]);
+        }
+    }
+    kreate_occt::Shape::from_triangles(&positions, &tris)
 }
 
 /// Which studio the views are lit by: one of the program's rooms, or an

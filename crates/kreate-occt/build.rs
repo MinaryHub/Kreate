@@ -41,13 +41,17 @@ fn occt() {
         ],
     )
     .expect("OpenCASCADE's libraries not found: set OCCT_LIB");
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .cpp(true)
         .std("c++17")
         .include(&include)
         .file("shim/occt_shim.cpp")
-        .warnings(false)
-        .compile("kreate_occt_shim");
+        .warnings(false);
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        build.flag("/EHsc");
+    }
+    build.compile("kreate_occt_shim");
     println!("cargo:rustc-link-search=native={}", lib.display());
     for name in [
         "TKernel",

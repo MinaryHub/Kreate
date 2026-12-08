@@ -14,8 +14,11 @@
 #include <BRepBuilderAPI_GTransform.hxx>
 #include <BRepBuilderAPI_MakeEdge.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
+#include <BRepBuilderAPI_MakePolygon.hxx>
+#include <BRepBuilderAPI_MakeSolid.hxx>
 #include <BRepBuilderAPI_MakeVertex.hxx>
 #include <BRepBuilderAPI_MakeWire.hxx>
+#include <BRepBuilderAPI_Sewing.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
@@ -33,6 +36,7 @@
 #include <BRepPrimAPI_MakePrism.hxx>
 #include <BRepPrimAPI_MakeRevol.hxx>
 #include <BRepTools.hxx>
+#include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <GCPnts_QuasiUniformDeflection.hxx>
 #include <GProp_GProps.hxx>
@@ -60,8 +64,10 @@
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopTools_ListOfShape.hxx>
 #include <TopoDS.hxx>
+#include <TopoDS_Compound.hxx>
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
+#include <TopoDS_Shell.hxx>
 #include <TopoDS_Wire.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Circ.hxx>
@@ -1015,6 +1021,91 @@ int kocc_write_step_named(
         return w.Write(path) == IFSelect_RetDone ? 1 : 0;
     } catch (...) {
         return 0;
+    }
+}
+
+// Computes axis-aligned bounding box [xmin, ymin, zmin, xmax, ymax, zmax] in metres.
+int kocc_bbox(const KShape* s, double out_min_max[6]) {
+    try {
+        if (!s || !out_min_max) return 0;
+        Bnd_Box box;
+        BRepBndLib::Add(s->shape, box);
+        if (box.IsVoid()) return 0;
+        box.Get(
+            out_min_max[0],
+            out_min_max[1],
+            out_min_max[2],
+            out_min_max[3],
+            out_min_max[4],
+            out_min_max[5]
+        );
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Packs multiple shapes into a single TopoDS_Compound (used for assembly-wide HLR).
+KShape* kocc_compound(const KShape* const* shapes, size_t n) {
+    try {
+        if (!shapes || n == 0) return nullptr;
+        TopoDS_Compound comp;
+        BRep_Builder builder;
+        builder.MakeCompound(comp);
+        for (size_t i = 0; i < n; i++) {
+            if (shapes[i] && !shapes[i]->shape.IsNull()) {
+                builder.Add(comp, shapes[i]->shape);
+            }
+        }
+        return wrap(comp);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+// Builds a faceted B-rep shell/solid from a triangle mesh so mixed assemblies
+// can export mesh-only parts alongside exact analytic B-rep parts in one STEP.
+KShape* kocc_solid_from_triangles(
+    const double* positions,
+    size_t n_verts,
+    const uint32_t* tris,
+    size_t n_tris
+) {
+    try {
+        if (!positions || !tris || n_verts < 3 || n_tris == 0) return nullptr;
+        BRepBuilderAPI_Sewing sew(1e-5);
+        size_t added = 0;
+        for (size_t i = 0; i < n_tris; i++) {
+            uint32_t i0 = tris[i * 3 + 0];
+            uint32_t i1 = tris[i * 3 + 1];
+            uint32_t i2 = tris[i * 3 + 2];
+            if (i0 >= n_verts || i1 >= n_verts || i2 >= n_verts) continue;
+            gp_Pnt p0(positions[i0 * 3], positions[i0 * 3 + 1], positions[i0 * 3 + 2]);
+            gp_Pnt p1(positions[i1 * 3], positions[i1 * 3 + 1], positions[i1 * 3 + 2]);
+            gp_Pnt p2(positions[i2 * 3], positions[i2 * 3 + 1], positions[i2 * 3 + 2]);
+            if (p0.Distance(p1) < 1e-9 || p1.Distance(p2) < 1e-9 || p2.Distance(p0) < 1e-9) {
+                continue;
+            }
+            BRepBuilderAPI_MakePolygon poly(p0, p1, p2, true);
+            if (!poly.IsDone()) continue;
+            BRepBuilderAPI_MakeFace mk(poly.Wire(), true);
+            if (!mk.IsDone()) continue;
+            sew.Add(mk.Face());
+            added++;
+        }
+        if (added == 0) return nullptr;
+        sew.Perform();
+        TopoDS_Shape sewn = sew.SewedShape();
+        if (sewn.IsNull()) return nullptr;
+        if (sewn.ShapeType() == TopAbs_SHELL) {
+            BRepBuilderAPI_MakeSolid ms(TopoDS::Shell(sewn));
+            if (ms.IsDone()) {
+                return wrap(ms.Solid());
+            }
+        }
+        return wrap(sewn);
+    } catch (...) {
+        return nullptr;
     }
 }
 

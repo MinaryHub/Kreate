@@ -117,11 +117,18 @@ pub enum Shape {
         radius: f64,
         chamfer: bool,
         edges: Vec<[f64; 3]>,
+        /// Persistent topological edge references surviving upstream rebuilds.
+        edge_refs: Vec<crate::topo::EdgeRef>,
     },
     /// The body hollowed to a wall `thickness` thick; `open` is the side
-    /// taken off — 0 none, then +X, −X, +Y, −Y, +Z, −Z — so a box becomes a
-    /// tray. Fusion's Shell.
-    Shell { thickness: f64, open: u32 },
+    /// taken off — 0 none, then +X, −X, +Y, −Y, +Z, −Z — or explicit
+    /// `open_faces` (supporting angled and multiple open faces). Fusion's Shell.
+    Shell {
+        thickness: f64,
+        open: u32,
+        /// Persistent topological face references for arbitrary/multi-face shells.
+        open_faces: Vec<crate::topo::FaceRef>,
+    },
     /// The feature before it repeated `count` times in all, each `step`
     /// further along in the body's space — and each of those `count2`
     /// times `step2` along a second direction, a grid; one is a row —
@@ -1039,9 +1046,16 @@ pub fn body_with_status(
                 radius,
                 chamfer,
                 ref edges,
+                ref edge_refs,
             } => {
                 if out.num_faces() > 0 && radius > 0.0 {
-                    let points: Vec<kreate_math::Vec3> = edges
+                    let resolved = if !edge_refs.is_empty() {
+                        let sigs = crate::topo::edge_signatures_from_mesh(&out);
+                        crate::topo::resolve_edge_points(edge_refs, edges, &sigs)
+                    } else {
+                        edges.clone()
+                    };
+                    let points: Vec<kreate_math::Vec3> = resolved
                         .iter()
                         .map(|p| kreate_math::DVec3::from_array(*p).as_vec3())
                         .collect();
@@ -1059,12 +1073,28 @@ pub fn body_with_status(
                 }
                 continue;
             }
-            Shape::Shell { thickness, open } => {
+            Shape::Shell {
+                thickness,
+                open,
+                ref open_faces,
+            } => {
                 if out.num_faces() > 0 && thickness > 0.0 {
-                    let open: Vec<u32> = side_direction(open)
-                        .map(|dir| faces_facing(&out, dir))
-                        .unwrap_or_default();
-                    out = kreate_mesh::mech::shell(&out, &open, thickness as f32);
+                    let open_idx: Vec<u32> = if !open_faces.is_empty() {
+                        let sigs = crate::topo::face_signatures_from_mesh(&out);
+                        let resolved = crate::topo::resolve_face_indices(open_faces, &sigs);
+                        if !resolved.is_empty() {
+                            resolved
+                        } else {
+                            side_direction(open)
+                                .map(|dir| faces_facing(&out, dir))
+                                .unwrap_or_default()
+                        }
+                    } else {
+                        side_direction(open)
+                            .map(|dir| faces_facing(&out, dir))
+                            .unwrap_or_default()
+                    };
+                    out = kreate_mesh::mech::shell(&out, &open_idx, thickness as f32);
                 }
                 continue;
             }
@@ -1509,6 +1539,7 @@ mod tests {
                 radius: 0.003,
                 chamfer: false,
                 edges,
+                edge_refs: Vec::new(),
             },
             sketch: kreate_reflect::Uid::NONE,
             seeds: Vec::new(),

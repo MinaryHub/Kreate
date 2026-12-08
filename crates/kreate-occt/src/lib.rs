@@ -306,6 +306,14 @@ mod imp {
             millimetres: c_int,
             ap242: c_int,
         ) -> c_int;
+        fn kocc_bbox(s: *const KShape, out_min_max: *mut f64) -> c_int;
+        fn kocc_compound(shapes: *const *const KShape, n: usize) -> *mut KShape;
+        fn kocc_solid_from_triangles(
+            positions: *const f64,
+            n_verts: usize,
+            tris: *const u32,
+            n_tris: usize,
+        ) -> *mut KShape;
         fn kocc_free(s: *mut KShape);
     }
 
@@ -668,6 +676,44 @@ mod imp {
                 })
             }
         }
+
+        /// Axis-aligned bounding box `(min, max)` in metres.
+        pub fn bbox(&self) -> Option<([f64; 3], [f64; 3])> {
+            let mut mm = [0.0f64; 6];
+            // SAFETY: live shape and 6-element output array.
+            let ok = unsafe { kocc_bbox(self.0, mm.as_mut_ptr()) };
+            (ok != 0).then_some(([mm[0], mm[1], mm[2]], [mm[3], mm[4], mm[5]]))
+        }
+
+        /// Packs multiple shapes into a single `TopoDS_Compound` (e.g. for
+        /// assembly-wide HLR projection where front parts occlude rear parts).
+        pub fn compound(shapes: &[&Shape]) -> Option<Shape> {
+            if shapes.is_empty() {
+                return None;
+            }
+            let ptrs: Vec<*const KShape> = shapes.iter().map(|s| s.0 as *const KShape).collect();
+            // SAFETY: live shapes, read only.
+            own(unsafe { kocc_compound(ptrs.as_ptr(), ptrs.len()) })
+        }
+
+        /// Builds a faceted B-rep shell/solid from a triangle mesh so mixed
+        /// assemblies can keep analytical B-rep parts exact when exporting STEP.
+        pub fn from_triangles(positions: &[[f64; 3]], tris: &[[u32; 3]]) -> Option<Shape> {
+            if positions.len() < 3 || tris.is_empty() {
+                return None;
+            }
+            let flat_pos: Vec<f64> = positions.iter().flatten().copied().collect();
+            let flat_tris: Vec<u32> = tris.iter().flatten().copied().collect();
+            // SAFETY: contiguous flat arrays matching lengths passed.
+            own(unsafe {
+                kocc_solid_from_triangles(
+                    flat_pos.as_ptr(),
+                    positions.len(),
+                    flat_tris.as_ptr(),
+                    tris.len(),
+                )
+            })
+        }
     }
 
     /// Reads a STEP AP203/AP214/AP242 file into an exact B-rep shape (in metres).
@@ -801,6 +847,15 @@ mod imp {
             Vec::new()
         }
         pub fn mesh(&self, _deflection: f64, _angle: f64) -> Option<Mesh> {
+            None
+        }
+        pub fn bbox(&self) -> Option<([f64; 3], [f64; 3])> {
+            None
+        }
+        pub fn compound(_shapes: &[&Shape]) -> Option<Shape> {
+            None
+        }
+        pub fn from_triangles(_positions: &[[f64; 3]], _tris: &[[u32; 3]]) -> Option<Shape> {
             None
         }
     }

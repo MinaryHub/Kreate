@@ -59,13 +59,13 @@ jobs:
             target: x86_64-apple-darwin
             exe: kreate
             mcp: kreate-mcp
-            occt: false
+            occt: true
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             exe: kreate.exe
             mcp: kreate-mcp.exe
-            occt: false
+            occt: true
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -98,11 +98,36 @@ jobs:
               else
                 echo "::warning::could not install OpenCASCADE apt packages; building without exact OCCT kernel"
               fi
-            elif [ "$RUNNER_OS" = "macOS" ]; then
+            elif [ "$RUNNER_OS" = "macOS" ] && [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
               if brew install opencascade && [ -d /opt/homebrew/opt/opencascade/lib ]; then
                 enabled=true
               else
                 echo "::warning::could not install OpenCASCADE via Homebrew; building without exact OCCT kernel"
+              fi
+            elif [ "$RUNNER_OS" = "macOS" ] && [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+              # Cross-compiling x86_64 on an arm64 runner: fetch prebuilt osx-64 OCCT from conda-forge.
+              if curl -fsSL https://micro.mamba.pm/api/micromamba/osx-arm64/latest | tar -xvj bin/micromamba && \
+                 ./bin/micromamba create -y -p "$PWD/occt-env" --platform osx-64 -c conda-forge occt && \
+                 [ -d "$PWD/occt-env/include/opencascade" ] && [ -d "$PWD/occt-env/lib" ]; then
+                echo "OCCT_INCLUDE=$PWD/occt-env/include/opencascade" >> "$GITHUB_ENV"
+                echo "OCCT_LIB=$PWD/occt-env/lib" >> "$GITHUB_ENV"
+                enabled=true
+              else
+                echo "::warning::could not install osx-64 OpenCASCADE via conda-forge; building without exact OCCT kernel"
+              fi
+            elif [ "$RUNNER_OS" = "Windows" ]; then
+              # Fetch prebuilt win-64 OCCT (headers + .lib + DLLs) from conda-forge via micromamba.
+              if curl -fsSL -o micromamba.tar.bz2 https://micro.mamba.pm/api/micromamba/win-64/latest && \
+                 tar -xjf micromamba.tar.bz2 Library/bin/micromamba.exe && \
+                 ./Library/bin/micromamba.exe create -y -p "$PWD/occt-env" -c conda-forge occt && \
+                 [ -d "$PWD/occt-env/Library/include/opencascade" ] && [ -d "$PWD/occt-env/Library/lib" ]; then
+                inc_win=$(cygpath -w "$PWD/occt-env/Library/include/opencascade")
+                lib_win=$(cygpath -w "$PWD/occt-env/Library/lib")
+                echo "OCCT_INCLUDE=$inc_win" >> "$GITHUB_ENV"
+                echo "OCCT_LIB=$lib_win" >> "$GITHUB_ENV"
+                enabled=true
+              else
+                echo "::warning::could not install Windows OpenCASCADE via conda-forge; building without exact OCCT kernel"
               fi
             fi
           fi
@@ -196,7 +221,7 @@ jobs:
               done
               patchelf --set-rpath '$ORIGIN' "dist/${{ matrix.exe }}" || echo "::warning::patchelf ${{ matrix.exe }}"
             elif [ "$RUNNER_OS" = "macOS" ]; then
-              # Recursively copy Homebrew OCCT and TBB dylibs referenced by kreate.
+              # Recursively copy Homebrew or conda-forge OCCT and TBB dylibs referenced by kreate.
               changed=1
               while [ "$changed" -eq 1 ]; do
                 changed=0
@@ -204,14 +229,14 @@ jobs:
                   [ -e "$bin" ] || continue
                   for dep in $(otool -L "$bin" | tail -n +2 | awk '{print $1}'); do
                     case "$dep" in
-                      /opt/homebrew/*|@rpath/libTK*|@rpath/libtbb*)
+                      /opt/homebrew/*|"$PWD"/occt-env/*|@rpath/*)
                         base=$(basename "$dep")
                         if [ ! -e "dist/$base" ]; then
                           src="$dep"
                           case "$dep" in
                             @rpath/*)
-                              for dir in /opt/homebrew/opt/opencascade/lib /opt/homebrew/lib; do
-                                if [ -e "$dir/$base" ]; then src="$dir/$base"; break; fi
+                              for dir in "${OCCT_LIB:-}" /opt/homebrew/opt/opencascade/lib /opt/homebrew/lib; do
+                                [ -n "$dir" ] && [ -e "$dir/$base" ] && { src="$dir/$base"; break; }
                               done ;;
                           esac
                           if [ -e "$src" ]; then
@@ -233,7 +258,7 @@ jobs:
                 esac
                 for dep in $(otool -L "$bin" | tail -n +2 | awk '{print $1}'); do
                   case "$dep" in
-                    /opt/homebrew/*)
+                    /opt/homebrew/*|"$PWD"/occt-env/*|@rpath/*)
                       base=$(basename "$dep")
                       if [ -e "dist/$base" ]; then
                         install_name_tool -change "$dep" "@loader_path/$base" "$bin" 2>/dev/null || true
@@ -242,6 +267,20 @@ jobs:
                 done
                 codesign --force --sign - "$bin" || echo "::warning::codesign $bin"
               done
+            elif [ "$RUNNER_OS" = "Windows" ]; then
+              # Copy OpenCASCADE runtime DLLs beside kreate.exe (LGPL-2.1 replaceable shared libs).
+              occt_bin="$PWD/occt-env/Library/bin"
+              if [ -d "$occt_bin" ]; then
+                for pattern in TK*.dll tbb*.dll freetype*.dll zlib*.dll libpng*.dll bz2*.dll; do
+                  for dll in "$occt_bin"/$pattern; do
+                    [ -e "$dll" ] || continue
+                    base=$(basename "$dll")
+                    if [ ! -e "dist/$base" ]; then
+                      cp -L "$dll" "dist/$base"
+                    fi
+                  done
+                done
+              fi
             fi
           fi
           # Windows: DirectX's shader compiler beside the program, from the

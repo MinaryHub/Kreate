@@ -107,6 +107,14 @@ pub struct DesignSettings {
     /// this order, those after it left out for now; a feature made then
     /// goes in at the marker. `None` is all of it.
     pub rollback: Option<u64>,
+    /// Multi-constraint 3D assembly mates solved simultaneously by
+    /// `kreate_scene::assembly::solve_document_assembly`.
+    pub assembly_mates: Vec<crate::assembly::AssemblyMate>,
+    /// Grounded (fixed) assembly parts held stationary during mate solving.
+    pub grounded: Vec<Uid>,
+    /// Non-destructive exploded view state (visual offset only; never mutates
+    /// authored object transforms).
+    pub exploded: crate::assembly::ExplodedState,
 }
 
 /// One named number.
@@ -356,6 +364,9 @@ impl Default for DesignSettings {
             parameters: Vec::new(),
             bindings: Vec::new(),
             rollback: None,
+            assembly_mates: Vec::new(),
+            grounded: Vec::new(),
+            exploded: crate::assembly::ExplodedState::default(),
         }
     }
 }

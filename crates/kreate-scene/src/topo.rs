@@ -212,9 +212,62 @@ pub fn edge_signatures_from_mesh(mesh: &MeshData) -> Vec<EdgeSignature> {
         .collect()
 }
 
+/// Resolves persistent [`EdgeRef`]s against rebuilt edge signatures, returning
+/// up-to-date 3D edge midpoints (or falling back to legacy `fallback` points
+/// when `refs` is empty).
+pub fn resolve_edge_points(
+    refs: &[EdgeRef],
+    fallback: &[[f64; 3]],
+    sigs: &[EdgeSignature],
+) -> Vec<[f64; 3]> {
+    if refs.is_empty() || sigs.is_empty() {
+        return fallback.to_vec();
+    }
+    let mut pts = Vec::with_capacity(refs.len());
+    for r in refs {
+        if let Some(resolved) = r.resolve(sigs) {
+            pts.push(resolved.mid);
+        }
+    }
+    if pts.is_empty() {
+        fallback.to_vec()
+    } else {
+        pts
+    }
+}
+
+/// Resolves persistent [`FaceRef`]s to their current 3D centroids (for OCCT
+/// `Shape::shell` open-face selection on arbitrary/angled/multi-face shells).
+pub fn resolve_face_centers(refs: &[FaceRef], sigs: &[FaceSignature]) -> Vec<[f64; 3]> {
+    if refs.is_empty() || sigs.is_empty() {
+        return Vec::new();
+    }
+    refs.iter()
+        .filter_map(|r| r.resolve(sigs).map(|s| s.center))
+        .collect()
+}
+
+/// Resolves persistent [`FaceRef`]s to mesh face indices (for mesh-kernel
+/// `Shell` open-face selection on arbitrary/angled/multi-face shells).
+pub fn resolve_face_indices(refs: &[FaceRef], sigs: &[FaceSignature]) -> Vec<u32> {
+    if refs.is_empty() || sigs.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(refs.len());
+    for r in refs {
+        if let Some(s) = r.resolve(sigs) {
+            if !out.contains(&s.index) {
+                out.push(s.index);
+            }
+        }
+    }
+    out
+}
+
 /// Updates any child sketch/datum attached to a face of `host` via
 /// [`crate::Object::host_face`] after `host`'s evaluated mesh changes (e.g. an
-/// upstream extrude depth edit). Returns how many attachments moved.
+/// upstream extrude depth or face tilt edit). Tracks both translation and
+/// normal-tilt rotation. Returns how many attachments moved.
 pub fn sync_face_attached_sketches(
     doc: &mut crate::Document,
     host: crate::ObjectId,
@@ -237,22 +290,46 @@ pub fn sync_face_attached_sketches(
         let Some(resolved) = face_ref.resolve(&sigs) else {
             continue;
         };
-        let n = DVec3::from_array(resolved.normal).normalize_or_zero();
+        let old_n = DVec3::from_array(face_ref.normal).normalize_or_zero();
+        let new_n = DVec3::from_array(resolved.normal).normalize_or_zero();
         let old_c = DVec3::from_array(face_ref.center);
         let new_c = DVec3::from_array(resolved.center);
-        // Shift strictly along the resolved face normal so planar sketch X/Y coordinates stay intact.
-        let delta_local = n * (new_c - old_c).dot(n);
-        if delta_local.length_squared() < 1e-18 {
+
+        let tilted = old_n != DVec3::ZERO
+            && new_n != DVec3::ZERO
+            && old_n.dot(new_n).clamp(-1.0, 1.0) < 1.0 - 1e-10;
+        let rot_local = if tilted {
+            kreate_math::DQuat::from_rotation_arc(old_n, new_n)
+        } else {
+            kreate_math::DQuat::IDENTITY
+        };
+        // When planar-only (no tilt), shift strictly along the face normal so
+        // sketch X/Y coordinates stay intact; when the host face tilts, follow
+        // the full centroid displacement too.
+        let delta_local = if tilted {
+            new_c - old_c
+        } else {
+            new_n * (new_c - old_c).dot(new_n)
+        };
+        if !tilted && delta_local.length_squared() < 1e-18 {
             continue;
         }
         let Some(child) = doc.object_mut(child_id) else {
             continue;
         };
-        // Convert host-local delta into child's transform space (accounting for parent_inverse).
+        // Convert host-local delta/rotation into child's transform space (accounting for parent_inverse).
         let world_delta = host_world.transform_vector3(delta_local);
         let child_parent_mat = host_world * child.parent_inverse;
-        let local_delta = child_parent_mat.inverse().transform_vector3(world_delta);
+        let child_parent_inv = child_parent_mat.inverse();
+        let local_delta = child_parent_inv.transform_vector3(world_delta);
         child.transform.translation += local_delta;
+        if tilted {
+            let (_, host_q, _) = host_world.to_scale_rotation_translation();
+            let (_, cp_q, _) = child_parent_mat.to_scale_rotation_translation();
+            let world_rot = host_q * rot_local * host_q.inverse();
+            let local_rot = (cp_q.inverse() * world_rot * cp_q).normalize();
+            child.transform.rotation = (local_rot * child.transform.rotation).normalize();
+        }
         if let Some(hf) = &mut child.host_face {
             hf.center = resolved.center;
             hf.normal = resolved.normal;

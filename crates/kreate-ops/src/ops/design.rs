@@ -20,6 +20,9 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<ParameterRemove>();
     registry.register::<Bind>();
     registry.register::<Unbind>();
+    registry.register::<SolveAssembly>();
+    registry.register::<ToggleGround>();
+    registry.register::<ExplodeView>();
 }
 
 // --- parameters --------------------------------------------------------------
@@ -412,6 +415,7 @@ impl Operator for Mate {
             };
             (mate.from.is_finite() && mate.to.is_finite()).then_some(mate)
         });
+        let moving_uid = d.object_uid(id);
         let d = doc.document_mut();
         let o = d.object_mut(id).expect("found");
         o.transform.translation = translation;
@@ -423,6 +427,34 @@ impl Operator for Mate {
             // that would end up its own ancestor stays unattached.
             if d.set_parent(id, Some(target)).is_ok() {
                 d.object_mut(id).expect("found").mate = kept;
+            }
+            if let (Some(body_a), Some(m)) = (moving_uid, kept) {
+                d.design
+                    .assembly_mates
+                    .push(kreate_scene::assembly::AssemblyMate {
+                        body_a,
+                        anchor_a: m.from,
+                        axis_a: m.from_normal,
+                        body_b: m.target,
+                        anchor_b: m.to,
+                        axis_b: m.to_normal,
+                        kind: kreate_scene::assembly::AssemblyMateKind::Planar {
+                            offset: m.offset,
+                            flip: true,
+                        },
+                    });
+                if d.design.grounded.is_empty() {
+                    d.design.grounded.push(m.target);
+                }
+                let mate_count = d
+                    .design
+                    .assembly_mates
+                    .iter()
+                    .filter(|am| am.body_a == body_a || am.body_b == body_a)
+                    .count();
+                if mate_count >= 2 {
+                    kreate_scene::assembly::solve_document_assembly(d);
+                }
             }
         }
         Ok(OpResult::Finished)
@@ -791,6 +823,192 @@ impl Operator for UnitsSet {
             return Ok(OpResult::Cancelled);
         }
         doc.document_mut().design.length_unit = unit;
+        Ok(OpResult::Finished)
+    }
+}
+
+// --- assembly solver, grounding & non-destructive exploded view --------------
+
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct SolveAssemblyParams {
+    /// Remove all stored assembly mates instead of solving.
+    pub clear: bool,
+}
+
+/// Solves all multi-part constraints stored in `doc.design.assembly_mates`
+/// simultaneously, holding grounded parts fixed.
+pub struct SolveAssembly;
+
+impl Operator for SolveAssembly {
+    type Params = SolveAssemblyParams;
+    fn id() -> &'static str {
+        "assembly.solve"
+    }
+    fn label() -> &'static str {
+        "Solve Assembly Mates"
+    }
+    fn poll(_ctx: &Context, doc: &Document) -> bool {
+        !doc.design.assembly_mates.is_empty()
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let d = doc.document_mut();
+        if params.clear {
+            if d.design.assembly_mates.is_empty() {
+                return Ok(OpResult::Cancelled);
+            }
+            d.design.assembly_mates.clear();
+            return Ok(OpResult::Finished);
+        }
+        if d.design.assembly_mates.is_empty() {
+            return Ok(OpResult::Cancelled);
+        }
+        kreate_scene::assembly::solve_document_assembly(d);
+        Ok(OpResult::Finished)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct ToggleGroundParams {
+    /// Specific object uid to toggle; empty toggles the selected/active part(s).
+    pub uid: String,
+}
+
+/// Marks or unmarks the selected part(s) as grounded (fixed) for the
+/// multi-constraint assembly solver.
+pub struct ToggleGround;
+
+impl Operator for ToggleGround {
+    type Params = ToggleGroundParams;
+    fn id() -> &'static str {
+        "assembly.ground"
+    }
+    fn label() -> &'static str {
+        "Ground Part"
+    }
+    fn poll(_ctx: &Context, doc: &Document) -> bool {
+        doc.selection.active.is_some() || !doc.selection.objects.is_empty()
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let d = doc.document();
+        let targets: Vec<kreate_scene::Uid> = if let Ok(raw) = params.uid.trim().parse::<u64>() {
+            let u = kreate_scene::Uid::from_raw(raw);
+            if d.object_by_uid(u).is_some() {
+                vec![u]
+            } else {
+                Vec::new()
+            }
+        } else if !d.selection.objects.is_empty() {
+            d.selection
+                .objects
+                .iter()
+                .filter_map(|&id| d.object_uid(id))
+                .collect()
+        } else if let Some(active) = d.selection.active {
+            d.object_uid(active).into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        if targets.is_empty() {
+            return Ok(OpResult::Cancelled);
+        }
+        let d = doc.document_mut();
+        for uid in targets {
+            if let Some(pos) = d.design.grounded.iter().position(|u| *u == uid) {
+                d.design.grounded.remove(pos);
+            } else {
+                d.design.grounded.push(uid);
+            }
+        }
+        Ok(OpResult::Finished)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, OpParams)]
+pub struct ExplodeViewParams {
+    /// Non-destructive explosion factor in `0.0..=1.0`.
+    #[param(soft_min = 0.0, soft_max = 1.0)]
+    pub factor: f64,
+    /// Radial spread distance at `factor = 1.0`.
+    #[param(unit = "length", soft_min = 0.0, soft_max = 1.0)]
+    pub spread: f64,
+    /// Recompute radial directions from current part centroids.
+    pub recompute: bool,
+}
+
+impl Default for ExplodeViewParams {
+    fn default() -> Self {
+        Self {
+            factor: 0.5,
+            spread: 0.15,
+            recompute: false,
+        }
+    }
+}
+
+/// Current non-destructive exploded view parameters for the panel.
+pub fn explode_view_params(doc: &Document) -> ExplodeViewParams {
+    let spread = if doc.design.exploded.offsets.is_empty() {
+        0.15
+    } else {
+        let sum: f64 = doc
+            .design
+            .exploded
+            .offsets
+            .values()
+            .map(|v| v.length())
+            .sum();
+        (sum / doc.design.exploded.offsets.len() as f64).max(0.01)
+    };
+    ExplodeViewParams {
+        factor: doc.design.exploded.factor,
+        spread,
+        recompute: false,
+    }
+}
+
+/// Toggles or adjusts the non-destructive exploded assembly view without
+/// modifying any authored `object.transform`.
+pub struct ExplodeView;
+
+impl Operator for ExplodeView {
+    type Params = ExplodeViewParams;
+    fn id() -> &'static str {
+        "assembly.explode_view"
+    }
+    fn label() -> &'static str {
+        "Exploded View"
+    }
+    fn poll(_ctx: &Context, _doc: &Document) -> bool {
+        true
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let factor = if params.factor.is_finite() {
+            params.factor.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let spread = if params.spread.is_finite() && params.spread > 1e-6 {
+            params.spread
+        } else {
+            0.15
+        };
+        let d = doc.document_mut();
+        if params.recompute || (factor > 0.0 && d.design.exploded.offsets.is_empty()) {
+            d.design.exploded = kreate_scene::assembly::ExplodedState::auto_radial(d, spread);
+        }
+        d.design.exploded.factor = factor;
         Ok(OpResult::Finished)
     }
 }
@@ -1195,5 +1413,117 @@ mod tests {
         assert_eq!(doc.design.length_unit, LengthUnit::Millimetres);
         assert!(history.undo(&mut doc));
         assert_eq!(doc.design.length_unit, LengthUnit::Metres);
+    }
+
+    #[test]
+    fn assembly_ground_solve_and_non_destructive_explode_view() {
+        let mut registry = OperatorRegistry::new();
+        crate::register_builtin(&mut registry);
+        let mut doc = Document::new();
+        let m = doc.add_mesh(kreate_mesh::primitives::cube(0.02));
+        let base = doc.add_object(kreate_scene::Object::new(
+            "Base",
+            kreate_scene::ObjectData::Mesh(m),
+        ));
+        let mut cap = kreate_scene::Object::new("Cap", kreate_scene::ObjectData::Mesh(m));
+        cap.transform.translation = DVec3::new(0.04, 0.0, 0.08);
+        let cap_id = doc.add_object(cap);
+        let base_uid = doc.object_uid(base).unwrap();
+        let cap_uid = doc.object_uid(cap_id).unwrap();
+
+        let mut history = History::new();
+        let ctx = Context::default();
+
+        // Ground the base part via assembly.ground.
+        doc.selection.active = Some(base);
+        history
+            .dispatch(
+                &registry,
+                &mut doc,
+                &ctx,
+                "assembly.ground",
+                &PropertyMap::new(),
+            )
+            .unwrap();
+        assert_eq!(doc.design.grounded, vec![base_uid]);
+
+        // Add planar + concentric mates and run assembly.solve.
+        doc.design
+            .assembly_mates
+            .push(kreate_scene::assembly::AssemblyMate {
+                body_a: cap_uid,
+                anchor_a: DVec3::ZERO,
+                axis_a: -DVec3::Z,
+                body_b: base_uid,
+                anchor_b: DVec3::new(0.0, 0.0, 0.02),
+                axis_b: DVec3::Z,
+                kind: kreate_scene::assembly::AssemblyMateKind::Planar {
+                    offset: 0.0,
+                    flip: true,
+                },
+            });
+        doc.design
+            .assembly_mates
+            .push(kreate_scene::assembly::AssemblyMate {
+                body_a: cap_uid,
+                anchor_a: DVec3::ZERO,
+                axis_a: DVec3::Z,
+                body_b: base_uid,
+                anchor_b: DVec3::ZERO,
+                axis_b: DVec3::Z,
+                kind: kreate_scene::assembly::AssemblyMateKind::Concentric { axial_offset: None },
+            });
+        history
+            .dispatch(
+                &registry,
+                &mut doc,
+                &ctx,
+                "assembly.solve",
+                &PropertyMap::new(),
+            )
+            .unwrap();
+        let solved_cap = doc.world_transform(cap_id).translation;
+        assert!(solved_cap.distance(DVec3::new(0.0, 0.0, 0.02)) < 1e-4);
+
+        // Non-destructive exploded view moves visual world_transform without
+        // mutating the authored transform.
+        let mut ep = PropertyMap::new();
+        ep.set("factor", PropertyValue::Float(1.0));
+        ep.set("spread", PropertyValue::Float(0.1));
+        history
+            .dispatch(&registry, &mut doc, &ctx, "assembly.explode_view", &ep)
+            .unwrap();
+        assert!((doc.design.exploded.factor - 1.0).abs() < 1e-9);
+        assert!(
+            doc.design
+                .exploded
+                .world_transform(&doc, cap_id)
+                .translation
+                .distance(solved_cap)
+                > 0.05
+        );
+        // Authored transform stays untouched.
+        assert!(doc.world_transform(cap_id).translation.distance(solved_cap) < 1e-9);
+
+        // Collapsing back to factor=0 returns parts to exact mated poses.
+        let mut collapse = PropertyMap::new();
+        collapse.set("factor", PropertyValue::Float(0.0));
+        history
+            .dispatch(
+                &registry,
+                &mut doc,
+                &ctx,
+                "assembly.explode_view",
+                &collapse,
+            )
+            .unwrap();
+        assert!(
+            doc.design
+                .exploded
+                .world_transform(&doc, cap_id)
+                .translation
+                .distance(solved_cap)
+                < 1e-9
+        );
     }
 }

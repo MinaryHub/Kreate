@@ -6386,7 +6386,10 @@ const MECH_MENU: &[(&str, &[MechEntry])] = &[
             ("mech-motion-check", "robot.motion_check", MechArg::None),
             ("mech-motion-link", "assembly.motion_link", MechArg::None),
             ("mech-contact", "assembly.contact", MechArg::None),
+            ("mech-explode-view", "assembly.explode_view", MechArg::None),
             ("mech-explode", "assembly.explode", MechArg::None),
+            ("mech-ground-part", "assembly.ground", MechArg::None),
+            ("mech-solve-mates", "assembly.solve", MechArg::None),
             ("mech-component", "assembly.component", MechArg::None),
         ],
     ),
@@ -9860,6 +9863,60 @@ fn draw_render_tab(
             let dragging = ui.ctx().input(|i| i.pointer.any_down());
             send_edit(state, "scene.section_set", params, dragging);
         }
+    }
+    // Assembly: non-destructive exploded view slider, part grounding, and
+    // multi-constraint mate solving.
+    ui.separator();
+    ui.strong(state.catalog.get("design-assembly"));
+    {
+        let mut factor = (doc.design.exploded.factor * 100.0) as f32;
+        ui.horizontal(|ui| {
+            ui.label(state.catalog.get("design-explode-view"));
+            let resp = ui.add(
+                egui::Slider::new(&mut factor, 0.0..=100.0)
+                    .suffix("%")
+                    .max_decimals(0),
+            );
+            if resp.changed() {
+                let mut p = PropertyMap::new();
+                p.set(
+                    "factor",
+                    kreate_reflect::PropertyValue::Float(f64::from(factor) / 100.0),
+                );
+                send_edit(state, "assembly.explode_view", p, resp.dragged());
+            }
+            if doc.design.exploded.factor > 0.0
+                && ui
+                    .small_button(state.catalog.get("design-explode-reset"))
+                    .clicked()
+            {
+                let mut p = PropertyMap::new();
+                p.set("factor", kreate_reflect::PropertyValue::Float(0.0));
+                state.queue.run("assembly.explode_view", p);
+            }
+        });
+        ui.horizontal(|ui| {
+            let has_active = doc.selection.active.is_some() || !doc.selection.objects.is_empty();
+            if ui
+                .add_enabled(
+                    has_active,
+                    egui::Button::new(state.catalog.get("design-ground-active")),
+                )
+                .clicked()
+            {
+                state.queue.run("assembly.ground", PropertyMap::new());
+            }
+            let has_mates = !doc.design.assembly_mates.is_empty();
+            if ui
+                .add_enabled(
+                    has_mates,
+                    egui::Button::new(state.catalog.get("design-solve-mates")),
+                )
+                .clicked()
+            {
+                state.queue.run("assembly.solve", PropertyMap::new());
+            }
+        });
     }
     // The dimensions on the scene: what each reads, and a way to take it off.
     if !doc.design.measurements.is_empty() {
