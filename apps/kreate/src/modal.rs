@@ -155,6 +155,10 @@ pub enum Orientation {
     Local,
     /// The 3D cursor's work-plane axes.
     Cursor,
+    /// Aligned with the selected surface/face normal (Z = normal).
+    Normal,
+    /// Aligned with the active viewport camera (X = right, Y = up, Z = towards viewer).
+    View,
 }
 
 /// A world axis the gesture is constrained to.
@@ -512,7 +516,10 @@ impl Gesture {
             let first = self.first_orientation;
             let second = match first {
                 Orientation::Global => Orientation::Local,
-                Orientation::Local | Orientation::Cursor => Orientation::Global,
+                Orientation::Local
+                | Orientation::Cursor
+                | Orientation::Normal
+                | Orientation::View => Orientation::Global,
             };
             match self.axis {
                 Some(current)
@@ -538,7 +545,9 @@ impl Gesture {
         let first = self.first_orientation;
         let second = match first {
             Orientation::Global => Orientation::Local,
-            Orientation::Local | Orientation::Cursor => Orientation::Global,
+            Orientation::Local | Orientation::Cursor | Orientation::Normal | Orientation::View => {
+                Orientation::Global
+            }
         };
         match self.axis {
             Some(current) if current == axis && self.orientation == first => {
@@ -565,7 +574,9 @@ impl Gesture {
         let first = self.first_orientation;
         let second = match first {
             Orientation::Global => Orientation::Local,
-            Orientation::Local | Orientation::Cursor => Orientation::Global,
+            Orientation::Local | Orientation::Cursor | Orientation::Normal | Orientation::View => {
+                Orientation::Global
+            }
         };
         match self.plane_exclude {
             Some(cur) if cur == excluded && self.orientation == first => {
@@ -634,10 +645,21 @@ impl Gesture {
             return None;
         }
         match self.orientation {
-            Orientation::Global => None,
+            Orientation::Global | Orientation::Normal | Orientation::View => None,
             Orientation::Local => Some(1),
             Orientation::Cursor => Some(2),
         }
+    }
+
+    /// Whether the active constraint uses an explicit world-space basis frame
+    /// (`Cursor`, `Normal`, or `View`) that operators receive via `custom_axis`
+    /// or `frame_x`/`frame_y`.
+    fn uses_custom_frame(&self) -> bool {
+        (self.axis.is_some() || self.plane_exclude.is_some())
+            && matches!(
+                self.orientation,
+                Orientation::Cursor | Orientation::Normal | Orientation::View
+            )
     }
 
     /// The constrained direction in world space.
@@ -647,7 +669,7 @@ impl Gesture {
             // Normalised, because the basis comes from an object transform and a
             // scaled object's axes are not unit vectors. Without this a
             // constrained move on a scaled object travels the wrong distance.
-            Orientation::Local | Orientation::Cursor => {
+            Orientation::Local | Orientation::Cursor | Orientation::Normal | Orientation::View => {
                 // An extrude sent along a local axis means the object's, not
                 // the faces' normal frame it was begun with.
                 let basis = if self.kind == Kind::Extrude && !self.along_normal {
@@ -1125,6 +1147,10 @@ impl Gesture {
                 if let Some(orient) = self.constrained_orientation() {
                     params.set("orientation", PropertyValue::Enum(orient));
                 }
+                if self.uses_custom_frame() {
+                    let dir = self.axis_direction(axis).as_dvec3();
+                    params.set("custom_axis", PropertyValue::Vec3(dir.to_array()));
+                }
             }
             Kind::Scale => {
                 let factor = match self.typed() {
@@ -1152,6 +1178,12 @@ impl Gesture {
                 // Along each object's own axes (1) or the 3D cursor's axes (2).
                 if let Some(orient) = self.constrained_orientation() {
                     params.set("orientation", PropertyValue::Enum(orient));
+                }
+                if self.uses_custom_frame() {
+                    let fx = self.basis[0].normalize_or(Vec3::X).as_dvec3();
+                    let fy = self.basis[1].normalize_or(Vec3::Y).as_dvec3();
+                    params.set("frame_x", PropertyValue::Vec3(fx.to_array()));
+                    params.set("frame_y", PropertyValue::Vec3(fy.to_array()));
                 }
             }
         }
@@ -1495,6 +1527,8 @@ impl Gesture {
             // the result.
             (Some(axis), _, Orientation::Local) => format!(" {0}{0}", axis.label()),
             (Some(axis), _, Orientation::Cursor) => format!(" cursor {}", axis.label()),
+            (Some(axis), _, Orientation::Normal) => format!(" normal {}", axis.label()),
+            (Some(axis), _, Orientation::View) => format!(" view {}", axis.label()),
             (None, Some(excluded), orient) => {
                 let plane = match excluded {
                     Axis::X => "YZ",
@@ -1505,6 +1539,8 @@ impl Gesture {
                     Orientation::Global => format!(" {plane}"),
                     Orientation::Local => format!(" local {plane}"),
                     Orientation::Cursor => format!(" cursor {plane}"),
+                    Orientation::Normal => format!(" normal {plane}"),
+                    Orientation::View => format!(" view {plane}"),
                 }
             }
             (None, None, _) => String::new(),

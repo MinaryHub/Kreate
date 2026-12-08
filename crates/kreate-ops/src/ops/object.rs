@@ -3085,6 +3085,25 @@ pub struct RotateParams {
     pub autokey: bool,
     #[param(hidden)]
     pub key_frame: f64,
+    /// Optional explicit world-space rotation axis (used by Normal/View orientations).
+    #[param(hidden)]
+    pub custom_axis: [f64; 3],
+}
+
+/// Builds a right-handed world-space orientation quaternion from non-zero `x`
+/// and `y` frame axes, returning `None` when unset or degenerate.
+fn custom_frame_quat(fx: [f64; 3], fy: [f64; 3]) -> Option<DQuat> {
+    let x = DVec3::from_array(fx).normalize_or_zero();
+    let y0 = DVec3::from_array(fy);
+    if x == DVec3::ZERO || y0.length_squared() < 1e-12 {
+        return None;
+    }
+    let z = x.cross(y0).normalize_or_zero();
+    if z == DVec3::ZERO {
+        return None;
+    }
+    let y = z.cross(x).normalize_or_zero();
+    Some(DQuat::from_mat3(&glam::DMat3::from_cols(x, y, z)).normalize())
 }
 
 /// Rotates the selected objects.
@@ -3117,14 +3136,19 @@ impl Operator for Rotate {
             1 => DVec3::Y,
             _ => DVec3::Z,
         };
+        let custom_axis = DVec3::from_array(params.custom_axis);
+        let custom_rotation = (custom_axis.length_squared() > 1e-12)
+            .then(|| DQuat::from_axis_angle(custom_axis.normalize(), params.angle));
         let world_rotation = DQuat::from_axis_angle(axis, params.angle);
         let pivot = pivot_point(doc.document(), &targets, params.pivot);
 
         let d = doc.document_mut();
         let cursor_turn = d.cursor_rotation.normalize();
         for id in movable(d, &targets) {
-            // Local: about this object's own axis. Cursor: about the 3D cursor's axis.
-            let rotation = if params.orientation == 1 {
+            // Custom axis (Normal/View) > Local > Cursor > Global.
+            let rotation = if let Some(rot) = custom_rotation {
+                rot
+            } else if params.orientation == 1 {
                 let own = (world_turn(d, id) * axis).normalize_or(axis);
                 DQuat::from_axis_angle(own, params.angle)
             } else if params.orientation == 2 {
@@ -3185,6 +3209,11 @@ pub struct ScaleParams {
     pub autokey: bool,
     #[param(hidden)]
     pub key_frame: f64,
+    /// Optional explicit world-space orientation frame X/Y axes (Normal/View).
+    #[param(hidden)]
+    pub frame_x: [f64; 3],
+    #[param(hidden)]
+    pub frame_y: [f64; 3],
 }
 
 impl Default for ScaleParams {
@@ -3195,6 +3224,8 @@ impl Default for ScaleParams {
             orientation: 0,
             autokey: false,
             key_frame: 1.0,
+            frame_x: [0.0; 3],
+            frame_y: [0.0; 3],
         }
     }
 }
@@ -3226,6 +3257,7 @@ impl Operator for Scale {
         }
         let factor = DVec3::from_array(params.scale);
         let pivot = pivot_point(doc.document(), &targets, params.pivot);
+        let custom_turn = custom_frame_quat(params.frame_x, params.frame_y);
 
         let d = doc.document_mut();
         let cursor_turn = d.cursor_rotation.normalize();
@@ -3239,7 +3271,18 @@ impl Operator for Scale {
             // along the world's, and each own axis by the world factors it
             // lies along — an object's scale cannot shear, so a turned one
             // stretched along a world axis takes the nearest it can.
-            let (moved, own) = if params.orientation == 1 {
+            let (moved, own) = if let Some(frame_turn) = custom_turn {
+                let m = glam::DMat3::from_quat(frame_turn.inverse() * turn);
+                let own = DVec3::new(
+                    axis_factor(m.x_axis, factor),
+                    axis_factor(m.y_axis, factor),
+                    axis_factor(m.z_axis, factor),
+                );
+                (
+                    frame_turn * (frame_turn.inverse() * (at - about) * factor),
+                    own,
+                )
+            } else if params.orientation == 1 {
                 (turn * (turn.inverse() * (at - about) * factor), factor)
             } else if params.orientation == 2 {
                 let m = glam::DMat3::from_quat(cursor_turn.inverse() * turn);

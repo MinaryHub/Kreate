@@ -13007,10 +13007,12 @@ fn draw_tool_settings(
         get(state, "orientation-global"),
         get(state, "orientation-local"),
         get(state, "orientation-cursor"),
+        get(state, "orientation-normal"),
+        get(state, "orientation-view"),
     ];
     egui::ComboBox::from_id_salt(("orientation", area))
-        .width(58.0)
-        .selected_text(orientations[tools.orientation.min(2) as usize].as_str())
+        .width(66.0)
+        .selected_text(orientations[tools.orientation.min(4) as usize].as_str())
         .show_ui(ui, |ui| {
             for (i, name) in orientations.iter().enumerate() {
                 ui.selectable_value(&mut tools.orientation, i as u32, name.as_str());

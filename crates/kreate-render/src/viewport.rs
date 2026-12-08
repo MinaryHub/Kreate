@@ -395,6 +395,10 @@ pub struct GpuMesh {
     /// Corner-to-render-vertex mapping from upload time, enabling O(corners)
     /// in-place UV buffer rewrites when vertex splits have not changed.
     corner_render: Box<[u32]>,
+    /// Static edge topology/feature bits (`BOUNDARY | NON_MANIFOLD | FEATURE`)
+    /// cached at upload time so selection clicks skip `corner_edges()` and
+    /// Newell face-normal passes.
+    edge_topo_flags: Box<[u32]>,
 }
 
 /// The per-mesh bind group layouts a `GpuMesh` needs.
@@ -652,6 +656,11 @@ impl GpuMesh {
             cluster_draw_bind,
             cluster_count,
             corner_render: cpu.corner_render.clone().into_boxed_slice(),
+            edge_topo_flags: cpu
+                .edge_flags
+                .iter()
+                .map(|&f| f & crate::mesh_gpu::EDGE_TOPOLOGY_MASK)
+                .collect(),
             vert_flags,
             edge_flags,
             face_flags,
@@ -691,6 +700,16 @@ impl GpuMesh {
         queue.write_buffer(&self.normals, 0, bytemuck::cast_slice(&cpu.normals));
     }
 
+    /// Refreshes the cached edge topology/feature bits after a CPU re-extraction
+    /// (e.g. when a position edit changed dihedral feature angles).
+    pub fn refresh_edge_topology(&mut self, cpu: &RenderMeshCpu) {
+        if cpu.edge_flags.len() == self.edge_topo_flags.len() {
+            for (dst, &src) in self.edge_topo_flags.iter_mut().zip(&cpu.edge_flags) {
+                *dst = src & crate::mesh_gpu::EDGE_TOPOLOGY_MASK;
+            }
+        }
+    }
+
     /// Rewrites only the UV buffer when the mesh's new UVs remain compatible
     /// with the existing render-vertex split. Returns `false` when a new seam or
     /// sculpt face-set border requires re-splitting.
@@ -708,6 +727,24 @@ impl GpuMesh {
         };
         queue.write_buffer(&self.uvs, 0, padded(bytemuck::cast_slice(&uvs)));
         true
+    }
+
+    /// Fast selection/visibility/mark flag update directly from `mesh`, reusing
+    /// this `GpuMesh`'s cached edge topology bits instead of recomputing
+    /// `corner_edges()` and face dihedral angles on every selection click.
+    pub fn update_flags_from_mesh(
+        &self,
+        queue: &wgpu::Queue,
+        mesh: &kreate_mesh::MeshData,
+    ) -> bool {
+        if mesh.num_verts() != self.counts.verts
+            || mesh.num_edges() != self.counts.edges
+            || mesh.num_faces() != self.counts.faces
+        {
+            return false;
+        }
+        let flags = ElementFlags::extract_with_topology(mesh, &self.edge_topo_flags);
+        self.update_flags(queue, &flags)
     }
 
     /// Rewrites only the three flag buffers.

@@ -149,10 +149,41 @@ pub struct ElementFlags {
     pub counts: MeshCounts,
 }
 
+/// Edge flag bits derived purely from topology and rest-pose face angles
+/// (`BOUNDARY | NON_MANIFOLD | FEATURE`). Selection clicks never alter these,
+/// so `GpuMesh` caches them at upload time and skips recomputing `corner_edges`
+/// and face normals on every selection change.
+pub const EDGE_TOPOLOGY_MASK: u32 = flags::BOUNDARY | flags::NON_MANIFOLD | flags::FEATURE;
+
 impl ElementFlags {
-    /// Reads the selection and the edge marks off a mesh.
+    /// Reads the selection and the edge marks off a mesh, including full
+    /// topology/feature-angle edge classification.
     pub fn extract(mesh: &MeshData) -> Self {
-        let mut flags = Self {
+        let mut flags = Self::zeroed(mesh);
+        flags.read_attributes(mesh);
+        flags.mark_edge_topology(mesh);
+        flags
+    }
+
+    /// Fast path for selection/visibility/mark updates when the mesh topology
+    /// and positions have not changed: reads only attribute layers and merges
+    /// the cached `BOUNDARY | NON_MANIFOLD | FEATURE` edge bits from upload
+    /// time, avoiding `corner_edges()` counting sorts and Newell normal loops.
+    pub fn extract_with_topology(mesh: &MeshData, cached_edge_topo: &[u32]) -> Self {
+        let mut flags = Self::zeroed(mesh);
+        flags.read_attributes(mesh);
+        if cached_edge_topo.len() == flags.edge_flags.len() {
+            for (dst, &topo) in flags.edge_flags.iter_mut().zip(cached_edge_topo) {
+                *dst |= topo & EDGE_TOPOLOGY_MASK;
+            }
+        } else {
+            flags.mark_edge_topology(mesh);
+        }
+        flags
+    }
+
+    fn zeroed(mesh: &MeshData) -> Self {
+        Self {
             vert_flags: vec![0; mesh.num_verts() as usize],
             edge_flags: vec![0; mesh.num_edges() as usize],
             face_flags: vec![0; mesh.num_faces() as usize],
@@ -165,13 +196,11 @@ impl ElementFlags {
                 // guard on a flag write is `same_elements` and not equality.
                 triangles: 0,
             },
-        };
-        flags.read(mesh);
-        flags
+        }
     }
 
-    /// Fills the flags from the mesh's attribute layers.
-    fn read(&mut self, mesh: &MeshData) {
+    /// Fills the selection, visibility, sharp, and seam bits from attribute layers.
+    fn read_attributes(&mut self, mesh: &MeshData) {
         let attrs = mesh.attributes();
 
         if let Some(sel) = attrs.get_bool(names::SELECT_VERT) {
@@ -212,25 +241,20 @@ impl ElementFlags {
                 set_bit(f, flags::SEAM, *s);
             }
         }
-
-        self.mark_edge_topology(mesh);
     }
 
-    /// Flags boundary and non-manifold edges.
+    /// Flags boundary, non-manifold, and feature-angle edges.
     ///
     /// Worth surfacing prominently in the viewport: a non-manifold edge is
     /// usually a mistake, and one the user cannot see any other way until an
     /// operation fails on it much later.
     ///
-    /// Counted through `corner_edges`, which already answers "which edge does
-    /// this corner walk along" as a counting sort. The version before built an
-    /// `AHashMap` of every edge keyed on its endpoints and then probed it once
-    /// per corner — two million inserts and four million lookups on a million
-    /// faces, to recover a mapping the mesh can produce without hashing
-    /// anything.
+    /// Uses a single `corner_edges()` pass shared between valence counting and
+    /// dihedral feature detection.
     fn mark_edge_topology(&mut self, mesh: &MeshData) {
+        let corner_edges = mesh.corner_edges();
         let mut face_count = vec![0u32; mesh.num_edges() as usize];
-        for edge in mesh.corner_edges() {
+        for &edge in &corner_edges {
             // `u32::MAX` is a corner with no edge — a face that repeats a
             // vertex, which the validator rejects but an operator may produce
             // in an intermediate state.
@@ -246,7 +270,6 @@ impl ElementFlags {
         // turn to the next face met along it.
         let positions = mesh.positions();
         let (offsets, corners) = (mesh.face_offsets(), mesh.corner_verts());
-        let corner_edges = mesh.corner_edges();
         let cos_feature = FEATURE_ANGLE_DEGREES.to_radians().cos();
         let mut first: Vec<Option<Vec3>> = vec![None; mesh.num_edges() as usize];
         let mut turns = vec![false; mesh.num_edges() as usize];
@@ -800,7 +823,8 @@ impl RenderMeshCpu {
             face_flags: std::mem::take(&mut self.face_flags),
             counts: self.counts,
         };
-        flags.read(mesh);
+        flags.read_attributes(mesh);
+        flags.mark_edge_topology(mesh);
         self.vert_flags = flags.vert_flags;
         self.edge_flags = flags.edge_flags;
         self.face_flags = flags.face_flags;
@@ -1787,6 +1811,56 @@ mod submesh_tests {
             RenderMeshCpu::extract_compatible_uvs(&mesh, &base.corner_render, base.render_verts())
                 .is_none(),
             "conflicting corner UVs on a shared smooth render vertex must request re-splitting"
+        );
+    }
+
+    #[test]
+    fn extract_with_topology_matches_full_extract_after_selection_change() {
+        use std::sync::Arc;
+        let mut mesh = kreate_mesh::primitives::cube(1.0);
+        let initial = ElementFlags::extract(&mesh);
+        let cached_topo: Vec<u32> = initial
+            .edge_flags
+            .iter()
+            .map(|&f| f & EDGE_TOPOLOGY_MASK)
+            .collect();
+
+        // Toggle selection and seam attributes without altering topology or positions.
+        let mut sel_verts = vec![false; mesh.num_verts() as usize];
+        sel_verts[0] = true;
+        let mut sel_edges = vec![false; mesh.num_edges() as usize];
+        sel_edges[1] = true;
+        let mut seams = vec![false; mesh.num_edges() as usize];
+        seams[2] = true;
+        let mut sel_faces = vec![false; mesh.num_faces() as usize];
+        sel_faces[0] = true;
+        mesh.attributes_mut().insert(
+            names::SELECT_VERT,
+            Domain::Point,
+            AttrData::Bool(Arc::new(sel_verts)),
+        );
+        mesh.attributes_mut().insert(
+            names::SELECT_EDGE,
+            Domain::Edge,
+            AttrData::Bool(Arc::new(sel_edges)),
+        );
+        mesh.attributes_mut()
+            .insert(names::SEAM, Domain::Edge, AttrData::Bool(Arc::new(seams)));
+        mesh.attributes_mut().insert(
+            names::SELECT_FACE,
+            Domain::Face,
+            AttrData::Bool(Arc::new(sel_faces)),
+        );
+
+        let fast = ElementFlags::extract_with_topology(&mesh, &cached_topo);
+        let full = ElementFlags::extract(&mesh);
+        assert_eq!(fast.vert_flags, full.vert_flags);
+        assert_eq!(fast.edge_flags, full.edge_flags);
+        assert_eq!(fast.face_flags, full.face_flags);
+        assert_ne!(
+            fast.edge_flags[0] & flags::FEATURE,
+            0,
+            "cached cube feature-edge bits must be preserved"
         );
     }
 }

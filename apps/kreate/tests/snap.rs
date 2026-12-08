@@ -359,6 +359,7 @@ fn element_snapping_takes_a_vertex_then_an_edge_then_a_face() {
         tris: vec![[a, b, c]],
         centres: vec![(a + b + c) / 3.0],
         tri_face: vec![0],
+        ..SnapWorld::default()
     };
     let hit =
         |p: DVec3| snap::resolve(&world, Mode::Element, at_point(p), &camera(), VIEWPORT).unwrap();

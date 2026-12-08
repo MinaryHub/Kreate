@@ -10,6 +10,30 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **Normal & View transform orientations**: added `Normal` (aligned with the
+  selected face/edge/vertex surface normal) and `View` (aligned with the active
+  camera screen) transform orientations across the 3D viewport header,
+  transform gizmo, and keyboard `G`/`R`/`S` axis/plane constraints in both
+  Object and Edit modes.
+
+### Changed
+
+- **Shared 3D & CAD viewport responsiveness**:
+  - Cached static edge topology/feature bits (`BOUNDARY | NON_MANIFOLD |
+    FEATURE`) on `GpuMesh` and removed the duplicate `corner_edges()` pass in
+    `ElementFlags::mark_edge_topology`, eliminating the ~800 ms selection-click
+    stall on dense meshes.
+  - Generalized dirty-chunk GPU `Reshape` from sculpting alone to all
+    interactive modal drags (multi-object edits, Extrude, Inset, Bevel, Edge
+    Slide, Proportional Editing), avoiding full CPU `RenderMeshCpu::extract`
+    rebuilds every pointer frame.
+  - Replaced linear O(N) snapping scans in `SnapWorld` with a lazily built
+    median-split `FlatBvh` + precomputed `FastProjector` for sub-millisecond
+    screen-space vertex/edge/midpoint/centre snapping and front-to-back
+    ray-AABB face snapping on dense scenes and assemblies.
+
 ## [0.21.1] - 2026-12-08
 
 ### Fixed

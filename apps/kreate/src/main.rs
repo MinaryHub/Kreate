@@ -654,8 +654,9 @@ struct Gfx {
     deformer: kreate_render::Deformer,
     /// The drag being previewed on the GPU, if there is one.
     preview: Option<LivePreview>,
-    /// The mesh a sculpt stroke is reshaping in place. See `SculptView`.
-    sculpt_view: Option<SculptView>,
+    /// Meshes currently being reshaped in place on the GPU (sculpt strokes and
+    /// interactive modal drags), avoiding full CPU `RenderMeshCpu::extract`.
+    reshape_views: Vec<SculptView>,
 
     egui_renderer: egui_wgpu::Renderer,
     target: ViewportTarget,
@@ -3164,8 +3165,12 @@ impl App {
                 let t = n.any_orthonormal_vector();
                 [t, n.cross(t), n]
             }
-            None if self.ui.tools.orientation == 2 => self.cursor_basis(),
-            None => self.selection_basis(),
+            None => match self.ui.tools.orientation {
+                2 => self.cursor_basis(),
+                3 => self.normal_basis(),
+                4 => self.view_basis(),
+                _ => self.selection_basis(),
+            },
         };
         let mut gesture = kreate::modal::Gesture::begin(
             kind,
@@ -3189,10 +3194,11 @@ impl App {
             gesture.set_sources(self.snap_sources());
         }
         if extrude_normal.is_some() {
-            gesture.set_object_basis(if self.ui.tools.orientation == 2 {
-                self.cursor_basis()
-            } else {
-                self.selection_basis()
+            gesture.set_object_basis(match self.ui.tools.orientation {
+                2 => self.cursor_basis(),
+                3 => self.normal_basis(),
+                4 => self.view_basis(),
+                _ => self.selection_basis(),
             });
             if along_normals {
                 let has_normal = kreate_ops::ops::mesh::selected_faces_normal(&self.doc).is_some();
@@ -3236,6 +3242,8 @@ impl App {
         gesture.set_first_orientation(match self.ui.tools.orientation {
             1 => kreate::modal::Orientation::Local,
             2 => kreate::modal::Orientation::Cursor,
+            3 => kreate::modal::Orientation::Normal,
+            4 => kreate::modal::Orientation::View,
             _ => kreate::modal::Orientation::Global,
         });
         // Proportional editing is meaningless in object mode: there is no
@@ -3638,11 +3646,38 @@ impl App {
         self.redraw.set(RedrawReason::SCENE_CHANGED);
     }
 
-    /// Orientation basis for the 3D transform gizmo (`Global`, `Local`, or `Cursor`).
+    /// Right-handed orientation basis aligned with the selected surface normal
+    /// (`Z = normal`, `X` level where possible). Falls back to `selection_basis`
+    /// in Object mode or when no surface normal is defined.
+    fn normal_basis(&self) -> [Vec3; 3] {
+        if self.op_ctx.mode.edits_elements() {
+            if let Some(n) = kreate_ops::ops::mesh::selected_normal(&self.doc) {
+                let q = work_plane_turn(n).as_quat();
+                return [q * Vec3::X, q * Vec3::Y, q * Vec3::Z];
+            }
+        }
+        self.selection_basis()
+    }
+
+    /// Right-handed orientation basis aligned with the active viewport camera
+    /// (`X = screen right`, `Y = screen up`, `Z = towards viewer`).
+    fn view_basis(&self) -> [Vec3; 3] {
+        let q = self.camera.rotation.as_quat();
+        [
+            (q * Vec3::X).normalize_or(Vec3::X),
+            (q * Vec3::Y).normalize_or(Vec3::Y),
+            (q * Vec3::Z).normalize_or(Vec3::Z),
+        ]
+    }
+
+    /// Orientation basis for the 3D transform gizmo (`Global`, `Local`,
+    /// `Cursor`, `Normal`, or `View`).
     fn gizmo_basis(&self) -> [Vec3; 3] {
         match self.ui.tools.orientation {
             1 => self.selection_basis(),
             2 => self.cursor_basis(),
+            3 => self.normal_basis(),
+            4 => self.view_basis(),
             _ => [Vec3::X, Vec3::Y, Vec3::Z],
         }
     }
@@ -12902,16 +12937,15 @@ impl App {
     /// upload more than it had to" is invisible at a glance and only shows up as
     /// a stutter on a scene big enough that it is already too late.
     fn sync_gpu(&mut self) {
-        let sculpting = self.sculpt_stroke.is_some();
+        let interactive_reshape = self.sculpt_stroke.is_some() || self.gesture.is_some();
         let Some(gfx) = self.gfx.as_mut() else { return };
-        // The stroke is over, however it ended: drop the reshaped mesh so it
-        // is uploaded afresh, with a vertex split that matches what was
-        // sculpted — a crease the stroke made shaded as one.
-        if !sculpting {
-            if let Some(view) = gfx.sculpt_view.take() {
-                gfx.meshes
-                    .retain(|(held, _)| !Arc::ptr_eq(held, &view.held));
-            }
+        // Once the sculpt stroke or modal drag settles, drop any reshaped
+        // meshes so they re-extract cleanly with exact sharp-angle splits and
+        // fresh cached edge topology bits.
+        if !interactive_reshape && !gfx.reshape_views.is_empty() {
+            let views = std::mem::take(&mut gfx.reshape_views);
+            gfx.meshes
+                .retain(|(held, _)| !views.iter().any(|v| Arc::ptr_eq(held, &v.held)));
         }
         // Skinned objects first. Each is drawn from a GPU mesh of its rest
         // shape, skinned in place, so a new pose costs a matrix upload and a
@@ -13054,11 +13088,10 @@ impl App {
             let Some(Some((held, gpu_mesh))) = old.get_mut(*slot) else {
                 continue;
             };
-            // The flags alone. Extracting the whole render mesh to reach
-            // them cost 922 ms on a million faces, and a click changes none of
-            // it: not the triangulation, not the normals, not the split.
-            let flags = kreate_render::ElementFlags::extract(mesh);
-            if gpu_mesh.update_flags(&gfx.gpu.queue, &flags) {
+            // Selection/mark flags only, reusing cached `BOUNDARY | NON_MANIFOLD
+            // | FEATURE` edge bits from upload time so clicking on a dense mesh
+            // skips `corner_edges()` counting sorts and Newell normal loops.
+            if gpu_mesh.update_flags_from_mesh(&gfx.gpu.queue, mesh) {
                 *held = mesh.clone();
             } else {
                 // The element counts moved, so this was not a selection change
@@ -13088,27 +13121,22 @@ impl App {
         }
 
         // And a slot the plan wants moved keeps everything but its positions
-        // and normals: two writes instead of rebuilding every buffer
-        // because the user dragged the pointer one pixel.
-        //
-        // `update_positions` has no size check to fail, unlike
-        // `update_flags` — the render vertex count follows from the
-        // topology, and `only_positions_differ` has already established
-        // that the topology is identical. It is asserted rather than
-        // trusted, because a wrong answer here writes past the end of
-        // somebody's buffer.
+        // and normals: dirty-chunk GPU `Reshape` during interactive sculpt or
+        // modal drags, or direct CPU position/normal write for single-shot ops.
+        const MAX_RESHAPE_VIEWS: usize = 16;
         let mut reshaped: Option<wgpu::CommandEncoder> = None;
         for (slot, mesh) in &plan.repositions {
             let Some(Some((held, gpu_mesh))) = old.get_mut(*slot) else {
                 continue;
             };
-            // A sculpt stroke after its first frame: positions in, normals
-            // recomputed on the GPU, nothing extracted.
-            if sculpting {
+            // An interactive sculpt stroke or modal drag after its first frame:
+            // dirty 1024-vertex chunks in, normals recomputed on GPU, zero CPU
+            // re-triangulation or normal splitting.
+            if interactive_reshape {
                 if let Some(view) = gfx
-                    .sculpt_view
-                    .as_mut()
-                    .filter(|v| Arc::ptr_eq(&v.held, held))
+                    .reshape_views
+                    .iter_mut()
+                    .find(|v| Arc::ptr_eq(&v.held, held))
                 {
                     if view
                         .reshape
@@ -13131,15 +13159,22 @@ impl App {
             let cpu = RenderMeshCpu::extract(mesh);
             if cpu.positions.len() as u32 == gpu_mesh.render_verts {
                 gpu_mesh.update_positions(&gfx.gpu.queue, &cpu);
+                gpu_mesh.refresh_edge_topology(&cpu);
                 *held = mesh.clone();
-                // The stroke's first frame: what the rest of it reshapes.
-                if sculpting && gfx.sculpt_view.is_none() {
-                    gfx.sculpt_view =
+                // First interactive frame for this mesh: arm GPU Reshape for
+                // all subsequent drag/stroke frames.
+                if interactive_reshape
+                    && gfx.reshape_views.len() < MAX_RESHAPE_VIEWS
+                    && !gfx.reshape_views.iter().any(|v| Arc::ptr_eq(&v.held, held))
+                {
+                    if let Some(reshape) =
                         kreate_render::Reshape::new(&gfx.gpu.device, &gfx.deformer, gpu_mesh, &cpu)
-                            .map(|reshape| SculptView {
-                                held: mesh.clone(),
-                                reshape,
-                            });
+                    {
+                        gfx.reshape_views.push(SculptView {
+                            held: mesh.clone(),
+                            reshape,
+                        });
+                    }
                 }
             } else {
                 old[*slot] = None;
@@ -19615,7 +19650,7 @@ impl ApplicationHandler for App {
             region,
             deformer,
             preview: None,
-            sculpt_view: None,
+            reshape_views: Vec::new(),
             egui_renderer,
             target,
             extra: std::collections::BTreeMap::new(),
@@ -25515,6 +25550,60 @@ kreate.ops.object.add_primitive(size=2.0)" }),
             reloaded_obj.engineering_props.kynex_template.as_deref(),
             Some("pneumatic_cylinder")
         );
+    }
+
+    #[test]
+    fn normal_and_view_transform_orientations_align_gizmo_and_operators() {
+        let mut app = app();
+        let cube = kreate_mesh::primitives::cube(2.0);
+        let obj = app.doc.add_mesh_object("Slanted", cube);
+        // Tilt the object 45 deg about X so its top (+Z) face normal leans toward -Y/+Z.
+        let tilt = kreate_math::DQuat::from_rotation_x(std::f64::consts::FRAC_PI_4);
+        app.doc.object_mut(obj).unwrap().transform.rotation = tilt;
+        app.doc.selection.clear();
+        app.doc.selection.add(obj);
+        app.doc.selection.active = Some(obj);
+
+        // View orientation (4) aligns gizmo basis to camera rotation.
+        app.ui.tools.orientation = 4;
+        let view_b = app.gizmo_basis();
+        let cam_q = app.camera.rotation.as_quat();
+        assert!((view_b[0] - (cam_q * Vec3::X)).length() < 1e-4);
+        assert!((view_b[1] - (cam_q * Vec3::Y)).length() < 1e-4);
+        assert!((view_b[2] - (cam_q * Vec3::Z)).length() < 1e-4);
+
+        // Enter Edit mode and select the top (+Z local) face, then verify Normal orientation (3).
+        app.set_mode(OpMode::EditMesh);
+        {
+            let mid = app.doc.object(obj).unwrap().mesh().unwrap();
+            let mesh = app.doc.mesh_mut(mid).unwrap();
+            let top_face = (0..mesh.num_faces())
+                .find(|&f| {
+                    mesh.face_verts(f)
+                        .iter()
+                        .all(|&v| mesh.positions()[v as usize].z > 0.5)
+                })
+                .expect("top face");
+            let mut sel = vec![false; mesh.num_faces() as usize];
+            sel[top_face as usize] = true;
+            mesh.attributes_mut().insert(
+                kreate_mesh::attribute::names::SELECT_FACE,
+                kreate_mesh::attribute::Domain::Face,
+                kreate_mesh::attribute::AttrData::Bool(Arc::new(sel)),
+            );
+        }
+        app.ui.tools.orientation = 3;
+        let normal_b = app.gizmo_basis();
+        let expected_z = (tilt * DVec3::Z).normalize().as_vec3();
+        assert!(
+            (normal_b[2] - expected_z).length() < 1e-4,
+            "Normal Z should match tilted face normal: got {:?}, expected {:?}",
+            normal_b[2],
+            expected_z
+        );
+        // Orthonormal right-handed basis check.
+        assert!(normal_b[0].dot(normal_b[2]).abs() < 1e-4);
+        assert!((normal_b[0].cross(normal_b[1]) - normal_b[2]).length() < 1e-4);
     }
 }
 

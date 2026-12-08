@@ -1343,6 +1343,23 @@ pub struct MeshRotateParams {
     /// Merge, filled in by the application from its header toggle.
     #[param(hidden)]
     pub auto_merge: bool,
+    /// Optional explicit world-space rotation axis (used by Normal/View/Cursor orientations).
+    #[param(hidden)]
+    pub custom_axis: [f64; 3],
+}
+
+fn custom_mesh_frame_quat(fx: [f64; 3], fy: [f64; 3]) -> Option<glam::DQuat> {
+    let x = glam::DVec3::from_array(fx).normalize_or_zero();
+    let y0 = glam::DVec3::from_array(fy);
+    if x == glam::DVec3::ZERO || y0.length_squared() < 1e-12 {
+        return None;
+    }
+    let z = x.cross(y0).normalize_or_zero();
+    if z == glam::DVec3::ZERO {
+        return None;
+    }
+    let y = z.cross(x).normalize_or_zero();
+    Some(glam::DQuat::from_mat3(&glam::DMat3::from_cols(x, y, z)).normalize())
 }
 
 /// Rotates the selected vertices, edges or faces about their median.
@@ -1371,6 +1388,9 @@ impl Operator for RotateSelection {
             1 => glam::DVec3::Y,
             _ => glam::DVec3::Z,
         };
+        let custom_axis = glam::DVec3::from_array(params.custom_axis);
+        let custom_rotation = (custom_axis.length_squared() > 1e-12)
+            .then(|| glam::DQuat::from_axis_angle(custom_axis.normalize(), params.angle));
         let world_rotation = glam::DQuat::from_axis_angle(axis, params.angle);
         let pivot = (params.pivot == 1).then_some(doc.document().cursor);
         let done = run_transform(
@@ -1380,8 +1400,10 @@ impl Operator for RotateSelection {
             true,
             pivot,
             |p, weight, about, frame| {
-                // Local: about the object's own axis.
-                let rotation = if params.orientation == 1 {
+                // Custom axis (Normal/View/Cursor) > Local > Global.
+                let rotation = if let Some(rot) = custom_rotation {
+                    rot
+                } else if params.orientation == 1 {
                     glam::DQuat::from_axis_angle((frame * axis).normalize_or(axis), params.angle)
                 } else {
                     world_rotation
@@ -1420,6 +1442,11 @@ pub struct MeshScaleParams {
     /// Merge, filled in by the application from its header toggle.
     #[param(hidden)]
     pub auto_merge: bool,
+    /// Optional explicit world-space orientation frame X/Y axes (Normal/View/Cursor).
+    #[param(hidden)]
+    pub frame_x: [f64; 3],
+    #[param(hidden)]
+    pub frame_y: [f64; 3],
 }
 
 impl Default for MeshScaleParams {
@@ -1431,6 +1458,8 @@ impl Default for MeshScaleParams {
             proportional_falloff: 0,
             pivot: 0,
             auto_merge: false,
+            frame_x: [0.0; 3],
+            frame_y: [0.0; 3],
         }
     }
 }
@@ -1467,6 +1496,7 @@ impl Operator for ScaleSelection {
     ) -> Result<OpResult, OpError> {
         let factor = glam::DVec3::from_array(params.scale);
         let pivot = (params.pivot == 1).then_some(doc.document().cursor);
+        let custom_frame = custom_mesh_frame_quat(params.frame_x, params.frame_y);
         let done = run_transform(
             doc,
             params.proportional_size,
@@ -1484,8 +1514,10 @@ impl Operator for ScaleSelection {
                 // scaled half as much, rather than dragged half way to where a full
                 // scale would put it.
                 let partial = glam::DVec3::ONE.lerp(factor, weight as f64);
-                // Local: along the object's own axes.
-                if params.orientation == 1 {
+                // Custom frame (Normal/View/Cursor) > Local > Global.
+                if let Some(cf) = custom_frame {
+                    about + cf * ((cf.inverse() * (p - about)) * partial)
+                } else if params.orientation == 1 {
                     about + frame * ((frame.inverse() * (p - about)) * partial)
                 } else {
                     about + (p - about) * partial
@@ -4111,6 +4143,62 @@ pub fn selected_faces_normal(doc: &Document) -> Option<glam::DVec3> {
             let mut n = glam::DVec3::ZERO;
             for (i, &a) in ring.iter().enumerate() {
                 let p = positions[a as usize].as_dvec3();
+                let q = positions[ring[(i + 1) % ring.len()] as usize].as_dvec3();
+                n += glam::DVec3::new(
+                    (p.y - q.y) * (p.z + q.z),
+                    (p.z - q.z) * (p.x + q.x),
+                    (p.x - q.x) * (p.y + q.y),
+                );
+            }
+            sum += normal_matrix * n;
+        }
+    }
+    let n = sum.normalize_or_zero();
+    (n != glam::DVec3::ZERO).then_some(n)
+}
+
+/// Average world-space normal of the current Edit-Mode selection: uses
+/// selected faces when any are selected, otherwise averages incident face
+/// normals of selected vertices/edges so Normal orientation works in Vertex,
+/// Edge, and Face select modes alike.
+pub fn selected_normal(doc: &Document) -> Option<glam::DVec3> {
+    if let Some(n) = selected_faces_normal(doc) {
+        return Some(n);
+    }
+    let mut sum = glam::DVec3::ZERO;
+    for target in edit_targets(doc) {
+        let Some(mesh) = doc.mesh(target.mesh) else {
+            continue;
+        };
+        let verts = selection_vertices(mesh);
+        if verts.is_empty() {
+            continue;
+        }
+        let mut is_sel = vec![false; mesh.num_verts() as usize];
+        for v in verts {
+            if let Some(slot) = is_sel.get_mut(v as usize) {
+                *slot = true;
+            }
+        }
+        let offsets = mesh.face_offsets();
+        let corners = mesh.corner_verts();
+        let positions = mesh.positions();
+        let normal_matrix = target.to_world.matrix3.inverse().transpose();
+        for w in offsets.windows(2) {
+            let (a, b) = (w[0] as usize, w[1] as usize);
+            if b <= a || b > corners.len() {
+                continue;
+            }
+            let ring = &corners[a..b];
+            if !ring
+                .iter()
+                .any(|&v| is_sel.get(v as usize).copied().unwrap_or(false))
+            {
+                continue;
+            }
+            let mut n = glam::DVec3::ZERO;
+            for (i, &vi) in ring.iter().enumerate() {
+                let p = positions[vi as usize].as_dvec3();
                 let q = positions[ring[(i + 1) % ring.len()] as usize].as_dvec3();
                 n += glam::DVec3::new(
                     (p.y - q.y) * (p.z + q.z),
