@@ -226,177 +226,218 @@ pub fn chat(
         0
     };
 
-    // Which assistant, first: changing it starts a new conversation, so not
-    // while one is answering or signing in.
-    let settled = !busy && !matches!(account, ChatAccount::SigningIn { .. });
-    ui.horizontal_wrapped(|ui| {
-        ui.add_enabled_ui(settled, |ui| {
-            let current = providers.names.get(providers.current).copied().unwrap_or("");
-            egui::ComboBox::from_id_salt("chat-provider")
-                .width(110.0)
-                // i18n-exempt: an assistant's name
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    for (index, name) in providers.names.iter().enumerate() {
-                        // i18n-exempt: an assistant's name
-                        if ui.selectable_label(index == providers.current, *name).clicked() && index != providers.current {
-                            queue.push(Command::ChatProvider { index });
-                        }
-                    }
-                });
-            if !providers.models.is_empty() {
-                let shown = |name: &str| {
-                    if name.is_empty() {
-                        text.model_default.clone()
-                    } else {
-                        name.to_string()
-                    }
-                };
-                let current = shown(
-                    providers
-                        .models
-                        .get(providers.model)
-                        .map(String::as_str)
-                        .unwrap_or(""),
-                );
-                let other_id = ui.id().with("chat-model-other");
-                egui::ComboBox::from_id_salt("chat-model")
-                    .width(140.0)
-                    // Open until a click outside: closing on any click, it
-                    // closed on the click into the box for another name.
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    // i18n-exempt: a model's name
+    // On very short viewports (e.g. phone landscape with the soft keyboard
+    // raised, ~120dp available), tuck away the provider toolbar and signed-in
+    // status line while typing so the composer stays completely clear of the IME.
+    let ultra_compact = ui.available_height() < 160.0;
+    if !ultra_compact {
+        // Which assistant, first: changing it starts a new conversation, so not
+        // while one is answering or signing in.
+        let settled = !busy && !matches!(account, ChatAccount::SigningIn { .. });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(settled, |ui| {
+                let current = providers
+                    .names
+                    .get(providers.current)
+                    .copied()
+                    .unwrap_or("");
+                egui::ComboBox::from_id_salt("chat-provider")
+                    .width(110.0)
+                    // i18n-exempt: an assistant's name
                     .selected_text(current)
                     .show_ui(ui, |ui| {
-                        for (index, name) in providers.models.iter().enumerate() {
-                            // i18n-exempt: a model's name
-                            if ui.selectable_label(index == providers.model, shown(name)).clicked() {
-                                if index != providers.model {
-                                    queue.push(Command::ChatModel { index });
-                                }
-                                ui.close();
-                            }
-                        }
-                        if providers.other {
-                            ui.separator();
-                            let mut typed: String =
-                                ui.data_mut(|d| d.get_temp(other_id)).unwrap_or_default();
-                            let field = ui.add(
-                                egui::TextEdit::singleline(&mut typed)
-                                    .hint_text(&text.model_other)
-                                    .desired_width(160.0),
-                            );
-                            if field.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                && !typed.trim().is_empty()
-                            {
-                                queue.push(Command::ChatModelName {
-                                    name: typed.trim().to_string(),
-                                });
-                                typed.clear();
-                                ui.close();
-                            }
-                            ui.data_mut(|d| d.insert_temp(other_id, typed));
-                        }
-                    })
-                    .response
-                    .on_hover_text(&text.model_hint);
-            }
-            // How hard it thinks: beside the model, which it goes with.
-            if !providers.efforts.is_empty() {
-                let current = providers
-                    .efforts
-                    .get(providers.effort)
-                    .map(String::as_str)
-                    .unwrap_or("");
-                egui::ComboBox::from_id_salt("chat-effort")
-                    .width(124.0)
-                    .selected_text(format!("{}: {current}", text.effort))
-                    .show_ui(ui, |ui| {
-                        for (index, name) in providers.efforts.iter().enumerate() {
+                        for (index, name) in providers.names.iter().enumerate() {
+                            // i18n-exempt: an assistant's name
                             if ui
-                                .selectable_label(index == providers.effort, name.as_str())
+                                .selectable_label(index == providers.current, *name)
                                 .clicked()
-                                && index != providers.effort
+                                && index != providers.current
                             {
-                                queue.push(Command::ChatEffort { index });
+                                queue.push(Command::ChatProvider { index });
                             }
                         }
+                    });
+                if !providers.models.is_empty() {
+                    let shown = |name: &str| {
+                        if name.is_empty() {
+                            text.model_default.clone()
+                        } else {
+                            name.to_string()
+                        }
+                    };
+                    let current = shown(
+                        providers
+                            .models
+                            .get(providers.model)
+                            .map(String::as_str)
+                            .unwrap_or(""),
+                    );
+                    let other_id = ui.id().with("chat-model-other");
+                    egui::ComboBox::from_id_salt("chat-model")
+                        .width(140.0)
+                        // Open until a click outside: closing on any click, it
+                        // closed on the click into the box for another name.
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        // i18n-exempt: a model's name
+                        .selected_text(current)
+                        .show_ui(ui, |ui| {
+                            for (index, name) in providers.models.iter().enumerate() {
+                                // i18n-exempt: a model's name
+                                if ui
+                                    .selectable_label(index == providers.model, shown(name))
+                                    .clicked()
+                                {
+                                    if index != providers.model {
+                                        queue.push(Command::ChatModel { index });
+                                    }
+                                    ui.close();
+                                }
+                            }
+                            if providers.other {
+                                ui.separator();
+                                let mut typed: String =
+                                    ui.data_mut(|d| d.get_temp(other_id)).unwrap_or_default();
+                                let field = ui.add(
+                                    egui::TextEdit::singleline(&mut typed)
+                                        .hint_text(&text.model_other)
+                                        .desired_width(160.0),
+                                );
+                                if field.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    && !typed.trim().is_empty()
+                                {
+                                    queue.push(Command::ChatModelName {
+                                        name: typed.trim().to_string(),
+                                    });
+                                    typed.clear();
+                                    ui.close();
+                                }
+                                ui.data_mut(|d| d.insert_temp(other_id, typed));
+                            }
+                        })
+                        .response
+                        .on_hover_text(&text.model_hint);
+                }
+                // How hard it thinks: beside the model, which it goes with.
+                if !providers.efforts.is_empty() {
+                    let current = providers
+                        .efforts
+                        .get(providers.effort)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    egui::ComboBox::from_id_salt("chat-effort")
+                        .width(124.0)
+                        .selected_text(format!("{}: {current}", text.effort))
+                        .show_ui(ui, |ui| {
+                            for (index, name) in providers.efforts.iter().enumerate() {
+                                if ui
+                                    .selectable_label(index == providers.effort, name.as_str())
+                                    .clicked()
+                                    && index != providers.effort
+                                {
+                                    queue.push(Command::ChatEffort { index });
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text(&text.effort_hint);
+                }
+            });
+            // To the right when they fit beside the assistant, else on a row
+            // of their own.
+            let mut buttons = |ui: &mut Ui| {
+                if ui
+                    .add_enabled(
+                        !messages.is_empty() && !busy,
+                        egui::Button::new(&text.new_chat),
+                    )
+                    .clicked()
+                {
+                    queue.push(Command::ChatNew);
+                }
+                if ui
+                    .add_enabled(
+                        !messages.is_empty(),
+                        egui::Button::new(&text.export).frame(false),
+                    )
+                    .clicked()
+                {
+                    queue.push(Command::ChatExport);
+                }
+                if ui
+                    .add(egui::Button::new(&text.history).frame(false))
+                    .clicked()
+                {
+                    queue.push(Command::ChatHistory);
+                }
+                let open: bool = ui.data(|d| d.get_temp(keys_open_id)).unwrap_or(false);
+                if ui
+                    .add(egui::Button::new(&text.keys).selected(open))
+                    .clicked()
+                {
+                    ui.data_mut(|d| d.insert_temp(keys_open_id, !open));
+                }
+            };
+            // As wide as their words, measured, not guessed: a fixed figure was
+            // outgrown when API keys joined them, and the buttons were drawn over
+            // the model's name.
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let pad = ui.spacing().button_padding.x * 2.0 + ui.spacing().item_spacing.x;
+            let needed: f32 = [&text.new_chat, &text.export, &text.history, &text.keys]
+                .iter()
+                .map(|label| {
+                    ui.fonts_mut(|f| {
+                        f.layout_no_wrap((*label).clone(), font.clone(), egui::Color32::WHITE)
                     })
-                    .response
-                    .on_hover_text(&text.effort_hint);
+                    .size()
+                    .x + pad
+                })
+                .sum();
+            // What is left of the row after the pickers: a wrapping row reports
+            // its whole width as available.
+            let room = ui.max_rect().max.x - ui.cursor().min.x;
+            if room >= needed {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), buttons);
+            } else {
+                ui.end_row();
+                buttons(ui);
             }
         });
-        // To the right when they fit beside the assistant, else on a row
-        // of their own.
-        let mut buttons = |ui: &mut Ui| {
-            if ui
-                .add_enabled(
-                    !messages.is_empty() && !busy,
-                    egui::Button::new(&text.new_chat),
-                )
-                .clicked()
-            {
-                queue.push(Command::ChatNew);
-            }
-            if ui
-                .add_enabled(!messages.is_empty(), egui::Button::new(&text.export).frame(false))
-                .clicked()
-            {
-                queue.push(Command::ChatExport);
-            }
-            if ui.add(egui::Button::new(&text.history).frame(false)).clicked() {
-                queue.push(Command::ChatHistory);
-            }
-            let open: bool = ui.data(|d| d.get_temp(keys_open_id)).unwrap_or(false);
-            if ui
-                .add(egui::Button::new(&text.keys).selected(open))
-                .clicked()
-            {
-                ui.data_mut(|d| d.insert_temp(keys_open_id, !open));
-            }
-        };
-        // As wide as their words, measured, not guessed: a fixed figure was
-        // outgrown when API keys joined them, and the buttons were drawn over
-        // the model's name.
-        let font = egui::TextStyle::Button.resolve(ui.style());
-        let pad = ui.spacing().button_padding.x * 2.0 + ui.spacing().item_spacing.x;
-        let needed: f32 = [&text.new_chat, &text.export, &text.history, &text.keys]
-            .iter()
-            .map(|label| {
-                ui.fonts_mut(|f| f.layout_no_wrap((*label).clone(), font.clone(), egui::Color32::WHITE))
-                    .size()
-                    .x
-                    + pad
-            })
-            .sum();
-        // What is left of the row after the pickers: a wrapping row reports
-        // its whole width as available.
-        let room = ui.max_rect().max.x - ui.cursor().min.x;
-        if room >= needed {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), buttons);
-        } else {
-            ui.end_row();
-            buttons(ui);
-        }
-    });
-    draw_account(
-        ui,
-        &theme,
-        text,
-        account,
-        providers.leaves,
-        keys_open_id,
-        code,
-        queue,
-    );
+    }
+    if !ultra_compact || !matches!(account, ChatAccount::SignedIn { .. }) {
+        draw_account(
+            ui,
+            &theme,
+            text,
+            account,
+            providers.leaves,
+            keys_open_id,
+            code,
+            queue,
+        );
+    }
     if ui
         .data(|d| d.get_temp::<bool>(keys_open_id))
         .unwrap_or(false)
     {
-        draw_keys(ui, &theme, text, keys, queue);
+        let keys_max_h = (ui.available_height() * 0.55).max(80.0);
+        egui::ScrollArea::vertical()
+            .id_salt(ui.id().with("chat-keys-scroll"))
+            .min_scrolled_height(0.0)
+            .max_height(keys_max_h)
+            .show(ui, |ui| {
+                draw_keys(ui, &theme, text, keys, queue);
+            });
     }
-    ui.separator();
+    if !ultra_compact {
+        ui.separator();
+    }
+
+    // Compact mobile sheets (e.g. phone with the soft keyboard raised) keep
+    // the composer bounded so growing text never shakes or crowds out the sheet.
+    let avail_h = ui.available_height();
+    let very_compact = ultra_compact || avail_h < 180.0;
+    let compact_composer = avail_h < 280.0;
 
     // The input along the bottom, laid out first so the conversation
     // takes exactly what is left above it.
@@ -405,125 +446,168 @@ pub fn chat(
         .resizable(false)
         .show_separator_line(false)
         .show(ui, |ui| {
-        // What goes with the next message.
-        if !attachments.is_empty() {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                for (index, a) in attachments.iter().enumerate() {
-                    egui::Frame::new()
-                        .fill(theme.accent_wash)
-                        .corner_radius(10.0)
-                        .inner_margin(egui::Margin::symmetric(8, 2))
+            // What goes with the next message.
+            if !attachments.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (index, a) in attachments.iter().enumerate() {
+                        egui::Frame::new()
+                            .fill(theme.accent_wash)
+                            .corner_radius(10.0)
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    // i18n-exempt: a file's own name, and its size
+                                    ui.label(egui::RichText::new(&a.name).color(theme.text));
+                                    ui.label(
+                                        egui::RichText::new(&a.detail)
+                                            .small()
+                                            .color(theme.text_faint),
+                                    );
+                                    // i18n-exempt: a close mark
+                                    if ui.small_button("×").on_hover_text(&text.remove).clicked() {
+                                        queue.push(Command::ChatDetach { index });
+                                    }
+                                });
+                            });
+                    }
+                });
+            }
+            ui.add_space(if very_compact { 2.0 } else { 4.0 });
+            let id = input_id;
+            let mut focused = ui.memory(|m| m.has_focus(id));
+            egui::Frame::new()
+                .fill(theme.raised)
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if focused {
+                        theme.accent
+                    } else {
+                        theme.border_strong
+                    },
+                ))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(8, if very_compact { 4 } else { 6 }))
+                .show(ui, |ui| {
+                    let desired_rows = if very_compact {
+                        1
+                    } else if compact_composer {
+                        2
+                    } else {
+                        3
+                    };
+                    let max_input_h = if very_compact {
+                        36.0
+                    } else if compact_composer {
+                        68.0
+                    } else {
+                        140.0
+                    };
+                    let response = egui::ScrollArea::vertical()
+                        .id_salt(ui.id().with("claude-chat-input-scroll"))
+                        .min_scrolled_height(0.0)
+                        .max_height(max_input_h)
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                // i18n-exempt: a file's own name, and its size
-                                ui.label(egui::RichText::new(&a.name).color(theme.text));
-                                ui.label(
-                                    egui::RichText::new(&a.detail)
-                                        .small()
-                                        .color(theme.text_faint),
-                                );
-                                // i18n-exempt: a close mark
-                                if ui.small_button("×").on_hover_text(&text.remove).clicked() {
-                                    queue.push(Command::ChatDetach { index });
-                                }
-                            });
-                        });
-                }
-            });
-        }
-        ui.add_space(4.0);
-        let id = input_id;
-        let mut focused = ui.memory(|m| m.has_focus(id));
-        egui::Frame::new()
-            .fill(theme.raised)
-            .stroke(egui::Stroke::new(
-                1.0,
-                if focused { theme.accent } else { theme.border_strong },
-            ))
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                let response = ui.add(
-                    egui::TextEdit::multiline(input)
-                        .id(id)
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::ZERO)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(&text.placeholder)
-                        // Enter sends; Shift+Enter is the new line.
-                        .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
-                );
-                focused = response.has_focus();
-                // Up in an empty box brings back what was last said, to send
-                // again or to change — as a shell's history does.
-                if response.has_focus()
-                    && input.is_empty()
-                    && ui.input(|i| i.key_pressed(egui::Key::ArrowUp))
-                {
-                    if let Some(last) = messages.iter().rev().find(|m| m.role == ChatRole::User) {
-                        *input = last.text.clone();
-                    }
-                }
-                let entered = response.has_focus()
-                    && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                // Something attached is worth sending without a word, unless the
-                // selected assistant is unavailable (e.g. missing an API key).
-                let something = (!input.trim().is_empty() || !attachments.is_empty())
-                    && !matches!(account, ChatAccount::Unavailable(_));
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(egui::Button::new(&text.attach).frame(false))
-                        .on_hover_text(&text.attach_hint)
-                        .clicked()
+                            ui.add(
+                                egui::TextEdit::multiline(input)
+                                    .id(id)
+                                    .frame(egui::Frame::NONE)
+                                    .margin(egui::Margin::ZERO)
+                                    .desired_rows(desired_rows)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(&text.placeholder)
+                                    // Enter sends; Shift+Enter is the new line.
+                                    .return_key(egui::KeyboardShortcut::new(
+                                        egui::Modifiers::SHIFT,
+                                        egui::Key::Enter,
+                                    )),
+                            )
+                        })
+                        .inner;
+                    focused = response.has_focus();
+                    // Up in an empty box brings back what was last said, to send
+                    // again or to change — as a shell's history does.
+                    if response.has_focus()
+                        && input.is_empty()
+                        && ui.input(|i| i.key_pressed(egui::Key::ArrowUp))
                     {
-                        queue.push(Command::ChatAttach);
-                    }
-                    if !text.attach_selection.is_empty()
-                        && ui
-                            .add(egui::Button::new(&text.attach_selection).frame(false))
-                            .on_hover_text(&text.attach_selection_hint)
-                            .clicked()
-                    {
-                        queue.push(Command::ChatAttachSelection);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let send = if busy {
-                            if ui
-                                .add(egui::Button::new(&text.stop).min_size(egui::vec2(64.0, 0.0)))
-                                .clicked()
-                            {
-                                queue.push(Command::ChatStop);
-                            }
-                            false
-                        } else {
-                            let ink = if something { theme.base } else { theme.text_faint };
-                            let clicked = ui
-                                .add_enabled(
-                                    something,
-                                    egui::Button::new(egui::RichText::new(&text.send).color(ink))
-                                        .fill(if something { theme.accent } else { theme.sunken })
-                                        .min_size(egui::vec2(64.0, 0.0)),
-                                )
-                                .clicked();
-                            clicked || entered
-                        };
-                        if send && something {
-                            queue.push(Command::ChatSend {
-                                text: std::mem::take(input).trim().to_string(),
-                            });
-                            response.request_focus();
+                        if let Some(last) = messages.iter().rev().find(|m| m.role == ChatRole::User)
+                        {
+                            *input = last.text.clone();
                         }
+                    }
+                    let entered = response.has_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                    // Something attached is worth sending without a word, unless the
+                    // selected assistant is unavailable (e.g. missing an API key).
+                    let something = (!input.trim().is_empty() || !attachments.is_empty())
+                        && !matches!(account, ChatAccount::Unavailable(_));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(egui::Button::new(&text.attach).frame(false))
+                            .on_hover_text(&text.attach_hint)
+                            .clicked()
+                        {
+                            queue.push(Command::ChatAttach);
+                        }
+                        if !text.attach_selection.is_empty()
+                            && ui
+                                .add(egui::Button::new(&text.attach_selection).frame(false))
+                                .on_hover_text(&text.attach_selection_hint)
+                                .clicked()
+                        {
+                            queue.push(Command::ChatAttachSelection);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let send = if busy {
+                                if ui
+                                    .add(
+                                        egui::Button::new(&text.stop)
+                                            .min_size(egui::vec2(64.0, 0.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    queue.push(Command::ChatStop);
+                                }
+                                false
+                            } else {
+                                let ink = if something {
+                                    theme.base
+                                } else {
+                                    theme.text_faint
+                                };
+                                let clicked = ui
+                                    .add_enabled(
+                                        something,
+                                        egui::Button::new(
+                                            egui::RichText::new(&text.send).color(ink),
+                                        )
+                                        .fill(if something {
+                                            theme.accent
+                                        } else {
+                                            theme.sunken
+                                        })
+                                        .min_size(egui::vec2(64.0, 0.0)),
+                                    )
+                                    .clicked();
+                                clicked || entered
+                            };
+                            if send && something {
+                                queue.push(Command::ChatSend {
+                                    text: std::mem::take(input).trim().to_string(),
+                                });
+                                response.request_focus();
+                            }
+                        });
                     });
                 });
-            });
             ui.add_space(2.0);
             focused
         })
         .inner;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
+        .min_scrolled_height(0.0)
         .stick_to_bottom(true)
         .show(ui, |ui| {
             ui.add_space(4.0);

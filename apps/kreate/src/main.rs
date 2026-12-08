@@ -1266,6 +1266,9 @@ struct App {
     /// Fingers are being turned into mouse events: what arrives meanwhile is
     /// not a mouse, and does not take the interface back to a mouse's size.
     from_touch: bool,
+    /// A single-finger tap completed this frame: lets Android re-open a soft
+    /// keyboard that the user dismissed while the text field kept focus.
+    touch_tapped_this_frame: bool,
     /// The last title pushed to the window, so it is only set when it changes.
     ///
     /// Setting a window title is a system call that can repaint the frame, and
@@ -1365,6 +1368,7 @@ impl App {
             drag_select: None,
             touch_gesture: false,
             from_touch: false,
+            touch_tapped_this_frame: false,
             motion: kreate_render::CameraMotion::new(kreate::startup::starting_camera()),
             last_frame: None,
             keymap: Keymap::default(),
@@ -5968,11 +5972,14 @@ impl App {
                     id,
                     button(ElementState::Pressed, MouseButton::Left),
                 ),
-                Out::Release => self.window_event(
-                    event_loop,
-                    id,
-                    button(ElementState::Released, MouseButton::Left),
-                ),
+                Out::Release => {
+                    self.touch_tapped_this_frame = true;
+                    self.window_event(
+                        event_loop,
+                        id,
+                        button(ElementState::Released, MouseButton::Left),
+                    );
+                }
                 Out::RightClick => {
                     self.window_event(
                         event_loop,
@@ -16070,21 +16077,45 @@ impl App {
             // would have gone on naming the mode the user had left.
             let mode = self.op_ctx.mode;
             let mut raw_input = raw_input;
-            for committed in kreate::android::take_ime_commits() {
-                raw_input.events.push(egui::Event::Text(committed));
-            }
-            let preedit = kreate::android::ime_preedit();
-            if !preedit.is_empty() {
-                raw_input
-                    .events
-                    .push(egui::Event::Ime(egui::ImeEvent::Preedit {
-                        text: preedit,
-                        active_range_chars: None,
-                    }));
+            for ev in kreate::android::take_ime_events() {
+                match ev {
+                    kreate::android::ImeEvent::Preedit(text) => {
+                        raw_input
+                            .events
+                            .push(egui::Event::Ime(egui::ImeEvent::Preedit {
+                                text,
+                                active_range_chars: None,
+                            }));
+                    }
+                    kreate::android::ImeEvent::Commit(text) => {
+                        raw_input
+                            .events
+                            .push(egui::Event::Ime(egui::ImeEvent::Commit(text)));
+                    }
+                    kreate::android::ImeEvent::Key(key) => {
+                        let egui_key = match key {
+                            kreate::android::ImeKey::Backspace => egui::Key::Backspace,
+                            kreate::android::ImeKey::Delete => egui::Key::Delete,
+                            kreate::android::ImeKey::Enter => egui::Key::Enter,
+                            kreate::android::ImeKey::ArrowLeft => egui::Key::ArrowLeft,
+                            kreate::android::ImeKey::ArrowRight => egui::Key::ArrowRight,
+                            kreate::android::ImeKey::ArrowUp => egui::Key::ArrowUp,
+                            kreate::android::ImeKey::ArrowDown => egui::Key::ArrowDown,
+                        };
+                        raw_input.events.push(egui::Event::Key {
+                            key: egui_key,
+                            physical_key: Some(egui_key),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                }
             }
             #[cfg(target_os = "android")]
             {
                 ui_state.safe_insets = kreate::android::safe_insets();
+                ui_state.ime_inset = kreate::android::ime_inset();
             }
             self.egui_ctx.run_ui(raw_input, |ui| {
                 viewport_rect = shell::draw(
@@ -16092,6 +16123,19 @@ impl App {
                 );
             })
         };
+        let ime = output.platform_output.ime.is_some();
+        #[cfg(target_os = "android")]
+        {
+            // Android drives the soft keyboard exclusively via KreateActivity's
+            // dedicated InputConnection host (`kreate::android::keyboard`).
+            // Passing `platform_output.ime` into `egui-winit` would invoke
+            // `ANativeActivity_showSoftInput` on NativeContentView, stealing
+            // IME focus away from the custom InputConnection and shaking the UI.
+            let mut platform_output = output.platform_output.clone();
+            platform_output.ime = None;
+            state.handle_platform_output(&window, platform_output);
+        }
+        #[cfg(not(target_os = "android"))]
         state.handle_platform_output(&window, output.platform_output.clone());
         // And take back what the header changed.
         self.adopt_tool_settings();
@@ -16108,12 +16152,19 @@ impl App {
         // The single input gate. Scattered `if !typing` checks are how a rename
         // field ends up firing tool shortcuts again.
         self.ui.egui_wants_keyboard = self.egui_ctx.egui_wants_keyboard_input();
-        let ime = output.platform_output.ime.is_some();
         // Android's soft keyboard comes up for a text field and goes away
-        // after it.
+        // after it. If the user manually dismissed the keyboard while the field
+        // kept focus, tapping it again raises the keyboard back up.
         if ime != self.ui.ime_active {
             kreate::android::keyboard(ime);
+        } else if cfg!(target_os = "android")
+            && ime
+            && self.touch_tapped_this_frame
+            && self.ui.ime_inset <= 1.0
+        {
+            kreate::android::keyboard(true);
         }
+        self.touch_tapped_this_frame = false;
         self.ui.ime_active = ime;
 
         self.apply_keymap_edits();
@@ -19124,6 +19175,11 @@ impl ApplicationHandler for App {
                 self.ui.queue.push(command);
                 self.redraw.set(RedrawReason::UI);
             }
+        }
+        // IME preedit/commit/key events and safe-area / soft-keyboard inset
+        // updates arrive from KreateActivity's UI thread via `wake_shell()`.
+        if kreate::android::has_pending_ui_update() {
+            self.redraw.set(RedrawReason::UI);
         }
         self.serve_chat();
         self.serve_arrivals();

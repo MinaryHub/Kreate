@@ -176,8 +176,10 @@ pub struct ShellState {
     /// selects.
     pub phone_tool: Option<PhoneTool>,
     /// System safe-area insets `[left, top, right, bottom]` in logical points
-    /// (Android status bar, camera cutout, gesture bar, and soft keyboard).
+    /// (Android status bar, camera cutout, and gesture bar — excluding the IME).
     pub safe_insets: [f32; 4],
+    /// Android soft-keyboard bottom inset in logical points (`0.0` when hidden).
+    pub ime_inset: f32,
     /// The last pointer was a finger, not a mouse: controls a finger's
     /// size, boundaries wider to take hold of, picking more forgiving. A
     /// mouse moved puts it back.
@@ -1059,6 +1061,7 @@ impl Default for ShellState {
             phone_sheet: None,
             phone_tool: None,
             safe_insets: [0.0; 4],
+            ime_inset: 0.0,
             touch: false,
             viewport_only: false,
             chat_busy: false,
@@ -3136,8 +3139,9 @@ pub fn draw(
                     }
                 });
             });
-            if inset_b > 0.0 {
-                ui.add_space(inset_b);
+            let bottom_clearance = inset_b.max(state.ime_inset);
+            if bottom_clearance > 0.0 {
+                ui.add_space(bottom_clearance);
             }
         });
 
@@ -17612,195 +17616,248 @@ fn draw_phone(
             });
         });
 
-    // The tabs along the very bottom: each raises its sheet, and lowers it
-    // again when it is already up.
-    Panel::bottom("phone-tabs")
-        .frame(safe_panel_frame(
-            ui,
-            egui::Margin::symmetric(8, 4),
-            inset_l,
-            0.0,
-            inset_r,
-        ))
-        .show(ui, |ui| {
-            finger_sized(ui);
-            ui.spacing_mut().button_padding = egui::vec2(6.0, 8.0);
-            ui.columns(PhoneSheet::ALL.len(), |columns| {
-                for (column, sheet) in columns.iter_mut().zip(PhoneSheet::ALL) {
-                    finger_sized(column);
-                    column.spacing_mut().button_padding = egui::vec2(6.0, 8.0);
-                    let open = state.phone_sheet == Some(sheet);
-                    let label = state.catalog.get(sheet.label_key());
-                    let button = egui::Button::new(label)
-                        .truncate()
-                        .selected(open)
-                        .min_size(egui::vec2(column.available_width(), 40.0));
-                    if column.add(button).clicked() {
-                        state.phone_sheet = (!open).then_some(sheet);
-                    }
-                }
-            });
-            if inset_b > 0.0 {
-                ui.add_space(inset_b);
-            }
-        });
+    let keyboard_open = state.ime_inset > 1.0;
+    let bottom_clearance = inset_b.max(state.ime_inset);
 
-    // The tools over the tabs: what adds, the three a finger transforms
-    // with, and delete — in object mode. Edit mode exposes quick Vert/Edge/Face
-    // toggles alongside its menus, and every mode ends with a shading switcher.
-    Panel::bottom("phone-tools")
-        .frame(safe_panel_frame(
-            ui,
-            egui::Margin::symmetric(8, 4),
-            inset_l,
-            0.0,
-            inset_r,
-        ))
-        .show(ui, |ui| {
-            finger_sized(ui);
-            ui.spacing_mut().interact_size.y = 36.0;
-            ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
-            ui.spacing_mut().item_spacing.x = 6.0;
-            egui::ScrollArea::horizontal()
-                .id_salt("phone-tools-scroll")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let menus = viewport_menus(l, mode, state.select_mode);
-                        if mode.info().element_buttons {
-                            let prev_spacing = ui.spacing().item_spacing.x;
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            for element in kreate_ui::element_icon::Element::ALL {
-                                let index = element.index();
-                                let name = state.catalog.get(element.label_key());
-                                if kreate_ui::element_icon::element_button(
-                                    ui,
-                                    element,
-                                    state.select_mode == index,
-                                )
-                                .on_hover_text(&name)
-                                .clicked()
-                                {
-                                    state.queue.push(Command::SetSelectMode(index));
-                                }
-                            }
-                            ui.spacing_mut().item_spacing.x = prev_spacing;
-                            ui.separator();
-                        }
-                        if mode.acts_on() == kreate_ops::mode::ActsOn::Objects {
-                            if let Some(add) = menus.iter().find(|m| m.label == l.add_menu) {
-                                ui.menu_button(&add.label, |ui| {
-                                    finger_sized(ui);
-                                    draw_nodes(ui, state, l, &add.nodes);
-                                });
-                            }
-                            for tool in PhoneTool::ALL {
-                                let on = state.phone_tool == Some(tool);
-                                let label = state.catalog.get(tool.label_key());
-                                if ui.add(egui::Button::new(label).selected(on)).clicked() {
-                                    state.phone_tool = (!on).then_some(tool);
-                                }
-                            }
-                            if ui
-                                .add_enabled(
-                                    !doc.selection.objects.is_empty(),
-                                    egui::Button::new(state.catalog.get("phone-delete")),
-                                )
-                                .clicked()
-                            {
-                                state.queue.run("object.delete", PropertyMap::new());
-                            }
-                        } else {
-                            for menu in &menus {
-                                ui.menu_button(&menu.label, |ui| {
-                                    finger_sized(ui);
-                                    draw_nodes(ui, state, l, &menu.nodes);
-                                });
-                            }
-                        }
-                        ui.separator();
-                        let current_shading = state.view_status.shading;
-                        ui.menu_button(shading_label(current_shading, l), |ui| {
-                            finger_sized(ui);
-                            for shading in [
-                                kreate_render::ShadingMode::Wireframe,
-                                kreate_render::ShadingMode::Studio,
-                                kreate_render::ShadingMode::Material,
-                                kreate_render::ShadingMode::Rendered,
-                            ] {
-                                if ui
-                                    .selectable_label(
-                                        current_shading == shading,
-                                        shading_label(shading, l),
-                                    )
-                                    .clicked()
-                                {
-                                    state.queue.push(Command::SetShading(shading));
-                                    ui.close();
-                                }
-                            }
-                        });
-                    });
-                });
-        });
-
-    // The sheet, over the bottom half: its panel, a title and a close.
-    let screen_height = ui.ctx().content_rect().height();
-    let usable_height = (screen_height - inset_t - inset_b).max(180.0);
-    if let Some(sheet) = state.phone_sheet {
-        Panel::bottom("phone-sheet")
+    if keyboard_open {
+        // Reserve exact clearance for the soft keyboard while hiding the bottom
+        // modeling tool/tab bars so the chat or property sheet has generous,
+        // non-shaking room directly above the keyboard.
+        Panel::bottom("phone-ime-spacer")
+            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .resizable(false)
+            .exact_size(bottom_clearance)
+            .show(ui, |_| {});
+    } else {
+        // The tabs along the very bottom: each raises its sheet, and lowers it
+        // again when it is already up.
+        Panel::bottom("phone-tabs")
             .frame(safe_panel_frame(
                 ui,
-                base_panel_margin,
+                egui::Margin::symmetric(8, 4),
                 inset_l,
                 0.0,
                 inset_r,
             ))
+            .show(ui, |ui| {
+                finger_sized(ui);
+                ui.spacing_mut().button_padding = egui::vec2(6.0, 8.0);
+                ui.columns(PhoneSheet::ALL.len(), |columns| {
+                    for (column, sheet) in columns.iter_mut().zip(PhoneSheet::ALL) {
+                        finger_sized(column);
+                        column.spacing_mut().button_padding = egui::vec2(6.0, 8.0);
+                        let open = state.phone_sheet == Some(sheet);
+                        let label = state.catalog.get(sheet.label_key());
+                        let button = egui::Button::new(label)
+                            .truncate()
+                            .selected(open)
+                            .min_size(egui::vec2(column.available_width(), 40.0));
+                        if column.add(button).clicked() {
+                            state.phone_sheet = (!open).then_some(sheet);
+                        }
+                    }
+                });
+                if inset_b > 0.0 {
+                    ui.add_space(inset_b);
+                }
+            });
+
+        // The tools over the tabs: what adds, the three a finger transforms
+        // with, and delete — in object mode. Edit mode exposes quick Vert/Edge/Face
+        // toggles alongside its menus, and every mode ends with a shading switcher.
+        Panel::bottom("phone-tools")
+            .frame(safe_panel_frame(
+                ui,
+                egui::Margin::symmetric(8, 4),
+                inset_l,
+                0.0,
+                inset_r,
+            ))
+            .show(ui, |ui| {
+                finger_sized(ui);
+                ui.spacing_mut().interact_size.y = 36.0;
+                ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                egui::ScrollArea::horizontal()
+                    .id_salt("phone-tools-scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let menus = viewport_menus(l, mode, state.select_mode);
+                            if mode.info().element_buttons {
+                                let prev_spacing = ui.spacing().item_spacing.x;
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                for element in kreate_ui::element_icon::Element::ALL {
+                                    let index = element.index();
+                                    let name = state.catalog.get(element.label_key());
+                                    if kreate_ui::element_icon::element_button(
+                                        ui,
+                                        element,
+                                        state.select_mode == index,
+                                    )
+                                    .on_hover_text(&name)
+                                    .clicked()
+                                    {
+                                        state.queue.push(Command::SetSelectMode(index));
+                                    }
+                                }
+                                ui.spacing_mut().item_spacing.x = prev_spacing;
+                                ui.separator();
+                            }
+                            if mode.acts_on() == kreate_ops::mode::ActsOn::Objects {
+                                if let Some(add) = menus.iter().find(|m| m.label == l.add_menu) {
+                                    ui.menu_button(&add.label, |ui| {
+                                        finger_sized(ui);
+                                        draw_nodes(ui, state, l, &add.nodes);
+                                    });
+                                }
+                                for tool in PhoneTool::ALL {
+                                    let on = state.phone_tool == Some(tool);
+                                    let label = state.catalog.get(tool.label_key());
+                                    if ui.add(egui::Button::new(label).selected(on)).clicked() {
+                                        state.phone_tool = (!on).then_some(tool);
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !doc.selection.objects.is_empty(),
+                                        egui::Button::new(state.catalog.get("phone-delete")),
+                                    )
+                                    .clicked()
+                                {
+                                    state.queue.run("object.delete", PropertyMap::new());
+                                }
+                            } else {
+                                for menu in &menus {
+                                    ui.menu_button(&menu.label, |ui| {
+                                        finger_sized(ui);
+                                        draw_nodes(ui, state, l, &menu.nodes);
+                                    });
+                                }
+                            }
+                            ui.separator();
+                            let current_shading = state.view_status.shading;
+                            ui.menu_button(shading_label(current_shading, l), |ui| {
+                                finger_sized(ui);
+                                for shading in [
+                                    kreate_render::ShadingMode::Wireframe,
+                                    kreate_render::ShadingMode::Studio,
+                                    kreate_render::ShadingMode::Material,
+                                    kreate_render::ShadingMode::Rendered,
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            current_shading == shading,
+                                            shading_label(shading, l),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.queue.push(Command::SetShading(shading));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                    });
+            });
+    }
+
+    // The sheet, over the bottom half (or filling the full space above the soft
+    // keyboard while typing, so the sheet never overflows under the keyboard or
+    // triggers 3D viewport resizes / layout jitter on every keystroke).
+    let screen_height = ui.ctx().content_rect().height();
+    let usable_height = (screen_height - inset_t - bottom_clearance).max(160.0);
+    let draw_sheet_body = |ui: &mut Ui,
+                           state: &mut ShellState,
+                           sheet: PhoneSheet,
+                           modifier_rows: &mut [kreate_ui::ModifierRow]| {
+        if keyboard_open {
+            // Keep touch controls comfortable but slightly trimmer while the
+            // soft keyboard is up so chat headers + composer fit even in landscape.
+            ui.spacing_mut().interact_size.y = 32.0;
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+        } else {
+            finger_sized(ui);
+        }
+        ui.horizontal(|ui| {
+            // The grip: Android's sign that a sheet is dragged.
+            let (grip, _) = ui.allocate_exact_size(egui::vec2(36.0, 4.0), egui::Sense::hover());
+            ui.painter().rect_filled(grip, 2.0, theme.border_strong);
+            ui.strong(state.catalog.get(sheet.label_key()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(state.catalog.get("phone-close")).clicked() {
+                    state.phone_sheet = None;
+                }
+            });
+        });
+        if sheet == PhoneSheet::Material {
+            state.set_properties_tab(PHONE_SHEET_AREA, PropertiesTab::Material);
+        }
+        let rect = ui.available_rect_before_wrap();
+        let area = kreate_ui::AreaRect {
+            id: PHONE_SHEET_AREA,
+            editor: sheet.editor(),
+            rect,
+        };
+        draw_area(
+            ui,
+            state,
+            &area,
+            l,
+            registry,
+            history,
+            keymap,
+            preset,
+            overrides,
+            doc,
+            selected,
+            active,
+            modifier_rows,
+            None,
+            mode,
+        );
+    };
+
+    if keyboard_open {
+        if let Some(sheet) = state.phone_sheet {
+            let sheet_frame = safe_panel_frame(ui, base_panel_margin, inset_l, 0.0, inset_r);
+            let sheet_resp = egui::CentralPanel::default()
+                .frame(sheet_frame)
+                .show(ui, |ui| {
+                    draw_sheet_body(ui, state, sheet, modifier_rows);
+                });
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new("test-phone-sheet-rect"),
+                    sheet_resp.response.rect,
+                );
+            });
+            #[cfg(not(test))]
+            let _ = sheet_resp;
+            return egui::Rect::ZERO;
+        }
+    } else if let Some(sheet) = state.phone_sheet {
+        let sheet_frame = safe_panel_frame(ui, base_panel_margin, inset_l, 0.0, inset_r);
+        let sheet_resp = Panel::bottom("phone-sheet")
+            .frame(sheet_frame)
             .resizable(true)
             .default_size(usable_height * 0.42)
             .min_size((usable_height * 0.22).min(140.0))
             .max_size(usable_height * 0.78)
             .show(ui, |ui| {
-                finger_sized(ui);
-                ui.horizontal(|ui| {
-                    // The grip: Android's sign that a sheet is dragged.
-                    let (grip, _) =
-                        ui.allocate_exact_size(egui::vec2(36.0, 4.0), egui::Sense::hover());
-                    ui.painter().rect_filled(grip, 2.0, theme.border_strong);
-                    ui.strong(state.catalog.get(sheet.label_key()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(state.catalog.get("phone-close")).clicked() {
-                            state.phone_sheet = None;
-                        }
-                    });
-                });
-                if sheet == PhoneSheet::Material {
-                    state.set_properties_tab(PHONE_SHEET_AREA, PropertiesTab::Material);
-                }
-                let rect = ui.available_rect_before_wrap();
-                let area = kreate_ui::AreaRect {
-                    id: PHONE_SHEET_AREA,
-                    editor: sheet.editor(),
-                    rect,
-                };
-                draw_area(
-                    ui,
-                    state,
-                    &area,
-                    l,
-                    registry,
-                    history,
-                    keymap,
-                    preset,
-                    overrides,
-                    doc,
-                    selected,
-                    active,
-                    modifier_rows,
-                    None,
-                    mode,
-                );
+                draw_sheet_body(ui, state, sheet, modifier_rows);
             });
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("test-phone-sheet-rect"),
+                sheet_resp.response.rect,
+            );
+        });
+        #[cfg(not(test))]
+        let _ = sheet_resp;
     }
 
     // The viewport: everything left.
@@ -23500,6 +23557,137 @@ mod mobile_layout {
             assert!(
                 viewport.height() > 120.0,
                 "{w}x{h}: viewport crushed ({viewport:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn phone_chat_with_soft_keyboard_accepts_ime_input_without_layout_jitter() {
+        for (w, h, insets, ime_inset) in [
+            (360.0, 800.0, [0.0, 36.0, 0.0, 24.0], 300.0),
+            (844.0, 390.0, [36.0, 0.0, 12.0, 20.0], 180.0),
+        ] {
+            let ctx = egui::Context::default();
+            kreate_ui::install_fonts(&ctx);
+            kreate_ui::Theme::new(
+                kreate_ui::Appearance::default(),
+                kreate_ui::Density::default(),
+            )
+            .install(&ctx);
+            let mut state = ShellState::with_catalog(load_catalog("ko-KR"));
+            state.layout_force = Some(true);
+            state.touch = true;
+            state.safe_insets = insets;
+            state.ime_inset = ime_inset;
+            state.welcome_open = false;
+            state.phone_sheet = Some(PhoneSheet::Assistant);
+            state.chat_account = kreate_ui::chat::ChatAccount::SignedIn {
+                email: "user@example.com".into(),
+                detail: String::new(),
+            };
+            let doc = Document::new();
+            let mut registry = kreate_ops::OperatorRegistry::new();
+            kreate_ops::register_builtin(&mut registry);
+            let history = kreate_ops::History::new();
+            let keymap = kreate_input::presets::load(kreate_input::Preset::default());
+            let overrides = std::collections::BTreeMap::new();
+
+            let mut step = |events: Vec<egui::Event>| -> (egui::Rect, egui::Rect, bool) {
+                let mut viewport = egui::Rect::ZERO;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(w, h),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    viewport = draw(
+                        ui,
+                        &mut state,
+                        &doc,
+                        &registry,
+                        &history,
+                        &keymap,
+                        kreate_input::Preset::default(),
+                        &overrides,
+                        kreate_ops::operator::Mode::Object,
+                        None,
+                    );
+                });
+                let sheet = ctx
+                    .data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test-phone-sheet-rect")))
+                    .expect("phone sheet rect recorded");
+                (sheet, viewport, state.chat_focused)
+            };
+
+            // Warm up layout and focus the chat TextEdit.
+            let _ = step(Vec::new());
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("kreate-chat-input")));
+            let (base_sheet, base_viewport, focused) = step(Vec::new());
+            assert!(
+                focused,
+                "{w}x{h}: chat input did not keep focus with keyboard open"
+            );
+            assert!(
+                base_sheet.max.y <= h - ime_inset + 1.0,
+                "{w}x{h}: chat sheet ({base_sheet:?}) overlaps keyboard (y > {})",
+                h - ime_inset
+            );
+            assert!(
+                base_sheet.height() >= 120.0,
+                "{w}x{h}: chat sheet crushed ({base_sheet:?})"
+            );
+
+            // Simulate Korean IME typing + backspace + commit across multiple frames
+            // and verify zero sheet/viewport jitter on every single keystroke.
+            let sequence: Vec<Vec<egui::Event>> = vec![
+                vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "ㅎ".into(),
+                    active_range_chars: None,
+                })],
+                vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "하".into(),
+                    active_range_chars: None,
+                })],
+                vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "한".into(),
+                    active_range_chars: None,
+                })],
+                vec![
+                    egui::Event::Ime(egui::ImeEvent::Commit("한".into())),
+                    egui::Event::Ime(egui::ImeEvent::Preedit {
+                        text: "ㄱ".into(),
+                        active_range_chars: None,
+                    }),
+                ],
+                vec![egui::Event::Ime(egui::ImeEvent::Commit("글".into()))],
+                vec![egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    physical_key: Some(egui::Key::Backspace),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                vec![egui::Event::Ime(egui::ImeEvent::Commit("자".into()))],
+            ];
+            for events in sequence {
+                let (sheet, viewport, _) = step(events);
+                assert!(
+                    (sheet.min.y - base_sheet.min.y).abs() < 0.5
+                        && (sheet.max.y - base_sheet.max.y).abs() < 0.5,
+                    "{w}x{h}: chat sheet jittered while typing: base={base_sheet:?}, now={sheet:?}"
+                );
+                assert!(
+                    (viewport.height() - base_viewport.height()).abs() < 0.5,
+                    "{w}x{h}: viewport jittered while typing: base={base_viewport:?}, now={viewport:?}"
+                );
+            }
+            drop(step);
+            assert_eq!(
+                state.chat_input, "한자",
+                "{w}x{h}: IME preedit/commit/backspace did not land in chat_input"
             );
         }
     }

@@ -42,6 +42,42 @@ pub enum Request {
     Save { path: PathBuf, name: String },
 }
 
+/// Special editing keys forwarded from Android's `InputConnection`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImeKey {
+    Backspace,
+    Delete,
+    Enter,
+    ArrowLeft,
+    ArrowRight,
+    ArrowUp,
+    ArrowDown,
+}
+
+impl ImeKey {
+    /// Decodes the integer key code sent by `KreateActivity.nativeImeKey`.
+    pub fn from_code(code: i32) -> Option<Self> {
+        match code {
+            1 => Some(Self::Backspace),
+            2 => Some(Self::Delete),
+            3 => Some(Self::Enter),
+            4 => Some(Self::ArrowLeft),
+            5 => Some(Self::ArrowRight),
+            6 => Some(Self::ArrowUp),
+            7 => Some(Self::ArrowDown),
+            _ => None,
+        }
+    }
+}
+
+/// Ordered text/IME event emitted by Android's `InputConnection`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImeEvent {
+    Preedit(String),
+    Commit(String),
+    Key(ImeKey),
+}
+
 type Hook<T> = Box<dyn Fn(T) + Send + Sync>;
 type ClipboardGet = Box<dyn Fn() -> Option<String> + Send + Sync>;
 type ClipboardSet = Box<dyn Fn(&str) + Send + Sync>;
@@ -54,13 +90,17 @@ struct Picker {
     clipboard_get: Option<ClipboardGet>,
     clipboard_set: Option<ClipboardSet>,
     clipboard_fallback: Option<String>,
-    /// Committed CJK/IME strings queued from Android's `InputConnection`.
-    ime_commits: Vec<String>,
-    /// Active IME composing preedit string (empty when not composing).
+    /// Ordered IME preedit, commit, and key events queued from `InputConnection`.
+    ime_events: Vec<ImeEvent>,
+    /// Latest active IME composing preedit string (used to suppress duplicate empty clears).
     ime_preedit: String,
     /// Safe-area insets `[left, top, right, bottom]` in logical dp (status bar,
-    /// camera cutout, gesture bar, and soft keyboard).
+    /// camera cutout, and gesture bar — excluding the soft keyboard).
     safe_insets: [f32; 4],
+    /// Soft-keyboard bottom inset in logical dp (`0.0` when hidden).
+    ime_inset: f32,
+    /// Set whenever `safe_insets` or `ime_inset` changes so `user_event` schedules a UI redraw.
+    insets_dirty: bool,
     /// A file the picker brought in, for the next `pick_file`.
     ready: Option<PathBuf>,
     /// A `pick_file` opened the picker since the shell last asked.
@@ -118,37 +158,92 @@ pub fn push_ime_commit(text: String) {
     }
     with(|p| {
         p.ime_preedit.clear();
-        p.ime_commits.push(text);
+        p.ime_events.push(ImeEvent::Commit(text));
     });
     wake_shell();
 }
 
 /// Updates the active IME composing preedit text from Android's `InputConnection`.
 pub fn set_ime_preedit(text: String) {
-    with(|p| p.ime_preedit = text);
+    let changed = with(|p| {
+        if p.ime_preedit == text {
+            return false;
+        }
+        p.ime_preedit = text.clone();
+        p.ime_events.push(ImeEvent::Preedit(text));
+        true
+    });
+    if changed {
+        wake_shell();
+    }
+}
+
+/// Enqueues an editing key (Backspace, Delete, Enter, arrows) from `InputConnection`.
+pub fn push_ime_key(key: ImeKey) {
+    with(|p| p.ime_events.push(ImeEvent::Key(key)));
     wake_shell();
 }
 
-/// Drains all committed IME text chunks since the last frame.
-pub fn take_ime_commits() -> Vec<String> {
-    with(|p| std::mem::take(&mut p.ime_commits))
+/// Drains all ordered IME events since the last frame.
+pub fn take_ime_events() -> Vec<ImeEvent> {
+    with(|p| std::mem::take(&mut p.ime_events))
 }
 
-/// Returns the current IME composing preedit string (empty when idle).
-pub fn ime_preedit() -> String {
-    with(|p| p.ime_preedit.clone())
+/// Returns whether Android has pending IME events or inset updates that need a UI redraw.
+pub fn has_pending_ui_update() -> bool {
+    with(|p| !p.ime_events.is_empty() || p.insets_dirty)
 }
 
 /// Updates Android safe-area insets `[left, top, right, bottom]` in logical dp.
 pub fn set_safe_insets(insets: [f32; 4]) {
     let clean = insets.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
-    with(|p| p.safe_insets = clean);
-    wake_shell();
+    let changed = with(|p| {
+        if p.safe_insets == clean {
+            return false;
+        }
+        p.safe_insets = clean;
+        p.insets_dirty = true;
+        true
+    });
+    if changed {
+        wake_shell();
+    }
 }
 
 /// Returns the latest safe-area insets `[left, top, right, bottom]` in logical dp.
 pub fn safe_insets() -> [f32; 4] {
-    with(|p| p.safe_insets)
+    with(|p| {
+        p.insets_dirty = false;
+        p.safe_insets
+    })
+}
+
+/// Updates Android soft-keyboard bottom inset in logical dp (`0.0` when hidden).
+pub fn set_ime_inset(bottom: f32) {
+    let clean = if bottom.is_finite() {
+        bottom.max(0.0)
+    } else {
+        0.0
+    };
+    let changed = with(|p| {
+        if p.ime_inset == clean {
+            return false;
+        }
+        p.ime_inset = clean;
+        p.insets_dirty = true;
+        true
+    });
+    if changed {
+        wake_shell();
+    }
+}
+
+/// Returns the latest soft-keyboard bottom inset in logical dp.
+pub fn ime_inset() -> f32 {
+    with(|p| {
+        p.insets_dirty = false;
+        p.ime_inset
+    })
 }
 
 /// The soft keyboard shown or put away, where there is one.
@@ -519,20 +614,45 @@ mod tests {
         assert_eq!(*backing.lock().unwrap(), "한글 복사");
         assert_eq!(cb.get_text().unwrap(), "한글 복사");
 
-        // CJK IME preedit and commit queue.
+        // CJK IME ordered preedit, commit, and key event queue.
+        assert!(!has_pending_ui_update());
         set_ime_preedit("하".into());
-        assert_eq!(ime_preedit(), "하");
+        set_ime_preedit("하".into()); // duplicate suppressed
+        assert!(has_pending_ui_update());
         push_ime_commit("한글".into());
-        assert_eq!(ime_preedit(), "");
-        assert_eq!(take_ime_commits(), vec!["한글".to_string()]);
-        assert!(take_ime_commits().is_empty());
+        push_ime_key(ImeKey::Backspace);
+        push_ime_key(ImeKey::Enter);
+        assert_eq!(
+            take_ime_events(),
+            vec![
+                ImeEvent::Preedit("하".into()),
+                ImeEvent::Commit("한글".into()),
+                ImeEvent::Key(ImeKey::Backspace),
+                ImeEvent::Key(ImeKey::Enter),
+            ]
+        );
+        assert!(take_ime_events().is_empty());
+        assert_eq!(ImeKey::from_code(1), Some(ImeKey::Backspace));
+        assert_eq!(ImeKey::from_code(3), Some(ImeKey::Enter));
+        assert_eq!(ImeKey::from_code(99), None);
 
         // Safe-area insets: finite values round-trip, negative/NaN/Inf clamp to 0.
         assert_eq!(safe_insets(), [0.0; 4]);
         set_safe_insets([12.0, 36.0, 0.0, 24.0]);
+        assert!(has_pending_ui_update());
         assert_eq!(safe_insets(), [12.0, 36.0, 0.0, 24.0]);
+        assert!(!has_pending_ui_update());
         set_safe_insets([-5.0, f32::NAN, f32::INFINITY, 18.5]);
         assert_eq!(safe_insets(), [0.0, 0.0, 0.0, 18.5]);
+
+        // Soft-keyboard IME inset: finite non-negative dp, clears dirty flag on read.
+        assert_eq!(ime_inset(), 0.0);
+        set_ime_inset(312.0);
+        assert!(has_pending_ui_update());
+        assert_eq!(ime_inset(), 312.0);
+        assert!(!has_pending_ui_update());
+        set_ime_inset(f32::NAN);
+        assert_eq!(ime_inset(), 0.0);
 
         *PICKER.lock().unwrap() = None;
     }

@@ -10,6 +10,17 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Android mobile chat input & keyboard layout shake**: replaced the dummy
+  `EditText`/`TextWatcher` bridge with a dedicated `BaseInputConnection` host
+  view that forwards Korean/CJK preedit, commits, Backspace, Delete, and Enter
+  directly without fighting `ANativeActivity_showSoftInput`; scheduled UI
+  redraws on incoming Android IME/inset wakeups; switched `windowSoftInputMode`
+  to `adjustNothing` with separate system safe-area and soft-keyboard insets;
+  and locked the active phone sheet cleanly above the keyboard without
+  overflowing or shaking the 3D viewport.
+
 ### Removed
 
 - Removed GitHub Sponsors / Donate menu items, About dialog button, command,

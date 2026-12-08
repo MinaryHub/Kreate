@@ -16,7 +16,7 @@
             android:name=".KreateActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|smallestScreenSize"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustNothing">
             <meta-data android:name="android.app.lib_name" android:value="kreate_android" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

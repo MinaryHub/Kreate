@@ -64,14 +64,10 @@ fn android_main(android: AndroidApp) {
     );
     let keys = android.clone();
     kreate::android::set_keyboard(move |show| {
+        // Drive the soft keyboard exclusively through KreateActivity's
+        // dedicated InputConnection view; calling `ANativeActivity_showSoftInput`
+        // alongside it steals focus back to NativeContentView and drops IME text.
         picker::set_ime_visible(&keys, show);
-        // Forced, not implicit: an implicit request is ignored with no
-        // keyboard attached, which is when one is wanted.
-        if show {
-            keys.show_soft_input(false);
-        } else {
-            keys.hide_soft_input(false);
-        }
     });
     let event_loop = EventLoop::builder()
         .with_android_app(android)
@@ -289,8 +285,20 @@ mod picker {
         kreate::android::set_ime_preedit(s);
     }
 
-    /// `KreateActivity.nativeSafeAreaInsets(l, t, r, b)`: system bar, camera
-    /// cutout, and IME safe-area insets in logical dp.
+    /// `KreateActivity.nativeImeKey(keyCode)`: Backspace/Delete/Enter/arrow key from `InputConnection`.
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_minaryhub_kreate_KreateActivity_nativeImeKey(
+        _env: *mut JNIEnv,
+        _class: jclass,
+        key_code: jni_sys::jint,
+    ) {
+        if let Some(key) = kreate::android::ImeKey::from_code(key_code) {
+            kreate::android::push_ime_key(key);
+        }
+    }
+
+    /// `KreateActivity.nativeSafeAreaInsets(l, t, r, b)`: system bar and camera
+    /// cutout safe-area insets in logical dp (excluding the soft keyboard).
     #[no_mangle]
     pub unsafe extern "system" fn Java_com_minaryhub_kreate_KreateActivity_nativeSafeAreaInsets(
         _env: *mut JNIEnv,
@@ -301,5 +309,15 @@ mod picker {
         bottom: f32,
     ) {
         kreate::android::set_safe_insets([left, top, right, bottom]);
+    }
+
+    /// `KreateActivity.nativeImeInset(bottom)`: soft-keyboard height in logical dp.
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_minaryhub_kreate_KreateActivity_nativeImeInset(
+        _env: *mut JNIEnv,
+        _class: jclass,
+        bottom: f32,
+    ) {
+        kreate::android::set_ime_inset(bottom);
     }
 }
