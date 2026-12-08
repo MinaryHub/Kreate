@@ -2309,9 +2309,14 @@ fn generate_screenshots() {
                 state.sheet.iso = true;
                 state.sheet.section = true;
                 state.sheet.multi_page = true;
-                state.sheet.gdt_symbol = 2; // Perpendicularity (ISO 1101)
-                state.sheet.gdt_tolerance_mm = 0.05;
-                state.sheet.gdt_datum = "A".into();
+                state.sheet.detail_enabled = true;
+                state.sheet.detail_scale = 2.0;
+                state.sheet.gdt_rows = vec![kreate::shell::SheetGdtRow {
+                    symbol: 2, // Perpendicularity (ISO 1101)
+                    tolerance_mm: 0.05,
+                    material_condition: 1, // (M)
+                    datum: "A".into(),
+                }];
                 state.sheet.title = "Helical Gearbox 3:2".into();
                 state.sheet.number = "KR-2026-042".into();
                 state.sheet.material = "6061-T6 / C360 Brass".into();

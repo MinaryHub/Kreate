@@ -307,6 +307,9 @@ impl Document {
                         Shape::Round { radius, .. } => (radius, v * unit),
                         Shape::Shell { thickness, .. } => (thickness, v * unit),
                         Shape::Draft { angle, .. } => (angle, v.to_radians()),
+                        Shape::Rib { thickness, .. } => (thickness, v * unit),
+                        Shape::Hole { depth, .. } => (depth, v * unit),
+                        Shape::SheetMetal { height, .. } => (height, v * unit),
                         _ => continue,
                     };
                     if (*slot.0 - slot.1).abs() > 1e-12 {

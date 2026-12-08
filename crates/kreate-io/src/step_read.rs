@@ -51,8 +51,9 @@ pub fn parse_step(text: &str, name: &str) -> Result<ImportScene, StepError> {
 }
 
 /// Imports a STEP file directly through OpenCASCADE (`kreate-occt`) when
-/// compiled with `--features occt`, tessellating every trimmed NURBS / analytic
-/// solid into a watertight `ImportScene`.
+/// compiled with `--features occt`. Uses XDE (`STEPCAFControl_Reader`) first to
+/// preserve assembly hierarchy, real part names, RGB colors, and lossless B-rep
+/// solids (so imported STEP parts remain editable in exact CAD mode).
 pub fn parse_step_occt(text: &str, name: &str) -> Option<ImportScene> {
     if !kreate_occt::available() || !text.contains("ISO-10303-21") {
         return None;
@@ -66,26 +67,30 @@ pub fn parse_step_occt(text: &str, name: &str) -> Option<ImportScene> {
             .unwrap_or(0)
     ));
     std::fs::write(&tmp, text.as_bytes()).ok()?;
-    let shape = kreate_occt::read_step(&tmp);
+    let xde_parts = kreate_occt::read_step_xde(&tmp);
+    let fallback_shape = if xde_parts.is_none() {
+        kreate_occt::read_step(&tmp)
+    } else {
+        None
+    };
     let _ = std::fs::remove_file(&tmp);
-    let shape = shape?;
-    let solids = shape.explode_solids();
-    if solids.is_empty() {
-        return None;
-    }
-    let mut source = SourceMetadata::new("step");
-    source.unit_scale = 1.0;
-    let mut scene = ImportScene::new(source);
+
     let stem = name
         .strip_suffix(".step")
         .or_else(|| name.strip_suffix(".stp"))
         .unwrap_or(name);
-    for (idx, solid) in solids.iter().enumerate() {
-        let Some(tess) = solid.mesh(1e-4, 0.2) else {
-            continue;
-        };
+
+    let mut source = SourceMetadata::new("step");
+    source.unit_scale = 1.0;
+    let mut scene = ImportScene::new(source);
+
+    let tessellate_solid = |solid: &kreate_occt::Shape,
+                            part_name: String,
+                            mat_idx: Option<i32>|
+     -> Option<(ImportMesh, Option<Vec<u8>>)> {
+        let tess = solid.mesh(1e-4, 0.2)?;
         if tess.triangles.is_empty() {
-            continue;
+            return None;
         }
         let mut pos_map: HashMap<[u32; 3], u32> = HashMap::new();
         let mut positions: Vec<Vec3> = Vec::new();
@@ -112,20 +117,110 @@ pub fn parse_step_occt(text: &str, name: &str) -> Option<ImportScene> {
             })
             .collect();
         if faces.is_empty() {
-            continue;
+            return None;
         }
+        let face_materials = mat_idx.map(|m| vec![m; faces.len()]);
+        Some((
+            ImportMesh {
+                name: part_name,
+                positions,
+                faces,
+                face_materials,
+                ..ImportMesh::default()
+            },
+            solid.to_brep_bytes(),
+        ))
+    };
+
+    if let Some(xde) = xde_parts {
+        // Map XDE part indices -> scene.nodes indices so hierarchy stays intact.
+        let mut node_map: Vec<Option<usize>> = vec![None; xde.len()];
+        let mut color_mats: HashMap<[u32; 3], i32> = HashMap::new();
+        for (idx, part) in xde.iter().enumerate() {
+            let parent = part.parent.and_then(|p| node_map.get(p).copied().flatten());
+            let node_name = if part.name.trim().is_empty() {
+                if xde.len() == 1 {
+                    stem.to_string()
+                } else {
+                    format!("{stem}_{:02}", idx + 1)
+                }
+            } else {
+                part.name.clone()
+            };
+            if let Some(solid) = &part.shape {
+                let mat_idx = part.color.map(|rgb| {
+                    let key = [
+                        (rgb[0].clamp(0.0, 1.0) * 1000.0).round() as u32,
+                        (rgb[1].clamp(0.0, 1.0) * 1000.0).round() as u32,
+                        (rgb[2].clamp(0.0, 1.0) * 1000.0).round() as u32,
+                    ];
+                    *color_mats.entry(key).or_insert_with(|| {
+                        let m_id = scene.materials.len() as i32;
+                        scene.materials.push(ImportMaterial {
+                            name: format!("{node_name}_Mat"),
+                            base_color: [rgb[0], rgb[1], rgb[2], 1.0],
+                            metallic: 0.1,
+                            roughness: 0.45,
+                            ..ImportMaterial::default()
+                        });
+                        m_id
+                    })
+                });
+                let Some((import_mesh, brep)) = tessellate_solid(solid, node_name.clone(), mat_idx)
+                else {
+                    continue;
+                };
+                let mesh_idx = scene.meshes.len();
+                scene.meshes.push(import_mesh);
+                scene.mesh_breps.push(brep);
+                let n_idx = scene.nodes.len();
+                scene.nodes.push(ImportNode {
+                    name: node_name,
+                    transform: ImportTransform::default(),
+                    data: ImportNodeData::Mesh(mesh_idx),
+                    parent,
+                    skin: None,
+                    robot: None,
+                    hidden: false,
+                });
+                node_map[idx] = Some(n_idx);
+            } else {
+                // Assembly group node (empty container preserving sub-assembly tree).
+                let n_idx = scene.nodes.len();
+                scene.nodes.push(ImportNode {
+                    name: node_name,
+                    transform: ImportTransform::default(),
+                    data: ImportNodeData::Empty,
+                    parent,
+                    skin: None,
+                    robot: None,
+                    hidden: false,
+                });
+                node_map[idx] = Some(n_idx);
+            }
+        }
+        if !scene.meshes.is_empty() {
+            return Some(scene);
+        }
+    }
+
+    let shape = fallback_shape?;
+    let solids = shape.explode_solids();
+    if solids.is_empty() {
+        return None;
+    }
+    for (idx, solid) in solids.iter().enumerate() {
         let part_name = if solids.len() == 1 {
             stem.to_string()
         } else {
             format!("{stem}_{:02}", idx + 1)
         };
+        let Some((import_mesh, brep)) = tessellate_solid(solid, part_name.clone(), None) else {
+            continue;
+        };
         let mesh_idx = scene.meshes.len();
-        scene.meshes.push(ImportMesh {
-            name: part_name.clone(),
-            positions,
-            faces,
-            ..ImportMesh::default()
-        });
+        scene.meshes.push(import_mesh);
+        scene.mesh_breps.push(brep);
         scene.nodes.push(ImportNode {
             name: part_name,
             transform: ImportTransform::default(),

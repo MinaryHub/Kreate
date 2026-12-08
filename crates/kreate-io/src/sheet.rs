@@ -125,6 +125,30 @@ impl Default for Labels {
     }
 }
 
+/// Magnified circular detail view extracted from a region of the Front view.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DetailSpec {
+    /// Normalised `[u, v]` centre inside the Front view bounding box (`0..1`).
+    pub center_norm: [f64; 2],
+    /// Circle radius as a fraction of the Front view's smaller dimension (`0.08..0.45`).
+    pub radius_norm: f64,
+    /// Magnification multiplier relative to the sheet scale (e.g. `2.0` -> `2:1`).
+    pub scale_factor: f64,
+    /// Callout letter (e.g. `"A"` -> `"DETAIL A (2:1)"`).
+    pub label: String,
+}
+
+impl Default for DetailSpec {
+    fn default() -> Self {
+        Self {
+            center_norm: [0.5, 0.5],
+            radius_norm: 0.22,
+            scale_factor: 2.0,
+            label: "A".into(),
+        }
+    }
+}
+
 /// What the sheet is to be.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SheetSpec {
@@ -140,6 +164,8 @@ pub struct SheetSpec {
     /// parts cut through their middle front to back, the cut hatched, its
     /// line marked A–A on the top view.
     pub section: bool,
+    /// Optional magnified circular Detail View extracted from the Front view.
+    pub detail: Option<DetailSpec>,
     pub title: String,
     pub number: String,
     pub material: String,
@@ -161,6 +187,7 @@ impl Default for SheetSpec {
             projection: Projection::Third,
             iso: true,
             section: false,
+            detail: None,
             title: String::new(),
             number: String::new(),
             material: String::new(),
@@ -451,8 +478,85 @@ fn hatch(loops: &[Vec<DVec2>], gap: f64) -> Vec<(DVec2, DVec2)> {
     out
 }
 
+/// Returns the OCCT `(view_dir, right_dir)` basis matching [`View::project`].
+fn view_basis(v: View) -> ([f64; 3], [f64; 3]) {
+    match v {
+        View::Top => ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        View::Front => ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+        View::Right => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        View::Iso => {
+            let t = DVec3::new(1.0, -1.0, 1.0).normalize();
+            let r = DVec3::Z.cross(t).normalize();
+            ([t.x, t.y, t.z], [r.x, r.y, r.z])
+        }
+    }
+}
+
+/// Flattens an OCCT HLR edge list into bounding-box / clipping line segments,
+/// while preserving the exact `HlrEdge` vector for native arc emission.
+fn hlr_to_lines(edges: &[kreate_occt::HlrEdge]) -> Vec<Line2> {
+    let mut out = Vec::with_capacity(edges.len() * 2);
+    for e in edges {
+        match &e.curve {
+            kreate_occt::HlrCurve::Line { a, b } => out.push(Line2 {
+                a: *a,
+                b: *b,
+                hidden: e.hidden,
+            }),
+            kreate_occt::HlrCurve::Arc {
+                centre,
+                radius,
+                start,
+                sweep,
+            } => {
+                let segs =
+                    ((sweep.abs() / (std::f64::consts::PI / 16.0)).ceil() as usize).clamp(4, 64);
+                let mut prev = [
+                    centre[0] + radius * start.cos(),
+                    centre[1] + radius * start.sin(),
+                ];
+                for k in 1..=segs {
+                    let ang = start + sweep * (k as f64 / segs as f64);
+                    let cur = [
+                        centre[0] + radius * ang.cos(),
+                        centre[1] + radius * ang.sin(),
+                    ];
+                    out.push(Line2 {
+                        a: prev,
+                        b: cur,
+                        hidden: e.hidden,
+                    });
+                    prev = cur;
+                }
+            }
+            kreate_occt::HlrCurve::Polyline(pts) => {
+                for w in pts.windows(2) {
+                    out.push(Line2 {
+                        a: w[0],
+                        b: w[1],
+                        hidden: e.hidden,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The sheet of `parts` (meshes placed in the world) as `spec` asks.
 pub fn compose(parts: &[(&MeshData, DAffine3)], spec: &SheetSpec) -> Sheet {
+    compose_with_exact(parts, None, spec)
+}
+
+/// Like [`compose`], but when `exact_compound` is provided (and compiled with
+/// `--features occt`), projects true analytical HLR arcs and lines from the
+/// OpenCASCADE B-rep assembly so circular holes/fillets draw as smooth arcs
+/// with exact multi-part hidden-line occlusion.
+pub fn compose_with_exact(
+    parts: &[(&MeshData, DAffine3)],
+    exact_compound: Option<&kreate_occt::Shape>,
+    spec: &SheetSpec,
+) -> Sheet {
     let (mut w, mut h) = spec.paper.size_mm();
     if spec.landscape {
         std::mem::swap(&mut w, &mut h);
@@ -505,16 +609,41 @@ pub fn compose(parts: &[(&MeshData, DAffine3)], spec: &SheetSpec) -> Sheet {
         Vec::new()
     };
     let show_iso = spec.iso && section.is_empty();
-    // The views, each in model metres on its page — sharing one world BVH.
-    let prepared = crate::drawing::PreparedDrawing::new(parts);
+    // Exact OCCT HLR curves per view when an exact compound solid is available.
+    let mut exact_hlr_by_view: Vec<(View, Vec<kreate_occt::HlrEdge>)> = Vec::new();
+    if let Some(solid) = exact_compound {
+        for v in [View::Front, View::Top, View::Right]
+            .into_iter()
+            .chain(show_iso.then_some(View::Iso))
+        {
+            let (vd, rd) = view_basis(v);
+            if let Some(edges) = solid.project_hlr(vd, rd) {
+                if !edges.is_empty() {
+                    exact_hlr_by_view.push((v, edges));
+                }
+            }
+        }
+    }
+    // The views, each in model metres on its page — sharing one world BVH when
+    // falling back to mesh projection.
+    let prepared = if exact_hlr_by_view.is_empty() {
+        crate::drawing::PreparedDrawing::new(parts)
+    } else {
+        None
+    };
     let mut views: Vec<(View, Vec<Line2>)> = [View::Front, View::Top, View::Right]
         .into_iter()
         .chain(show_iso.then_some(View::Iso))
         .map(|v| {
-            let lines = prepared
-                .as_ref()
-                .map(|p| p.project(v, 30f64.to_radians()))
-                .unwrap_or_default();
+            let lines = if let Some((_, edges)) = exact_hlr_by_view.iter().find(|(ev, _)| *ev == v)
+            {
+                hlr_to_lines(edges)
+            } else {
+                prepared
+                    .as_ref()
+                    .map(|p| p.project(v, 30f64.to_radians()))
+                    .unwrap_or_default()
+            };
             (v, lines)
         })
         .collect();
@@ -599,6 +728,7 @@ pub fn compose(parts: &[(&MeshData, DAffine3)], spec: &SheetSpec) -> Sheet {
         let s = format!("{v:.2}");
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     };
+    let mut front_detail_src: Option<(DVec2, DVec2, DVec2, &[Line2])> = None;
     for (v, lines, lo, hi, (c, r)) in placed.iter().copied() {
         let size = (hi - lo) * 1e3 * scale;
         let cell_x = left + if c == 0 { 0.0 } else { cw[0] };
@@ -613,15 +743,54 @@ pub fn compose(parts: &[(&MeshData, DAffine3)], spec: &SheetSpec) -> Sheet {
         );
         let to_paper = |p: [f64; 2]| origin + (DVec2::from(p) - lo) * 1e3 * scale;
         boxes.push((v, origin, origin + size));
+        if v == View::Front {
+            front_detail_src = Some((origin, size, lo, lines));
+        }
         // Hidden first, so the visible lines lie over them.
-        for hidden in [true, false] {
-            for l in lines.iter().filter(|l| l.hidden == hidden) {
+        if let Some((_, exact_edges)) = exact_hlr_by_view.iter().find(|(ev, _)| *ev == v) {
+            for hidden in [true, false] {
                 let layer = if hidden {
                     layers.hidden
                 } else {
                     layers.visible
                 };
-                pen.line(layer, to_paper(l.a), to_paper(l.b));
+                for edge in exact_edges.iter().filter(|e| e.hidden == hidden) {
+                    match &edge.curve {
+                        kreate_occt::HlrCurve::Line { a, b } => {
+                            pen.line(layer, to_paper(*a), to_paper(*b));
+                        }
+                        kreate_occt::HlrCurve::Arc {
+                            centre,
+                            radius,
+                            start,
+                            sweep,
+                        } => {
+                            let c_mm = to_paper(*centre);
+                            let r_mm = *radius * 1e3 * scale;
+                            if (sweep.abs() - std::f64::consts::TAU).abs() < 1e-4 {
+                                pen.circle(layer, c_mm, r_mm);
+                            } else {
+                                pen.arc(layer, c_mm, r_mm, *start, *sweep);
+                            }
+                        }
+                        kreate_occt::HlrCurve::Polyline(pts) => {
+                            for w in pts.windows(2) {
+                                pen.line(layer, to_paper(w[0]), to_paper(w[1]));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for hidden in [true, false] {
+                for l in lines.iter().filter(|l| l.hidden == hidden) {
+                    let layer = if hidden {
+                        layers.hidden
+                    } else {
+                        layers.visible
+                    };
+                    pen.line(layer, to_paper(l.a), to_paper(l.b));
+                }
             }
         }
         // The cutting line, on the top view: a chain line across at the cut,
@@ -968,6 +1137,71 @@ pub fn compose(parts: &[(&MeshData, DAffine3)], spec: &SheetSpec) -> Sheet {
         }
     }
 
+    // Magnified circular Detail View (ISO 128-34): draws a callout circle + letter
+    // on the Front view and places the scaled, circle-clipped detail in the open
+    // lower-left sheet margin beside the title block.
+    if let (Some(det), Some((f_origin, f_size, f_lo, f_lines))) =
+        (spec.detail.as_ref(), front_detail_src)
+    {
+        let u = det.center_norm[0].clamp(0.05, 0.95);
+        let v = det.center_norm[1].clamp(0.05, 0.95);
+        let src_center_mm = f_origin + DVec2::new(f_size.x * u, f_size.y * v);
+        let src_r_mm = (f_size.x.min(f_size.y) * det.radius_norm.clamp(0.08, 0.45)).max(4.0);
+        let factor = det.scale_factor.clamp(1.25, 10.0);
+        let label = if det.label.trim().is_empty() {
+            "A"
+        } else {
+            det.label.trim()
+        };
+
+        // Callout circle + letter on the Front view.
+        pen.circle(layers.dim, src_center_mm, src_r_mm);
+        let tag_at = src_center_mm
+            + DVec2::new(
+                std::f64::consts::FRAC_1_SQRT_2,
+                std::f64::consts::FRAC_1_SQRT_2,
+            ) * (src_r_mm + 2.5);
+        pen.text(layers.text, tag_at, TEXT, label, TextAlign::Left);
+
+        // Place magnified detail view in the lower-left room beside the title block
+        // (or top-right margin if the sheet is narrow).
+        let left_room_w = (x1 - TITLE_W) - x0 - 8.0;
+        let max_r = (left_room_w * 0.42).clamp(14.0, 30.0);
+        let dst_r_mm = (src_r_mm * factor).min(max_r);
+        let eff_factor = dst_r_mm / src_r_mm;
+        let dst_center_mm = if left_room_w >= dst_r_mm * 2.0 + 8.0 {
+            DVec2::new(x0 + dst_r_mm + 6.0, y0 + dst_r_mm + 11.0)
+        } else {
+            DVec2::new(x1 - dst_r_mm - 6.0, y1 - dst_r_mm - 8.0)
+        };
+
+        pen.circle(layers.dim, dst_center_mm, dst_r_mm);
+        for hidden in [true, false] {
+            let layer = if hidden {
+                layers.hidden
+            } else {
+                layers.visible
+            };
+            for l in f_lines.iter().filter(|l| l.hidden == hidden) {
+                let pa = f_origin + (DVec2::from(l.a) - f_lo) * 1e3 * scale;
+                let pb = f_origin + (DVec2::from(l.b) - f_lo) * 1e3 * scale;
+                if let Some((ca, cb)) = clip_segment_to_circle(pa, pb, src_center_mm, src_r_mm) {
+                    let da = dst_center_mm + (ca - src_center_mm) * eff_factor;
+                    let db = dst_center_mm + (cb - src_center_mm) * eff_factor;
+                    pen.line(layer, da, db);
+                }
+            }
+        }
+        let caption = format!("DETAIL {label} ({})", scale_label(scale * eff_factor));
+        pen.text(
+            layers.text,
+            DVec2::new(dst_center_mm.x, dst_center_mm.y - dst_r_mm - 5.5),
+            TEXT,
+            &caption,
+            TextAlign::Center,
+        );
+    }
+
     // The title block, at the frame's bottom right.
     let tb = [x1 - TITLE_W, y0];
     pen.rect(layers.border, tb, [x1, y0 + TITLE_H]);
@@ -1119,6 +1353,29 @@ pub fn compose(parts: &[(&MeshData, DAffine3)], spec: &SheetSpec) -> Sheet {
     }
 }
 
+/// Clips 2D segment `a..b` to the disk centred at `c` with radius `r`.
+fn clip_segment_to_circle(a: DVec2, b: DVec2, c: DVec2, r: f64) -> Option<(DVec2, DVec2)> {
+    let d = b - a;
+    let f = a - c;
+    let qa = d.dot(d);
+    if qa < 1e-12 {
+        return None;
+    }
+    let qb = 2.0 * f.dot(d);
+    let qc = f.dot(f) - r * r;
+    let disc = qb * qb - 4.0 * qa * qc;
+    if disc <= 0.0 {
+        return None;
+    }
+    let s = disc.sqrt();
+    let t0 = ((-qb - s) / (2.0 * qa)).clamp(0.0, 1.0);
+    let t1 = ((-qb + s) / (2.0 * qa)).clamp(0.0, 1.0);
+    if t1 - t0 < 1e-6 {
+        return None;
+    }
+    Some((a + d * t0, a + d * t1))
+}
+
 /// Draws on a sheet in millimetres of paper; the drawing holds metres.
 struct Pen<'a> {
     d: &'a mut Drawing,
@@ -1146,6 +1403,19 @@ impl Pen<'_> {
         self.d.add_curve(Curve2D::Circle {
             c: c * MM,
             r: r * MM,
+        });
+    }
+
+    fn arc(&mut self, layer: LayerId, c: DVec2, r: f64, start: f64, sweep: f64) {
+        if r <= 1e-6 || sweep.abs() <= 1e-7 {
+            return;
+        }
+        self.d.current_layer = layer;
+        self.d.add_curve(Curve2D::Arc {
+            c: c * MM,
+            r: r * MM,
+            start,
+            sweep,
         });
     }
 
@@ -1637,6 +1907,7 @@ mod tests {
             symbol: GdtSymbol::Position,
             tolerance: 0.05,
             diameter: true,
+            material_condition: MaterialCondition::Mmc,
             datums: vec!["A".into(), "B".into()],
             at_mm: [40.0, 60.0],
             leader_to_mm: Some([25.0, 50.0]),
@@ -1650,12 +1921,89 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(texts.iter().any(|t| t.contains("0.05")));
+        assert!(texts
+            .iter()
+            .any(|t| t.contains("0.05") && t.contains("(M)")));
         assert!(texts.iter().any(|t| t == "A"));
         assert!(texts.iter().any(|t| t == "B"));
         assert!(
             d.entities.len() >= 10,
             "expected frame borders, dividers, and leader"
+        );
+    }
+
+    #[test]
+    fn detail_view_and_multi_gdt_callouts_render_cleanly() {
+        let m = kreate_mesh::primitives::cube(0.04);
+        let spec = SheetSpec {
+            detail: Some(DetailSpec {
+                center_norm: [0.25, 0.75],
+                radius_norm: 0.25,
+                scale_factor: 2.0,
+                label: "A".into(),
+            }),
+            ..SheetSpec::default()
+        };
+        let mut sheet = compose(&[(&m, DAffine3::IDENTITY)], &spec);
+        let labels = texts(&sheet);
+        assert!(
+            labels.iter().any(|t| t.starts_with("DETAIL A (")),
+            "expected DETAIL A caption, got {labels:?}"
+        );
+        let callouts = vec![
+            GdtCallout {
+                symbol: GdtSymbol::Flatness,
+                tolerance: 0.02,
+                diameter: false,
+                material_condition: MaterialCondition::None,
+                datums: Vec::new(),
+            },
+            GdtCallout {
+                symbol: GdtSymbol::Position,
+                tolerance: 0.05,
+                diameter: true,
+                material_condition: MaterialCondition::Mmc,
+                datums: vec!["A".into(), "B".into()],
+            },
+        ];
+        add_gdt_frames_on_front(&mut sheet, &callouts);
+        let after = texts(&sheet);
+        assert!(after.iter().any(|t| t.contains('⏥')));
+        assert!(after.iter().any(|t| t.contains('⌖')));
+        assert!(after.iter().any(|t| t.contains("(M)")));
+    }
+
+    #[cfg(feature = "occt")]
+    #[test]
+    fn exact_occt_hlr_sheet_emits_true_arcs_for_cylinder() {
+        use kreate_occt::{Piece, Shape as Solid};
+        let cyl = Solid::face(
+            &vec![Piece::Circle {
+                centre: [0.0, 0.0],
+                radius: 0.02,
+            }],
+            &[],
+        )
+        .unwrap()
+        .extrude([0.0, 0.0, 0.05])
+        .unwrap();
+        let m = kreate_mesh::primitives::cube(0.04);
+        let spec = SheetSpec::default();
+        let sheet = compose_with_exact(&[(&m, DAffine3::IDENTITY)], Some(&cyl), &spec);
+        let arc_or_circle_count = sheet
+            .drawing
+            .entities
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EntityKind::Curve(Curve2D::Arc { .. } | Curve2D::Circle { .. })
+                )
+            })
+            .count();
+        assert!(
+            arc_or_circle_count >= 1,
+            "expected exact OCCT HLR arc/circle entities on drawing sheet"
         );
     }
 
@@ -1705,6 +2053,27 @@ mod tests {
     }
 }
 
+/// ISO 1101 / ASME Y14.5 material condition modifier inside a GD&T tolerance cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaterialCondition {
+    #[default]
+    None,
+    /// Maximum Material Condition (`(M)`).
+    Mmc,
+    /// Least Material Condition (`(L)`).
+    Lmc,
+}
+
+impl MaterialCondition {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            MaterialCondition::None => "",
+            MaterialCondition::Mmc => " (M)",
+            MaterialCondition::Lmc => " (L)",
+        }
+    }
+}
+
 /// ISO 1101 / ASME Y14.5 geometric tolerancing characteristic symbol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GdtSymbol {
@@ -1733,6 +2102,17 @@ impl GdtSymbol {
     }
 }
 
+/// A position-independent GD&T specification that [`add_gdt_frames_on_front`]
+/// places cleanly beside the Front view with non-overlapping leader arrows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GdtCallout {
+    pub symbol: GdtSymbol,
+    pub tolerance: f64,
+    pub diameter: bool,
+    pub material_condition: MaterialCondition,
+    pub datums: Vec<String>,
+}
+
 /// One ISO 1101 / ASME Y14.5 GD&T feature control frame placed on a drawing
 /// sheet (coordinates in millimetres of paper).
 #[derive(Clone, Debug, PartialEq)]
@@ -1741,12 +2121,55 @@ pub struct GdtFrame {
     pub tolerance: f64,
     /// Prefix tolerance with `⌀` (cylindrical tolerance zone).
     pub diameter: bool,
+    /// Optional MMC/LMC material condition modifier.
+    pub material_condition: MaterialCondition,
     /// Datum references (e.g. `["A", "B", "C"]`).
     pub datums: Vec<String>,
     /// Bottom-left corner of the frame in millimetres.
     pub at_mm: [f64; 2],
     /// Optional arrowhead target point in millimetres.
     pub leader_to_mm: Option<[f64; 2]>,
+}
+
+/// Places a list of GD&T callouts stacked cleanly to the left of the Front view
+/// (or lower-left margin if no Front view box exists) with leader arrows
+/// pointing to distinct edges of the Front view.
+pub fn add_gdt_frames_on_front(sheet: &mut Sheet, callouts: &[GdtCallout]) {
+    if callouts.is_empty() {
+        return;
+    }
+    let front = sheet
+        .views
+        .iter()
+        .find(|(v, _, _)| *v == View::Front)
+        .map(|(_, lo, hi)| (*lo, *hi));
+    let spacing_y = 9.5;
+    for (idx, c) in callouts.iter().enumerate() {
+        let (at_mm, leader_to_mm) = if let Some((lo, hi)) = front {
+            let fy_t = (idx as f64 + 1.0) / (callouts.len() as f64 + 1.0);
+            let target = [lo.x, lo.y + (hi.y - lo.y) * fy_t];
+            let frame_x = (lo.x - 44.0).max(MARGIN_LEFT + 3.0);
+            let frame_y = (lo.y + idx as f64 * spacing_y).min(sheet.height_mm - MARGIN - 10.0);
+            ([frame_x, frame_y], Some(target))
+        } else {
+            (
+                [MARGIN_LEFT + 4.0, MARGIN + 8.0 + idx as f64 * spacing_y],
+                None,
+            )
+        };
+        add_gdt_frame(
+            &mut sheet.drawing,
+            &GdtFrame {
+                symbol: c.symbol,
+                tolerance: c.tolerance,
+                diameter: c.diameter,
+                material_condition: c.material_condition,
+                datums: c.datums.clone(),
+                at_mm,
+                leader_to_mm,
+            },
+        );
+    }
 }
 
 /// Draws a boxed GD&T feature control frame onto `drawing` (in paper metres).
@@ -1763,7 +2186,7 @@ pub fn add_gdt_frame(drawing: &mut Drawing, frame: &GdtFrame) {
     let h = 7.0 * 1e-3;
     let x0 = frame.at_mm[0] * 1e-3;
     let y0 = frame.at_mm[1] * 1e-3;
-    let tol_str = if frame.diameter {
+    let base_tol = if frame.diameter {
         format!("Ø{:.3}", frame.tolerance)
             .trim_end_matches('0')
             .trim_end_matches('.')
@@ -1774,6 +2197,7 @@ pub fn add_gdt_frame(drawing: &mut Drawing, frame: &GdtFrame) {
             .trim_end_matches('.')
             .to_string()
     };
+    let tol_str = format!("{base_tol}{}", frame.material_condition.suffix());
     let mut cells: Vec<(f64, String)> = vec![
         (h, frame.symbol.glyph().to_string()),
         (

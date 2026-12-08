@@ -1780,9 +1780,13 @@ pub fn feature_rows(
                 } => (false, *distance, *symmetric),
                 kreate_scene::feature::Shape::Revolve { angle, .. } => (true, *angle, false),
                 kreate_scene::feature::Shape::Round {
-                    radius, chamfer, ..
+                    radius,
+                    chamfer,
+                    distance2,
+                    ..
                 } => {
                     aux_u32 = u32::from(*chamfer);
+                    aux_f64 = *distance2;
                     (false, *radius, false)
                 }
                 kreate_scene::feature::Shape::Shell {
@@ -1795,6 +1799,15 @@ pub fn feature_rows(
                     aux_vec = *pull;
                     (true, *angle, false)
                 }
+                kreate_scene::feature::Shape::Rib {
+                    thickness,
+                    depth,
+                    flip,
+                } => {
+                    aux_f64 = *depth;
+                    (false, *thickness, *flip)
+                }
+                kreate_scene::feature::Shape::ImportedBrep { .. } => (false, 0.0, false),
                 kreate_scene::feature::Shape::Pattern {
                     count,
                     step,
@@ -1853,6 +1866,8 @@ pub fn feature_rows(
                 "chamfer" => "feature-chamfer",
                 "shell" => "feature-shell",
                 "draft" => "feature-draft",
+                "rib" => "feature-rib",
+                "imported_brep" => "feature-imported-brep",
                 "pattern" => "feature-pattern",
                 "circular" => "feature-circular",
                 "mirror" => "feature-mirror",

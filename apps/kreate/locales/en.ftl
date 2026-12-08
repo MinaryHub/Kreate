@@ -2808,7 +2808,33 @@ feature-k-factor = K-Factor
 feature-bend-angle = Bend Angle
 feature-pull-direction = Pull Direction
 feature-radius = Radius
-
-
-
+mech-rib-feature = Rib
+feature-rib = Rib
+feature-imported-brep = Imported Solid
+feature-imported-brep-hint = Exact OCCT B-rep solid imported from STEP
+feature-distance2 = 2nd Distance (0 = Sym.)
+feature-rib-depth = Depth (0 = Auto)
+feature-flip-dir = Flip Direction
+fillet-dialog-distance2 = 2nd dist.
+fillet-dialog-tangent-chain = Tangent Chain (G1)
+op-feature-rib = Rib
+op-feature-rib-desc = Thickens an open or closed sketch curve into a structural rib joined to the target body, as a step of its timeline.
+op-feature-rib-param-body-name = Body
+op-feature-rib-param-sketch-name = Sketch
+op-feature-rib-param-thickness-name = Thickness
+op-feature-rib-param-depth-name = Depth
+op-feature-rib-param-flip-name = Flip Direction
+op-feature-round-param-distance2-name = 2nd Distance
+op-feature-round-param-tangent_chain-name = Tangent Chain
+sheet-detail = Detail View
+sheet-detail-scale = Detail A
+sheet-gdt-add = + Add GD&T
+sheet-gdt-mc-none = -
+sheet-gdt-mc-mmc = (M)
+sheet-gdt-mc-lmc = (L)
+param-neutral = Neutral Point
+param-proportional-connected = Connected Only
+param-recompute = Recompute
+param-spread = Spread
+param-vertex-only = Vertex Only
 

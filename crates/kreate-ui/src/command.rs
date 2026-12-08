@@ -461,9 +461,12 @@ pub enum Command {
     SaveRenderAs,
     /// Copy the last rendered image to the system clipboard.
     CopyRenderImage,
-    /// Confirm the active viewport Fillet/Chamfer tool with the typed radius.
+    /// Confirm the active viewport Fillet/Chamfer tool with the typed radius,
+    /// optional asymmetric second distance, and G1 tangent chain expansion.
     FilletConfirm {
         radius_text: String,
+        distance2_text: String,
+        tangent_chain: bool,
     },
     /// Cancel the active viewport Fillet/Chamfer tool.
     FilletCancel,

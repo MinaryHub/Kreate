@@ -3177,9 +3177,33 @@ feature-k-factor = K-계수
 feature-bend-angle = 굽힘 각도
 feature-pull-direction = 금형 인출 방향
 feature-radius = 반지름
-
-
-
-
-
+mech-rib-feature = 리브 (보강대)
+feature-rib = 리브
+feature-imported-brep = 가져온 솔리드
+feature-imported-brep-hint = STEP에서 가져온 정밀 B-rep 솔리드
+feature-distance2 = 2차 거리 (0 = 대칭)
+feature-rib-depth = 깊이 (0 = 자동)
+feature-flip-dir = 방향 반전
+fillet-dialog-distance2 = 2차 거리
+fillet-dialog-tangent-chain = 접선 체인 (G1)
+op-feature-rib = 리브 (보강대)
+op-feature-rib-desc = 열려 있거나 닫힌 스케치 곡선에 두께를 주어 대상 바디와 결합되는 구조 보강 리브를 만듭니다. 타임라인의 한 단계로 들어갑니다.
+op-feature-rib-param-body-name = 바디
+op-feature-rib-param-sketch-name = 스케치
+op-feature-rib-param-thickness-name = 두께
+op-feature-rib-param-depth-name = 깊이
+op-feature-rib-param-flip-name = 방향 반전
+op-feature-round-param-distance2-name = 2차 거리
+op-feature-round-param-tangent_chain-name = 접선 체인
+sheet-detail = 상세도
+sheet-detail-scale = 상세도 A
+sheet-gdt-add = + 기하공차 추가
+sheet-gdt-mc-none = -
+sheet-gdt-mc-mmc = (M)
+sheet-gdt-mc-lmc = (L)
+param-neutral = 중립 기준점
+param-proportional-connected = 연결된 요소만
+param-recompute = 다시 계산
+param-spread = 분포 범위
+param-vertex-only = 꼭짓점만
 

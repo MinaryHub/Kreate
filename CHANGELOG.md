@@ -10,6 +10,35 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **XDE STEP (`STEPCAFControl`) & Imported B-rep persistence**: STEP AP242
+  export and import now preserve assembly hierarchy (sub-assembly Empty groups),
+  UTF-8 part names, and material RGB colors via OCCT XDE (`STEPCAFControl`).
+  Imported STEP solids also persist their lossless exact OCCT B-rep payload
+  (`Shape::ImportedBrep`) in `.kreate` files so imported parts stay editable
+  with downstream exact Hole, Cut, Fillet, Chamfer, Shell, Draft, and Rib
+  features.
+- **Parametric Rib, Asymmetric 2-Distance Chamfer, and G1 Tangent Edge Chain**:
+  - Added the **Rib** (`feature.rib`, **Mechanical ▸ Rib**) feature to thicken
+    open or closed sketch profiles into structural ribs/webs joined to the
+    target body (exact OCCT B-rep + polygonal fallback).
+  - Added asymmetric `D1 × D2` 2-distance chamfer (`Shape::Round::distance2`)
+    and G1 tangent edge-chain expansion (`tangent_chain`) in both the floating
+    viewport Fillet/Chamfer card and the Feature Edit dialog.
+  - Extended parametric variable bindings (`design.bind`) to drive **Rib**,
+    **Hole**, and **Sheet Metal** features in addition to Extrude, Revolve,
+    Fillet/Chamfer, Shell, Draft, and Patterns.
+- **2D Drawing Sheet upgrade (OCCT exact HLR, Detail View, Multi-Frame GD&T)**:
+  - Drawing sheet PDF/DXF export now uses OCCT exact Hidden Line Removal
+    (`compose_with_exact`) when exact B-rep solids are present, emitting true
+    smooth arcs and circles with multi-part hidden-line occlusion.
+  - Added circular magnified **Detail View** (`DETAIL A (2:1)`) with
+    configurable magnification scale and target position on the Front view.
+  - Upgraded GD&T callouts to support **multiple Feature Control Frames** with
+    non-overlapping leader arrows, multi-datum references (`A B`), and ISO 1101
+    / ASME Y14.5 `(M)` (MMC) / `(L)` (LMC) material condition modifiers.
+
 ## [0.24.0] - 2026-12-08
 
 ### Added

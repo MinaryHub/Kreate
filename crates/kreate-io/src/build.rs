@@ -250,6 +250,7 @@ pub fn build_into(scene: &ImportScene, doc: &mut Document) -> (Vec<ObjectId>, Ve
     // Joints become bones, not objects: each skin is an armature.
     let rigs = build_armatures(scene, doc);
     let rig_of_joint = |node: usize| rigs.iter().find(|r| r.joints.contains(&node));
+    let mut next_feature_order = kreate_scene::feature::next_order(doc);
 
     let made: Vec<Option<ObjectId>> = scene
         .nodes
@@ -259,9 +260,17 @@ pub fn build_into(scene: &ImportScene, doc: &mut Document) -> (Vec<ObjectId>, Ve
             if rig_of_joint(index).is_some() {
                 return None;
             }
+            let mut imported_brep: Option<Vec<u8>> = None;
             let data = match node.data {
                 ImportNodeData::Mesh(i) => match meshes.get(i) {
-                    Some(id) => ObjectData::Mesh(*id),
+                    Some(id) => {
+                        if let Some(Some(brep)) = scene.mesh_breps.get(i) {
+                            if !brep.is_empty() {
+                                imported_brep = Some(brep.clone());
+                            }
+                        }
+                        ObjectData::Mesh(*id)
+                    }
                     None => {
                         notes.push(BuildNote::MissingData {
                             node: node.name.clone(),
@@ -301,6 +310,19 @@ pub fn build_into(scene: &ImportScene, doc: &mut Document) -> (Vec<ObjectId>, Ve
             let mut object = Object::new(node.name.clone(), data);
             object.robot = node.robot.clone();
             object.visible = !node.hidden;
+            if let Some(brep) = imported_brep {
+                let order = next_feature_order;
+                next_feature_order += 1;
+                object.features.push(kreate_scene::feature::Feature {
+                    shape: kreate_scene::feature::Shape::ImportedBrep { brep },
+                    sketch: kreate_scene::Uid::NONE,
+                    seeds: Vec::new(),
+                    operation: kreate_scene::feature::Operation::Join,
+                    order,
+                    suppressed: false,
+                    name: node.name.clone(),
+                });
+            }
             Some(doc.add_object(object))
         })
         .collect();

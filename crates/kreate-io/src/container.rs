@@ -3835,6 +3835,9 @@ pub struct FeatureRecord {
     /// Persistent toponaming open-face references for `Shell`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_faces: Vec<FaceRefRecord>,
+    /// Lossless serialized OCCT BREP text for `Shape::ImportedBrep`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub brep_text: String,
     /// Left out of the body for now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suppressed: bool,
@@ -3897,6 +3900,10 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
             .collect(),
         _ => Vec::new(),
     };
+    let brep_text = match &f.shape {
+        Shape::ImportedBrep { brep } => String::from_utf8_lossy(brep).into_owned(),
+        _ => String::new(),
+    };
     let (distance, symmetric, axis, angle, count, step, open) = match &f.shape {
         // An extrude's second side, start offset and taper in `step`, and
         // through all in `open`: nought and nought for the plain push, which
@@ -3915,11 +3922,19 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
             u32::from(more.through),
         ),
         Shape::Revolve { axis, angle } => (0.0, false, *axis, *angle, 0, [0.0; 3], 0),
-        Shape::Round { radius, .. } => (*radius, false, [0, 0], 0.0, 0, [0.0; 3], 0),
+        Shape::Round {
+            radius, distance2, ..
+        } => (*radius, false, [0, 0], *distance2, 0, [0.0; 3], 0),
         Shape::Shell {
             thickness, open, ..
         } => (*thickness, false, [0, 0], 0.0, 0, [0.0; 3], *open),
         Shape::Draft { angle, pull, .. } => (0.0, false, [0, 0], *angle, 0, *pull, 0),
+        Shape::Rib {
+            thickness,
+            depth,
+            flip,
+        } => (*thickness, *flip, [0, 0], *depth, 0, [0.0; 3], 0),
+        Shape::ImportedBrep { .. } => (0.0, false, [0, 0], 0.0, 0, [0.0; 3], 0),
         // A grid's second direction: its count in `axis[0]`, its step in
         // `points`. A ring's angle in `angle`, its axis object in `path`.
         Shape::Pattern {
@@ -3986,6 +4001,7 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
         points,
         edge_refs,
         open_faces,
+        brep_text,
         suppressed: f.suppressed,
         name: f.name.clone(),
         extra: BTreeMap::new(),
@@ -4011,12 +4027,15 @@ fn features_record(object: &Object) -> Vec<FeatureRecord> {
 /// one it cannot read is damaged, not newer.
 fn known_feature(r: &FeatureRecord) -> bool {
     use kreate_scene::feature::Operation;
-    const KINDS: [&str; 12] = [
+    const KINDS: [&str; 15] = [
         "extrude",
         "revolve",
         "fillet",
         "chamfer",
         "shell",
+        "draft",
+        "rib",
+        "imported_brep",
         "pattern",
         "circular",
         "mirror",
@@ -4051,6 +4070,9 @@ fn feature_from(r: &FeatureRecord) -> Option<kreate_scene::feature::Feature> {
         "fillet" | "chamfer" if r.distance.is_finite() => Shape::Round {
             radius: r.distance,
             chamfer: r.kind == "chamfer",
+            distance2: Some(r.angle)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0),
             edges: r
                 .points
                 .iter()
@@ -4098,6 +4120,16 @@ fn feature_from(r: &FeatureRecord) -> Option<kreate_scene::feature::Feature> {
                 .copied()
                 .filter(|p| p.iter().all(|v| v.is_finite()))
                 .unwrap_or([0.0; 3]),
+        },
+        "rib" if r.distance.is_finite() => Shape::Rib {
+            thickness: r.distance.abs(),
+            depth: Some(r.angle)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(0.0),
+            flip: r.symmetric,
+        },
+        "imported_brep" if !r.brep_text.is_empty() => Shape::ImportedBrep {
+            brep: r.brep_text.as_bytes().to_vec(),
         },
         "pattern" if r.step.iter().all(|v| v.is_finite()) => Shape::Pattern {
             count: r.count.clamp(1, 1000),

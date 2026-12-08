@@ -1310,7 +1310,9 @@ impl ModifierCache {
             return e.output.clone();
         }
         self.misses += 1;
-        let (built, status) = crate::feature::body_with_status(doc, &object.features, world);
+        let base_mesh = object.mesh().and_then(|m| doc.mesh(m));
+        let (built, status) =
+            crate::feature::body_with_status_base(doc, &object.features, world, base_mesh);
         let output = Arc::new(built);
         self.bodies.retain(|e| e.object != uid);
         self.bodies.push(BodyEntry {

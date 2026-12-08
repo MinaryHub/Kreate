@@ -515,6 +515,7 @@ pub fn body_solid_cached(
             Shape::Round {
                 radius,
                 chamfer,
+                distance2,
                 edges,
                 edge_refs,
             } => {
@@ -526,7 +527,11 @@ pub fn body_solid_cached(
                     edges.clone()
                 };
                 let rounded = if *chamfer {
-                    current.chamfer(*radius, &resolved_edges)?
+                    if *distance2 > 1e-9 && (*distance2 - *radius).abs() > 1e-9 {
+                        current.chamfer_two(*radius, *distance2, &resolved_edges)?
+                    } else {
+                        current.chamfer(*radius, &resolved_edges)?
+                    }
                 } else {
                     current.fillet(*radius, &resolved_edges)?
                 };
@@ -562,6 +567,51 @@ pub fn body_solid_cached(
                     let drafted = current.draft(*angle, *pull, *neutral)?;
                     out = Some(std::sync::Arc::new(drafted));
                 }
+            }
+            Shape::Rib {
+                thickness,
+                depth,
+                flip,
+            } => {
+                let sketch_world = doc
+                    .object_by_uid(f.sketch)
+                    .map(|id| doc.world_transform(id))
+                    .unwrap_or(DAffine3::IDENTITY);
+                let loops = super::rib_loops(doc, f, *thickness);
+                if loops.is_empty() {
+                    return None;
+                }
+                let eff_depth = if *depth > 1e-6 {
+                    *depth
+                } else {
+                    sketch_reach(out.as_deref(), to_body, sketch_world)
+                        .unwrap_or((*thickness * 4.0).max(0.01))
+                };
+                let dz = if *flip { eff_depth } else { -eff_depth };
+                let mut rib_solid: Option<Solid> = None;
+                for poly in &loops {
+                    let outer: Loop = (0..poly.len())
+                        .map(|i| Piece::Line {
+                            a: poly[i],
+                            b: poly[(i + 1) % poly.len()],
+                        })
+                        .collect();
+                    let face = Solid::face(&outer, &[])?;
+                    let extruded = face.extrude([0.0, 0.0, dz])?;
+                    rib_solid = Some(match rib_solid {
+                        None => extruded,
+                        Some(acc) => acc.boolean(&extruded, Boolean::Join)?,
+                    });
+                }
+                let piece =
+                    std::sync::Arc::new(rib_solid?.transformed(rows(to_body * sketch_world))?);
+                out = combine_arc(out, &piece, f.operation)?;
+                last = Some((piece, f.operation));
+            }
+            Shape::ImportedBrep { brep } => {
+                let solid = std::sync::Arc::new(Solid::from_brep_bytes(brep)?);
+                out = combine_arc(out, &solid, f.operation)?;
+                last = Some((solid, f.operation));
             }
             Shape::Sweep {
                 path,
@@ -913,6 +963,7 @@ mod tests {
                 shape: Shape::Round {
                     radius: 0.006,
                     chamfer: false,
+                    distance2: 0.0,
                     edges: vec![[0.03, 0.0, 0.0]],
                     edge_refs: Vec::new(),
                 },
@@ -1156,6 +1207,100 @@ mod tests {
         assert!(
             stage_cache_hits() > hits_before_edit,
             "editing final feature should hit stage 0 cache"
+        );
+    }
+
+    #[test]
+    fn imported_brep_asymmetric_chamfer_and_rib_are_exact() {
+        // Create an analytical base block, serialize to BREP bytes (simulating XDE STEP import).
+        let mut doc = Document::new();
+        let rect_loop = vec![
+            Piece::Line {
+                a: [0.0, 0.0],
+                b: [0.06, 0.0],
+            },
+            Piece::Line {
+                a: [0.06, 0.0],
+                b: [0.06, 0.04],
+            },
+            Piece::Line {
+                a: [0.06, 0.04],
+                b: [0.0, 0.04],
+            },
+            Piece::Line {
+                a: [0.0, 0.04],
+                b: [0.0, 0.0],
+            },
+        ];
+        let base_solid = Solid::face(&rect_loop, &[])
+            .unwrap()
+            .extrude([0.0, 0.0, 0.02])
+            .unwrap();
+        let base_vol = base_solid.volume();
+        let brep_bytes = base_solid.to_brep_bytes().expect("brep bytes");
+
+        // Sketch an open rib line on top of the block (z = 0.02) from (0.01, 0.02) to (0.05, 0.02).
+        let mut rib_drawing = crate::drawing::Drawing::new();
+        rib_drawing.add_curve(Curve2D::Line {
+            a: DVec2::new(0.01, 0.02),
+            b: DVec2::new(0.05, 0.02),
+        });
+        let sk_mesh = doc.add_mesh(MeshData::empty());
+        let mut sk_obj = Object::new("RibSketch", ObjectData::Mesh(sk_mesh));
+        sk_obj.drawing = Some(Box::new(rib_drawing));
+        sk_obj.transform.translation = DVec3::new(0.0, 0.0, 0.02);
+        let sk_id = doc.add_object(sk_obj);
+        let sk_uid = doc.object_uid(sk_id).unwrap();
+
+        let features = vec![
+            Feature {
+                shape: Shape::ImportedBrep { brep: brep_bytes },
+                sketch: kreate_reflect::Uid::NONE,
+                seeds: Vec::new(),
+                operation: Operation::Join,
+                order: 1,
+                suppressed: false,
+                name: "ImportedBase".into(),
+            },
+            Feature {
+                shape: Shape::Round {
+                    radius: 0.004,
+                    chamfer: true,
+                    distance2: 0.008,
+                    edges: vec![[0.03, 0.0, 0.02]],
+                    edge_refs: Vec::new(),
+                },
+                sketch: kreate_reflect::Uid::NONE,
+                seeds: Vec::new(),
+                operation: Operation::Join,
+                order: 2,
+                suppressed: false,
+                name: "AsymChamfer".into(),
+            },
+            Feature {
+                shape: Shape::Rib {
+                    thickness: 0.004,
+                    depth: 0.01,
+                    flip: true,
+                },
+                sketch: sk_uid,
+                seeds: Vec::new(),
+                operation: Operation::Join,
+                order: 3,
+                suppressed: false,
+                name: "TopRib".into(),
+            },
+        ];
+
+        let solid = body_solid(&doc, &features, DAffine3::IDENTITY).expect("exact combined solid");
+        assert!(solid.is_valid());
+        // Expected volume = base - asymmetric chamfer (0.5 * 0.004 * 0.008 * 0.06) + rib (0.04 * 0.004 * 0.01)
+        let expected = base_vol - 0.5 * 0.004 * 0.008 * 0.06 + 0.04 * 0.004 * 0.01;
+        assert!(
+            (solid.volume() - expected).abs() < 1e-8,
+            "volume {} vs expected {}",
+            solid.volume(),
+            expected
         );
     }
 }

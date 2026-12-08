@@ -790,6 +790,8 @@ struct FilletTool {
     chamfer: bool,
     points: Vec<DVec3>,
     typed: String,
+    distance2_typed: String,
+    tangent_chain: bool,
     /// The edge under the pointer: a point on it, in the world.
     hover: Option<DVec3>,
 }
@@ -4858,10 +4860,32 @@ impl App {
     /// as a PDF or a DXF. Composed from the parts as they are now.
     fn export_sheet(&mut self, pdf: bool) {
         use kreate_io::sheet::{
-            add_gdt_frame, compose, GdtFrame, GdtSymbol, Labels, Paper, PartRow, Projection,
-            SheetSpec, SCALES,
+            add_gdt_frames_on_front, compose_with_exact, DetailSpec, GdtCallout, GdtSymbol, Labels,
+            MaterialCondition, Paper, PartRow, Projection, SheetSpec, SCALES,
         };
-        let parts = self.printable_parts();
+        let parts: Vec<(ObjectId, String, Arc<MeshData>, glam::DAffine3)> = self
+            .evaluated
+            .iter()
+            .filter(|(id, _)| self.doc.is_shown(*id))
+            .filter_map(|(id, mesh)| {
+                let object = self.doc.object(*id)?;
+                let whole = self
+                    .sectioned
+                    .iter()
+                    .find(|(_, _, out)| Arc::ptr_eq(out, mesh))
+                    .map(|(input, _, _)| input.clone())
+                    .unwrap_or_else(|| mesh.clone());
+                if whole.is_empty() {
+                    return None;
+                }
+                Some((
+                    *id,
+                    object.name.clone(),
+                    whole,
+                    self.doc.world_transform(*id),
+                ))
+            })
+            .collect();
         if parts.is_empty() {
             self.status(&self.ui.catalog.get("sheet-nothing"));
             return;
@@ -4869,7 +4893,7 @@ impl App {
         // The parts list: a part once, however many objects show its mesh.
         let mut rows: Vec<(usize, PartRow)> = Vec::new();
         let mut unique_indices: Vec<usize> = Vec::new();
-        for (idx, (name, mesh, _)) in parts.iter().enumerate() {
+        for (idx, (id, name, mesh, _)) in parts.iter().enumerate() {
             let key = Arc::as_ptr(mesh) as usize;
             if let Some((_, row)) = rows.iter_mut().find(|(k, _)| *k == key) {
                 row.count += 1;
@@ -4877,9 +4901,8 @@ impl App {
             }
             let material = self
                 .doc
-                .objects()
-                .find(|(_, o)| &o.name == name)
-                .and_then(|(_, o)| o.mesh())
+                .object(*id)
+                .and_then(|o| o.mesh())
                 .and_then(|m| self.doc.mesh_slots(m).iter().flatten().next().copied())
                 .and_then(|m| self.doc.material(m))
                 .map(|m| m.name.clone())
@@ -4915,6 +4938,12 @@ impl App {
         };
         let d = self.ui.sheet.clone();
         let unit = self.doc.design.length_unit;
+        let detail = d.detail_enabled.then(|| DetailSpec {
+            center_norm: [d.detail_x.clamp(0.1, 0.9), d.detail_y.clamp(0.1, 0.9)],
+            radius_norm: 0.22,
+            scale_factor: d.detail_scale.clamp(1.5, 10.0),
+            label: "A".into(),
+        });
         let spec = SheetSpec {
             paper: Paper::ALL[d.paper.min(Paper::ALL.len() - 1)],
             landscape: d.landscape,
@@ -4926,6 +4955,7 @@ impl App {
             },
             iso: d.iso,
             section: d.section,
+            detail,
             title: d.title.clone(),
             number: d.number.clone(),
             material: d.material.clone(),
@@ -4938,7 +4968,7 @@ impl App {
         };
         let refs: Vec<(&MeshData, glam::DAffine3)> = parts
             .iter()
-            .map(|(_, mesh, world)| (&**mesh, *world))
+            .map(|(_, _, mesh, world)| (&**mesh, *world))
             .collect();
         let (ext, filter) = if pdf { ("pdf", "PDF") } else { ("dxf", "DXF") };
         let stem = if spec.number.trim().is_empty() {
@@ -4958,39 +4988,67 @@ impl App {
         else {
             return;
         };
-        let gdt_frame = match d.gdt_symbol {
-            1 => Some(GdtSymbol::Flatness),
-            2 => Some(GdtSymbol::Perpendicularity),
-            3 => Some(GdtSymbol::Parallelism),
-            4 => Some(GdtSymbol::Cylindricity),
-            5 => Some(GdtSymbol::Concentricity),
-            6 => Some(GdtSymbol::Position),
-            _ => None,
-        }
-        .map(|symbol| {
-            let datums = if d.gdt_datum.trim().is_empty() {
-                Vec::new()
-            } else {
-                vec![d.gdt_datum.trim().to_string()]
-            };
-            GdtFrame {
-                symbol,
-                tolerance: d.gdt_tolerance_mm,
-                diameter: matches!(symbol, GdtSymbol::Position | GdtSymbol::Concentricity),
-                datums,
-                at_mm: [18.0, 18.0],
-                leader_to_mm: None,
+        let gdt_callouts: Vec<GdtCallout> = d
+            .gdt_rows
+            .iter()
+            .filter_map(|row| {
+                let symbol = match row.symbol {
+                    1 => GdtSymbol::Flatness,
+                    2 => GdtSymbol::Perpendicularity,
+                    3 => GdtSymbol::Parallelism,
+                    4 => GdtSymbol::Cylindricity,
+                    5 => GdtSymbol::Concentricity,
+                    6 => GdtSymbol::Position,
+                    _ => return None,
+                };
+                let material_condition = match row.material_condition {
+                    1 => MaterialCondition::Mmc,
+                    2 => MaterialCondition::Lmc,
+                    _ => MaterialCondition::None,
+                };
+                let datums: Vec<String> = row
+                    .datum
+                    .split(|ch: char| ch.is_whitespace() || ch == ',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                Some(GdtCallout {
+                    symbol,
+                    tolerance: row.tolerance_mm.max(0.001),
+                    diameter: matches!(symbol, GdtSymbol::Position | GdtSymbol::Concentricity),
+                    material_condition,
+                    datums,
+                })
+            })
+            .collect();
+        // Build exact OCCT solids when available so views get true smooth arcs/circles
+        // and multi-part hidden-line occlusion via OCCT HLR.
+        let mut part_solids: Vec<Option<kreate_occt::Shape>> = Vec::with_capacity(parts.len());
+        let mut has_exact_solid = false;
+        if kreate_scene::feature::exact::enabled() {
+            for (id, _, mesh, world) in &parts {
+                if let Some(s) = kreate_scene::feature::exact::world_solid(&self.doc, *id) {
+                    has_exact_solid = true;
+                    part_solids.push(Some(s));
+                } else {
+                    part_solids.push(mesh_to_occt_shape(mesh, *world));
+                }
             }
-        });
-        let mut sheet = compose(&refs, &spec);
-        if let Some(frame) = &gdt_frame {
-            add_gdt_frame(&mut sheet.drawing, frame);
         }
+        let exact_compound = if has_exact_solid && part_solids.iter().all(Option::is_some) {
+            let refs: Vec<&kreate_occt::Shape> = part_solids.iter().flatten().collect();
+            kreate_occt::Shape::compound(&refs)
+        } else {
+            None
+        };
+        let mut sheet = compose_with_exact(&refs, exact_compound.as_ref(), &spec);
+        add_gdt_frames_on_front(&mut sheet, &gdt_callouts);
         let bytes = if pdf {
             if d.multi_page && unique_indices.len() > 1 {
                 let mut detail_sheets = Vec::with_capacity(unique_indices.len());
                 for (page_no, &part_idx) in unique_indices.iter().enumerate() {
-                    let (part_name, mesh, world) = &parts[part_idx];
+                    let (_, part_name, mesh, world) = &parts[part_idx];
                     let mut part_spec = spec.clone();
                     part_spec.title = if spec.title.trim().is_empty() {
                         part_name.clone()
@@ -5003,10 +5061,10 @@ impl App {
                         format!("{}-{}", spec.number.trim(), page_no + 2)
                     };
                     part_spec.parts.clear();
-                    let mut detail = compose(&[(&**mesh, *world)], &part_spec);
-                    if let Some(frame) = &gdt_frame {
-                        add_gdt_frame(&mut detail.drawing, frame);
-                    }
+                    let part_exact = part_solids.get(part_idx).and_then(|o| o.as_ref());
+                    let mut detail =
+                        compose_with_exact(&[(&**mesh, *world)], part_exact, &part_spec);
+                    add_gdt_frames_on_front(&mut detail, &gdt_callouts);
                     detail_sheets.push(detail);
                 }
                 let mut page_refs: Vec<(&kreate_scene::drawing::Drawing, f64, f64)> =
@@ -5754,6 +5812,17 @@ impl App {
             .filter(|r| *r > 0.0)
             .unwrap_or(1.0)
             * unit;
+        let distance2 = if tool.chamfer {
+            tool.distance2_typed
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|d| *d > 0.0)
+                .unwrap_or(0.0)
+                * unit
+        } else {
+            0.0
+        };
         let name = self
             .doc
             .object(tool.body)
@@ -5763,6 +5832,8 @@ impl App {
         p.set("body", PropertyValue::Text(name));
         p.set("radius", PropertyValue::Float(radius));
         p.set("chamfer", PropertyValue::Bool(tool.chamfer));
+        p.set("distance2", PropertyValue::Float(distance2));
+        p.set("tangent_chain", PropertyValue::Bool(tool.tangent_chain));
         p.set(
             "edges",
             PropertyValue::Floats(tool.points.iter().flat_map(|q| q.to_array()).collect()),
@@ -10711,9 +10782,15 @@ impl App {
                 Command::AssetDrop { index, screen_pos } => {
                     self.handle_asset_drop(index, screen_pos);
                 }
-                Command::FilletConfirm { radius_text } => {
+                Command::FilletConfirm {
+                    radius_text,
+                    distance2_text,
+                    tangent_chain,
+                } => {
                     if let Some(tool) = self.fillet_tool.as_mut() {
                         tool.typed = radius_text;
+                        tool.distance2_typed = distance2_text;
+                        tool.tangent_chain = tangent_chain;
                     }
                     self.finish_fillet();
                 }
@@ -11659,8 +11736,8 @@ impl App {
                     })
                     .map(|(id, _)| *id)
                     .collect();
-                let exact_solids: Option<Vec<(String, kreate_occt::Shape)>> = if !target_ids
-                    .is_empty()
+                type StepSolidEntry = (ObjectId, String, kreate_occt::Shape, Option<[f32; 3]>);
+                let exact_solids: Option<Vec<StepSolidEntry>> = if !target_ids.is_empty()
                     && kreate_scene::feature::exact::enabled()
                 {
                     let mut solids = Vec::with_capacity(target_ids.len());
@@ -11671,15 +11748,29 @@ impl App {
                             .object(*id)
                             .map(|o| o.name.clone())
                             .unwrap_or_else(|| "Part".into());
+                        let color = self
+                            .doc
+                            .object(*id)
+                            .and_then(|o| o.mesh())
+                            .and_then(|m| self.doc.mesh_slots(m).iter().flatten().next().copied())
+                            .and_then(|mat_id| self.doc.material(mat_id))
+                            .map(|mat| {
+                                let c = mat.base_color;
+                                [
+                                    kreate_math::linear_to_srgb(c.r).clamp(0.0, 1.0),
+                                    kreate_math::linear_to_srgb(c.g).clamp(0.0, 1.0),
+                                    kreate_math::linear_to_srgb(c.b).clamp(0.0, 1.0),
+                                ]
+                            });
                         if let Some(s) = kreate_scene::feature::exact::world_solid(&self.doc, *id) {
-                            solids.push((name, s));
+                            solids.push((*id, name, s, color));
                             has_exact = true;
                         } else if let Some((_, mesh)) =
                             self.evaluated.iter().find(|(eid, _)| eid == id)
                         {
                             let world = self.doc.world_transform(*id);
                             if let Some(s) = mesh_to_occt_shape(mesh, world) {
-                                solids.push((name, s));
+                                solids.push((*id, name, s, color));
                             }
                         }
                     }
@@ -11688,8 +11779,81 @@ impl App {
                     None
                 };
                 if let Some(solids) = exact_solids {
-                    let refs: Vec<(&str, &kreate_occt::Shape)> =
-                        solids.iter().map(|(n, s)| (n.as_str(), s)).collect();
+                    // Build a topologically ordered XDE assembly tree (parents before children)
+                    // so sub-assemblies, UTF-8 names, and part RGB colors round-trip via STEPCAFControl.
+                    struct OwnedXdeNode {
+                        name: String,
+                        shape_idx: Option<usize>,
+                        parent: Option<usize>,
+                        color: Option<[f32; 3]>,
+                    }
+                    let solid_index: std::collections::HashMap<ObjectId, usize> = solids
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (id, _, _, _))| (*id, i))
+                        .collect();
+                    let mut id_to_node: std::collections::HashMap<ObjectId, usize> =
+                        std::collections::HashMap::new();
+                    let mut owned_nodes: Vec<OwnedXdeNode> = Vec::with_capacity(solids.len());
+                    fn ensure_xde_node(
+                        id: ObjectId,
+                        doc: &Document,
+                        solids: &[StepSolidEntry],
+                        solid_index: &std::collections::HashMap<ObjectId, usize>,
+                        id_to_node: &mut std::collections::HashMap<ObjectId, usize>,
+                        owned_nodes: &mut Vec<OwnedXdeNode>,
+                        depth: usize,
+                    ) -> Option<usize> {
+                        if let Some(&idx) = id_to_node.get(&id) {
+                            return Some(idx);
+                        }
+                        if depth > 64 {
+                            return None;
+                        }
+                        let obj = doc.object(id)?;
+                        let parent = obj.parent.and_then(|pid| {
+                            ensure_xde_node(
+                                pid,
+                                doc,
+                                solids,
+                                solid_index,
+                                id_to_node,
+                                owned_nodes,
+                                depth + 1,
+                            )
+                        });
+                        let shape_idx = solid_index.get(&id).copied();
+                        let color = shape_idx.and_then(|si| solids[si].3);
+                        let idx = owned_nodes.len();
+                        owned_nodes.push(OwnedXdeNode {
+                            name: obj.name.clone(),
+                            shape_idx,
+                            parent,
+                            color,
+                        });
+                        id_to_node.insert(id, idx);
+                        Some(idx)
+                    }
+                    for (id, _, _, _) in &solids {
+                        let _ = ensure_xde_node(
+                            *id,
+                            &self.doc,
+                            &solids,
+                            &solid_index,
+                            &mut id_to_node,
+                            &mut owned_nodes,
+                            0,
+                        );
+                    }
+                    let xde_nodes: Vec<kreate_occt::XdeWriteNode<'_>> = owned_nodes
+                        .iter()
+                        .map(|n| kreate_occt::XdeWriteNode {
+                            shape: n.shape_idx.map(|i| &solids[i].2),
+                            name: &n.name,
+                            parent: n.parent,
+                            color: n.color,
+                        })
+                        .collect();
                     let millimetres = (metres_per_unit - 0.001).abs() < 1e-6;
                     let tmp = std::env::temp_dir().join(format!(
                         "kreate-step-{}-{}.step",
@@ -11699,7 +11863,13 @@ impl App {
                             .map(|d| d.as_nanos())
                             .unwrap_or(0)
                     ));
-                    if kreate_occt::write_step_named(&refs, &tmp, millimetres, false) {
+                    let wrote = kreate_occt::write_step_xde(&xde_nodes, &tmp, millimetres, true)
+                        || {
+                            let refs: Vec<(&str, &kreate_occt::Shape)> =
+                                solids.iter().map(|(_, n, s, _)| (n.as_str(), s)).collect();
+                            kreate_occt::write_step_named(&refs, &tmp, millimetres, true)
+                        };
+                    if wrote {
                         let res = std::fs::read(&tmp).map_err(|e| e.to_string());
                         let _ = std::fs::remove_file(&tmp);
                         res
@@ -16334,10 +16504,12 @@ impl App {
         self.ui.tools.proportional = self.proportional.is_some();
         self.ui.tools.proportional_connected = self.proportional_connected;
         self.ui.tools.falloff = self.proportional_falloff;
-        if self.egui_ctx.egui_wants_keyboard_input() {
-            if let (Some(tool), Some(dlg)) = (&mut self.fillet_tool, &self.ui.fillet_dialog) {
+        if let (Some(tool), Some(dlg)) = (&mut self.fillet_tool, &self.ui.fillet_dialog) {
+            if self.egui_ctx.egui_wants_keyboard_input() {
                 tool.typed = dlg.radius_text.clone();
             }
+            tool.distance2_typed = dlg.distance2_text.clone();
+            tool.tangent_chain = dlg.tangent_chain;
         }
         self.ui.fillet_dialog = self
             .fillet_tool
@@ -16346,6 +16518,8 @@ impl App {
                 chamfer: tool.chamfer,
                 edge_count: tool.points.len(),
                 radius_text: tool.typed.clone(),
+                distance2_text: tool.distance2_typed.clone(),
+                tangent_chain: tool.tangent_chain,
                 unit_symbol: self.doc.design.length_unit.symbol(),
             });
         self.ui.sculpt_hover_world = sculpt_hover_world;
@@ -18613,6 +18787,8 @@ impl App {
                             chamfer,
                             points: Vec::new(),
                             typed: String::new(),
+                            distance2_typed: String::new(),
+                            tangent_chain: false,
                             hover: None,
                         });
                         self.say_fillet();

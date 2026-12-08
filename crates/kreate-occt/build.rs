@@ -71,17 +71,32 @@ fn occt() {
         "TKMesh",
         "TKHLR",
         "TKXSBase",
+        "TKCDF",
+        "TKLCAF",
+        "TKXCAF",
     ] {
         println!("cargo:rustc-link-lib=dylib={name}");
     }
-    // OpenCASCADE 7.8+ merged TKSTEP/TKSTEPBase/TKSTEPAttr/TKSTEP209 into TKDESTEP.
+    // OpenCASCADE 7.8+ merged TKSTEP/TKSTEPBase/TKSTEPAttr/TKSTEP209/TKXDESTEP into TKDESTEP.
     let has_destep = ["libTKDESTEP.so", "libTKDESTEP.dylib", "TKDESTEP.lib"]
         .iter()
         .any(|f| lib.join(f).exists());
     if has_destep {
         println!("cargo:rustc-link-lib=dylib=TKDESTEP");
+        if ["libTKDE.so", "libTKDE.dylib", "TKDE.lib"]
+            .iter()
+            .any(|f| lib.join(f).exists())
+        {
+            println!("cargo:rustc-link-lib=dylib=TKDE");
+        }
     } else {
-        for name in ["TKSTEP", "TKSTEPBase", "TKSTEPAttr", "TKSTEP209"] {
+        for name in [
+            "TKSTEP",
+            "TKSTEPBase",
+            "TKSTEPAttr",
+            "TKSTEP209",
+            "TKXDESTEP",
+        ] {
             println!("cargo:rustc-link-lib=dylib={name}");
         }
     }

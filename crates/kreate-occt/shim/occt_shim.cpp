@@ -49,6 +49,9 @@
 #include <HLRBRep_HLRToShape.hxx>
 #include <IFSelect_ReturnStatus.hxx>
 #include <Interface_Static.hxx>
+#include <Quantity_Color.hxx>
+#include <STEPCAFControl_Reader.hxx>
+#include <STEPCAFControl_Writer.hxx>
 #include <STEPControl_Controller.hxx>
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_Writer.hxx>
@@ -58,8 +61,15 @@
 #include <TColStd_Array1OfInteger.hxx>
 #include <TColStd_Array1OfReal.hxx>
 #include <TColgp_Array1OfPnt.hxx>
+#include <TCollection_AsciiString.hxx>
+#include <TCollection_ExtendedString.hxx>
+#include <TDF_Label.hxx>
+#include <TDF_LabelSequence.hxx>
+#include <TDataStd_Name.hxx>
+#include <TDocStd_Document.hxx>
 #include <TopExp.hxx>
 #include <TopExp_Explorer.hxx>
+#include <TopLoc_Location.hxx>
 #include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopTools_ListOfShape.hxx>
@@ -68,7 +78,13 @@
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Shell.hxx>
+#include <TopoDS_Vertex.hxx>
 #include <TopoDS_Wire.hxx>
+#include <XCAFApp_Application.hxx>
+#include <XCAFDoc_ColorTool.hxx>
+#include <XCAFDoc_ColorType.hxx>
+#include <XCAFDoc_DocumentTool.hxx>
+#include <XCAFDoc_ShapeTool.hxx>
 #include <gp_Ax2.hxx>
 #include <gp_Circ.hxx>
 #include <gp_Elips.hxx>
@@ -82,6 +98,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <queue>
+#include <sstream>
+#include <string>
 #include <vector>
 
 struct KShape {
@@ -104,6 +123,22 @@ struct KHlrBuffer {
 struct KTopoSig {
     size_t count;
     double* data;  // 8 doubles per face (cx,cy,cz,nx,ny,nz,area,kind) or 11 per edge
+};
+
+struct KXdeWriteNode {
+    const KShape* shape;   // NULL for assembly/group node
+    const char* name;
+    int32_t parent_index;  // -1 for top-level
+    int has_color;
+    float color[3];        // RGB 0..1
+};
+
+struct KXdeReadPart {
+    KShape* shape;         // NULL for assembly/group node
+    char* name;            // heap-allocated UTF-8 string
+    int32_t parent_index;  // -1 for top-level
+    int has_color;
+    float color[3];        // RGB 0..1
 };
 
 namespace {
@@ -1107,6 +1142,442 @@ KShape* kocc_solid_from_triangles(
     } catch (...) {
         return nullptr;
     }
+}
+
+// Asymmetric 2-distance chamfer (d1 along first adjacent face, d2 along second).
+KShape* kocc_chamfer_two(
+    const KShape* s,
+    double d1,
+    double d2,
+    const double* edge_pts,
+    size_t n_pts
+) {
+    try {
+        if (!s || d1 <= 0.0 || d2 <= 0.0) return nullptr;
+        BRepFilletAPI_MakeChamfer mc(s->shape);
+        TopTools_IndexedMapOfShape edges;
+        TopExp::MapShapes(s->shape, TopAbs_EDGE, edges);
+        TopTools_IndexedDataMapOfShapeListOfShape edge_faces;
+        TopExp::MapShapesAndAncestors(s->shape, TopAbs_EDGE, TopAbs_FACE, edge_faces);
+        if (edges.Extent() == 0) return nullptr;
+        auto add_edge = [&](int idx) {
+            const TopoDS_Edge& e = TopoDS::Edge(edges(idx));
+            if (BRep_Tool::Degenerated(e)) return;
+            const TopTools_ListOfShape& fl = edge_faces.FindFromKey(e);
+            if (!fl.IsEmpty()) {
+                mc.Add(d1, d2, e, TopoDS::Face(fl.First()));
+            }
+        };
+        if (n_pts == 0 || !edge_pts) {
+            for (int i = 1; i <= edges.Extent(); i++) add_edge(i);
+        } else {
+            double tol = edge_pick_tolerance(s->shape);
+            std::vector<int> picked;
+            for (size_t i = 0; i < n_pts; i++) {
+                gp_Pnt p(edge_pts[3 * i], edge_pts[3 * i + 1], edge_pts[3 * i + 2]);
+                int idx = closest_edge_index(edges, p, tol);
+                if (idx > 0 && std::find(picked.begin(), picked.end(), idx) == picked.end()) {
+                    picked.push_back(idx);
+                    add_edge(idx);
+                }
+            }
+            if (picked.empty()) return nullptr;
+        }
+        mc.Build();
+        if (!mc.IsDone()) return nullptr;
+        return wrap(mc.Shape());
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+// Walks G1-continuous tangent edges starting from the edge nearest `(px, py, pz)`.
+// Writes 3*count midpoint doubles into `*out_pts`. Free with `kocc_doubles_free`.
+int kocc_tangent_chain(
+    const KShape* s,
+    double px,
+    double py,
+    double pz,
+    double** out_pts,
+    size_t* out_count
+) {
+    try {
+        if (!s || !out_pts || !out_count) return 0;
+        TopTools_IndexedMapOfShape edges;
+        TopExp::MapShapes(s->shape, TopAbs_EDGE, edges);
+        if (edges.Extent() == 0) return 0;
+        double tol = edge_pick_tolerance(s->shape);
+        int seed = closest_edge_index(edges, gp_Pnt(px, py, pz), tol);
+        if (seed <= 0) return 0;
+
+        TopTools_IndexedDataMapOfShapeListOfShape vert_edges;
+        TopExp::MapShapesAndAncestors(s->shape, TopAbs_VERTEX, TopAbs_EDGE, vert_edges);
+
+        auto edge_tangent_at = [](const TopoDS_Edge& e, const gp_Pnt& vp, gp_Vec& dir) -> bool {
+            if (BRep_Tool::Degenerated(e)) return false;
+            BRepAdaptor_Curve c(e);
+            double u0 = c.FirstParameter();
+            double u1 = c.LastParameter();
+            gp_Pnt p0 = c.Value(u0);
+            gp_Pnt p1 = c.Value(u1);
+            double u = (vp.Distance(p0) <= vp.Distance(p1)) ? u0 : u1;
+            gp_Pnt p;
+            gp_Vec v;
+            c.D1(u, p, v);
+            if (v.Magnitude() < 1e-12) return false;
+            dir = v.Normalized();
+            return true;
+        };
+
+        std::vector<bool> visited(edges.Extent() + 1, false);
+        std::queue<int> q;
+        visited[seed] = true;
+        q.push(seed);
+        std::vector<double> mids;
+        while (!q.empty()) {
+            int cur_idx = q.front();
+            q.pop();
+            const TopoDS_Edge& cur = TopoDS::Edge(edges(cur_idx));
+            if (BRep_Tool::Degenerated(cur)) continue;
+            BRepAdaptor_Curve c(cur);
+            gp_Pnt mid = c.Value(0.5 * (c.FirstParameter() + c.LastParameter()));
+            mids.push_back(mid.X());
+            mids.push_back(mid.Y());
+            mids.push_back(mid.Z());
+
+            TopoDS_Vertex v1, v2;
+            TopExp::Vertices(cur, v1, v2);
+            for (const TopoDS_Vertex& v : {v1, v2}) {
+                if (v.IsNull() || !vert_edges.Contains(v)) continue;
+                gp_Pnt vp = BRep_Tool::Pnt(v);
+                gp_Vec t_cur;
+                if (!edge_tangent_at(cur, vp, t_cur)) continue;
+                const TopTools_ListOfShape& inc = vert_edges.FindFromKey(v);
+                for (TopTools_ListIteratorOfListOfShape it(inc); it.More(); it.Next()) {
+                    int nidx = edges.FindIndex(it.Value());
+                    if (nidx <= 0 || visited[nidx]) continue;
+                    const TopoDS_Edge& nxt = TopoDS::Edge(edges(nidx));
+                    gp_Vec t_nxt;
+                    if (!edge_tangent_at(nxt, vp, t_nxt)) continue;
+                    if (std::abs(t_cur.Dot(t_nxt)) > 0.996) {
+                        visited[nidx] = true;
+                        q.push(nidx);
+                    }
+                }
+            }
+        }
+        size_t n = mids.size() / 3;
+        double* buf = (double*)std::malloc(sizeof(double) * (mids.size() + 1));
+        if (!mids.empty()) std::memcpy(buf, mids.data(), sizeof(double) * mids.size());
+        *out_pts = buf;
+        *out_count = n;
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void kocc_doubles_free(double* p) { std::free(p); }
+
+// Serializes an exact B-rep shape into OpenCASCADE's lossless BREP text format.
+int kocc_to_brep(const KShape* s, char** out_data, size_t* out_len) {
+    try {
+        if (!s || !out_data || !out_len || s->shape.IsNull()) return 0;
+        std::ostringstream oss;
+        BRepTools::Write(s->shape, oss);
+        std::string str = oss.str();
+        if (str.empty()) return 0;
+        char* buf = (char*)std::malloc(str.size() + 1);
+        std::memcpy(buf, str.data(), str.size());
+        buf[str.size()] = '\0';
+        *out_data = buf;
+        *out_len = str.size();
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void kocc_bytes_free(char* p) { std::free(p); }
+
+// Restores an exact B-rep shape from serialized BREP bytes.
+KShape* kocc_from_brep(const char* data, size_t len) {
+    try {
+        if (!data || len == 0) return nullptr;
+        std::string str(data, len);
+        std::istringstream iss(str);
+        TopoDS_Shape shape;
+        BRep_Builder builder;
+        BRepTools::Read(shape, iss, builder);
+        if (shape.IsNull()) return nullptr;
+        return wrap(shape);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+static char* dup_utf8(const std::string& s) {
+    char* buf = (char*)std::malloc(s.size() + 1);
+    std::memcpy(buf, s.data(), s.size());
+    buf[s.size()] = '\0';
+    return buf;
+}
+
+static std::string read_label_name(const TDF_Label& lbl) {
+    Handle(TDataStd_Name) attr;
+    if (lbl.FindAttribute(TDataStd_Name::GetID(), attr)) {
+        TCollection_AsciiString ascii(attr->Get());
+        return std::string(ascii.ToCString());
+    }
+    return std::string();
+}
+
+static bool read_label_color(
+    const Handle(XCAFDoc_ColorTool)& ctool,
+    const TDF_Label& lbl,
+    const TopoDS_Shape& shape,
+    float out_rgb[3]
+) {
+    Quantity_Color c;
+    auto try_label = [&](const TDF_Label& l) -> bool {
+        if (ctool->GetColor(l, XCAFDoc_ColorSurf, c) ||
+            ctool->GetColor(l, XCAFDoc_ColorGen, c) ||
+            ctool->GetColor(l, XCAFDoc_ColorCurv, c)) {
+            out_rgb[0] = (float)c.Red();
+            out_rgb[1] = (float)c.Green();
+            out_rgb[2] = (float)c.Blue();
+            return true;
+        }
+        return false;
+    };
+    if (try_label(lbl)) return true;
+    if (!shape.IsNull()) {
+        if (ctool->GetColor(shape, XCAFDoc_ColorSurf, c) ||
+            ctool->GetColor(shape, XCAFDoc_ColorGen, c) ||
+            ctool->GetColor(shape, XCAFDoc_ColorCurv, c)) {
+            out_rgb[0] = (float)c.Red();
+            out_rgb[1] = (float)c.Green();
+            out_rgb[2] = (float)c.Blue();
+            return true;
+        }
+    }
+    return false;
+}
+
+// Writes an assembly tree with part names and RGB colors via STEPCAFControl_Writer (XDE).
+int kocc_write_step_xde(
+    const KXdeWriteNode* nodes,
+    size_t n,
+    const char* path,
+    int millimetres,
+    int ap242
+) {
+    try {
+        if (!nodes || n == 0 || !path) return 0;
+        STEPControl_Controller::Init();
+        Interface_Static::SetCVal("write.step.schema", ap242 ? "AP242DIS" : "AP214IS");
+        Interface_Static::SetCVal("write.step.unit", millimetres ? "MM" : "M");
+        Interface_Static::SetCVal("xstep.cascade.unit", "M");
+
+        Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
+        Handle(TDocStd_Document) doc;
+        app->NewDocument("MDTV-XCAF", doc);
+        Handle(XCAFDoc_ShapeTool) st = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+        Handle(XCAFDoc_ColorTool) ct = XCAFDoc_DocumentTool::ColorTool(doc->Main());
+
+        std::vector<bool> has_children(n, false);
+        for (size_t i = 0; i < n; i++) {
+            int32_t p = nodes[i].parent_index;
+            if (p >= 0 && (size_t)p < n) has_children[(size_t)p] = true;
+        }
+
+        // Create prototype labels: assemblies for group/parent nodes, parts for leaf shapes.
+        std::vector<TDF_Label> labels(n);
+        for (size_t i = 0; i < n; i++) {
+            if (has_children[i] || !nodes[i].shape) {
+                labels[i] = st->NewShape();
+            } else {
+                labels[i] = st->AddShape(nodes[i].shape->shape, Standard_False);
+            }
+            if (nodes[i].name && nodes[i].name[0] != '\0') {
+                TCollection_ExtendedString ext(nodes[i].name, Standard_True);
+                TDataStd_Name::Set(labels[i], ext);
+            }
+            if (nodes[i].has_color) {
+                Quantity_Color col(
+                    (double)nodes[i].color[0],
+                    (double)nodes[i].color[1],
+                    (double)nodes[i].color[2],
+                    Quantity_TOC_RGB
+                );
+                ct->SetColor(labels[i], col, XCAFDoc_ColorSurf);
+                ct->SetColor(labels[i], col, XCAFDoc_ColorGen);
+            }
+        }
+
+        // If a parent node ALSO carries its own solid shape, attach it as a leaf child of that assembly.
+        for (size_t i = 0; i < n; i++) {
+            if (has_children[i] && nodes[i].shape) {
+                TDF_Label own_part = st->AddShape(nodes[i].shape->shape, Standard_False);
+                if (nodes[i].name && nodes[i].name[0] != '\0') {
+                    TCollection_ExtendedString ext(nodes[i].name, Standard_True);
+                    TDataStd_Name::Set(own_part, ext);
+                }
+                if (nodes[i].has_color) {
+                    Quantity_Color col(
+                        (double)nodes[i].color[0],
+                        (double)nodes[i].color[1],
+                        (double)nodes[i].color[2],
+                        Quantity_TOC_RGB
+                    );
+                    ct->SetColor(own_part, col, XCAFDoc_ColorSurf);
+                    ct->SetColor(own_part, col, XCAFDoc_ColorGen);
+                }
+                st->AddComponent(labels[i], own_part, TopLoc_Location());
+            }
+        }
+
+        // Link child labels into their parent assemblies.
+        for (size_t i = 0; i < n; i++) {
+            int32_t p = nodes[i].parent_index;
+            if (p >= 0 && (size_t)p < n && (size_t)p != i) {
+                TDF_Label comp = st->AddComponent(labels[(size_t)p], labels[i], TopLoc_Location());
+                if (nodes[i].name && nodes[i].name[0] != '\0') {
+                    TCollection_ExtendedString ext(nodes[i].name, Standard_True);
+                    TDataStd_Name::Set(comp, ext);
+                }
+            }
+        }
+
+        st->UpdateAssemblies();
+
+        STEPCAFControl_Writer writer;
+        writer.SetNameMode(Standard_True);
+        writer.SetColorMode(Standard_True);
+        writer.SetLayerMode(Standard_True);
+        bool ok = writer.Transfer(doc, STEPControl_AsIs) && (writer.Write(path) == IFSelect_RetDone);
+        app->Close(doc);
+        return ok ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+static void walk_xde_label(
+    const Handle(XCAFDoc_ShapeTool)& st,
+    const Handle(XCAFDoc_ColorTool)& ct,
+    const TDF_Label& inst_label,
+    const TopLoc_Location& parent_loc,
+    int32_t parent_idx,
+    std::vector<KXdeReadPart>& out
+) {
+    TopLoc_Location loc = parent_loc * st->GetLocation(inst_label);
+    TDF_Label ref = inst_label;
+    if (st->IsReference(inst_label)) {
+        st->GetReferredShape(inst_label, ref);
+    }
+
+    std::string name = read_label_name(inst_label);
+    if (name.empty()) name = read_label_name(ref);
+
+    if (st->IsAssembly(ref)) {
+        int32_t my_idx = (int32_t)out.size();
+        KXdeReadPart grp{};
+        grp.shape = nullptr;
+        grp.name = dup_utf8(name);
+        grp.parent_index = parent_idx;
+        grp.has_color = 0;
+        out.push_back(grp);
+
+        TDF_LabelSequence comps;
+        st->GetComponents(ref, comps, Standard_False);
+        for (Standard_Integer i = 1; i <= comps.Length(); i++) {
+            walk_xde_label(st, ct, comps.Value(i), loc, my_idx, out);
+        }
+        return;
+    }
+
+    TopoDS_Shape shape = st->GetShape(ref);
+    if (shape.IsNull()) return;
+    if (!loc.IsIdentity()) {
+        BRepBuilderAPI_Transform tr(shape, loc.Transformation(), Standard_True);
+        if (tr.IsDone()) shape = tr.Shape();
+    }
+
+    float rgb[3] = {0.0f, 0.0f, 0.0f};
+    bool has_col = read_label_color(ct, inst_label, shape, rgb) ||
+                   read_label_color(ct, ref, shape, rgb);
+    if (!has_col) {
+        // Check first sub-face color as a fallback for face-colored STEP files.
+        for (TopExp_Explorer ex(shape, TopAbs_FACE); ex.More(); ex.Next()) {
+            if (read_label_color(ct, ref, ex.Current(), rgb)) {
+                has_col = true;
+                break;
+            }
+        }
+    }
+
+    KXdeReadPart part{};
+    part.shape = new KShape{shape};
+    part.name = dup_utf8(name);
+    part.parent_index = parent_idx;
+    part.has_color = has_col ? 1 : 0;
+    part.color[0] = rgb[0];
+    part.color[1] = rgb[1];
+    part.color[2] = rgb[2];
+    out.push_back(part);
+}
+
+// Reads a STEP file via STEPCAFControl_Reader (XDE), preserving assembly
+// hierarchy, part names, RGB colors, and exact B-rep solids.
+int kocc_read_step_xde(const char* path, KXdeReadPart** out_parts, size_t* out_count) {
+    try {
+        if (!path || !out_parts || !out_count) return 0;
+        STEPControl_Controller::Init();
+        Interface_Static::SetCVal("xstep.cascade.unit", "M");
+
+        STEPCAFControl_Reader reader;
+        reader.SetNameMode(Standard_True);
+        reader.SetColorMode(Standard_True);
+        reader.SetLayerMode(Standard_True);
+        if (reader.ReadFile(path) != IFSelect_RetDone) return 0;
+
+        Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
+        Handle(TDocStd_Document) doc;
+        app->NewDocument("MDTV-XCAF", doc);
+        if (!reader.Transfer(doc)) {
+            app->Close(doc);
+            return 0;
+        }
+        Handle(XCAFDoc_ShapeTool) st = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
+        Handle(XCAFDoc_ColorTool) ct = XCAFDoc_DocumentTool::ColorTool(doc->Main());
+
+        TDF_LabelSequence roots;
+        st->GetFreeShapes(roots);
+        std::vector<KXdeReadPart> parts;
+        for (Standard_Integer i = 1; i <= roots.Length(); i++) {
+            walk_xde_label(st, ct, roots.Value(i), TopLoc_Location(), -1, parts);
+        }
+        app->Close(doc);
+
+        if (parts.empty()) return 0;
+        KXdeReadPart* arr = (KXdeReadPart*)std::malloc(sizeof(KXdeReadPart) * parts.size());
+        std::memcpy(arr, parts.data(), sizeof(KXdeReadPart) * parts.size());
+        *out_parts = arr;
+        *out_count = parts.size();
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+void kocc_xde_read_free(KXdeReadPart* parts, size_t count) {
+    if (!parts) return;
+    for (size_t i = 0; i < count; i++) {
+        std::free(parts[i].name);
+        // Note: `parts[i].shape` ownership is transferred to Rust Shape handles (or NULL).
+    }
+    std::free(parts);
 }
 
 void kocc_free(KShape* s) { delete s; }

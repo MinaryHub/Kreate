@@ -116,6 +116,9 @@ pub enum Shape {
     Round {
         radius: f64,
         chamfer: bool,
+        /// Optional second chamfer distance for asymmetric D1 x D2 chamfers
+        /// (`0.0` = symmetric chamfer using `radius`).
+        distance2: f64,
         edges: Vec<[f64; 3]>,
         /// Persistent topological edge references surviving upstream rebuilds.
         edge_refs: Vec<crate::topo::EdgeRef>,
@@ -136,6 +139,19 @@ pub enum Shape {
         pull: [f64; 3],
         neutral: [f64; 3],
     },
+    /// Parametric structural rib / web: thickens the sketch's open or closed
+    /// curves by `thickness` in-plane and extrudes by `depth` (or into the
+    /// body when `depth == 0.0`) along `-Z` (or `+Z` when `flip`), joined to
+    /// the body.
+    Rib {
+        thickness: f64,
+        depth: f64,
+        flip: bool,
+    },
+    /// Lossless exact OpenCASCADE B-rep base solid preserved from an imported
+    /// STEP file so downstream Hole / Cut / Fillet / Shell / Draft / Rib
+    /// features operate on exact analytical geometry.
+    ImportedBrep { brep: Vec<u8> },
     /// The feature before it repeated `count` times in all, each `step`
     /// further along in the body's space — and each of those `count2`
     /// times `step2` along a second direction, a grid; one is a row —
@@ -245,6 +261,8 @@ impl Feature {
             Shape::Round { chamfer: true, .. } => "chamfer",
             Shape::Shell { .. } => "shell",
             Shape::Draft { .. } => "draft",
+            Shape::Rib { .. } => "rib",
+            Shape::ImportedBrep { .. } => "imported_brep",
             Shape::Pattern { .. } => "pattern",
             Shape::Circular { .. } => "circular",
             Shape::Mirror { .. } => "mirror",
@@ -280,6 +298,7 @@ impl Feature {
                 | Shape::Loft { .. }
                 | Shape::SheetMetal { .. }
                 | Shape::Hole { .. }
+                | Shape::Rib { .. }
         )
     }
 }
@@ -624,6 +643,8 @@ pub fn solid_reaching(doc: &Document, feature: &Feature, reach: Option<f64>) -> 
             Shape::Round { .. }
             | Shape::Shell { .. }
             | Shape::Draft { .. }
+            | Shape::Rib { .. }
+            | Shape::ImportedBrep { .. }
             | Shape::Pattern { .. }
             | Shape::Circular { .. }
             | Shape::Mirror { .. }
@@ -637,6 +658,120 @@ pub fn solid_reaching(doc: &Document, feature: &Feature, reach: Option<f64>) -> 
         } else {
             boolean(&out, &piece, BooleanOp::Union)
         };
+    }
+    out
+}
+
+/// Thickens the open or closed 2D curves of a rib's sketch by `thickness` in
+/// the sketch plane, returning clean CCW closed polygons ready for extrusion
+/// in both the exact OCCT and mesh fallback kernels.
+pub(crate) fn rib_loops(doc: &Document, feature: &Feature, thickness: f64) -> Vec<Vec<[f64; 2]>> {
+    if !thickness.is_finite() || thickness <= 1e-6 {
+        return Vec::new();
+    }
+    let Some(sketch_id) = doc.object_by_uid(feature.sketch) else {
+        return Vec::new();
+    };
+    let Some(object) = doc.object(sketch_id) else {
+        return Vec::new();
+    };
+    let mut polylines: Vec<Vec<DVec2>> = Vec::new();
+    if let Some(d) = object.drawing.as_deref() {
+        for entity in &d.entities {
+            if entity.construction {
+                continue;
+            }
+            if let crate::drawing::EntityKind::Curve(c) = &entity.kind {
+                let pts = c.tessellate(DRAWING_CHORD);
+                if pts.len() >= 2 {
+                    polylines.push(pts);
+                }
+            }
+        }
+    } else if let Some(mesh_id) = object.mesh() {
+        if let Some(mesh) = doc.mesh(mesh_id) {
+            let pos = mesh.positions();
+            for &[a, b] in &object.sketch_lines {
+                if let (Some(&pa), Some(&pb)) = (pos.get(a as usize), pos.get(b as usize)) {
+                    polylines.push(vec![
+                        DVec2::new(f64::from(pa.x), f64::from(pa.y)),
+                        DVec2::new(f64::from(pb.x), f64::from(pb.y)),
+                    ]);
+                }
+            }
+        }
+    }
+    let half = thickness * 0.5;
+    let mut out = Vec::new();
+    for pts in polylines {
+        // Deduplicate consecutive identical points.
+        let mut clean: Vec<DVec2> = Vec::with_capacity(pts.len());
+        for p in pts {
+            if clean.last().is_none_or(|last| last.distance(p) > 1e-7) {
+                clean.push(p);
+            }
+        }
+        if clean.len() < 2 {
+            continue;
+        }
+        let n_seg = clean.len() - 1;
+        let mut left = Vec::with_capacity(clean.len());
+        let mut right = Vec::with_capacity(clean.len());
+        for i in 0..clean.len() {
+            let n_prev = if i > 0 {
+                let d = clean[i] - clean[i - 1];
+                (d.length() > 1e-9).then(|| DVec2::new(-d.y, d.x).normalize())
+            } else {
+                None
+            };
+            let n_next = if i < n_seg {
+                let d = clean[i + 1] - clean[i];
+                (d.length() > 1e-9).then(|| DVec2::new(-d.y, d.x).normalize())
+            } else {
+                None
+            };
+            let offset = match (n_prev, n_next) {
+                (Some(a), Some(b)) => {
+                    let sum = a + b;
+                    if sum.length_squared() < 1e-8 {
+                        a * half
+                    } else {
+                        let miter = sum.normalize();
+                        let denom = miter.dot(a).max(0.5);
+                        miter * (half / denom).min(half * 2.0)
+                    }
+                }
+                (Some(a), None) => a * half,
+                (None, Some(b)) => b * half,
+                (None, None) => continue,
+            };
+            left.push(clean[i] + offset);
+            right.push(clean[i] - offset);
+        }
+        if left.len() < 2 {
+            continue;
+        }
+        let mut poly: Vec<[f64; 2]> = Vec::with_capacity(left.len() * 2);
+        for p in &right {
+            poly.push([p.x, p.y]);
+        }
+        for p in left.iter().rev() {
+            poly.push([p.x, p.y]);
+        }
+        // Ensure positive (CCW) signed area.
+        let area2: f64 = (0..poly.len())
+            .map(|i| {
+                let a = poly[i];
+                let b = poly[(i + 1) % poly.len()];
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum();
+        if area2 < 0.0 {
+            poly.reverse();
+        }
+        if area2.abs() > 1e-12 {
+            out.push(poly);
+        }
     }
     out
 }
@@ -969,6 +1104,17 @@ pub fn body_with_status(
     features: &[Feature],
     body_world: DAffine3,
 ) -> (MeshData, Vec<FeatureStatus>) {
+    body_with_status_base(doc, features, body_world, None)
+}
+
+/// [`body_with_status`] with an optional stored fallback mesh for `ImportedBrep`
+/// bodies when OpenCASCADE is unavailable.
+pub fn body_with_status_base(
+    doc: &Document,
+    features: &[Feature],
+    body_world: DAffine3,
+    base_mesh: Option<&MeshData>,
+) -> (MeshData, Vec<FeatureStatus>) {
     let mut status: Vec<FeatureStatus> = vec![None; features.len()];
     // Past the rollback marker, left out as a suppressed one is.
     let rolled = |f: &Feature| doc.design.rollback.is_some_and(|r| f.order > r);
@@ -1012,6 +1158,7 @@ pub fn body_with_status(
                         | Shape::Loft { .. }
                         | Shape::SheetMetal { .. }
                         | Shape::Hole { .. }
+                        | Shape::Rib { .. }
                 );
                 if from_sketch {
                     source_gone = f.suppressed;
@@ -1054,6 +1201,7 @@ pub fn body_with_status(
             Shape::Round {
                 radius,
                 chamfer,
+                distance2,
                 ref edges,
                 ref edge_refs,
             } => {
@@ -1073,11 +1221,13 @@ pub fn body_with_status(
                     {
                         fail("feature-failed-edges");
                     }
+                    let eff_radius = if chamfer && distance2 > 1e-9 {
+                        ((radius + distance2) * 0.5) as f32
+                    } else {
+                        radius as f32
+                    };
                     out = kreate_mesh::modifiers::bevel::round_chosen(
-                        &out,
-                        radius as f32,
-                        chamfer,
-                        &points,
+                        &out, eff_radius, chamfer, &points,
                     );
                 }
                 continue;
@@ -1133,6 +1283,75 @@ pub fn body_with_status(
                         }
                     }
                     out = next;
+                }
+                continue;
+            }
+            Shape::Rib {
+                thickness,
+                depth,
+                flip,
+            } => {
+                let loops = rib_loops(doc, f, thickness);
+                if loops.is_empty() {
+                    fail(if doc.object_by_uid(f.sketch).is_none() {
+                        "feature-failed-sketch"
+                    } else {
+                        "feature-failed-region"
+                    });
+                    continue;
+                }
+                let sketch_world = doc
+                    .object_by_uid(f.sketch)
+                    .map(|id| doc.world_transform(id))
+                    .unwrap_or(DAffine3::IDENTITY);
+                let eff_depth = if depth > 1e-6 {
+                    depth
+                } else if out.num_faces() > 0 {
+                    let to_sketch = (to_body * sketch_world).inverse();
+                    out.positions()
+                        .iter()
+                        .map(|p| to_sketch.transform_point3(p.as_dvec3()).z.abs())
+                        .fold(0.0f64, f64::max)
+                        .max(thickness * 4.0)
+                } else {
+                    (thickness * 4.0).max(0.01)
+                };
+                let (z0, z1) = if flip {
+                    (0.0f32, eff_depth as f32)
+                } else {
+                    (-(eff_depth as f32), 0.0f32)
+                };
+                let mut piece = MeshData::empty();
+                for poly in loops {
+                    let outline: Vec<Vec2> = poly
+                        .iter()
+                        .map(|p| Vec2::new(p[0] as f32, p[1] as f32))
+                        .collect();
+                    let reg = Region {
+                        outline,
+                        holes: Vec::new(),
+                    };
+                    let seg = regions::extrude_region_tapered(&reg, z0, z1, 0.0);
+                    piece = if piece.num_faces() == 0 {
+                        seg
+                    } else {
+                        boolean(&piece, &seg, BooleanOp::Union)
+                    };
+                }
+                if piece.num_faces() > 0 {
+                    let to_body_from_sketch = to_body * sketch_world;
+                    let placed = mapped(&piece, false, |p| to_body_from_sketch.transform_point3(p));
+                    last = Some((placed.clone(), f.operation));
+                    out = combine(out, placed, f.operation);
+                }
+                continue;
+            }
+            Shape::ImportedBrep { .. } => {
+                if let Some(m) = base_mesh {
+                    if m.num_faces() > 0 {
+                        last = Some((m.clone(), f.operation));
+                        out = combine(out, m.clone(), f.operation);
+                    }
                 }
                 continue;
             }
@@ -1256,7 +1475,16 @@ pub fn key(doc: &Document, features: &[Feature], body_world: DAffine3) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     for f in features {
-        let _ = write!(HashStream(&mut h), "{:?}", f.shape);
+        match &f.shape {
+            Shape::ImportedBrep { brep } => {
+                "imported_brep".hash(&mut h);
+                brep.len().hash(&mut h);
+                brep.hash(&mut h);
+            }
+            other => {
+                let _ = write!(HashStream(&mut h), "{other:?}");
+            }
+        }
         f.sketch.hash(&mut h);
         for s in &f.seeds {
             s[0].to_bits().hash(&mut h);
@@ -1576,6 +1804,7 @@ mod tests {
             shape: Shape::Round {
                 radius: 0.003,
                 chamfer: false,
+                distance2: 0.0,
                 edges,
                 edge_refs: Vec::new(),
             },

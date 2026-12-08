@@ -1111,6 +1111,9 @@ pub struct ImportScene {
     pub node_weights: Vec<Vec<f32>>,
     /// Morph target weights moving: per channel, the node and its keys.
     pub morph_channels: Vec<ImportMorphChannel>,
+    /// Per mesh, parallel to `meshes` (and possibly shorter): lossless
+    /// serialized OpenCASCADE B-rep bytes from an imported STEP file.
+    pub mesh_breps: Vec<Option<Vec<u8>>>,
     /// The world's light, when the file names a picture for it.
     pub environment: Option<ImportEnvironment>,
     pub source: SourceMetadata,
@@ -1166,6 +1169,7 @@ impl ImportScene {
             vertex_morphs: Vec::new(),
             node_weights: Vec::new(),
             morph_channels: Vec::new(),
+            mesh_breps: Vec::new(),
             environment: None,
             source,
         }

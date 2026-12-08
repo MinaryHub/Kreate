@@ -242,6 +242,9 @@ impl Operator for Bind {
                         | Shape::Round { .. }
                         | Shape::Shell { .. }
                         | Shape::Draft { .. }
+                        | Shape::Rib { .. }
+                        | Shape::Hole { .. }
+                        | Shape::SheetMetal { .. }
                 ) {
                     return Err(OpError::Failed(
                         "a parameter can drive an extrude's distance, a revolve's angle, \

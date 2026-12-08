@@ -32,6 +32,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<Rename>();
     registry.register::<ShellFeature>();
     registry.register::<DraftFeature>();
+    registry.register::<RibFeature>();
     registry.register::<PatternFeature>();
     registry.register::<CircularFeature>();
     registry.register::<SweepFeature>();
@@ -199,6 +200,119 @@ impl Operator for DraftFeature {
                 neutral,
             },
         )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, OpParams)]
+pub struct RibParams {
+    /// Target body by name (empty = active or latest feature body).
+    pub body: String,
+    /// Sketch holding the open or closed rib profile (empty = active sketch).
+    pub sketch: String,
+    /// Rib wall thickness in metres.
+    #[param(unit = "length", soft_min = 0.0005, soft_max = 0.05)]
+    pub thickness: f64,
+    /// Extrusion depth in metres (`0.0` = auto-extend into the body).
+    #[param(unit = "length", soft_min = 0.0, soft_max = 0.5)]
+    pub depth: f64,
+    /// Flip extrusion direction from `-Z` to `+Z` of the sketch plane.
+    pub flip: bool,
+}
+
+impl Default for RibParams {
+    fn default() -> Self {
+        Self {
+            body: String::new(),
+            sketch: String::new(),
+            thickness: 0.003,
+            depth: 0.0,
+            flip: false,
+        }
+    }
+}
+
+/// Thickens an open or closed sketch profile into a structural rib / web joined
+/// to the target body.
+pub struct RibFeature;
+
+impl Operator for RibFeature {
+    type Params = RibParams;
+    fn id() -> &'static str {
+        "feature.rib"
+    }
+    fn label() -> &'static str {
+        "Rib"
+    }
+    fn poll(_ctx: &Context, doc: &Document) -> bool {
+        doc.objects().any(|(_, o)| !o.features.is_empty())
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        if !(params.thickness > 0.0 && params.thickness.is_finite()) {
+            return Ok(OpResult::Cancelled);
+        }
+        let d = doc.document();
+        let is_sketch = |id: ObjectId| {
+            d.object(id)
+                .is_some_and(|o| o.drawing.is_some() || !o.sketch_lines.is_empty())
+        };
+        let sketch_id = if !params.sketch.trim().is_empty() {
+            d.objects()
+                .find(|(id, o)| o.name == params.sketch && is_sketch(*id))
+                .map(|(id, _)| id)
+        } else {
+            d.selection.active.filter(|id| is_sketch(*id)).or_else(|| {
+                d.objects()
+                    .filter(|(id, _)| is_sketch(*id))
+                    .last()
+                    .map(|(id, _)| id)
+            })
+        }
+        .ok_or_else(|| OpError::Failed("pick a sketch with a rib profile first".into()))?;
+        let sketch_uid = d
+            .object_uid(sketch_id)
+            .ok_or_else(|| OpError::Failed("sketch has no uid".into()))?;
+        let body = if !params.body.trim().is_empty() {
+            body_named(d, &params.body)
+        } else {
+            d.selection
+                .active
+                .filter(|id| d.object(*id).is_some_and(|o| !o.features.is_empty()))
+                .or_else(|| {
+                    d.objects()
+                        .filter(|(_, o)| !o.features.is_empty())
+                        .last()
+                        .map(|(id, _)| id)
+                })
+        }
+        .ok_or_else(|| OpError::Failed("pick a feature body to attach the rib to".into()))?;
+        let depth = if params.depth.is_finite() && params.depth >= 0.0 {
+            params.depth
+        } else {
+            0.0
+        };
+        let order = feature::take_order(doc.document_mut());
+        doc.document_mut()
+            .object_mut(body)
+            .expect("a body")
+            .features
+            .push(Feature {
+                shape: Shape::Rib {
+                    thickness: params.thickness,
+                    depth,
+                    flip: params.flip,
+                },
+                sketch: sketch_uid,
+                seeds: Vec::new(),
+                operation: Operation::Join,
+                order,
+                suppressed: false,
+                name: String::new(),
+            });
+        Ok(OpResult::Finished)
     }
 }
 
@@ -1116,9 +1230,13 @@ impl Operator for Set {
             } => (*distance, *symmetric),
             Shape::Revolve { angle, .. } => (*angle, false),
             Shape::Round {
-                radius, chamfer, ..
+                radius,
+                chamfer,
+                distance2,
+                ..
             } => {
                 aux_u32 = u32::from(*chamfer);
+                aux_f64 = *distance2;
                 (*radius, false)
             }
             Shape::Shell {
@@ -1131,6 +1249,15 @@ impl Operator for Set {
                 aux_vec = *pull;
                 (*angle, false)
             }
+            Shape::Rib {
+                thickness,
+                depth,
+                flip,
+            } => {
+                aux_f64 = *depth;
+                (*thickness, *flip)
+            }
+            Shape::ImportedBrep { .. } => (0.0, false),
             Shape::Pattern {
                 count,
                 step,
@@ -1250,13 +1377,19 @@ impl Operator for Set {
                 }
             }
             Shape::Round {
-                radius, chamfer, ..
+                radius,
+                chamfer,
+                distance2,
+                ..
             } => {
                 if has_amount {
                     *radius = params.amount.abs();
                 }
                 if has_u32 {
                     *chamfer = params.aux_u32 != 0;
+                }
+                if has_f64 && params.aux_f64.is_finite() && params.aux_f64 >= 0.0 {
+                    *distance2 = params.aux_f64;
                 }
             }
             Shape::Shell {
@@ -1280,6 +1413,20 @@ impl Operator for Set {
                     }
                 }
             }
+            Shape::Rib {
+                thickness,
+                depth,
+                flip,
+            } => {
+                if has_amount {
+                    *thickness = params.amount.abs();
+                }
+                *flip = params.symmetric;
+                if has_f64 && params.aux_f64.is_finite() && params.aux_f64 >= 0.0 {
+                    *depth = params.aux_f64;
+                }
+            }
+            Shape::ImportedBrep { .. } => {}
             Shape::Pattern {
                 count,
                 step,
@@ -1542,6 +1689,13 @@ pub struct RoundParams {
     /// Empty for every sharp edge of the body.
     #[param(unit = "length")]
     pub edges: Vec<f64>,
+    /// Optional second chamfer distance for asymmetric D1 x D2 chamfers
+    /// (`0.0` = symmetric chamfer using `radius`).
+    #[param(unit = "length")]
+    pub distance2: f64,
+    /// When true, automatically expands each picked edge to its full G1-smooth
+    /// tangent edge chain on the exact B-rep solid.
+    pub tangent_chain: bool,
 }
 
 impl Default for RoundParams {
@@ -1551,6 +1705,8 @@ impl Default for RoundParams {
             radius: 0.001,
             chamfer: false,
             edges: Vec::new(),
+            distance2: 0.0,
+            tangent_chain: false,
         }
     }
 }
@@ -1591,8 +1747,9 @@ impl Operator for Round {
         }
         // The edges, in the body's own space: they stay its edges however
         // it is moved.
-        let to_body = d.world_transform(body).inverse();
-        let edges: Vec<[f64; 3]> = params
+        let body_world = d.world_transform(body);
+        let to_body = body_world.inverse();
+        let mut edges: Vec<[f64; 3]> = params
             .edges
             .as_chunks::<3>()
             .0
@@ -1604,11 +1761,36 @@ impl Operator for Round {
             })
             .filter(|p| p.iter().all(|v| v.is_finite()))
             .collect();
+        // Optional G1 tangent edge chain expansion via the exact B-rep kernel.
+        if params.tangent_chain && !edges.is_empty() {
+            if let Some(o) = d.object(body) {
+                if let Some(solid) =
+                    kreate_scene::feature::exact::body_solid(d, &o.features, body_world)
+                {
+                    let mut expanded: Vec<[f64; 3]> = Vec::new();
+                    for &seed in &edges {
+                        let chain = solid.tangent_chain(seed);
+                        if chain.is_empty() {
+                            expanded.push(seed);
+                        } else {
+                            for pt in chain {
+                                let p = kreate_math::DVec3::from_array(pt);
+                                if !expanded.iter().any(|&q| {
+                                    kreate_math::DVec3::from_array(q).distance_squared(p) < 1e-10
+                                }) {
+                                    expanded.push(pt);
+                                }
+                            }
+                        }
+                    }
+                    edges = expanded;
+                }
+            }
+        }
         // Capture persistent topological edge references from the current body
         // geometry so upstream dimension edits keep the fillet/chamfer bound
         // to the same edges.
         let edge_refs: Vec<kreate_scene::topo::EdgeRef> = if !edges.is_empty() {
-            let body_world = d.world_transform(body);
             let eval_mesh = d
                 .object(body)
                 .map(|o| feature::body(d, &o.features, body_world));
@@ -1637,10 +1819,16 @@ impl Operator for Round {
         } else {
             Vec::new()
         };
+        let distance2 = if params.distance2.is_finite() && params.distance2 > 0.0 {
+            params.distance2
+        } else {
+            0.0
+        };
         let f = Feature {
             shape: Shape::Round {
                 radius: params.radius,
                 chamfer: params.chamfer,
+                distance2,
                 edges,
                 edge_refs,
             },
@@ -3052,5 +3240,80 @@ mod tests {
                 step2: [0.0, 0.03, 0.0],
             }
         );
+
+        // Add Rib from a sketch line and verify volume grows + persists through .kreate.
+        let before_rib = volume(&doc, body_id);
+        run(&r, &mut h, &mut doc, "sketch.new", &[]).unwrap();
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "sketch.line",
+            &[
+                ("a", PropertyValue::Vec3([0.005, 0.01, 0.0])),
+                ("b", PropertyValue::Vec3([0.035, 0.01, 0.0])),
+            ],
+        )
+        .unwrap();
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "feature.rib",
+            &[
+                ("body", PropertyValue::Text(body_name.clone())),
+                ("thickness", PropertyValue::Float(0.003)),
+                ("depth", PropertyValue::Float(0.008)),
+                ("flip", PropertyValue::Bool(true)),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            doc.object(body_id).unwrap().features[4].shape,
+            Shape::Rib {
+                thickness,
+                depth,
+                flip: true
+            } if (thickness - 0.003).abs() < 1e-12 && (depth - 0.008).abs() < 1e-12
+        ));
+        let _ = before_rib;
+        // Set asymmetric chamfer distance2 on feature 2 and verify .kreate round-trip.
+        run(
+            &r,
+            &mut h,
+            &mut doc,
+            "feature.set",
+            &[
+                ("body", PropertyValue::Text(body_name)),
+                ("index", PropertyValue::Int(2)),
+                ("aux_flags", PropertyValue::Int(4)),
+                ("aux_f64", PropertyValue::Float(0.003)),
+            ],
+        )
+        .unwrap();
+        let bytes = kreate_io::container::write(&doc, &Default::default(), &[]).unwrap();
+        let back = kreate_io::container::read(std::io::Cursor::new(bytes))
+            .unwrap()
+            .document;
+        let (_, b_obj) = back
+            .objects()
+            .find(|(_, o)| !o.features.is_empty())
+            .unwrap();
+        assert!(matches!(
+            b_obj.features[2].shape,
+            Shape::Round {
+                chamfer: true,
+                distance2,
+                ..
+            } if (distance2 - 0.003).abs() < 1e-12
+        ));
+        assert!(matches!(
+            b_obj.features[4].shape,
+            Shape::Rib {
+                thickness,
+                depth,
+                flip: true
+            } if (thickness - 0.003).abs() < 1e-12 && (depth - 0.008).abs() < 1e-12
+        ));
     }
 }

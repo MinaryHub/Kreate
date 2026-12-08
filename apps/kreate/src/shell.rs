@@ -6243,6 +6243,7 @@ const MECH_MENU: &[(&str, &[MechEntry])] = &[
             ("mech-chamfer", "app.chamfer_edges", MechArg::Tool(0)),
             ("mech-shell-feature", "feature.shell", MechArg::None),
             ("mech-draft-feature", "feature.draft", MechArg::None),
+            ("mech-rib-feature", "feature.rib", MechArg::None),
             ("mech-pattern", "feature.pattern", MechArg::None),
             ("mech-circular", "feature.circular", MechArg::None),
             ("mech-mirror", "feature.mirror", MechArg::None),
@@ -8866,6 +8867,30 @@ const FITS_KEYS: [&str; 10] = [
     "fits-none",
 ];
 
+/// One GD&T Feature Control Frame row inside [`SheetDialog`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetGdtRow {
+    /// ISO 1101 characteristic symbol (`1..=8`; `0` = disabled/ignored).
+    pub symbol: usize,
+    /// Tolerance value in millimetres.
+    pub tolerance_mm: f64,
+    /// Material condition modifier (`0` = None, `1` = `(M)` MMC, `2` = `(L)` LMC).
+    pub material_condition: usize,
+    /// Space- or comma-separated datum references (e.g. `"A"` or `"A B"`).
+    pub datum: String,
+}
+
+impl Default for SheetGdtRow {
+    fn default() -> Self {
+        Self {
+            symbol: 1,
+            tolerance_mm: 0.05,
+            material_condition: 0,
+            datum: "A".to_string(),
+        }
+    }
+}
+
 /// The drawing sheet's choices, kept between openings: see
 /// `kreate_io::sheet`.
 #[derive(Clone, Debug, PartialEq)]
@@ -8883,12 +8908,16 @@ pub struct SheetDialog {
     pub section: bool,
     /// Emit one overview sheet + one detail page per distinct part in PDF export.
     pub multi_page: bool,
-    /// Optional GD&T Feature Control Frame callout (0 = None, 1..=6 = ISO 1101 symbol).
-    pub gdt_symbol: usize,
-    /// GD&T tolerance value in millimetres.
-    pub gdt_tolerance_mm: f64,
-    /// Optional GD&T primary datum letter (e.g. "A").
-    pub gdt_datum: String,
+    /// Include a circular magnified Detail View (`DETAIL A`) extracted from the Front view.
+    pub detail_enabled: bool,
+    /// Detail View magnification multiplier relative to the sheet scale (e.g. `2.0`).
+    pub detail_scale: f64,
+    /// Normalised horizontal centre inside the Front view (`0.1..=0.9`).
+    pub detail_x: f64,
+    /// Normalised vertical centre inside the Front view (`0.1..=0.9`).
+    pub detail_y: f64,
+    /// Multi-frame ISO 1101 / ASME Y14.5 GD&T callouts placed beside the Front view.
+    pub gdt_rows: Vec<SheetGdtRow>,
     pub title: String,
     pub number: String,
     pub material: String,
@@ -8908,9 +8937,11 @@ impl Default for SheetDialog {
             iso: true,
             section: false,
             multi_page: true,
-            gdt_symbol: 0,
-            gdt_tolerance_mm: 0.05,
-            gdt_datum: "A".to_string(),
+            detail_enabled: false,
+            detail_scale: 2.0,
+            detail_x: 0.5,
+            detail_y: 0.5,
+            gdt_rows: Vec::new(),
             title: String::new(),
             number: String::new(),
             material: String::new(),
@@ -8939,6 +8970,11 @@ fn draw_sheet(ctx: &egui::Context, state: &mut ShellState) {
         t("sheet-gdt-circular"),
         t("sheet-gdt-concentric"),
         t("sheet-gdt-position"),
+    ];
+    let mc_labels = [
+        t("sheet-gdt-mc-none"),
+        t("sheet-gdt-mc-mmc"),
+        t("sheet-gdt-mc-lmc"),
     ];
     egui::Window::new(t("sheet-window"))
         .id(egui::Id::new("drawing-sheet"))
@@ -8992,25 +9028,78 @@ fn draw_sheet(ctx: &egui::Context, state: &mut ShellState) {
                     ui.checkbox(&mut d.multi_page, t("sheet-multi-page"));
                 });
                 ui.end_row();
-                ui.label(t("sheet-gdt-label"));
+                ui.label(t("sheet-detail"));
                 ui.horizontal(|ui| {
-                    let cur = d.gdt_symbol.min(gdt_labels.len() - 1);
-                    egui::ComboBox::from_id_salt("sheet-gdt-sym")
-                        .width(105.0)
-                        .selected_text(&gdt_labels[cur])
-                        .show_ui(ui, |ui| {
-                            for (i, lbl) in gdt_labels.iter().enumerate() {
-                                ui.selectable_value(&mut d.gdt_symbol, i, lbl);
+                    ui.checkbox(&mut d.detail_enabled, t("sheet-detail-scale"));
+                    if d.detail_enabled {
+                        ui.add(
+                            egui::DragValue::new(&mut d.detail_scale)
+                                .range(1.5..=10.0)
+                                .speed(0.1)
+                                .fixed_decimals(1)
+                                .suffix("×"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut d.detail_x)
+                                .range(0.1..=0.9)
+                                .speed(0.02)
+                                .fixed_decimals(2)
+                                .prefix("X "),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut d.detail_y)
+                                .range(0.1..=0.9)
+                                .speed(0.02)
+                                .fixed_decimals(2)
+                                .prefix("Y "),
+                        );
+                    }
+                });
+                ui.end_row();
+                ui.label(t("sheet-gdt-label"));
+                ui.vertical(|ui| {
+                    let mut remove_idx = None;
+                    for (idx, row) in d.gdt_rows.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            let cur = row.symbol.min(gdt_labels.len() - 1);
+                            egui::ComboBox::from_id_salt(("sheet-gdt-sym", idx))
+                                .width(92.0)
+                                .selected_text(&gdt_labels[cur])
+                                .show_ui(ui, |ui| {
+                                    for (i, lbl) in gdt_labels.iter().enumerate().skip(1) {
+                                        ui.selectable_value(&mut row.symbol, i, lbl);
+                                    }
+                                });
+                            ui.add(
+                                egui::DragValue::new(&mut row.tolerance_mm)
+                                    .range(0.001..=10.0)
+                                    .speed(0.005)
+                                    .suffix(" mm"),
+                            );
+                            let cur_mc = row.material_condition.min(mc_labels.len() - 1);
+                            egui::ComboBox::from_id_salt(("sheet-gdt-mc", idx))
+                                .width(44.0)
+                                .selected_text(&mc_labels[cur_mc])
+                                .show_ui(ui, |ui| {
+                                    for (i, lbl) in mc_labels.iter().enumerate() {
+                                        ui.selectable_value(&mut row.material_condition, i, lbl);
+                                    }
+                                });
+                            ui.add(
+                                egui::TextEdit::singleline(&mut row.datum)
+                                    .desired_width(36.0)
+                                    .hint_text("A B"),
+                            );
+                            if ui.small_button("×").clicked() {
+                                remove_idx = Some(idx);
                             }
                         });
-                    if d.gdt_symbol > 0 {
-                        ui.add(
-                            egui::DragValue::new(&mut d.gdt_tolerance_mm)
-                                .range(0.001..=10.0)
-                                .speed(0.005)
-                                .suffix(" mm"),
-                        );
-                        ui.add(egui::TextEdit::singleline(&mut d.gdt_datum).desired_width(32.0));
+                    }
+                    if let Some(idx) = remove_idx {
+                        d.gdt_rows.remove(idx);
+                    }
+                    if d.gdt_rows.len() < 8 && ui.small_button(t("sheet-gdt-add")).clicked() {
+                        d.gdt_rows.push(SheetGdtRow::default());
                     }
                 });
                 ui.end_row();
@@ -19255,6 +19344,8 @@ pub struct FilletDialogView {
     pub chamfer: bool,
     pub edge_count: usize,
     pub radius_text: String,
+    pub distance2_text: String,
+    pub tangent_chain: bool,
     pub unit_symbol: &'static str,
 }
 
@@ -20732,7 +20823,9 @@ fn draw_feature_list(ui: &mut Ui, state: &mut ShellState) {
                                 let unit = state.length_unit.max(1e-12);
                                 let aux_f64 = match row.kind.as_str() {
                                     "circular" => row.aux_f64.to_degrees(),
-                                    "sheet_metal" | "hole" => row.aux_f64 / unit,
+                                    "sheet_metal" | "hole" | "fillet" | "chamfer" | "rib" => {
+                                        row.aux_f64 / unit
+                                    }
                                     _ => row.aux_f64,
                                 };
                                 let aux_vec = match row.kind.as_str() {
@@ -21000,9 +21093,12 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
                     } else if kind == "loft" {
                         ui.label("");
                         ui.label("");
+                    } else if kind == "imported_brep" {
+                        ui.label("");
+                        ui.weak(state.catalog.get("feature-imported-brep-hint"));
                     } else {
                         let amount_key = match kind {
-                            "shell" => "feature-thickness",
+                            "shell" | "rib" => "feature-thickness",
                             "fillet" | "chamfer" => "feature-radius",
                             "hole" => "feature-depth",
                             _ => "feature-distance",
@@ -21105,12 +21201,34 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
                                         ui.selectable_value(&mut edit.aux_u32, idx as u32, lbl);
                                     }
                                 });
+                        } else if kind == "rib" {
+                            ui.end_row();
+                            ui.label(state.catalog.get("feature-rib-depth"));
+                            ui.add(
+                                egui::DragValue::new(&mut edit.aux_f64)
+                                    .speed(0.1)
+                                    .range(0.0..=10000.0)
+                                    .suffix(unit_suffix),
+                            );
+                            ui.end_row();
+                            ui.label(state.catalog.get("feature-flip-dir"));
+                            ui.checkbox(&mut edit.row.symmetric, "");
                         } else if matches!(kind, "fillet" | "chamfer") {
                             ui.end_row();
                             ui.label(state.catalog.get("feature-chamfer"));
                             let mut is_chamfer = edit.aux_u32 != 0;
                             ui.checkbox(&mut is_chamfer, "");
                             edit.aux_u32 = u32::from(is_chamfer);
+                            if is_chamfer {
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-distance2"));
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.aux_f64)
+                                        .speed(0.1)
+                                        .range(0.0..=10000.0)
+                                        .suffix(unit_suffix),
+                                );
+                            }
                         }
                     }
                     ui.end_row();
@@ -21174,9 +21292,18 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
                             p.set("offset", V::Float(edit.offset * unit));
                             p.set("taper", V::Float(edit.taper_deg.to_radians()));
                         }
-                        "fillet" | "chamfer" | "shell" | "mirror" => {
+                        "fillet" | "chamfer" => {
+                            p.set("aux_flags", V::Int(1 | 4));
+                            p.set("aux_u32", V::Int(edit.aux_u32 as i64));
+                            p.set("aux_f64", V::Float(edit.aux_f64 * unit));
+                        }
+                        "shell" | "mirror" => {
                             p.set("aux_flags", V::Int(1));
                             p.set("aux_u32", V::Int(edit.aux_u32 as i64));
+                        }
+                        "rib" => {
+                            p.set("aux_flags", V::Int(4));
+                            p.set("aux_f64", V::Float(edit.aux_f64 * unit));
                         }
                         "pattern" => {
                             p.set("aux_flags", V::Int(1 | 8 | 16));
@@ -21281,6 +21408,11 @@ fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
                 &[("count", &dialog.edge_count.to_string())],
             );
             ui.weak(edges_text);
+            let step = if ui.input(|i| i.modifiers.shift) {
+                0.05
+            } else {
+                0.25
+            };
             ui.horizontal(|ui| {
                 ui.label(state.catalog.get("fillet-dialog-radius"));
                 let mut r_val = dialog
@@ -21290,11 +21422,6 @@ fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
                     .ok()
                     .filter(|v| *v > 0.0)
                     .unwrap_or(1.0);
-                let step = if ui.input(|i| i.modifiers.shift) {
-                    0.05
-                } else {
-                    0.25
-                };
                 let drag = ui.add(
                     egui::DragValue::new(&mut r_val)
                         .speed(step)
@@ -21313,6 +21440,43 @@ fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
                     confirmed = true;
                 }
             });
+            if dialog.chamfer {
+                ui.horizontal(|ui| {
+                    ui.label(state.catalog.get("fillet-dialog-distance2"));
+                    let mut d2_val = dialog
+                        .distance2_text
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| *v >= 0.0)
+                        .unwrap_or(0.0);
+                    let drag2 = ui.add(
+                        egui::DragValue::new(&mut d2_val)
+                            .speed(step)
+                            .range(0.0..=10_000.0)
+                            .max_decimals(3)
+                            .suffix(format!(" {}", dialog.unit_symbol))
+                            .update_while_editing(false),
+                    );
+                    if drag2.changed() {
+                        dialog.distance2_text = if d2_val <= 1e-6 {
+                            String::new()
+                        } else {
+                            format!("{d2_val:.3}")
+                                .trim_end_matches('0')
+                                .trim_end_matches('.')
+                                .to_string()
+                        };
+                    }
+                    if drag2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        confirmed = true;
+                    }
+                });
+            }
+            ui.checkbox(
+                &mut dialog.tangent_chain,
+                state.catalog.get("fillet-dialog-tangent-chain"),
+            );
             ui.horizontal(|ui| {
                 if ui.button(state.catalog.get("dialog-cancel")).clicked() {
                     cancelled = true;
@@ -21334,6 +21498,8 @@ fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
     if confirmed {
         state.queue.push(Command::FilletConfirm {
             radius_text: dialog.radius_text,
+            distance2_text: dialog.distance2_text,
+            tangent_chain: dialog.tangent_chain,
         });
     } else if cancelled {
         state.queue.push(Command::FilletCancel);

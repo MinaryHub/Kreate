@@ -2706,7 +2706,10 @@ fn features_json(doc: &Document, id: kreate_scene::ObjectId, body: &str) -> serd
                 Shape::Sweep { scale_end, .. } => (Some(*scale_end), "the profile's scale at the end"),
                 Shape::SheetMetal { height, .. } => (Some(*height), "flange height in metres"),
                 Shape::Hole { depth, .. } => (Some(*depth), "depth in metres"),
-                Shape::Mirror { .. } | Shape::Loft { .. } => (None, "nothing: not edited by amount"),
+                Shape::Rib { thickness, .. } => (Some(*thickness), "rib thickness in metres"),
+                Shape::Mirror { .. } | Shape::Loft { .. } | Shape::ImportedBrep { .. } => {
+                    (None, "nothing: not edited by amount")
+                }
             };
             let mut v = json!({
                 "index": i,
@@ -2730,9 +2733,12 @@ fn features_json(doc: &Document, id: kreate_scene::ObjectId, body: &str) -> serd
                     v["taper"] = json!(more.taper);
                     v["through"] = json!(more.through);
                 }
-                Shape::Round { chamfer, edges, .. } => {
+                Shape::Round { chamfer, edges, distance2, .. } => {
                     v["chamfer"] = json!(chamfer);
                     v["edges"] = json!(edges.len());
+                    if *distance2 > 0.0 {
+                        v["distance2"] = json!(distance2);
+                    }
                 }
                 Shape::Shell { open, .. } => {
                     v["open_side"] = json!(kreate_scene::feature::SHELL_SIDES.get(*open as usize));
@@ -2740,6 +2746,13 @@ fn features_json(doc: &Document, id: kreate_scene::ObjectId, body: &str) -> serd
                 Shape::Draft { pull, neutral, .. } => {
                     v["pull"] = json!(pull);
                     v["neutral"] = json!(neutral);
+                }
+                Shape::Rib { depth, flip, .. } => {
+                    v["depth"] = json!(depth);
+                    v["flip"] = json!(flip);
+                }
+                Shape::ImportedBrep { brep } => {
+                    v["brep_bytes"] = json!(brep.len());
                 }
                 Shape::Pattern { count2, step, step2, .. } => {
                     v["step"] = json!(step);

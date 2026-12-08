@@ -169,17 +169,36 @@ pub struct HlrEdge {
     pub silhouette: bool,
 }
 
+/// One node in an XDE STEP assembly export (group when `shape` is `None`).
+pub struct XdeWriteNode<'a> {
+    pub shape: Option<&'a Shape>,
+    pub name: &'a str,
+    pub parent: Option<usize>,
+    pub color: Option<[f32; 3]>,
+}
+
+/// One node read back from an XDE STEP file (assembly group or B-rep part).
+pub struct XdeReadPart {
+    pub shape: Option<Shape>,
+    pub name: String,
+    pub parent: Option<usize>,
+    pub color: Option<[f32; 3]>,
+}
+
 /// Whether the kernel is linked in.
 pub fn available() -> bool {
     cfg!(feature = "occt")
 }
 
-pub use imp::{read_step, write_step, write_step_named, Shape};
+pub use imp::{read_step, read_step_xde, write_step, write_step_named, write_step_xde, Shape};
 
 #[cfg(feature = "occt")]
 mod imp {
-    use super::{encode, Boolean, EdgeSignature, FaceSignature, HlrCurve, HlrEdge, Loop, Mesh};
-    use std::ffi::{c_char, c_int, CString};
+    use super::{
+        encode, Boolean, EdgeSignature, FaceSignature, HlrCurve, HlrEdge, Loop, Mesh, XdeReadPart,
+        XdeWriteNode,
+    };
+    use std::ffi::{c_char, c_int, CStr, CString};
 
     #[repr(C)]
     struct KShape {
@@ -205,6 +224,24 @@ mod imp {
     struct KTopoSig {
         count: usize,
         data: *mut f64,
+    }
+
+    #[repr(C)]
+    struct KXdeWriteNode {
+        shape: *const KShape,
+        name: *const c_char,
+        parent_index: i32,
+        has_color: c_int,
+        color: [f32; 3],
+    }
+
+    #[repr(C)]
+    struct KXdeReadPart {
+        shape: *mut KShape,
+        name: *mut c_char,
+        parent_index: i32,
+        has_color: c_int,
+        color: [f32; 3],
     }
 
     extern "C" {
@@ -233,6 +270,26 @@ mod imp {
             edge_pts: *const f64,
             n_pts: usize,
         ) -> *mut KShape;
+        fn kocc_chamfer_two(
+            s: *const KShape,
+            d1: f64,
+            d2: f64,
+            edge_pts: *const f64,
+            n_pts: usize,
+        ) -> *mut KShape;
+        fn kocc_tangent_chain(
+            s: *const KShape,
+            px: f64,
+            py: f64,
+            pz: f64,
+            out_pts: *mut *mut f64,
+            out_count: *mut usize,
+        ) -> c_int;
+        fn kocc_doubles_free(p: *mut f64);
+        fn kocc_to_brep(s: *const KShape, out_data: *mut *mut c_char, out_len: *mut usize)
+            -> c_int;
+        fn kocc_bytes_free(p: *mut c_char);
+        fn kocc_from_brep(data: *const c_char, len: usize) -> *mut KShape;
         fn kocc_shell(
             s: *const KShape,
             thickness: f64,
@@ -306,6 +363,19 @@ mod imp {
             millimetres: c_int,
             ap242: c_int,
         ) -> c_int;
+        fn kocc_write_step_xde(
+            nodes: *const KXdeWriteNode,
+            n: usize,
+            path: *const c_char,
+            millimetres: c_int,
+            ap242: c_int,
+        ) -> c_int;
+        fn kocc_read_step_xde(
+            path: *const c_char,
+            out_parts: *mut *mut KXdeReadPart,
+            out_count: *mut usize,
+        ) -> c_int;
+        fn kocc_xde_read_free(parts: *mut KXdeReadPart, count: usize);
         fn kocc_bbox(s: *const KShape, out_min_max: *mut f64) -> c_int;
         fn kocc_compound(shapes: *const *const KShape, n: usize) -> *mut KShape;
         fn kocc_solid_from_triangles(
@@ -714,6 +784,71 @@ mod imp {
                 )
             })
         }
+
+        /// Asymmetric 2-distance chamfer (`d1` along the first adjacent face,
+        /// `d2` along the second) on the selected edges (or all edges if empty).
+        pub fn chamfer_two(&self, d1: f64, d2: f64, edges: &[[f64; 3]]) -> Option<Shape> {
+            let flat: Vec<f64> = edges.iter().flatten().copied().collect();
+            let ptr = if flat.is_empty() {
+                std::ptr::null()
+            } else {
+                flat.as_ptr()
+            };
+            // SAFETY: live shape and flat 3*n array.
+            own(unsafe { kocc_chamfer_two(self.0, d1, d2, ptr, edges.len()) })
+        }
+
+        /// Walks G1-continuous tangent edges starting from the edge nearest `seed`,
+        /// returning the 3D midpoint of every edge in the chain.
+        pub fn tangent_chain(&self, seed: [f64; 3]) -> Vec<[f64; 3]> {
+            let mut ptr: *mut f64 = std::ptr::null_mut();
+            let mut count: usize = 0;
+            // SAFETY: live shape and valid out-pointers.
+            let ok = unsafe {
+                kocc_tangent_chain(self.0, seed[0], seed[1], seed[2], &mut ptr, &mut count)
+            };
+            if ok == 0 || ptr.is_null() || count == 0 {
+                if !ptr.is_null() {
+                    unsafe { kocc_doubles_free(ptr) };
+                }
+                return Vec::new();
+            }
+            let out = unsafe {
+                std::slice::from_raw_parts(ptr, count * 3)
+                    .as_chunks::<3>()
+                    .0
+                    .to_vec()
+            };
+            unsafe { kocc_doubles_free(ptr) };
+            out
+        }
+
+        /// Serializes this exact B-rep solid into lossless OCCT BREP bytes so
+        /// imported STEP solids survive `.kreate` save/load and stay editable.
+        pub fn to_brep_bytes(&self) -> Option<Vec<u8>> {
+            let mut ptr: *mut c_char = std::ptr::null_mut();
+            let mut len: usize = 0;
+            // SAFETY: live shape and valid out-pointers.
+            let ok = unsafe { kocc_to_brep(self.0, &mut ptr, &mut len) };
+            if ok == 0 || ptr.is_null() || len == 0 {
+                if !ptr.is_null() {
+                    unsafe { kocc_bytes_free(ptr) };
+                }
+                return None;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len).to_vec() };
+            unsafe { kocc_bytes_free(ptr) };
+            Some(bytes)
+        }
+
+        /// Restores an exact B-rep shape from serialized OCCT BREP bytes.
+        pub fn from_brep_bytes(bytes: &[u8]) -> Option<Shape> {
+            if bytes.is_empty() {
+                return None;
+            }
+            // SAFETY: valid slice pointer and length, read only.
+            own(unsafe { kocc_from_brep(bytes.as_ptr() as *const c_char, bytes.len()) })
+        }
     }
 
     /// Reads a STEP AP203/AP214/AP242 file into an exact B-rep shape (in metres).
@@ -770,11 +905,90 @@ mod imp {
             ) != 0
         }
     }
+
+    /// Writes an XDE assembly tree (hierarchy, UTF-8 part names, RGB colors)
+    /// to a STEP AP214/AP242 file via `STEPCAFControl_Writer`.
+    pub fn write_step_xde(
+        nodes: &[XdeWriteNode<'_>],
+        path: &std::path::Path,
+        millimetres: bool,
+        ap242: bool,
+    ) -> bool {
+        if nodes.is_empty() {
+            return false;
+        }
+        let Some(path) = path.to_str().and_then(|p| CString::new(p).ok()) else {
+            return false;
+        };
+        let c_names: Vec<CString> = nodes
+            .iter()
+            .map(|n| CString::new(n.name.replace('\0', "_")).unwrap_or_default())
+            .collect();
+        let raw: Vec<KXdeWriteNode> = nodes
+            .iter()
+            .zip(c_names.iter())
+            .map(|(n, cn)| KXdeWriteNode {
+                shape: n.shape.map_or(std::ptr::null(), |s| s.0 as *const KShape),
+                name: cn.as_ptr(),
+                parent_index: n.parent.map_or(-1, |p| p as i32),
+                has_color: c_int::from(n.color.is_some()),
+                color: n.color.unwrap_or([0.0; 3]),
+            })
+            .collect();
+        // SAFETY: `raw` points to live `KShape` handles and `c_names` buffers
+        // that stay alive for the duration of the FFI call.
+        unsafe {
+            kocc_write_step_xde(
+                raw.as_ptr(),
+                raw.len(),
+                path.as_ptr(),
+                c_int::from(millimetres),
+                c_int::from(ap242),
+            ) != 0
+        }
+    }
+
+    /// Reads a STEP AP203/AP214/AP242 file via `STEPCAFControl_Reader` (XDE),
+    /// returning the assembly tree with real names, RGB colors, and exact B-rep solids.
+    pub fn read_step_xde(path: &std::path::Path) -> Option<Vec<XdeReadPart>> {
+        let path = path.to_str().and_then(|p| CString::new(p).ok())?;
+        let mut ptr: *mut KXdeReadPart = std::ptr::null_mut();
+        let mut count: usize = 0;
+        // SAFETY: NUL-terminated path and valid out-pointers.
+        let ok = unsafe { kocc_read_step_xde(path.as_ptr(), &mut ptr, &mut count) };
+        if ok == 0 || ptr.is_null() || count == 0 {
+            if !ptr.is_null() {
+                unsafe { kocc_xde_read_free(ptr, count) };
+            }
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        unsafe {
+            let slice = std::slice::from_raw_parts(ptr, count);
+            for item in slice {
+                let name = if item.name.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(item.name).to_string_lossy().into_owned()
+                };
+                out.push(XdeReadPart {
+                    shape: own(item.shape),
+                    name,
+                    parent: (item.parent_index >= 0).then_some(item.parent_index as usize),
+                    color: (item.has_color != 0).then_some(item.color),
+                });
+            }
+            kocc_xde_read_free(ptr, count);
+        }
+        Some(out)
+    }
 }
 
 #[cfg(not(feature = "occt"))]
 mod imp {
-    use super::{Boolean, EdgeSignature, FaceSignature, HlrEdge, Loop, Mesh};
+    use super::{
+        Boolean, EdgeSignature, FaceSignature, HlrEdge, Loop, Mesh, XdeReadPart, XdeWriteNode,
+    };
 
     /// No kernel: there is never a shape, and every operation says so.
     pub struct Shape(());
@@ -796,6 +1010,18 @@ mod imp {
             None
         }
         pub fn chamfer(&self, _distance: f64, _edges: &[[f64; 3]]) -> Option<Shape> {
+            None
+        }
+        pub fn chamfer_two(&self, _d1: f64, _d2: f64, _edges: &[[f64; 3]]) -> Option<Shape> {
+            None
+        }
+        pub fn tangent_chain(&self, _seed: [f64; 3]) -> Vec<[f64; 3]> {
+            Vec::new()
+        }
+        pub fn to_brep_bytes(&self) -> Option<Vec<u8>> {
+            None
+        }
+        pub fn from_brep_bytes(_bytes: &[u8]) -> Option<Shape> {
             None
         }
         pub fn shell(
@@ -875,6 +1101,19 @@ mod imp {
         _ap242: bool,
     ) -> bool {
         false
+    }
+
+    pub fn write_step_xde(
+        _nodes: &[XdeWriteNode<'_>],
+        _path: &std::path::Path,
+        _millimetres: bool,
+        _ap242: bool,
+    ) -> bool {
+        false
+    }
+
+    pub fn read_step_xde(_path: &std::path::Path) -> Option<Vec<XdeReadPart>> {
+        None
     }
 }
 
@@ -1101,5 +1340,117 @@ mod tests {
                 && matches!(e.curve, HlrCurve::Arc { radius, .. } if (radius - 0.02).abs() < 1e-5)),
             "top view of cylinder must contain exact circular arc: {hlr:?}"
         );
+    }
+
+    #[test]
+    fn xde_step_brep_asymmetric_chamfer_and_tangent_chain() {
+        let box_solid = Shape::face(&rect(0.0, 0.0, 0.1, 0.1), &[])
+            .unwrap()
+            .extrude([0.0, 0.0, 0.1])
+            .unwrap();
+        let box_vol = box_solid.volume();
+
+        // 1. Asymmetric 2-distance chamfer (10 mm x 20 mm along one 100 mm edge).
+        let asym = box_solid
+            .chamfer_two(0.01, 0.02, &[[0.05, 0.0, 0.1]])
+            .expect("asymmetric chamfer");
+        assert!(asym.is_valid());
+        let expected_asym = box_vol - 0.5 * 0.01 * 0.02 * 0.1;
+        assert!(
+            (asym.volume() - expected_asym).abs() < 1e-9,
+            "asym vol {} vs {}",
+            asym.volume(),
+            expected_asym
+        );
+
+        // 2. Tangent edge chain on a plate with filleted vertical corners:
+        // top loop has 4 straight edges + 4 tangent quarter-arcs = 8 tangent edges!
+        let rounded_vert = box_solid
+            .fillet(
+                0.01,
+                &[
+                    [0.0, 0.0, 0.05],
+                    [0.1, 0.0, 0.05],
+                    [0.1, 0.1, 0.05],
+                    [0.0, 0.1, 0.05],
+                ],
+            )
+            .expect("fillet 4 vertical edges");
+        let chain = rounded_vert.tangent_chain([0.05, 0.0, 0.1]);
+        assert_eq!(
+            chain.len(),
+            8,
+            "top perimeter of filleted box should form 8-edge tangent loop, got {}",
+            chain.len()
+        );
+
+        // 3. Lossless BREP serialization round-trip.
+        let bytes = asym.to_brep_bytes().expect("to_brep_bytes");
+        assert!(!bytes.is_empty());
+        let restored = Shape::from_brep_bytes(&bytes).expect("from_brep_bytes");
+        assert!(restored.is_valid());
+        assert!((restored.volume() - asym.volume()).abs() < 1e-12);
+        assert_eq!(restored.face_count(), asym.face_count());
+
+        // 4. XDE STEP write + read round-trip preserving assembly hierarchy, names, and RGB colors.
+        let pin = Shape::face(
+            &vec![Piece::Circle {
+                centre: [0.05, 0.05],
+                radius: 0.01,
+            }],
+            &[],
+        )
+        .unwrap()
+        .extrude([0.0, 0.0, 0.04])
+        .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("kreate-xde-test-{}.step", std::process::id()));
+        let nodes = [
+            XdeWriteNode {
+                shape: None,
+                name: "DriveAssembly",
+                parent: None,
+                color: None,
+            },
+            XdeWriteNode {
+                shape: Some(&asym),
+                name: "Housing",
+                parent: Some(0),
+                color: Some([0.2, 0.5, 0.8]),
+            },
+            XdeWriteNode {
+                shape: Some(&pin),
+                name: "ShaftPin",
+                parent: Some(0),
+                color: Some([0.9, 0.2, 0.1]),
+            },
+        ];
+        assert!(write_step_xde(&nodes, &path, true, true));
+        let loaded = read_step_xde(&path).expect("read_step_xde");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            loaded.len() >= 3,
+            "expected assembly + 2 parts, got {} nodes",
+            loaded.len()
+        );
+        let housing = loaded
+            .iter()
+            .find(|p| p.name == "Housing" && p.shape.is_some())
+            .expect("Housing part");
+        assert!(housing.parent.is_some(), "Housing must belong to assembly");
+        let h_col = housing.color.expect("Housing RGB color");
+        assert!((h_col[0] - 0.2).abs() < 0.02 && (h_col[2] - 0.8).abs() < 0.02);
+        let h_vol = housing.shape.as_ref().unwrap().volume();
+        assert!((h_vol - asym.volume()).abs() < 1e-8);
+
+        let shaft = loaded
+            .iter()
+            .find(|p| p.name == "ShaftPin" && p.shape.is_some())
+            .expect("ShaftPin part");
+        let s_col = shaft.color.expect("ShaftPin RGB color");
+        assert!((s_col[0] - 0.9).abs() < 0.02 && (s_col[1] - 0.2).abs() < 0.02);
+        let s_vol = shaft.shape.as_ref().unwrap().volume();
+        assert!((s_vol - pin.volume()).abs() < 1e-8);
     }
 }
