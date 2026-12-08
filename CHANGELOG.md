@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-08
+
 ### Added
 
 - **Normal & View transform orientations**: added `Normal` (aligned with the
@@ -1524,7 +1526,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.21.1...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.22.0...HEAD
+[0.22.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.22.0
 [0.21.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.21.1
 [0.21.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.21.0
 [0.20.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.20.2
