@@ -1388,6 +1388,8 @@ pub struct NodeRecord {
     /// What a group node holds; absent for every other kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<Box<GroupRecord>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
 }
 
 /// A node group's insides.
@@ -1427,6 +1429,7 @@ fn geo_record(graph: &kreate_scene::geonodes::GeoGraph) -> GeoGraphRecord {
                 values: n.kind.values(),
                 image_uid: None,
                 group: None,
+                muted: false,
             })
             .collect(),
         links: graph
@@ -1496,6 +1499,7 @@ fn nodes_record(
                     })),
                     _ => None,
                 },
+                muted: node.muted,
             })
             .collect(),
         links: links
@@ -1600,6 +1604,7 @@ fn nodes_from_record(
         };
         let mut made = Node::new(node.name.clone(), kind);
         made.position = node.position;
+        made.muted = node.muted;
         graph.add_node(made)?;
     }
     for [from_node, from_socket, to_node, to_socket] in &record.links {

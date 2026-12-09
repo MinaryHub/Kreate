@@ -38,6 +38,38 @@ use; `scripts/release.sh` turns that section into the next release.
   - Upgraded GD&T callouts to support **multiple Feature Control Frames** with
     non-overlapping leader arrows, multi-datum references (`A B`), and ISO 1101
     / ASME Y14.5 `(M)` (MMC) / `(L)` (LMC) material condition modifiers.
+- **3D Modeler Polish (UV, Knife/Bisect, Shader Node Editor)**:
+  - Upgraded `uv.pack` with a 128×128 occupancy-grid polygon tight packer (4
+    orientations with margin dilation) that nests concave/L-shaped islands
+    tighter than AABB shelf packing while automatically picking the highest
+    texel density.
+  - Added a per-face **UV Stretch Heatmap** overlay (**UV Editor ▸ Stretch**,
+    blue = distortion-free → red = severe stretch) computed from normalized 3D
+    vs UV area ratios.
+  - Added Edit Mode **Bisect** (`mesh.bisect`, **Mesh ▸ Bisect**) to slice a
+    mesh along a plane with optional inner/outer clearing and manifold hole
+    capping, plus **Knife Cut-Through** (`Z` during Knife mode,
+    `mesh.knife::cut_through`) to slice both front and back faces.
+  - Added Shader Node Editor **Mute** (`M`, `node.mute`, bypassed at WGSL
+    compile time and persisted in `.kreate`), auto-adapting **Reroute** wire
+    junctions, resizable/tintable **Frame** comment backdrops, and expanded
+    Principled `Surface` sockets (**Coat Roughness**, **Specular**, **IOR**,
+    **Sheen**).
+- **Performance & Memory (Path Tracer, Sculpt, Skinning, Paint, UV Editor)**:
+  - Made `PathTracer::set_scene` incremental with a content-hashed per-mesh
+    BLAS cache and GPU texture-array cache, skipping BLAS rebuilds and CPU
+    texture resampling/mipmaps when only transforms or material parameters
+    change.
+  - Parallelized heavy sculpting strokes (`SnakeHook`, falloff gathering, and
+    `Smooth` neighbor averaging) and LBS/DQS armature skinning with `rayon`,
+    and added CSR **`SparseWeights`** storage to slash skinning memory for
+    multi-bone rigs.
+  - Added incremental modal tile caching (`PaintStrokeCache`) and **U/V UV
+    Symmetry** (`mirror_u` / `mirror_v`) to Texture Paint (`paint.texture_stroke`),
+    eliminating O(N²) re-stamping during long strokes.
+  - Optimized the UV Editor for dense meshes with viewport frustum culling,
+    half-pixel undirected edge deduplication, batched heatmap mesh rendering,
+    and sub-pixel edge skipping above 10k faces.
 
 ## [0.24.0] - 2026-12-08
 

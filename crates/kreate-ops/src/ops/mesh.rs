@@ -2681,6 +2681,8 @@ pub struct KnifeParams {
     /// The way the view looked while it was drawn, in the mesh's space: each
     /// stroke cuts what is under it as seen from there.
     pub view: [f64; 3],
+    /// Slice straight through both front and back faces (`Z` in Knife mode).
+    pub cut_through: bool,
 }
 
 /// Cuts new edges along a path drawn over the surface — Blender's `K`.
@@ -2716,9 +2718,89 @@ impl Operator for KnifeCut {
             return Ok(OpResult::Cancelled);
         }
         let cut = with_bmesh(doc, |bm| {
-            edit::knife(bm, &path, view).map_err(|e| OpError::Failed(e.to_string()))
+            let res = if params.cut_through {
+                edit::knife_cut_through(bm, &path, view)
+            } else {
+                edit::knife(bm, &path, view)
+            };
+            res.map_err(|e| OpError::Failed(e.to_string()))
         })?;
         Ok(if cut.faces.is_empty() {
+            OpResult::Cancelled
+        } else {
+            OpResult::Finished
+        })
+    }
+}
+
+// --- bisect -----------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, OpParams)]
+pub struct BisectParams {
+    /// Point on the cutting plane in object space.
+    #[param(unit = "length")]
+    pub plane_co: [f64; 3],
+    /// Normal vector of the cutting plane in object space.
+    pub plane_no: [f64; 3],
+    /// Remove geometry on the negative side of the cutting plane.
+    pub clear_inner: bool,
+    /// Remove geometry on the positive side of the cutting plane.
+    pub clear_outer: bool,
+    /// Cap open boundary loops created on the cutting plane.
+    pub fill: bool,
+}
+
+impl Default for BisectParams {
+    fn default() -> Self {
+        Self {
+            plane_co: [0.0, 0.0, 0.0],
+            plane_no: [0.0, 0.0, 1.0],
+            clear_inner: false,
+            clear_outer: false,
+            fill: false,
+        }
+    }
+}
+
+/// Slices the active edit mesh along a 3D plane, optionally removing one side
+/// and capping the open cut loop.
+pub struct Bisect;
+
+impl Operator for Bisect {
+    type Params = BisectParams;
+
+    fn id() -> &'static str {
+        "mesh.bisect"
+    }
+    fn label() -> &'static str {
+        "Bisect"
+    }
+    fn poll(ctx: &Context, doc: &Document) -> bool {
+        can_edit(ctx, doc)
+    }
+
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let origin = glam::DVec3::from_array(params.plane_co).as_vec3();
+        let normal = glam::DVec3::from_array(params.plane_no).as_vec3();
+        if !origin.is_finite() || !normal.is_finite() || normal.length_squared() < 1e-12 {
+            return Ok(OpResult::Cancelled);
+        }
+        let res = with_bmesh(doc, |bm| {
+            edit::bisect(
+                bm,
+                origin,
+                normal,
+                params.clear_inner,
+                params.clear_outer,
+                params.fill,
+            )
+            .map_err(|e| OpError::Failed(e.to_string()))
+        })?;
+        Ok(if res.cut_verts.is_empty() && res.cut_edges.is_empty() {
             OpResult::Cancelled
         } else {
             OpResult::Finished
@@ -4319,6 +4401,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<SelectShortestPath>();
     registry.register::<HideElements>();
     registry.register::<KnifeCut>();
+    registry.register::<Bisect>();
     registry.register::<MarkSeam>();
     registry.register::<ExtrudeMove>();
     registry.register::<SelectLinkedPick>();

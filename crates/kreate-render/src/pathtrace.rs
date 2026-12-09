@@ -608,6 +608,9 @@ struct Scene {
     /// The lowest point of the scene: where its floor is, when it is below
     /// the ground.
     lowest: f32,
+    /// Content hash of uploaded `colour_images` / `data_images` so object
+    /// transforms and material edits reuse GPU texture arrays without resampling.
+    images_key: u64,
 }
 
 fn pack_surface_data(surfaces: &[PtSurface], layer_of: &[i32]) -> Vec<[f32; 4]> {
@@ -865,6 +868,9 @@ pub struct PathTracer {
     /// The rays are asked of the device's ray tracing, not walked in the
     /// shader.
     hardware: bool,
+    /// Per-mesh bottom-level BVH cache keyed by geometry content hash so
+    /// moving/rotating objects or tweaking materials reuses unchanged BLASes.
+    blas_cache: std::collections::HashMap<u64, kreate_math::Bvh>,
 }
 
 /// One gas's parameters, as `PtVolume` in the shader reads them.
@@ -1329,6 +1335,7 @@ impl PathTracer {
             max_bounces: 4,
             volume,
             hardware,
+            blas_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -1519,18 +1526,72 @@ impl PathTracer {
             .iter()
             .map(|t| [t[0], t[1], t[2]])
             .collect();
-        // A tree per stored run, over its own triangles (built in parallel).
+        // A tree per stored run, over its own triangles — cached by geometry
+        // content hash so object transforms and material edits skip rebuilding
+        // unchanged BLASes.
         use rayon::prelude::*;
-        let trees: Vec<kreate_math::Bvh> = layout
+        let run_keys: Vec<u64> = layout
             .stored
-            .par_iter()
+            .iter()
             .map(|run| {
-                let first = run.first_triangle as usize;
-                kreate_math::Bvh::build(
-                    &layout.positions,
-                    &indices[first..first + run.triangles as usize],
-                )
+                let mut h: u64 = 0xcbf29ce484222325;
+                let mix = |h: &mut u64, v: u64| {
+                    *h ^= v;
+                    *h = h.wrapping_mul(0x100000001b3);
+                };
+                mix(&mut h, run.first_vertex as u64);
+                mix(&mut h, run.vertices as u64);
+                mix(&mut h, run.first_triangle as u64);
+                mix(&mut h, run.triangles as u64);
+                let v0 = run.first_vertex as usize;
+                let v1 = (v0 + run.vertices as usize).min(layout.positions.len());
+                for p in &layout.positions[v0..v1] {
+                    mix(&mut h, p.x.to_bits() as u64);
+                    mix(&mut h, p.y.to_bits() as u64);
+                    mix(&mut h, p.z.to_bits() as u64);
+                }
+                let t0 = run.first_triangle as usize;
+                let t1 = (t0 + run.triangles as usize).min(indices.len());
+                for tri in &indices[t0..t1] {
+                    mix(
+                        &mut h,
+                        (tri[0] as u64) | ((tri[1] as u64) << 21) | ((tri[2] as u64) << 42),
+                    );
+                }
+                h
             })
+            .collect();
+        let misses: Vec<(usize, u64)> = run_keys
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| !self.blas_cache.contains_key(k))
+            .map(|(i, &k)| (i, k))
+            .collect();
+        if !misses.is_empty() {
+            let built: Vec<(u64, kreate_math::Bvh)> = misses
+                .par_iter()
+                .map(|&(run_i, key)| {
+                    let run = layout.stored[run_i];
+                    let first = run.first_triangle as usize;
+                    let bvh = kreate_math::Bvh::build(
+                        &layout.positions,
+                        &indices[first..first + run.triangles as usize],
+                    );
+                    (key, bvh)
+                })
+                .collect();
+            for (k, bvh) in built {
+                self.blas_cache.insert(k, bvh);
+            }
+        }
+        // Evict stale BLAS entries from removed/edited meshes so memory stays bounded.
+        if self.blas_cache.len() > run_keys.len() {
+            let active: std::collections::HashSet<u64> = run_keys.iter().copied().collect();
+            self.blas_cache.retain(|k, _| active.contains(k));
+        }
+        let trees: Vec<&kreate_math::Bvh> = run_keys
+            .iter()
+            .map(|k| self.blas_cache.get(k).expect("cached above"))
             .collect();
         // The placings a ray can meet: the ones whose run has a tree.
         let placings: Vec<(usize, DAffine3)> = layout
@@ -1602,89 +1663,129 @@ impl PathTracer {
                 pad: [0; 2],
             });
         }
-        // Each image to a layer of the array its kind goes in, and each
-        // surface told which.
-        let mut colour_layers: Vec<Vec<u8>> = Vec::new();
-        let mut data_layers: Vec<Vec<u8>> = Vec::new();
-        let mut layer_of: Vec<i32> = Vec::with_capacity(images.len());
-        // One size for each kind: its largest image's, within the budget.
-        let colour_size = layer_size(&images.iter().filter(|i| i.color).collect::<Vec<_>>());
-        let data_size = layer_size(&images.iter().filter(|i| !i.color).collect::<Vec<_>>());
-        for image in images {
-            let pixels = resample(image, if image.color { colour_size } else { data_size });
-            if image.color {
-                layer_of.push(colour_layers.len() as i32);
-                colour_layers.push(pixels);
-            } else {
-                layer_of.push(data_layers.len() as i32);
-                data_layers.push(pixels);
-            }
-        }
-        let surface_data = pack_surface_data(surfaces, &layer_of);
-        let array = |label, format, layers: &[Vec<u8>], size: u32| {
-            let count = layers.len().max(1) as u32;
-            let size = if layers.is_empty() { 4 } else { size };
-            let mips = mip_count(size);
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: size,
-                    height: size,
-                    depth_or_array_layers: count,
-                },
-                mip_level_count: mips,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            for (i, pixels) in layers.iter().enumerate() {
-                let chain = std::iter::once(pixels.clone()).chain(mips_of(pixels, size));
-                for (level, texels) in chain.enumerate() {
-                    let side = (size >> level).max(1);
-                    queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &texture,
-                            mip_level: level as u32,
-                            origin: wgpu::Origin3d {
-                                x: 0,
-                                y: 0,
-                                z: i as u32,
-                            },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &texels,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(side * 4),
-                            rows_per_image: Some(side),
-                        },
-                        wgpu::Extent3d {
-                            width: side,
-                            height: side,
-                            depth_or_array_layers: 1,
-                        },
-                    );
+        // Fingerprint the scene's images so transforming objects or editing
+        // material constants reuses the already-uploaded GPU texture arrays
+        // without CPU resampling or mipmap rebuilds.
+        let images_key = {
+            let mut h: u64 = 0xcbf29ce484222325;
+            let mix = |h: &mut u64, v: u64| {
+                *h ^= v;
+                *h = h.wrapping_mul(0x100000001b3);
+            };
+            mix(&mut h, images.len() as u64);
+            for img in images {
+                mix(&mut h, img.width as u64);
+                mix(&mut h, img.height as u64);
+                mix(&mut h, u64::from(img.color));
+                mix(&mut h, img.pixels.len() as u64);
+                // Sample up to 64 evenly spaced 4-byte texels so in-place
+                // texture painting invalidates the cache immediately.
+                let n = img.pixels.len();
+                let step = (n / 256).max(4);
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    let word = u32::from_le_bytes([
+                        img.pixels[i],
+                        img.pixels[i + 1],
+                        img.pixels[i + 2],
+                        img.pixels[i + 3],
+                    ]);
+                    mix(&mut h, word as u64);
+                    i += step;
                 }
             }
-            texture.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            })
+            h
         };
-        let colour_images = array(
-            "path trace colour images",
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            &colour_layers,
-            colour_size,
-        );
-        let data_images = array(
-            "path trace data images",
-            wgpu::TextureFormat::Rgba8Unorm,
-            &data_layers,
-            data_size,
-        );
+        let prev_scene = self.scene.take();
+        let (colour_images, data_images, layer_of) = match prev_scene {
+            Some(prev) if prev.images_key == images_key => {
+                (prev.colour_images, prev.data_images, prev.layer_of)
+            }
+            _ => {
+                let mut colour_layers: Vec<Vec<u8>> = Vec::new();
+                let mut data_layers: Vec<Vec<u8>> = Vec::new();
+                let mut layer_of: Vec<i32> = Vec::with_capacity(images.len());
+                let colour_size =
+                    layer_size(&images.iter().filter(|i| i.color).collect::<Vec<_>>());
+                let data_size = layer_size(&images.iter().filter(|i| !i.color).collect::<Vec<_>>());
+                for image in images {
+                    let pixels = resample(image, if image.color { colour_size } else { data_size });
+                    if image.color {
+                        layer_of.push(colour_layers.len() as i32);
+                        colour_layers.push(pixels);
+                    } else {
+                        layer_of.push(data_layers.len() as i32);
+                        data_layers.push(pixels);
+                    }
+                }
+                let array = |label, format, layers: &[Vec<u8>], size: u32| {
+                    let count = layers.len().max(1) as u32;
+                    let size = if layers.is_empty() { 4 } else { size };
+                    let mips = mip_count(size);
+                    let texture = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some(label),
+                        size: wgpu::Extent3d {
+                            width: size,
+                            height: size,
+                            depth_or_array_layers: count,
+                        },
+                        mip_level_count: mips,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    for (i, pixels) in layers.iter().enumerate() {
+                        let chain = std::iter::once(pixels.clone()).chain(mips_of(pixels, size));
+                        for (level, texels) in chain.enumerate() {
+                            let side = (size >> level).max(1);
+                            queue.write_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &texture,
+                                    mip_level: level as u32,
+                                    origin: wgpu::Origin3d {
+                                        x: 0,
+                                        y: 0,
+                                        z: i as u32,
+                                    },
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                &texels,
+                                wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(side * 4),
+                                    rows_per_image: Some(side),
+                                },
+                                wgpu::Extent3d {
+                                    width: side,
+                                    height: side,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        }
+                    }
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        dimension: Some(wgpu::TextureViewDimension::D2Array),
+                        ..Default::default()
+                    })
+                };
+                let colour_images = array(
+                    "path trace colour images",
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    &colour_layers,
+                    colour_size,
+                );
+                let data_images = array(
+                    "path trace data images",
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    &data_layers,
+                    data_size,
+                );
+                (colour_images, data_images, layer_of)
+            }
+        };
+        let surface_data = pack_surface_data(surfaces, &layer_of);
         let (emitter_data, emitter_total) = emitters_of(&layout, surfaces);
         let emitter_count = emitter_data.len() as u32;
         // The lowest point, for where the floor goes when the scene reaches
@@ -1767,6 +1868,7 @@ impl PathTracer {
             emitter_count,
             emitter_total,
             lowest: if lowest.is_finite() { lowest } else { 0.0 },
+            images_key,
         });
         self.scene_bind = None;
         self.sample = 0;

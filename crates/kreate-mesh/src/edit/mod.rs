@@ -45,7 +45,7 @@ pub use extrude::{
 pub use fill::{fill, fill_selected, grid_fill, the_only_border, Fill, FillError};
 pub use inset::{inset_individual, inset_region, inset_selected, Inset};
 pub use join::{join, separate_selected, Part, Report as JoinReport};
-pub use knife::{knife, Knife};
+pub use knife::{bisect, knife, knife_cut_through, BisectResult, Knife};
 pub use limited::limited_dissolve;
 pub use loopcut::{loop_cut, loop_cut_selected, LoopCut};
 pub use merge::{
@@ -62,7 +62,7 @@ pub use split::{rip_selected_edges, split_edges, split_region, split_selected_fa
 pub use subdivide::{subdivide_faces, subdivide_selected, Subdivision};
 pub use symmetrize::symmetrize;
 pub use uv_edit::{islands as uv_islands, SelectAction as UvSelectAction, Transform2};
-pub use uv_pack::{cluster_by_angle, pack as uv_pack, smart_project};
+pub use uv_pack::{cluster_by_angle, face_stretch, pack as uv_pack, smart_project};
 pub use uv_project::{project as uv_project, project_with as uv_project_with, Fit, Projection};
 pub use walk::{edge_loop, edge_ring, face_loop};
 

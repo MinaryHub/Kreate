@@ -2837,4 +2837,26 @@ param-proportional-connected = Connected Only
 param-recompute = Recompute
 param-spread = Spread
 param-vertex-only = Vertex Only
-
+uv-toolbar-stretch = Stretch
+uv-toolbar-stretch-hint = Show per-face UV area distortion heatmap (blue = low, red = high)
+paint-mirror-u = U Sym
+paint-mirror-v = V Sym
+node-kind-reroute = Reroute
+node-kind-frame = Frame
+node-socket-coat-roughness = Coat Roughness
+node-socket-specular = Specular
+node-socket-sheen = Sheen
+op-mesh-bisect = Bisect
+op-mesh-bisect-desc = Cuts the mesh along a plane, optionally clearing either side and capping the resulting cross-section.
+op-mesh-bisect-param-fill-name = Fill Cap
+op-node-mute = Mute Nodes
+op-node-mute-desc = Toggles mute on selected shader nodes, bypassing their effect while keeping links intact.
+op-node-mute-param-slot-name = Material Slot
+op-node-mute-param-nodes-name = Nodes
+param-cut-through = Cut Through
+param-plane-co = Plane Point
+param-plane-no = Plane Normal
+param-clear-inner = Clear Inner
+param-clear-outer = Clear Outer
+param-mirror-u = Mirror U
+param-mirror-v = Mirror V

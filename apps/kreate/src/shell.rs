@@ -1912,6 +1912,10 @@ pub struct TexturePaintSettings {
     pub value: f32,
     /// Mirror dabs across local X=0.
     pub symmetry_x: bool,
+    /// Mirror dabs horizontally across U = 0.5 in UV space.
+    pub mirror_u: bool,
+    /// Mirror dabs vertically across V = 0.5 in UV space.
+    pub mirror_v: bool,
 }
 
 impl Default for TexturePaintSettings {
@@ -1923,6 +1927,8 @@ impl Default for TexturePaintSettings {
             channel: 0,
             value: 0.5,
             symmetry_x: false,
+            mirror_u: false,
+            mirror_v: false,
         }
     }
 }
@@ -2422,6 +2428,7 @@ struct Labels {
     select_loop: String,
     select_more: String,
     knife: String,
+    bisect: String,
     mark_seam: String,
     clear_seam: String,
     select_less: String,
@@ -2837,6 +2844,7 @@ impl Labels {
             select_loop: t("menu-select-loop"),
             select_more: t("menu-select-more"),
             knife: t("op-mesh-knife"),
+            bisect: t("op-mesh-bisect"),
             mark_seam: t("menu-mark-seam"),
             clear_seam: t("menu-clear-seam"),
             select_less: t("menu-select-less"),
@@ -4785,6 +4793,14 @@ fn draw_brush_settings(
         ui.toggle_value(
             &mut state.texture_paint.symmetry_x,
             state.catalog.get("paint-symmetry-x"),
+        );
+        ui.toggle_value(
+            &mut state.texture_paint.mirror_u,
+            state.catalog.get("paint-mirror-u"),
+        );
+        ui.toggle_value(
+            &mut state.texture_paint.mirror_v,
+            state.catalog.get("paint-mirror-v"),
         );
         if state.texture_paint.channel == 5 {
             if ui
@@ -10669,6 +10685,11 @@ fn draw_uv_editor(
             .on_hover_text(state.catalog.get("uv-toolbar-sticky-hint"));
         ui.checkbox(&mut view.checker, state.catalog.get("uv-toolbar-checker"))
             .on_hover_text(state.catalog.get("uv-toolbar-checker-hint"));
+        ui.checkbox(
+            &mut view.show_stretch,
+            state.catalog.get("uv-toolbar-stretch"),
+        )
+        .on_hover_text(state.catalog.get("uv-toolbar-stretch-hint"));
     });
 
     let commands = kreate_ui::uv_editor(
@@ -11529,6 +11550,9 @@ fn draw_geometry_editor(
                         }
                         _ => Family::Geometry,
                     },
+                    muted: false,
+                    is_reroute: false,
+                    frame: None,
                 }
             })
             .collect();
@@ -11792,6 +11816,10 @@ fn apply_node_edits(
                 p.set("nodes", V::Ints(nodes));
                 state.queue.run("node.ungroup", p);
             }
+            E::Mute { nodes } => {
+                p.set("nodes", V::Ints(nodes));
+                state.queue.run("node.mute", p);
+            }
             E::Paste { x, y } => {
                 if let Some((source, nodes, corner)) = state.node_clipboard.clone() {
                     p.set("source", V::Text(source));
@@ -11831,9 +11859,9 @@ fn graph_view(
         .enumerate()
         .map(|(n, node)| {
             let kind = &node.kind;
-            // A group's sockets are named by the user; the rest are ours.
+            // A group's sockets are named by the user; Reroute has blank labels; the rest are ours.
             let socket_label = |name: &str| {
-                if matches!(kind, NodeKind::Group(_)) {
+                if matches!(kind, NodeKind::Group(_)) || name.is_empty() {
                     name.to_string()
                 } else {
                     t(&format!("node-socket-{}", slug(name)))
@@ -11850,164 +11878,190 @@ fn graph_view(
                     default: None,
                 })
                 .collect();
-            let inputs =
-                kind.inputs()
-                    .iter()
-                    .zip(kind.input_names())
-                    .enumerate()
-                    .map(|(i, (s, name))| SocketView {
-                        label: socket_label(&name),
-                        ty: ty(*s),
-                        connected: graph.incoming(n, i).is_some(),
-                        default: match (kind, i) {
-                            (NodeKind::Surface { base_color, .. }, 0) => Some(FieldView::Color {
-                                field: 0,
-                                swatch: swatch(*base_color),
-                            }),
-                            (NodeKind::Surface { metallic, .. }, 1) => Some(FieldView::Value {
+            let inputs = kind
+                .inputs()
+                .iter()
+                .zip(kind.input_names())
+                .enumerate()
+                .map(|(i, (s, name))| SocketView {
+                    label: socket_label(&name),
+                    ty: ty(*s),
+                    connected: graph.incoming(n, i).is_some(),
+                    default: match (kind, i) {
+                        (NodeKind::Surface { base_color, .. }, 0) => Some(FieldView::Color {
+                            field: 0,
+                            swatch: swatch(*base_color),
+                        }),
+                        (NodeKind::Surface { metallic, .. }, 1) => Some(FieldView::Value {
+                            field: 1,
+                            value: *metallic,
+                            min: 0.0,
+                            max: 1.0,
+                            label: String::new(),
+                        }),
+                        (NodeKind::Surface { roughness, .. }, 2) => Some(FieldView::Value {
+                            field: 2,
+                            value: *roughness,
+                            min: 0.0,
+                            max: 1.0,
+                            label: String::new(),
+                        }),
+                        (NodeKind::Surface { emission, .. }, 4) => {
+                            let peak = emission.r.max(emission.g).max(emission.b);
+                            let tint = if peak > 1.0 {
+                                kreate_math::SceneRgb::new(
+                                    emission.r / peak,
+                                    emission.g / peak,
+                                    emission.b / peak,
+                                )
+                            } else {
+                                *emission
+                            };
+                            Some(FieldView::Color {
                                 field: 1,
-                                value: *metallic,
-                                min: 0.0,
-                                max: 1.0,
+                                swatch: swatch(tint),
+                            })
+                        }
+                        (NodeKind::Surface { alpha, .. }, 5) => Some(FieldView::Value {
+                            field: 7,
+                            value: *alpha,
+                            min: 0.0,
+                            max: 1.0,
+                            label: String::new(),
+                        }),
+                        (NodeKind::Surface { coat_roughness, .. }, 11) => Some(FieldView::Value {
+                            field: 6,
+                            value: *coat_roughness,
+                            min: 0.0,
+                            max: 1.0,
+                            label: String::new(),
+                        }),
+                        (NodeKind::Surface { specular, .. }, 12) => Some(FieldView::Value {
+                            field: 9,
+                            value: *specular,
+                            min: 0.0,
+                            max: 2.0,
+                            label: String::new(),
+                        }),
+                        (NodeKind::Surface { ior, .. }, 13) => Some(FieldView::Value {
+                            field: 4,
+                            value: *ior,
+                            min: 1.0,
+                            max: 4.0,
+                            label: String::new(),
+                        }),
+                        (NodeKind::Surface { sheen_color, .. }, 14) => Some(FieldView::Color {
+                            field: 2,
+                            swatch: swatch(*sheen_color),
+                        }),
+                        (NodeKind::MixColor { factor }, 0) => Some(FieldView::Value {
+                            field: 0,
+                            value: *factor,
+                            min: 0.0,
+                            max: 1.0,
+                            label: String::new(),
+                        }),
+                        (NodeKind::Math { a, .. }, 0) => Some(FieldView::Value {
+                            field: 1,
+                            value: *a,
+                            min: -1000.0,
+                            max: 1000.0,
+                            label: String::new(),
+                        }),
+                        (NodeKind::Math { b, .. }, 1) => Some(FieldView::Value {
+                            field: 2,
+                            value: *b,
+                            min: -1000.0,
+                            max: 1000.0,
+                            label: String::new(),
+                        }),
+                        (NodeKind::Bump { strength, .. }, 0) => Some(FieldView::Value {
+                            field: 0,
+                            value: *strength,
+                            min: 0.0,
+                            max: 1.0,
+                            label: String::new(),
+                        }),
+                        (NodeKind::Bump { distance, .. }, 1) => Some(FieldView::Value {
+                            field: 1,
+                            value: *distance,
+                            min: 0.0,
+                            max: 1.0,
+                            label: String::new(),
+                        }),
+                        (NodeKind::Checker { color1, .. }, 0) => Some(FieldView::Color {
+                            field: 0,
+                            swatch: swatch(*color1),
+                        }),
+                        (NodeKind::Checker { color2, .. }, 1) => Some(FieldView::Color {
+                            field: 1,
+                            swatch: swatch(*color2),
+                        }),
+                        // A texture's point has no number to show: unwired,
+                        // it is the surface's own position.
+                        _ if *s == Socket::Coordinate => None,
+                        // The new converters and rim masks: each socket's
+                        // number is the one at its place in `values`.
+                        (
+                            NodeKind::Fresnel { .. }
+                            | NodeKind::LayerWeight { .. }
+                            | NodeKind::MapRange { .. }
+                            | NodeKind::CombineXyz(_)
+                            | NodeKind::CombineRgb(_),
+                            _,
+                        ) => {
+                            let (min, max) = match kind {
+                                NodeKind::Fresnel { .. } => (1.0, 3.0),
+                                NodeKind::LayerWeight { .. } | NodeKind::CombineRgb(_) => {
+                                    (0.0, 1.0)
+                                }
+                                _ => (-100.0, 100.0),
+                            };
+                            Some(FieldView::Value {
+                                field: i as u32,
+                                value: kind.values().get(i).copied().unwrap_or(0.0),
+                                min,
+                                max,
                                 label: String::new(),
-                            }),
-                            (NodeKind::Surface { roughness, .. }, 2) => Some(FieldView::Value {
-                                field: 2,
-                                value: *roughness,
-                                min: 0.0,
-                                max: 1.0,
+                            })
+                        }
+                        // A texture's numbers are its sockets' defaults, in
+                        // the order `NodeKind::values` keeps them.
+                        (
+                            NodeKind::Noise { .. }
+                            | NodeKind::Voronoi { .. }
+                            | NodeKind::Checker { .. }
+                            | NodeKind::Wave { .. },
+                            _,
+                        ) => {
+                            let field = match kind {
+                                // The checker's two colours come first in
+                                // its sockets and after the scale in its numbers.
+                                NodeKind::Checker { .. } => 0,
+                                _ => i,
+                            };
+                            let (min, max) = match (kind, field) {
+                                (_, 0) => (0.0, 100.0),
+                                (NodeKind::Noise { .. }, 1) | (NodeKind::Wave { .. }, 2) => {
+                                    (0.0, 15.0)
+                                }
+                                (NodeKind::Noise { .. }, 2) | (NodeKind::Voronoi { .. }, 1) => {
+                                    (0.0, 1.0)
+                                }
+                                _ => (-100.0, 100.0),
+                            };
+                            Some(FieldView::Value {
+                                field: field as u32,
+                                value: kind.values().get(field).copied().unwrap_or(0.0),
+                                min,
+                                max,
                                 label: String::new(),
-                            }),
-                            (NodeKind::Surface { emission, .. }, 4) => {
-                                let peak = emission.r.max(emission.g).max(emission.b);
-                                let tint = if peak > 1.0 {
-                                    kreate_math::SceneRgb::new(
-                                        emission.r / peak,
-                                        emission.g / peak,
-                                        emission.b / peak,
-                                    )
-                                } else {
-                                    *emission
-                                };
-                                Some(FieldView::Color {
-                                    field: 1,
-                                    swatch: swatch(tint),
-                                })
-                            }
-                            (NodeKind::Surface { alpha, .. }, 5) => Some(FieldView::Value {
-                                field: 7,
-                                value: *alpha,
-                                min: 0.0,
-                                max: 1.0,
-                                label: String::new(),
-                            }),
-                            (NodeKind::MixColor { factor }, 0) => Some(FieldView::Value {
-                                field: 0,
-                                value: *factor,
-                                min: 0.0,
-                                max: 1.0,
-                                label: String::new(),
-                            }),
-                            (NodeKind::Math { a, .. }, 0) => Some(FieldView::Value {
-                                field: 1,
-                                value: *a,
-                                min: -1000.0,
-                                max: 1000.0,
-                                label: String::new(),
-                            }),
-                            (NodeKind::Math { b, .. }, 1) => Some(FieldView::Value {
-                                field: 2,
-                                value: *b,
-                                min: -1000.0,
-                                max: 1000.0,
-                                label: String::new(),
-                            }),
-                            (NodeKind::Bump { strength, .. }, 0) => Some(FieldView::Value {
-                                field: 0,
-                                value: *strength,
-                                min: 0.0,
-                                max: 1.0,
-                                label: String::new(),
-                            }),
-                            (NodeKind::Bump { distance, .. }, 1) => Some(FieldView::Value {
-                                field: 1,
-                                value: *distance,
-                                min: 0.0,
-                                max: 1.0,
-                                label: String::new(),
-                            }),
-                            (NodeKind::Checker { color1, .. }, 0) => Some(FieldView::Color {
-                                field: 0,
-                                swatch: swatch(*color1),
-                            }),
-                            (NodeKind::Checker { color2, .. }, 1) => Some(FieldView::Color {
-                                field: 1,
-                                swatch: swatch(*color2),
-                            }),
-                            // A texture's point has no number to show: unwired,
-                            // it is the surface's own position.
-                            _ if *s == Socket::Coordinate => None,
-                            // The new converters and rim masks: each socket's
-                            // number is the one at its place in `values`.
-                            (
-                                NodeKind::Fresnel { .. }
-                                | NodeKind::LayerWeight { .. }
-                                | NodeKind::MapRange { .. }
-                                | NodeKind::CombineXyz(_)
-                                | NodeKind::CombineRgb(_),
-                                _,
-                            ) => {
-                                let (min, max) = match kind {
-                                    NodeKind::Fresnel { .. } => (1.0, 3.0),
-                                    NodeKind::LayerWeight { .. } | NodeKind::CombineRgb(_) => {
-                                        (0.0, 1.0)
-                                    }
-                                    _ => (-100.0, 100.0),
-                                };
-                                Some(FieldView::Value {
-                                    field: i as u32,
-                                    value: kind.values().get(i).copied().unwrap_or(0.0),
-                                    min,
-                                    max,
-                                    label: String::new(),
-                                })
-                            }
-                            // A texture's numbers are its sockets' defaults, in
-                            // the order `NodeKind::values` keeps them.
-                            (
-                                NodeKind::Noise { .. }
-                                | NodeKind::Voronoi { .. }
-                                | NodeKind::Checker { .. }
-                                | NodeKind::Wave { .. },
-                                _,
-                            ) => {
-                                let field = match kind {
-                                    // The checker's two colours come first in
-                                    // its sockets and after the scale in its numbers.
-                                    NodeKind::Checker { .. } => 0,
-                                    _ => i,
-                                };
-                                let (min, max) =
-                                    match (kind, field) {
-                                        (_, 0) => (0.0, 100.0),
-                                        (NodeKind::Noise { .. }, 1)
-                                        | (NodeKind::Wave { .. }, 2) => (0.0, 15.0),
-                                        (NodeKind::Noise { .. }, 2)
-                                        | (NodeKind::Voronoi { .. }, 1) => (0.0, 1.0),
-                                        _ => (-100.0, 100.0),
-                                    };
-                                Some(FieldView::Value {
-                                    field: field as u32,
-                                    value: kind.values().get(field).copied().unwrap_or(0.0),
-                                    min,
-                                    max,
-                                    label: String::new(),
-                                })
-                            }
-                            _ => None,
-                        },
-                    })
-                    .collect();
+                            })
+                        }
+                        _ => None,
+                    },
+                })
+                .collect();
             let fields = match kind {
                 NodeKind::Surface {
                     transmission,
@@ -12193,6 +12247,26 @@ fn graph_view(
                         .map(|k| t(&format!("node-gradient-{}", k.tag())))
                         .collect(),
                 }],
+                NodeKind::Frame { size, color } => vec![
+                    FieldView::Value {
+                        field: 0,
+                        value: size[0],
+                        min: 120.0,
+                        max: 2000.0,
+                        label: "W".into(),
+                    },
+                    FieldView::Value {
+                        field: 1,
+                        value: size[1],
+                        min: 80.0,
+                        max: 2000.0,
+                        label: "H".into(),
+                    },
+                    FieldView::Color {
+                        field: 0,
+                        swatch: swatch(*color),
+                    },
+                ],
                 _ => Vec::new(),
             };
             NodeView {
@@ -12224,12 +12298,19 @@ fn graph_view(
                     | NodeKind::MapRange { .. }
                     | NodeKind::SeparateXyz
                     | NodeKind::CombineXyz(_)
-                    | NodeKind::CombineRgb(_) => Family::Converter,
+                    | NodeKind::CombineRgb(_)
+                    | NodeKind::Reroute { .. } => Family::Converter,
                     NodeKind::NormalMap { .. }
                     | NodeKind::Bump { .. }
                     | NodeKind::Mapping { .. } => Family::Vector,
                     NodeKind::Surface { .. } => Family::Shader,
-                    NodeKind::Group(_) => Family::Group,
+                    NodeKind::Group(_) | NodeKind::Frame { .. } => Family::Group,
+                },
+                muted: node.muted,
+                is_reroute: matches!(kind, NodeKind::Reroute { .. }),
+                frame: match kind {
+                    NodeKind::Frame { size, color } => Some((*size, swatch(*color))),
+                    _ => None,
                 },
             }
         })
@@ -12811,6 +12892,7 @@ fn mesh_menus(l: &Labels, select_mode: u32) -> Vec<TopMenu> {
                 Separator,
                 entry("mesh.spin", &l.spin, op("mesh.spin", &[])),
                 entry("mesh.knife", &l.knife, dispatch("mesh.knife")),
+                entry("mesh.bisect", &l.bisect, op("mesh.bisect", &[])),
                 entry(
                     "mesh.edges_to_sketch",
                     &l.edges_to_sketch,

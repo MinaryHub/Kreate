@@ -47,6 +47,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<DuplicateNodes>();
     registry.register::<GroupNodes>();
     registry.register::<UngroupNodes>();
+    registry.register::<MuteNodes>();
 }
 
 // --- groups -------------------------------------------------------------------
@@ -362,7 +363,9 @@ pub struct AddNodeParams {
         "gradient",
         "separate_xyz",
         "combine_xyz",
-        "combine_rgb"
+        "combine_rgb",
+        "reroute",
+        "frame"
     ))]
     pub kind: u32,
     /// Where it lands, in graph units.
@@ -435,8 +438,60 @@ pub fn default_name(kind: &NodeKind) -> &'static str {
         NodeKind::ColorRamp { .. } => "Color Ramp",
         NodeKind::TexCoord => "Texture Coordinate",
         NodeKind::Mapping { .. } => "Mapping",
+        NodeKind::Reroute { .. } => "Reroute",
+        NodeKind::Frame { .. } => "Frame",
         NodeKind::Surface { .. } => "Principled BSDF",
         NodeKind::Group(_) => "Group",
+    }
+}
+
+// --- mute --------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct MuteNodesParams {
+    #[param(min = 0.0)]
+    pub slot: u32,
+    /// The nodes to toggle mute on, by index.
+    pub nodes: Vec<u32>,
+}
+
+/// Toggles muted state on the selected shader nodes (`M` in the node editor).
+/// The Surface output node is never muted.
+pub struct MuteNodes;
+
+impl Operator for MuteNodes {
+    type Params = MuteNodesParams;
+    fn id() -> &'static str {
+        "node.mute"
+    }
+    fn label() -> &'static str {
+        "Mute Nodes"
+    }
+    fn poll(_ctx: &Context, doc: &Document) -> bool {
+        any_graph(doc)
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let Some(graph) = graph_in(doc, params.slot) else {
+            return Ok(OpResult::Cancelled);
+        };
+        let mut changed = false;
+        for &idx in &params.nodes {
+            if let Some(node) = graph.nodes.get_mut(idx as usize) {
+                if !matches!(node.kind, NodeKind::Surface { .. } | NodeKind::Frame { .. }) {
+                    node.muted = !node.muted;
+                    changed = true;
+                }
+            }
+        }
+        Ok(if changed {
+            OpResult::Finished
+        } else {
+            OpResult::Cancelled
+        })
     }
 }
 
@@ -731,6 +786,8 @@ impl Operator for SetNodeColor {
                     b: colour.b * strength,
                 };
             }
+            (NodeKind::Surface { sheen_color, .. }, 2) => *sheen_color = colour,
+            (NodeKind::Frame { color, .. }, 0) => *color = colour,
             (NodeKind::Checker { color1, .. }, 0) => *color1 = colour,
             (NodeKind::Checker { color2, .. }, 1) => *color2 = colour,
             (NodeKind::ColorRamp { stops, .. }, i) if (i as usize) < stops.len() => {
@@ -885,6 +942,8 @@ impl Operator for SetNodeValue {
             (NodeKind::Wave { kind, .. }, 4) => {
                 *kind = kreate_scene::shader::WaveKind::from_index(v.round().max(0.0) as u32)
             }
+            (NodeKind::Frame { size, .. }, 0) => size[0] = v.clamp(120.0, 2000.0),
+            (NodeKind::Frame { size, .. }, 1) => size[1] = v.clamp(80.0, 2000.0),
             _ => return Ok(OpResult::Cancelled),
         }
         Ok(OpResult::Finished)

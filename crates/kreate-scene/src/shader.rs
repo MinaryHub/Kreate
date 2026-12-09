@@ -261,6 +261,10 @@ pub enum NodeKind {
     CombineXyz([f32; 3]),
     /// Three numbers as a colour; [`NodeKind::SeparateRgb`] the other way.
     CombineRgb([f32; 3]),
+    /// A wire-routing dot that forwards any single value unchanged.
+    Reroute { socket: Socket },
+    /// A non-evaluated visual comment/grouping backdrop box in the node editor.
+    Frame { size: [f32; 2], color: SceneRgb },
     /// The surface that gets shaded. A graph has exactly one.
     ///
     /// Its inputs carry the values an unconnected socket takes, so a graph with
@@ -611,15 +615,21 @@ impl NodeKind {
 
     /// The types of this node's inputs, in order.
     pub fn inputs(&self) -> std::borrow::Cow<'static, [Socket]> {
-        if let NodeKind::Group(g) = self {
-            return g.inputs.iter().map(|p| p.socket).collect();
+        match self {
+            NodeKind::Group(g) => g.inputs.iter().map(|p| p.socket).collect(),
+            NodeKind::Reroute { socket } => std::borrow::Cow::Borrowed(match socket {
+                Socket::Color => &[Socket::Color],
+                Socket::Scalar => &[Socket::Scalar],
+                Socket::Vector => &[Socket::Vector],
+                Socket::Coordinate => &[Socket::Coordinate],
+            }),
+            _ => std::borrow::Cow::Borrowed(self.fixed_inputs()),
         }
-        std::borrow::Cow::Borrowed(self.fixed_inputs())
     }
 
     fn fixed_inputs(&self) -> &'static [Socket] {
         match self {
-            NodeKind::Group(_) => &[],
+            NodeKind::Group(_) | NodeKind::Reroute { .. } | NodeKind::Frame { .. } => &[],
             NodeKind::Color(_) | NodeKind::Value(_) => &[],
             NodeKind::Image { .. } => &[Socket::Coordinate],
             NodeKind::Multiply => &[Socket::Color, Socket::Color],
@@ -657,9 +667,9 @@ impl NodeKind {
                 Socket::Vector,
             ],
             // Base colour, metallic, roughness, normal, a tint on the glow,
-            // opacity, occlusion, coat, anisotropy, transmission, and
-            // subsurface — each new one last, so the sockets files name keep
-            // their numbers.
+            // opacity, occlusion, coat, anisotropy, transmission, subsurface,
+            // coat roughness, specular, IOR, and sheen — each new one last,
+            // so the sockets files name keep their numbers.
             NodeKind::Surface { .. } => &[
                 Socket::Color,
                 Socket::Scalar,
@@ -672,21 +682,31 @@ impl NodeKind {
                 Socket::Scalar,
                 Socket::Scalar,
                 Socket::Scalar,
+                Socket::Scalar,
+                Socket::Scalar,
+                Socket::Scalar,
+                Socket::Color,
             ],
         }
     }
 
     /// The types of this node's outputs, in order.
     pub fn outputs(&self) -> std::borrow::Cow<'static, [Socket]> {
-        if let NodeKind::Group(g) = self {
-            return g.outputs.iter().map(|p| p.socket).collect();
+        match self {
+            NodeKind::Group(g) => g.outputs.iter().map(|p| p.socket).collect(),
+            NodeKind::Reroute { socket } => std::borrow::Cow::Borrowed(match socket {
+                Socket::Color => &[Socket::Color],
+                Socket::Scalar => &[Socket::Scalar],
+                Socket::Vector => &[Socket::Vector],
+                Socket::Coordinate => &[Socket::Coordinate],
+            }),
+            _ => std::borrow::Cow::Borrowed(self.fixed_outputs()),
         }
-        std::borrow::Cow::Borrowed(self.fixed_outputs())
     }
 
     fn fixed_outputs(&self) -> &'static [Socket] {
         match self {
-            NodeKind::Group(_) => &[],
+            NodeKind::Group(_) | NodeKind::Reroute { .. } | NodeKind::Frame { .. } => &[],
             NodeKind::Color(_) => &[Socket::Color],
             NodeKind::Value(_) => &[Socket::Scalar],
             // Colour and alpha. Two outputs rather than four channels, because
@@ -750,6 +770,8 @@ impl NodeKind {
             NodeKind::SeparateXyz => "separate_xyz",
             NodeKind::CombineXyz(_) => "combine_xyz",
             NodeKind::CombineRgb(_) => "combine_rgb",
+            NodeKind::Reroute { .. } => "reroute",
+            NodeKind::Frame { .. } => "frame",
             NodeKind::Surface { .. } => "surface",
             NodeKind::Group(_) => "group",
         }
@@ -887,6 +909,10 @@ impl NodeKind {
             } => vec![*value, *from_min, *from_max, *to_min, *to_max],
             NodeKind::Gradient { kind } => vec![kind.index() as f32],
             NodeKind::CombineXyz(v) | NodeKind::CombineRgb(v) => v.to_vec(),
+            NodeKind::Reroute { socket } => {
+                vec![Socket::ALL.iter().position(|s| s == socket).unwrap_or(0) as f32]
+            }
+            NodeKind::Frame { size, color } => vec![size[0], size[1], color.r, color.g, color.b],
             NodeKind::Multiply
             | NodeKind::TexCoord
             | NodeKind::SeparateRgb
@@ -995,6 +1021,16 @@ impl NodeKind {
             "separate_xyz" => NodeKind::SeparateXyz,
             "combine_xyz" => NodeKind::CombineXyz([at(0, 0.0), at(1, 0.0), at(2, 0.0)]),
             "combine_rgb" => NodeKind::CombineRgb([at(0, 0.0), at(1, 0.0), at(2, 0.0)]),
+            "reroute" => {
+                let idx = (at(0, 0.0).round() as usize).min(Socket::ALL.len() - 1);
+                NodeKind::Reroute {
+                    socket: Socket::ALL[idx],
+                }
+            }
+            "frame" => NodeKind::Frame {
+                size: [at(0, 280.0).max(80.0), at(1, 180.0).max(60.0)],
+                color: SceneRgb::new(at(2, 0.22), at(3, 0.26), at(4, 0.34)),
+            },
             "surface" => NodeKind::Surface {
                 base_color: SceneRgb::new(at(0, 0.8), at(1, 0.8), at(2, 0.8)),
                 metallic: at(3, 0.0),
@@ -1033,7 +1069,7 @@ impl NodeKind {
     /// The kinds somebody can add, in the order the Add menu lists them.
     ///
     /// Not the surface: a graph has exactly one, and it is never added.
-    pub const ADDABLE: [&'static str; 25] = [
+    pub const ADDABLE: [&'static str; 27] = [
         "color",
         "value",
         "image",
@@ -1059,6 +1095,8 @@ impl NodeKind {
         "separate_xyz",
         "combine_xyz",
         "combine_rgb",
+        "reroute",
+        "frame",
     ];
 
     /// What each input is called, for a person.
@@ -1075,7 +1113,8 @@ impl NodeKind {
 
     fn fixed_input_names(&self) -> &'static [&'static str] {
         match self {
-            NodeKind::Group(_) => &[],
+            NodeKind::Group(_) | NodeKind::Frame { .. } => &[],
+            NodeKind::Reroute { .. } => &[""],
             NodeKind::Multiply | NodeKind::MultiplyValue | NodeKind::Math { .. } => &["A", "B"],
             NodeKind::SeparateRgb | NodeKind::NormalMap { .. } | NodeKind::Invert => &["Color"],
             NodeKind::MixColor { .. } => &["Factor", "A", "B"],
@@ -1105,6 +1144,10 @@ impl NodeKind {
                 "Anisotropy",
                 "Transmission",
                 "Subsurface",
+                "Coat Roughness",
+                "Specular",
+                "IOR",
+                "Sheen",
             ],
             NodeKind::Color(_) | NodeKind::Value(_) => &[],
             NodeKind::Image { .. } => &["Vector"],
@@ -1125,7 +1168,8 @@ impl NodeKind {
 
     fn fixed_output_names(&self) -> &'static [&'static str] {
         match self {
-            NodeKind::Group(_) => &[],
+            NodeKind::Group(_) | NodeKind::Frame { .. } => &[],
+            NodeKind::Reroute { .. } => &[""],
             NodeKind::Color(_)
             | NodeKind::Multiply
             | NodeKind::MixColor { .. }
@@ -1163,6 +1207,9 @@ pub struct Node {
     /// from a file with its nodes piled at the origin is one somebody has to
     /// lay out again.
     pub position: [f32; 2],
+    /// When muted (`M` in the node editor), the shader compiler bypasses this
+    /// node and passes through the first matching-type input (or default).
+    pub muted: bool,
 }
 
 impl Node {
@@ -1171,6 +1218,7 @@ impl Node {
             name: name.into(),
             kind,
             position: [0.0, 0.0],
+            muted: false,
         }
     }
 }
@@ -1550,7 +1598,14 @@ impl ShaderGraph {
             .inputs()
             .get(link.to_socket)
             .ok_or(LinkError::NoSuchSocket)?;
-        if from_type != to_type {
+        let to_is_free_reroute = matches!(to.kind, NodeKind::Reroute { .. })
+            && !self.links.iter().any(|l| l.from_node == link.to_node);
+        let from_is_free_reroute = matches!(from.kind, NodeKind::Reroute { .. })
+            && !self
+                .links
+                .iter()
+                .any(|l| l.to_node == link.from_node || l.from_node == link.from_node);
+        if from_type != to_type && !to_is_free_reroute && !from_is_free_reroute {
             return Err(LinkError::TypeMismatch {
                 from: from_type,
                 to: to_type,
@@ -1558,6 +1613,23 @@ impl ShaderGraph {
         }
         if self.reaches(link.to_node, link.from_node) || link.from_node == link.to_node {
             return Err(LinkError::Cycle);
+        }
+        if to_is_free_reroute && from_type != to_type {
+            if let Some(Node {
+                kind: NodeKind::Reroute { socket },
+                ..
+            }) = self.nodes.get_mut(link.to_node)
+            {
+                *socket = from_type;
+            }
+        } else if from_is_free_reroute && from_type != to_type {
+            if let Some(Node {
+                kind: NodeKind::Reroute { socket },
+                ..
+            }) = self.nodes.get_mut(link.from_node)
+            {
+                *socket = to_type;
+            }
         }
         self.links
             .retain(|l| !(l.to_node == link.to_node && l.to_socket == link.to_socket));

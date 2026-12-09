@@ -3206,4 +3206,26 @@ param-proportional-connected = 연결된 요소만
 param-recompute = 다시 계산
 param-spread = 분포 범위
 param-vertex-only = 꼭짓점만
-
+uv-toolbar-stretch = 왜곡도
+uv-toolbar-stretch-hint = 면별 UV 면적 왜곡 히트맵을 표시합니다 (파랑 = 낮음, 빨강 = 높음)
+paint-mirror-u = U 대칭
+paint-mirror-v = V 대칭
+node-kind-reroute = 경로 분기
+node-kind-frame = 프레임
+node-socket-coat-roughness = 코팅 거칠기
+node-socket-specular = 반사 강도
+node-socket-sheen = 광택
+op-mesh-bisect = 평면 절단
+op-mesh-bisect-desc = 평면을 따라 메시를 절단하고, 선택적으로 한쪽을 제거하거나 절단면을 자동으로 채웁니다.
+op-mesh-bisect-param-fill-name = 단면 채우기
+op-node-mute = 노드 음소거
+op-node-mute-desc = 선택한 셰이더 노드의 음소거를 전환하여 연결을 유지한 채 효과만 우회합니다.
+op-node-mute-param-slot-name = 재질 슬롯
+op-node-mute-param-nodes-name = 노드
+param-cut-through = 관통 절단
+param-plane-co = 평면 기준점
+param-plane-no = 평면 법선
+param-clear-inner = 안쪽 제거
+param-clear-outer = 바깥쪽 제거
+param-mirror-u = U 대칭
+param-mirror-v = V 대칭

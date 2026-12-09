@@ -54,6 +54,10 @@ pub struct TextureStrokeParams {
     /// Scalar brush value (0..1) used when painting Roughness or Metallic.
     #[param(min = 0.0, max = 1.0)]
     pub value: f64,
+    /// Mirror each brush dab horizontally across U = 0.5.
+    pub mirror_u: bool,
+    /// Mirror each brush dab vertically across V = 0.5.
+    pub mirror_v: bool,
 }
 
 impl Default for TextureStrokeParams {
@@ -64,6 +68,158 @@ impl Default for TextureStrokeParams {
             color: [1.0, 1.0, 1.0],
             channel: 0,
             value: 0.5,
+            mirror_u: false,
+            mirror_v: false,
+        }
+    }
+}
+
+/// Incremental modal stroke cache for [`TextureStroke`].
+///
+/// During an interactive texture paint stroke, `history.update_modal` rolls back
+/// the pre-stroke image tiles and replays `TextureStroke::execute` with the
+/// growing `dabs` list. Without caching, a 100-dab stroke re-rasterizes all
+/// 100 dabs on every pointer move (O(N^2)). This cache remembers the resulting
+/// tiles after stamping a prefix of `dabs` (validated against the pre-stroke
+/// tile fingerprints so undo/redo or unrelated strokes never reuse stale data),
+/// reducing each modal update to stamping only the newly added dab(s).
+struct PaintStrokeCache {
+    image: String,
+    width: u32,
+    height: u32,
+    color: [f64; 3],
+    channel: u32,
+    value: f64,
+    mirror_u: bool,
+    mirror_v: bool,
+    dabs: Vec<[f64; 4]>,
+    base_fingerprints: std::collections::HashMap<(u32, u32), Option<u64>>,
+    result_tiles: std::collections::HashMap<(u32, u32), Vec<u8>>,
+}
+
+static PAINT_STROKE_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<PaintStrokeCache>>> =
+    std::sync::OnceLock::new();
+
+fn tile_fingerprint(image: &kreate_scene::Image, tx: u32, ty: u32) -> Option<u64> {
+    let tile = image.tile(tx, ty)?;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for chunk in tile.bytes().as_chunks::<8>().0 {
+        let word = u64::from_le_bytes(*chunk);
+        h ^= word;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(h)
+}
+
+fn expand_symmetrical_dabs(raw: &[f64], mirror_u: bool, mirror_v: bool) -> Vec<[f64; 4]> {
+    let mut out = Vec::new();
+    for d in raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|d| d.iter().all(|x| x.is_finite()) && d[2] > 0.0)
+    {
+        out.push(*d);
+        if mirror_u {
+            out.push([1.0 - d[0], d[1], d[2], d[3]]);
+        }
+        if mirror_v {
+            out.push([d[0], 1.0 - d[1], d[2], d[3]]);
+        }
+        if mirror_u && mirror_v {
+            out.push([1.0 - d[0], 1.0 - d[1], d[2], d[3]]);
+        }
+    }
+    out
+}
+
+fn tiles_for_dabs(image: &kreate_scene::Image, dabs: &[[f64; 4]]) -> Vec<(u32, u32)> {
+    let (w, h) = (image.width(), image.height());
+    let mut tiles: Vec<(u32, u32)> = Vec::new();
+    for d in dabs {
+        let (cx, cy) = (
+            d[0].rem_euclid(1.0) * w as f64,
+            d[1].rem_euclid(1.0) * h as f64,
+        );
+        let r = d[2] * w.max(h) as f64;
+        let x0 = (cx - r).floor().max(0.0) as u32;
+        let y0 = (cy - r).floor().max(0.0) as u32;
+        let x1 = ((cx + r).ceil() as u32).min(w);
+        let y1 = ((cy + r).ceil() as u32).min(h);
+        for t in image.tiles_covering(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)) {
+            if !tiles.contains(&t) {
+                tiles.push(t);
+            }
+        }
+    }
+    tiles
+}
+
+fn stamp_dabs_on_image(
+    img: &mut kreate_scene::Image,
+    dabs: &[[f64; 4]],
+    target: [f32; 3],
+    scalar: f32,
+    channel_mode: u32,
+) {
+    let (w, h) = (img.width(), img.height());
+    let tile = kreate_scene::image::TILE;
+    for d in dabs {
+        let (cx, cy) = (
+            d[0].rem_euclid(1.0) * w as f64,
+            d[1].rem_euclid(1.0) * h as f64,
+        );
+        let r = (d[2] * w.max(h) as f64).max(0.5);
+        let strength = d[3].clamp(0.0, 1.0);
+        let x0 = (cx - r).floor().max(0.0) as u32;
+        let y0 = (cy - r).floor().max(0.0) as u32;
+        let x1 = ((cx + r).ceil() as u32).min(w);
+        let y1 = ((cy + r).ceil() as u32).min(h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let dist =
+                    ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)).sqrt() / r;
+                if dist >= 1.0 {
+                    continue;
+                }
+                // Blender's smooth falloff.
+                let t = 1.0 - dist;
+                let a = (strength * t * t * (3.0 - 2.0 * t)) as f32;
+                let Some(px) = img.tile_mut(x / tile, y / tile) else {
+                    continue;
+                };
+                let at = (((y % tile) * tile + (x % tile)) * 4) as usize;
+                let bytes = &mut px.bytes_mut()[at..at + 4];
+                match channel_mode {
+                    // Roughness (glTF green channel)
+                    1 => {
+                        let old = bytes[1] as f32;
+                        bytes[1] = (old + (scalar - old) * a).round().clamp(0.0, 255.0) as u8;
+                        bytes[3] = 255;
+                    }
+                    // Metallic (glTF blue channel)
+                    2 => {
+                        let old = bytes[2] as f32;
+                        bytes[2] = (old + (scalar - old) * a).round().clamp(0.0, 255.0) as u8;
+                        bytes[3] = 255;
+                    }
+                    // Erase (reduce alpha toward 0)
+                    3 => {
+                        let old = bytes[3] as f32;
+                        bytes[3] = (old * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+                    }
+                    // RGBA colour
+                    _ => {
+                        for c in 0..3 {
+                            let old = bytes[c] as f32;
+                            bytes[c] =
+                                (old + (target[c] - old) * a).round().clamp(0.0, 255.0) as u8;
+                        }
+                        let old = bytes[3] as f32;
+                        bytes[3] = (old + (255.0 - old) * a).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
         }
     }
 }
@@ -102,108 +258,100 @@ impl Operator for TextureStroke {
             ));
         }
         let (w, h) = (image.width(), image.height());
-        let dabs: Vec<[f64; 4]> = params
-            .dabs
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|d| d.iter().all(|x| x.is_finite()) && d[2] > 0.0)
-            .copied()
-            .collect();
+        let dabs = expand_symmetrical_dabs(&params.dabs, params.mirror_u, params.mirror_v);
         if dabs.is_empty() || w == 0 || h == 0 {
             return Ok(OpResult::Cancelled);
         }
-        // Every tile any dab reaches, once.
-        let mut tiles: Vec<(u32, u32)> = Vec::new();
-        for d in &dabs {
-            let (cx, cy) = (
-                d[0].rem_euclid(1.0) * w as f64,
-                d[1].rem_euclid(1.0) * h as f64,
-            );
-            let r = d[2] * w.max(h) as f64;
-            let x0 = (cx - r).floor().max(0.0) as u32;
-            let y0 = (cy - r).floor().max(0.0) as u32;
-            let x1 = ((cx + r).ceil() as u32).min(w);
-            let y1 = ((cy + r).ceil() as u32).min(h);
-            for t in image.tiles_covering(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)) {
-                if !tiles.contains(&t) {
-                    tiles.push(t);
-                }
-            }
-        }
+        let tiles = tiles_for_dabs(image, &dabs);
         if tiles.is_empty() {
             return Ok(OpResult::Cancelled);
         }
         let target = params.color.map(|c| (c.clamp(0.0, 1.0) * 255.0) as f32);
         let scalar = (params.value.clamp(0.0, 1.0) * 255.0) as f32;
         let channel_mode = params.channel;
-        doc.edit_image(id, &tiles, |img| {
-            img.source = kreate_scene::image::Source::Painted;
-            let tile = kreate_scene::image::TILE;
-            for d in &dabs {
-                let (cx, cy) = (
-                    d[0].rem_euclid(1.0) * w as f64,
-                    d[1].rem_euclid(1.0) * h as f64,
-                );
-                let r = (d[2] * w.max(h) as f64).max(0.5);
-                let strength = d[3].clamp(0.0, 1.0);
-                let x0 = (cx - r).floor().max(0.0) as u32;
-                let y0 = (cy - r).floor().max(0.0) as u32;
-                let x1 = ((cx + r).ceil() as u32).min(w);
-                let y1 = ((cy + r).ceil() as u32).min(h);
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let dist = ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2))
-                            .sqrt()
-                            / r;
-                        if dist >= 1.0 {
-                            continue;
-                        }
-                        // Blender's smooth falloff.
-                        let t = 1.0 - dist;
-                        let a = (strength * t * t * (3.0 - 2.0 * t)) as f32;
-                        let Some(px) = img.tile_mut(x / tile, y / tile) else {
-                            continue;
-                        };
-                        let at = (((y % tile) * tile + (x % tile)) * 4) as usize;
-                        let bytes = &mut px.bytes_mut()[at..at + 4];
-                        match channel_mode {
-                            // Roughness (glTF green channel)
-                            1 => {
-                                let old = bytes[1] as f32;
-                                bytes[1] =
-                                    (old + (scalar - old) * a).round().clamp(0.0, 255.0) as u8;
-                                bytes[3] = 255;
-                            }
-                            // Metallic (glTF blue channel)
-                            2 => {
-                                let old = bytes[2] as f32;
-                                bytes[2] =
-                                    (old + (scalar - old) * a).round().clamp(0.0, 255.0) as u8;
-                                bytes[3] = 255;
-                            }
-                            // Erase (reduce alpha toward 0)
-                            3 => {
-                                let old = bytes[3] as f32;
-                                bytes[3] = (old * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-                            }
-                            // RGBA colour
-                            _ => {
-                                for c in 0..3 {
-                                    let old = bytes[c] as f32;
-                                    bytes[c] =
-                                        (old + (target[c] - old) * a).round().clamp(0.0, 255.0)
-                                            as u8;
-                                }
-                                let old = bytes[3] as f32;
-                                bytes[3] =
-                                    (old + (255.0 - old) * a).round().clamp(0.0, 255.0) as u8;
-                            }
+
+        let cache_mutex = PAINT_STROKE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        let mut cache_guard = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
+        let cache_hit = cache_guard.as_ref().is_some_and(|c| {
+            c.image == params.image
+                && c.width == w
+                && c.height == h
+                && c.color == params.color
+                && c.channel == params.channel
+                && c.value == params.value
+                && c.mirror_u == params.mirror_u
+                && c.mirror_v == params.mirror_v
+                && dabs.len() >= c.dabs.len()
+                && dabs[..c.dabs.len()] == c.dabs[..]
+                && c.base_fingerprints
+                    .iter()
+                    .all(|(&(tx, ty), &fp)| tile_fingerprint(image, tx, ty) == fp)
+        });
+
+        if cache_hit {
+            let cache = cache_guard.as_mut().expect("checked cache_hit");
+            let new_dabs = &dabs[cache.dabs.len()..];
+            let new_tiles = tiles_for_dabs(image, new_dabs);
+            for &(tx, ty) in &new_tiles {
+                cache
+                    .base_fingerprints
+                    .entry((tx, ty))
+                    .or_insert_with(|| tile_fingerprint(image, tx, ty));
+            }
+            let cached_tiles = &cache.result_tiles;
+            doc.edit_image(id, &tiles, |img| {
+                img.source = kreate_scene::image::Source::Painted;
+                for (&(tx, ty), bytes) in cached_tiles {
+                    if let Some(tile) = img.tile_mut(tx, ty) {
+                        tile.bytes_mut().copy_from_slice(bytes);
+                    }
+                }
+                if !new_dabs.is_empty() {
+                    stamp_dabs_on_image(img, new_dabs, target, scalar, channel_mode);
+                }
+            });
+            if !new_dabs.is_empty() {
+                if let Some(updated) = doc.document().image(id) {
+                    for &(tx, ty) in &new_tiles {
+                        if let Some(tile) = updated.tile(tx, ty) {
+                            cache.result_tiles.insert((tx, ty), tile.bytes().to_vec());
                         }
                     }
                 }
+                cache.dabs = dabs;
             }
-        });
+        } else {
+            let mut base_fingerprints = std::collections::HashMap::with_capacity(tiles.len());
+            for &(tx, ty) in &tiles {
+                base_fingerprints.insert((tx, ty), tile_fingerprint(image, tx, ty));
+            }
+            doc.edit_image(id, &tiles, |img| {
+                img.source = kreate_scene::image::Source::Painted;
+                stamp_dabs_on_image(img, &dabs, target, scalar, channel_mode);
+            });
+            let mut result_tiles = std::collections::HashMap::with_capacity(tiles.len());
+            if let Some(updated) = doc.document().image(id) {
+                for &(tx, ty) in &tiles {
+                    if let Some(tile) = updated.tile(tx, ty) {
+                        result_tiles.insert((tx, ty), tile.bytes().to_vec());
+                    }
+                }
+            }
+            *cache_guard = Some(PaintStrokeCache {
+                image: params.image.clone(),
+                width: w,
+                height: h,
+                color: params.color,
+                channel: params.channel,
+                value: params.value,
+                mirror_u: params.mirror_u,
+                mirror_v: params.mirror_v,
+                dabs,
+                base_fingerprints,
+                result_tiles,
+            });
+        }
         Ok(OpResult::Finished)
     }
 }
@@ -1375,5 +1523,97 @@ mod tests {
                 assert_eq!((right[v], left_after[v]), (0.0, 1.0), "vertex {v} at {x}");
             }
         }
+    }
+
+    #[test]
+    fn texture_stroke_incremental_cache_and_uv_symmetry() {
+        let (mut d_inc, _, _) = strip_doc();
+        run::<NewTexture>(
+            &mut d_inc,
+            &NewTextureParams {
+                width: 128,
+                height: 128,
+                color: [0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+        );
+        let (img_id, _) = d_inc.images().next().expect("image created");
+        let uid = d_inc.image_uid(img_id).expect("uid").raw().to_string();
+
+        // Clone pre-stroke document so we can simulate modal rollback + replay.
+        let base_doc = d_inc.clone();
+        let all_dabs = vec![
+            0.25, 0.25, 0.08, 0.7, // dab 1
+            0.30, 0.28, 0.08, 0.6, // dab 2
+            0.35, 0.31, 0.08, 0.8, // dab 3
+        ];
+
+        // Incremental modal replay (prefix 1 -> rollback -> prefix 2 -> rollback -> prefix 3)
+        let mut cur = base_doc.clone();
+        for count in 1..=3 {
+            cur = base_doc.clone();
+            run::<TextureStroke>(
+                &mut cur,
+                &TextureStrokeParams {
+                    image: uid.clone(),
+                    dabs: all_dabs[..count * 4].to_vec(),
+                    color: [1.0, 0.2, 0.1],
+                    channel: 0,
+                    value: 0.5,
+                    mirror_u: true,
+                    mirror_v: true,
+                },
+            );
+        }
+
+        // Clear cache and run all dabs fresh in one shot; pixels must match bit-for-bit.
+        if let Some(m) = PAINT_STROKE_CACHE.get() {
+            *m.lock().unwrap() = None;
+        }
+        let mut fresh = base_doc.clone();
+        run::<TextureStroke>(
+            &mut fresh,
+            &TextureStrokeParams {
+                image: uid,
+                dabs: all_dabs,
+                color: [1.0, 0.2, 0.1],
+                channel: 0,
+                value: 0.5,
+                mirror_u: true,
+                mirror_v: true,
+            },
+        );
+
+        let img_inc = cur.image(img_id).expect("inc image");
+        let img_fresh = fresh.image(img_id).expect("fresh image");
+        let (across, down) = img_inc.tile_counts();
+        for ty in 0..down {
+            for tx in 0..across {
+                let a = img_inc.tile(tx, ty).map(|t| t.bytes());
+                let b = img_fresh.tile(tx, ty).map(|t| t.bytes());
+                assert_eq!(
+                    a, b,
+                    "tile ({tx}, {ty}) differed between incremental and fresh"
+                );
+            }
+        }
+        // With mirror_u and mirror_v enabled, a dab at (0.25, 0.25) paints all 4 quadrants.
+        let tile_sz = kreate_scene::image::TILE;
+        let sample_red = |x: u32, y: u32| -> u8 {
+            let t = img_inc.tile(x / tile_sz, y / tile_sz).expect("tile");
+            let idx = (((y % tile_sz) * tile_sz + (x % tile_sz)) * 4) as usize;
+            t.bytes()[idx]
+        };
+        let painted_quadrants = [
+            sample_red(32, 32) > 50,
+            sample_red(96, 32) > 50,
+            sample_red(32, 96) > 50,
+            sample_red(96, 96) > 50,
+        ];
+        assert_eq!(
+            painted_quadrants,
+            [true, true, true, true],
+            "expected all 4 UV quadrants painted with U+V mirror: {painted_quadrants:?}"
+        );
     }
 }

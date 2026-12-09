@@ -1126,6 +1126,8 @@ struct App {
     /// `K` drawing a cut: the points clicked so far, in the world, and where
     /// the next click would put one.
     knife: Option<(Vec<DVec3>, Option<DVec3>)>,
+    /// `Z` while drawing a Knife cut: slice through both front and back faces.
+    knife_cut_through: bool,
     /// The sketch tools' state: see `kreate::sketching`.
     sketching: kreate::sketching::SketchUi,
     /// Sketch mode was asked for with no sketch to draw in: the plane menu
@@ -1452,6 +1454,7 @@ impl App {
             loop_cut_hover: None,
             loop_cut_seed: None,
             knife: None,
+            knife_cut_through: false,
             sketching: Default::default(),
             sketch_waiting: false,
             chat_record: None,
@@ -9583,6 +9586,7 @@ impl App {
         }
         self.end_loop_cut_hover();
         self.knife = Some((Vec::new(), None));
+        self.knife_cut_through = false;
         self.update_knife();
     }
 
@@ -9681,8 +9685,9 @@ impl App {
         preview.extend(hover);
         self.ui.knife_preview = preview;
         self.status(&format!(
-            "Knife  {} points — click on edges to cut, Enter to finish, Backspace to undo a point, Esc to cancel",
-            points.len()
+            "Knife  {} points [Cut-Through {}] — click edges to cut, Z toggle Cut-Through, Enter finish, Backspace undo, Esc cancel",
+            points.len(),
+            if self.knife_cut_through { "ON" } else { "OFF" }
         ));
         self.knife = Some((points, hover));
         self.redraw.set(RedrawReason::HOVER_CHANGED);
@@ -9690,6 +9695,7 @@ impl App {
 
     fn end_knife(&mut self, status: &str) {
         self.knife = None;
+        self.knife_cut_through = false;
         self.ui.knife_preview.clear();
         if !status.is_empty() {
             self.status(status);
@@ -9702,6 +9708,7 @@ impl App {
         let Some((points, _)) = self.knife.clone() else {
             return;
         };
+        let cut_through = self.knife_cut_through;
         self.end_knife("");
         if points.len() < 2 {
             self.status("Knife cancelled: click at least two points");
@@ -9724,6 +9731,7 @@ impl App {
         let mut params = PropertyMap::new();
         params.set("points", PropertyValue::Floats(flat));
         params.set("view", PropertyValue::Vec3(view.to_array()));
+        params.set("cut_through", PropertyValue::Bool(cut_through));
         self.run_op("mesh.knife", params);
     }
 
@@ -14882,6 +14890,8 @@ impl App {
         let color = self.ui.texture_paint.color;
         let ui_channel = self.ui.texture_paint.channel;
         let scalar_value = self.ui.texture_paint.value as f64;
+        let mirror_u = self.ui.texture_paint.mirror_u;
+        let mirror_v = self.ui.texture_paint.mirror_v;
         let Some(stroke) = self.texture_stroke.as_mut() else {
             return;
         };
@@ -14906,6 +14916,8 @@ impl App {
             params.set("color", PropertyValue::Vec3(color.map(|c| c as f64)));
             params.set("channel", PropertyValue::Enum(op_channel));
             params.set("value", PropertyValue::Float(scalar_value));
+            params.set("mirror_u", PropertyValue::Bool(mirror_u));
+            params.set("mirror_v", PropertyValue::Bool(mirror_v));
             ("paint.texture_stroke", params)
         };
         match stroke.session.as_mut() {
@@ -18219,6 +18231,11 @@ impl App {
                 }
                 KeyCode::Escape => {
                     self.end_knife("Knife cancelled");
+                    return;
+                }
+                KeyCode::KeyZ => {
+                    self.knife_cut_through = !self.knife_cut_through;
+                    self.update_knife();
                     return;
                 }
                 KeyCode::Backspace => {

@@ -104,6 +104,12 @@ pub struct NodeView {
     pub inputs: Vec<SocketView>,
     /// What family the node is in, for the colour of its header.
     pub family: Family,
+    /// Whether this node is muted (`M`): bypassed while keeping wires intact.
+    pub muted: bool,
+    /// Compact pass-through junction node (`Reroute`).
+    pub is_reroute: bool,
+    /// Non-interactive comment backdrop box (`Frame`): `(size, rgb_tint)`.
+    pub frame: Option<([f32; 2], [f32; 3])>,
 }
 
 /// Blender's header colours, by what a node does.
@@ -217,6 +223,10 @@ pub enum NodeEdit {
     },
     /// Open these group nodes back up: Alt+G.
     Ungroup {
+        nodes: Vec<u32>,
+    },
+    /// Toggle mute on these nodes: M.
+    Mute {
         nodes: Vec<u32>,
     },
 }
@@ -334,6 +344,7 @@ const HEADER: f32 = 24.0;
 const ROW: f32 = 22.0;
 const PAD: f32 = 6.0;
 const SOCKET_RADIUS: f32 = 5.0;
+const REROUTE_SIZE: f32 = 20.0;
 
 /// Which row each part of a node sits on: outputs, then fields, then inputs.
 fn rows(node: &NodeView) -> usize {
@@ -342,6 +353,20 @@ fn rows(node: &NodeView) -> usize {
 
 /// A node's box, in graph units.
 pub fn node_rect(node: &NodeView) -> Rect {
+    if node.is_reroute {
+        return Rect::from_min_size(
+            Pos2::new(node.position[0], node.position[1]),
+            Vec2::splat(REROUTE_SIZE),
+        );
+    }
+    if let Some((sz, _)) = node.frame {
+        let w = sz[0].max(120.0);
+        let h = sz[1].max(80.0);
+        return Rect::from_min_size(
+            Pos2::new(node.position[0], node.position[1]),
+            Vec2::new(w, h),
+        );
+    }
     let size = Vec2::new(NODE_WIDTH, HEADER + rows(node) as f32 * ROW + PAD);
     Rect::from_min_size(Pos2::new(node.position[0], node.position[1]), size)
 }
@@ -358,15 +383,23 @@ pub fn socket_position(view: &GraphView, end: End) -> Option<Pos2> {
             let node = view.nodes.get(n)?;
             (s < node.outputs.len()).then(|| {
                 let r = node_rect(node);
-                Pos2::new(r.max.x, r.min.y + row_middle(s))
+                if node.is_reroute {
+                    r.right_center()
+                } else {
+                    Pos2::new(r.max.x, r.min.y + row_middle(s))
+                }
             })
         }
         End::Input(n, s) => {
             let node = view.nodes.get(n)?;
             (s < node.inputs.len()).then(|| {
                 let r = node_rect(node);
-                let row = node.outputs.len() + node.fields.len() + s;
-                Pos2::new(r.min.x, r.min.y + row_middle(row))
+                if node.is_reroute {
+                    r.left_center()
+                } else {
+                    let row = node.outputs.len() + node.fields.len() + s;
+                    Pos2::new(r.min.x, r.min.y + row_middle(row))
+                }
             })
         }
     }
@@ -414,15 +447,26 @@ pub fn hit_socket(view: &GraphView, camera: &Camera, pointer: Pos2) -> Option<En
     best.map(|(_, end)| end)
 }
 
-/// The node under a screen point: the topmost, which is the last drawn.
+/// The node under a screen point: regular/reroute nodes sit above Frame
+/// backdrops, and within each layer the topmost (last drawn) wins.
 pub fn hit_node(view: &GraphView, camera: &Camera, pointer: Pos2) -> Option<usize> {
     (0..view.nodes.len())
         .rev()
-        .find(|n| camera.rect(node_rect(&view.nodes[*n])).contains(pointer))
+        .find(|n| {
+            view.nodes[*n].frame.is_none()
+                && camera.rect(node_rect(&view.nodes[*n])).contains(pointer)
+        })
+        .or_else(|| {
+            (0..view.nodes.len()).rev().find(|n| {
+                view.nodes[*n].frame.is_some()
+                    && camera.rect(node_rect(&view.nodes[*n])).contains(pointer)
+            })
+        })
 }
 
 /// Whether a wire may be dropped from `a` onto `b`: an output onto an input
-/// or the other way, of one type, between two different nodes.
+/// or the other way, of one type (or adapting a Reroute), between two
+/// different nodes.
 pub fn compatible(view: &GraphView, a: End, b: End) -> Option<(usize, usize, usize, usize)> {
     let (out, inp) = match (a, b) {
         (End::Output(on, os), End::Input(inn, is)) | (End::Input(inn, is), End::Output(on, os)) => {
@@ -433,9 +477,13 @@ pub fn compatible(view: &GraphView, a: End, b: End) -> Option<(usize, usize, usi
     if out.0 == inp.0 {
         return None;
     }
-    let from = view.nodes.get(out.0)?.outputs.get(out.1)?;
-    let to = view.nodes.get(inp.0)?.inputs.get(inp.1)?;
-    (from.ty == to.ty).then_some((out.0, out.1, inp.0, inp.1))
+    let from_node = view.nodes.get(out.0)?;
+    let to_node = view.nodes.get(inp.0)?;
+    let from = from_node.outputs.get(out.1)?;
+    let to = to_node.inputs.get(inp.1)?;
+    let reroute_adapts = to_node.is_reroute
+        || (from_node.is_reroute && !from_node.inputs.first().is_some_and(|i| i.connected));
+    (from.ty == to.ty || reroute_adapts).then_some((out.0, out.1, inp.0, inp.1))
 }
 
 /// The pan and zoom that fit every node in `size`.
@@ -550,6 +598,26 @@ pub fn node_editor(
         }
     };
 
+    // Frame comment backdrops sit behind wires and regular nodes.
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    for (n, node) in view.nodes.iter().enumerate() {
+        if node.frame.is_some() {
+            draw_frame_node(
+                ui,
+                &painter,
+                view,
+                n,
+                node,
+                &camera,
+                shown(n),
+                state,
+                &theme,
+                text,
+                &mut out,
+            );
+        }
+    }
+
     // Wires under the boxes.
     for link in &view.links {
         let (Some(a), Some(b)) = (
@@ -572,9 +640,11 @@ pub fn node_editor(
         );
     }
 
-    // The boxes, and the controls inside them.
-    let pointer = ui.input(|i| i.pointer.interact_pos());
+    // The boxes and reroute dots, and the controls inside them.
     for (n, node) in view.nodes.iter().enumerate() {
+        if node.frame.is_some() {
+            continue;
+        }
         draw_node(
             ui,
             &painter,
@@ -799,6 +869,7 @@ pub fn node_editor(
         let duplicate = whole && pressed_with(egui::Key::D, |m| m.shift);
         let group = whole && pressed_with(egui::Key::G, |m| m.command && !m.alt);
         let ungroup = whole && pressed_with(egui::Key::G, |m| m.alt && !m.command);
+        let mute = whole && pressed_with(egui::Key::M, |m| !m.shift && !m.alt && !m.command);
         // Copy and paste arrive as events of their own, not as key presses.
         let (copy, paste) = ui.input(|i| {
             (
@@ -837,6 +908,11 @@ pub fn node_editor(
                 nodes: sorted(state),
             });
             state.selected.clear();
+        }
+        if mute && !state.selected.is_empty() {
+            out.push(NodeEdit::Mute {
+                nodes: sorted(state),
+            });
         }
         if copy && !state.selected.is_empty() {
             out.push(NodeEdit::Copy {
@@ -1029,6 +1105,87 @@ fn segments_intersect(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_frame_node(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    view: &GraphView,
+    n: usize,
+    node: &NodeView,
+    camera: &Camera,
+    offset: Vec2,
+    state: &NodeEditorState,
+    theme: &theme::Theme,
+    text: &NodeText,
+    out: &mut Vec<NodeEdit>,
+) {
+    let Some((_, tint)) = node.frame else {
+        return;
+    };
+    let graph_rect = node_rect(node).translate(offset);
+    let r = camera.rect(graph_rect);
+    if !painter.clip_rect().intersects(r) {
+        return;
+    }
+    let z = camera.zoom;
+    let radius = (6.0 * z) as u8;
+    let rgb = [
+        (tint[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (tint[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (tint[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ];
+    let body_fill = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 58);
+    let header_fill = Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 145);
+    painter.rect_filled(r, radius, body_fill);
+    let header = Rect::from_min_size(r.min, Vec2::new(r.width(), HEADER * z));
+    painter.rect_filled(
+        header,
+        egui::CornerRadius {
+            nw: radius,
+            ne: radius,
+            sw: 0,
+            se: 0,
+        },
+        header_fill,
+    );
+    let font = egui::FontId::proportional(12.5 * z);
+    painter.text(
+        header.left_center() + Vec2::new(8.0 * z, 0.0),
+        egui::Align2::LEFT_CENTER,
+        &node.title,
+        font.clone(),
+        Color32::WHITE,
+    );
+    let selected = state.selected.contains(&n);
+    let outline = if selected {
+        Stroke::new(2.0, theme.accent)
+    } else {
+        Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(rgb[0], rgb[1], rgb[2], 180),
+        )
+    };
+    painter.rect_stroke(r, radius, outline, egui::StrokeKind::Outside);
+
+    // When selected and zoomed in enough, show compact resize/color controls along
+    // the top bar inside the Frame so users can adjust it in-place.
+    if selected && z >= 0.55 && !node.fields.is_empty() {
+        let count = node.fields.len().max(1) as f32;
+        let strip_y = graph_rect.min.y + HEADER + 4.0;
+        let pad = 8.0;
+        let total_w = (graph_rect.width() - pad * 2.0).max(60.0);
+        let gap = 6.0;
+        let item_w = ((total_w - gap * (count - 1.0)) / count).max(24.0);
+        for (i, field) in node.fields.iter().enumerate() {
+            let cell = camera.rect(Rect::from_min_size(
+                Pos2::new(graph_rect.min.x + pad + i as f32 * (item_w + gap), strip_y),
+                Vec2::new(item_w, ROW - 2.0),
+            ));
+            control(ui, cell, (n, i), field, &font, view, text, out);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_node(
     ui: &mut Ui,
     painter: &egui::Painter,
@@ -1048,9 +1205,43 @@ fn draw_node(
         return;
     }
     let z = camera.zoom;
+    let selected = state.selected.contains(&n);
+
+    // Compact circular junction dot for Reroute nodes.
+    if node.is_reroute {
+        let ty = node
+            .outputs
+            .first()
+            .or_else(|| node.inputs.first())
+            .map(|s| s.ty)
+            .unwrap_or(SocketType::Color);
+        let fill = if node.muted {
+            Color32::from_rgb(0x6e, 0x45, 0x45)
+        } else {
+            ty.color()
+        };
+        let stroke = if selected {
+            Stroke::new(2.0, theme.accent)
+        } else {
+            Stroke::new(1.25, Color32::BLACK)
+        };
+        painter.circle(r.center(), (REROUTE_SIZE * 0.38) * z, fill, stroke);
+        return;
+    }
+
     let radius = (5.0 * z) as u8;
-    painter.rect_filled(r, radius, theme.raised);
+    let body_fill = if node.muted {
+        theme.sunken
+    } else {
+        theme.raised
+    };
+    painter.rect_filled(r, radius, body_fill);
     let header = Rect::from_min_size(r.min, Vec2::new(r.width(), HEADER * z));
+    let header_fill = if node.muted {
+        Color32::from_rgb(0x5c, 0x35, 0x35)
+    } else {
+        node.family.header()
+    };
     painter.rect_filled(
         header,
         egui::CornerRadius {
@@ -1059,7 +1250,7 @@ fn draw_node(
             sw: 0,
             se: 0,
         },
-        node.family.header(),
+        header_fill,
     );
     let font = egui::FontId::proportional(12.5 * z);
     painter.text(
@@ -1067,11 +1258,25 @@ fn draw_node(
         egui::Align2::LEFT_CENTER,
         &node.title,
         font.clone(),
-        Color32::WHITE,
+        if node.muted {
+            Color32::from_rgb(0xcc, 0xbb, 0xbb)
+        } else {
+            Color32::WHITE
+        },
     );
-    let selected = state.selected.contains(&n);
+    if node.muted {
+        painter.text(
+            header.right_center() - Vec2::new(8.0 * z, 0.0),
+            egui::Align2::RIGHT_CENTER,
+            "M",
+            font.clone(),
+            Color32::from_rgb(0xf2, 0x74, 0x74),
+        );
+    }
     let outline = if selected {
         Stroke::new(2.0, theme.accent)
+    } else if node.muted {
+        Stroke::new(1.25, Color32::from_rgb(0xb8, 0x4b, 0x4b))
     } else {
         Stroke::new(1.0, theme.border)
     };
@@ -1308,6 +1513,9 @@ mod tests {
                     }],
                     inputs: vec![],
                     family: Family::Input,
+                    muted: false,
+                    is_reroute: false,
+                    frame: None,
                 },
                 NodeView {
                     title: "Surface".into(),
@@ -1320,6 +1528,9 @@ mod tests {
                         socket("Roughness", SocketType::Scalar),
                     ],
                     family: Family::Shader,
+                    muted: false,
+                    is_reroute: false,
+                    frame: None,
                 },
             ],
             links: vec![],
@@ -1818,6 +2029,64 @@ mod tests {
         );
         // Ctrl+RMB must not open the Add menu.
         assert!(rig.state.add_at.is_none());
+    }
+
+    #[test]
+    fn mute_key_reroute_and_frame_layering_work() {
+        let mut view = two();
+        // Add a Reroute node (currently typed as Color) and a Frame covering node 1.
+        view.nodes.push(NodeView {
+            title: "Reroute".into(),
+            position: [-100.0, 20.0],
+            outputs: vec![socket("", SocketType::Color)],
+            fields: vec![],
+            inputs: vec![socket("", SocketType::Color)],
+            family: Family::Converter,
+            muted: false,
+            is_reroute: true,
+            frame: None,
+        });
+        view.nodes.push(NodeView {
+            title: "Frame".into(),
+            position: [-20.0, -20.0],
+            outputs: vec![],
+            fields: vec![],
+            inputs: vec![],
+            family: Family::Group,
+            muted: false,
+            is_reroute: false,
+            frame: Some(([300.0, 220.0], [0.2, 0.3, 0.4])),
+        });
+
+        // Reroute adapts to Scalar output from node 0 despite currently being Color.
+        assert_eq!(
+            compatible(&view, End::Output(0, 0), End::Input(2, 0)),
+            Some((0, 0, 2, 0))
+        );
+
+        // Even though the Frame (index 3) is later in the list than node 1, clicking
+        // inside node 1 selects node 1, while clicking empty Frame area selects Frame 3.
+        let c = camera();
+        let on_surface = c.to_screen(node_rect(&view.nodes[1]).center());
+        assert_eq!(hit_node(&view, &c, on_surface), Some(1));
+        let on_frame_only = c.to_screen(Pos2::new(240.0, 160.0));
+        assert_eq!(hit_node(&view, &c, on_frame_only), Some(3));
+
+        // Pressing M with node 1 selected emits NodeEdit::Mute.
+        let mut rig = Rig::new(view);
+        let body = rig.camera().body_of(1);
+        rig.drag(body, body);
+        let edits = rig.frame(vec![
+            egui::Event::PointerMoved(body),
+            egui::Event::Key {
+                key: egui::Key::M,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(edits, vec![NodeEdit::Mute { nodes: vec![1] }]);
     }
 
     impl Camera {

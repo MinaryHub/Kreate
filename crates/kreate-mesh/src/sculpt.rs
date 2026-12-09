@@ -812,14 +812,28 @@ impl StrokeCache {
         // Who is under the brush, and how much. The snake hook takes hold of
         // the surface where it is now — it has been pulled along — and every
         // other brush where the stroke found it.
-        let mut under: Vec<(usize, f32)> = Vec::new();
-        if stroke.brush == Brush::SnakeHook {
-            for (i, p) in self.current.iter().enumerate() {
-                let d = p.distance(dab.centre);
-                let w = stroke.falloff.weight(d, dab.radius);
-                if w > 0.0 {
-                    under.push((i, w));
-                }
+        let mut under: Vec<(usize, f32)> = if stroke.brush == Brush::SnakeHook {
+            if self.current.len() >= 4096 {
+                use rayon::prelude::*;
+                self.current
+                    .par_iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        let d = p.distance(dab.centre);
+                        let w = stroke.falloff.weight(d, dab.radius);
+                        (w > 0.0).then_some((i, w))
+                    })
+                    .collect()
+            } else {
+                self.current
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        let d = p.distance(dab.centre);
+                        let w = stroke.falloff.weight(d, dab.radius);
+                        (w > 0.0).then_some((i, w))
+                    })
+                    .collect()
             }
         } else {
             let mut found = Vec::new();
@@ -827,18 +841,43 @@ impl StrokeCache {
                 .within(&self.original, dab.centre, dab.radius, |i, d| {
                     found.push((i, d))
                 });
-            for (i, d) in found {
-                let w = stroke.falloff.weight(d, dab.radius);
-                if w > 0.0 {
-                    under.push((i, w));
-                }
+            if found.len() >= 1024 {
+                use rayon::prelude::*;
+                found
+                    .into_par_iter()
+                    .filter_map(|(i, d)| {
+                        let w = stroke.falloff.weight(d, dab.radius);
+                        (w > 0.0).then_some((i, w))
+                    })
+                    .collect()
+            } else {
+                found
+                    .into_iter()
+                    .filter_map(|(i, d)| {
+                        let w = stroke.falloff.weight(d, dab.radius);
+                        (w > 0.0).then_some((i, w))
+                    })
+                    .collect()
             }
-        }
-        let under: Vec<(usize, f32)> = under
-            .into_iter()
-            .map(|(i, w)| (i, self.reach(i, w, &dab, stroke, sign, turn)))
-            .filter(|(_, w)| *w > 0.0)
-            .collect();
+        };
+        let under: Vec<(usize, f32)> = if under.len() >= 1024 {
+            use rayon::prelude::*;
+            under
+                .into_par_iter()
+                .filter_map(|(i, w)| {
+                    let rw = self.reach(i, w, &dab, stroke, sign, turn);
+                    (rw > 0.0).then_some((i, rw))
+                })
+                .collect()
+        } else {
+            under
+                .drain(..)
+                .filter_map(|(i, w)| {
+                    let rw = self.reach(i, w, &dab, stroke, sign, turn);
+                    (rw > 0.0).then_some((i, rw))
+                })
+                .collect()
+        };
         if under.is_empty() {
             return;
         }
@@ -893,7 +932,7 @@ pub(crate) fn displace<'n>(
     current: &mut [Vec3],
     original: &[Vec3],
     normal: &[Vec3],
-    near: impl Fn(usize) -> &'n [u32],
+    near: impl Fn(usize) -> &'n [u32] + Sync,
 ) -> bool {
     if under.is_empty() {
         return false;
@@ -1020,21 +1059,39 @@ fn smooth<'n>(
     under: &[(usize, f32)],
     strength: f32,
     current: &mut [Vec3],
-    near: &impl Fn(usize) -> &'n [u32],
+    near: &(impl Fn(usize) -> &'n [u32] + Sync),
 ) -> bool {
-    let next: Vec<(usize, Vec3)> = under
-        .iter()
-        .filter_map(|(i, w)| {
-            let w = w * strength;
-            let n = near(*i);
-            if w <= 0.0 || n.is_empty() {
-                return None;
-            }
-            let average =
-                n.iter().fold(Vec3::ZERO, |s, k| s + current[*k as usize]) / n.len() as f32;
-            Some((*i, current[*i].lerp(average, w)))
-        })
-        .collect();
+    let cur: &[Vec3] = current;
+    let next: Vec<(usize, Vec3)> = if under.len() >= 1024 {
+        use rayon::prelude::*;
+        under
+            .par_iter()
+            .filter_map(|(i, w)| {
+                let w = w * strength;
+                let n = near(*i);
+                if w <= 0.0 || n.is_empty() {
+                    return None;
+                }
+                let average =
+                    n.iter().fold(Vec3::ZERO, |s, k| s + cur[*k as usize]) / n.len() as f32;
+                Some((*i, cur[*i].lerp(average, w)))
+            })
+            .collect()
+    } else {
+        under
+            .iter()
+            .filter_map(|(i, w)| {
+                let w = w * strength;
+                let n = near(*i);
+                if w <= 0.0 || n.is_empty() {
+                    return None;
+                }
+                let average =
+                    n.iter().fold(Vec3::ZERO, |s, k| s + cur[*k as usize]) / n.len() as f32;
+                Some((*i, cur[*i].lerp(average, w)))
+            })
+            .collect()
+    };
     let moved = !next.is_empty();
     for (i, p) in next {
         current[i] = p;

@@ -174,6 +174,327 @@ pub fn knife(mesh: &mut BMesh, path: &[Vec3], view: Vec3) -> Result<Knife, BmErr
     Ok(out)
 }
 
+/// Result of slicing a mesh with a 3D plane via [`bisect`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BisectResult {
+    /// Vertices lying on the cut plane (newly created + existing).
+    pub cut_verts: Vec<VertId>,
+    /// Edges lying on the cut plane.
+    pub cut_edges: Vec<EdgeId>,
+    /// Cap faces created when `fill` is true and one half was cleared.
+    pub capped_faces: Vec<FaceId>,
+}
+
+/// Slices `mesh` along the plane through `plane_origin` with unit normal
+/// `plane_normal`. Optionally clears vertices/faces on the negative
+/// (`clear_inner`) or positive (`clear_outer`) side and caps resulting open
+/// loops on the cut plane (`fill`).
+pub fn bisect(
+    mesh: &mut BMesh,
+    plane_origin: Vec3,
+    plane_normal: Vec3,
+    clear_inner: bool,
+    clear_outer: bool,
+    fill: bool,
+) -> Result<BisectResult, BmError> {
+    let mut out = BisectResult::default();
+    let n = plane_normal.normalize_or_zero();
+    if n == Vec3::ZERO {
+        return Ok(out);
+    }
+    let eps = (extent(mesh).max(1e-6)) * 1e-4;
+    let signed_dist = |p: Vec3| (p - plane_origin).dot(n);
+
+    // 1. Split every edge strictly crossing the plane.
+    let edges: Vec<EdgeId> = mesh.edge_ids().collect();
+    let mut cut_verts: Vec<VertId> = Vec::new();
+    for e in edges {
+        let Some([a, b]) = mesh.edge_verts(e) else {
+            continue;
+        };
+        let (Some(pa), Some(pb)) = (mesh.position(a), mesh.position(b)) else {
+            continue;
+        };
+        let da = signed_dist(pa);
+        let db = signed_dist(pb);
+        if (da > eps && db < -eps) || (da < -eps && db > eps) {
+            let t = da / (da - db);
+            let hit = pa.lerp(pb, t);
+            for (_, v) in split_edge(mesh, e, &[hit])? {
+                cut_verts.push(v);
+            }
+        }
+    }
+    // Include pre-existing vertices that already lie on the plane.
+    for v in mesh.vert_ids() {
+        if let Some(p) = mesh.position(v) {
+            if signed_dist(p).abs() <= eps && !cut_verts.contains(&v) {
+                cut_verts.push(v);
+            }
+        }
+    }
+
+    // 2. Split every face that has vertices on both sides of the plane.
+    let faces: Vec<FaceId> = mesh.face_ids().collect();
+    for f in faces {
+        if mesh.face(f).is_none() {
+            continue;
+        }
+        let ring = mesh.face_verts(f);
+        let mut has_pos = false;
+        let mut has_neg = false;
+        let mut on_plane: Vec<VertId> = Vec::new();
+        for &v in &ring {
+            let Some(p) = mesh.position(v) else {
+                continue;
+            };
+            let d = signed_dist(p);
+            if d > eps {
+                has_pos = true;
+            } else if d < -eps {
+                has_neg = true;
+            } else {
+                on_plane.push(v);
+            }
+        }
+        if has_pos && has_neg && on_plane.len() >= 2 {
+            // Order cut vertices along the plane's intersection line with the face
+            // so even non-convex faces split cleanly pairwise.
+            let fn_dir = mesh.face_normal(f).normalize_or_zero();
+            let line_dir = fn_dir.cross(n).normalize_or_zero();
+            if line_dir != Vec3::ZERO {
+                on_plane.sort_by(|a, b| {
+                    let pa = mesh.position(*a).unwrap_or(Vec3::ZERO).dot(line_dir);
+                    let pb = mesh.position(*b).unwrap_or(Vec3::ZERO).dot(line_dir);
+                    pa.total_cmp(&pb)
+                });
+            }
+            for pair in on_plane.as_chunks::<2>().0 {
+                let _ = split_face(mesh, &[pair[0], pair[1]])?;
+            }
+        }
+    }
+
+    // 3. Optionally clear inner (d < -eps) or outer (d > eps) half.
+    if clear_inner || clear_outer {
+        let drop_verts: Vec<VertId> = mesh
+            .vert_ids()
+            .filter(|&v| {
+                mesh.position(v).is_some_and(|p| {
+                    let d = signed_dist(p);
+                    (clear_inner && d < -eps) || (clear_outer && d > eps)
+                })
+            })
+            .collect();
+        for v in drop_verts {
+            mesh.remove_vert(v);
+        }
+    }
+
+    // 4. Collect surviving cut vertices and cut edges on the plane.
+    cut_verts.retain(|v| mesh.vert(*v).is_some());
+    let mut cut_edges: Vec<EdgeId> = Vec::new();
+    for e in mesh.edge_ids() {
+        if let Some([a, b]) = mesh.edge_verts(e) {
+            if let (Some(pa), Some(pb)) = (mesh.position(a), mesh.position(b)) {
+                if signed_dist(pa).abs() <= eps && signed_dist(pb).abs() <= eps {
+                    cut_edges.push(e);
+                }
+            }
+        }
+    }
+
+    // 5. Optionally cap closed boundary loops lying on the cut plane.
+    if fill && (clear_inner ^ clear_outer) {
+        let boundary: Vec<EdgeId> = cut_edges
+            .iter()
+            .copied()
+            .filter(|&e| mesh.edge_face_count(e) == 1)
+            .collect();
+        let mut used = vec![false; boundary.len()];
+        for start_i in 0..boundary.len() {
+            if used[start_i] {
+                continue;
+            }
+            let Some([v0, v1]) = mesh.edge_verts(boundary[start_i]) else {
+                continue;
+            };
+            used[start_i] = true;
+            let mut loop_verts = vec![v0, v1];
+            loop {
+                let tail = *loop_verts.last().unwrap();
+                if tail == v0 {
+                    loop_verts.pop();
+                    break;
+                }
+                let next = boundary.iter().enumerate().find(|(j, &e)| {
+                    !used[*j]
+                        && mesh
+                            .edge_verts(e)
+                            .is_some_and(|[a, b]| a == tail || b == tail)
+                });
+                let Some((j, &e)) = next else {
+                    break;
+                };
+                used[j] = true;
+                let [a, b] = mesh.edge_verts(e).unwrap();
+                let other = if a == tail { b } else { a };
+                loop_verts.push(other);
+            }
+            if loop_verts.len() >= 3 && mesh.edge_between(*loop_verts.last().unwrap(), v0).is_some()
+            {
+                // Orient cap outward toward the cleared half.
+                let want_normal = if clear_outer { n } else { -n };
+                let mut fn_newell = Vec3::ZERO;
+                for i in 0..loop_verts.len() {
+                    let pa = mesh.position(loop_verts[i]).unwrap_or(Vec3::ZERO);
+                    let pb = mesh
+                        .position(loop_verts[(i + 1) % loop_verts.len()])
+                        .unwrap_or(Vec3::ZERO);
+                    fn_newell += pa.cross(pb);
+                }
+                if fn_newell.dot(want_normal) < 0.0 {
+                    loop_verts.reverse();
+                }
+                if let Ok(cap) = mesh.add_face(&loop_verts) {
+                    out.capped_faces.push(cap);
+                }
+            }
+        }
+    }
+
+    mesh.select_none();
+    for &e in &cut_edges {
+        if mesh.edge(e).is_some() {
+            mesh.set_edge_selected(e, true);
+        }
+    }
+    mesh.flush_selection(SelectMode::Edge);
+    out.cut_verts = cut_verts;
+    out.cut_edges = cut_edges;
+    Ok(out)
+}
+
+/// Cuts straight through both front and back faces of `mesh` along each segment
+/// of `path` extruded along `view` (Blender's Knife Cut-Through, `Z`).
+pub fn knife_cut_through(mesh: &mut BMesh, path: &[Vec3], view: Vec3) -> Result<Knife, BmError> {
+    let mut out = Knife::default();
+    let v_dir = view.normalize_or_zero();
+    if path.len() < 2 || v_dir == Vec3::ZERO {
+        return Ok(out);
+    }
+    let eps = extent(mesh).max(1e-6) * 1e-4;
+
+    for pair in path.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let seg = b - a;
+        // Project segment perpendicular to the view direction so the slab bounds
+        // match the screen-space stroke segment regardless of depth differences.
+        let seg_perp = seg - v_dir * seg.dot(v_dir);
+        let seg_len = seg_perp.length();
+        if seg_len <= eps {
+            continue;
+        }
+        let seg_u = seg_perp / seg_len;
+        let plane_n = seg_u.cross(v_dir).normalize_or_zero();
+        if plane_n == Vec3::ZERO {
+            continue;
+        }
+        let plane_d = |p: Vec3| (p - a).dot(plane_n);
+        let slab_t = |p: Vec3| (p - a).dot(seg_u);
+
+        let edges: Vec<EdgeId> = mesh.edge_ids().collect();
+        let mut seg_verts: Vec<VertId> = Vec::new();
+        for e in edges {
+            let Some([v0, v1]) = mesh.edge_verts(e) else {
+                continue;
+            };
+            let (Some(p0), Some(p1)) = (mesh.position(v0), mesh.position(v1)) else {
+                continue;
+            };
+            let d0 = plane_d(p0);
+            let d1 = plane_d(p1);
+            if (d0 > eps && d1 < -eps) || (d0 < -eps && d1 > eps) {
+                let t = d0 / (d0 - d1);
+                let hit = p0.lerp(p1, t);
+                let st = slab_t(hit);
+                if st >= -eps && st <= seg_len + eps {
+                    for (_, v) in split_edge(mesh, e, &[hit])? {
+                        seg_verts.push(v);
+                        if !out.verts.contains(&v) {
+                            out.verts.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        for v in mesh.vert_ids() {
+            if let Some(p) = mesh.position(v) {
+                let st = slab_t(p);
+                if plane_d(p).abs() <= eps && st >= -eps && st <= seg_len + eps {
+                    if !seg_verts.contains(&v) {
+                        seg_verts.push(v);
+                    }
+                    if !out.verts.contains(&v) {
+                        out.verts.push(v);
+                    }
+                }
+            }
+        }
+        let faces: Vec<FaceId> = mesh.face_ids().collect();
+        for f in faces {
+            if mesh.face(f).is_none() {
+                continue;
+            }
+            let ring = mesh.face_verts(f);
+            let mut has_pos = false;
+            let mut has_neg = false;
+            let mut on_seg: Vec<VertId> = Vec::new();
+            for &v in &ring {
+                let Some(p) = mesh.position(v) else {
+                    continue;
+                };
+                let d = plane_d(p);
+                if d > eps {
+                    has_pos = true;
+                } else if d < -eps {
+                    has_neg = true;
+                } else if slab_t(p) >= -eps && slab_t(p) <= seg_len + eps {
+                    on_seg.push(v);
+                }
+            }
+            if has_pos && has_neg && on_seg.len() >= 2 {
+                on_seg.sort_by(|va, vb| {
+                    let ta = mesh.position(*va).map(slab_t).unwrap_or(0.0);
+                    let tb = mesh.position(*vb).map(slab_t).unwrap_or(0.0);
+                    ta.total_cmp(&tb)
+                });
+                for chunk in on_seg.as_chunks::<2>().0 {
+                    if let Some([fa, fb]) = split_face(mesh, &[chunk[0], chunk[1]])? {
+                        out.faces.push(fa);
+                        out.faces.push(fb);
+                    }
+                }
+            }
+        }
+    }
+
+    out.faces.retain(|f| mesh.face(*f).is_some());
+    mesh.select_none();
+    for &va in &out.verts {
+        for &vb in &out.verts {
+            if va < vb {
+                if let Some(e) = mesh.edge_between(va, vb) {
+                    mesh.set_edge_selected(e, true);
+                }
+            }
+        }
+    }
+    mesh.flush_selection(SelectMode::Edge);
+    Ok(out)
+}
+
 /// The diagonal of the mesh's bounds: the yardstick for "close enough".
 fn extent(mesh: &BMesh) -> f32 {
     let mut lo = Vec3::splat(f32::MAX);
@@ -655,5 +976,42 @@ mod tests {
         .unwrap();
         m.assert_valid();
         assert!(m.num_faces() >= before + 2, "{}", m.num_faces());
+    }
+
+    #[test]
+    fn bisect_splits_cube_clears_outer_and_caps_manifold_hole() {
+        let mut m = BMesh::from_mesh_data(&primitives::cube(2.0));
+        let res = bisect(&mut m, Vec3::ZERO, Vec3::Z, false, true, true).unwrap();
+        m.assert_valid();
+        assert_eq!(res.cut_verts.len(), 4);
+        assert_eq!(res.cut_edges.len(), 4);
+        assert_eq!(res.capped_faces.len(), 1);
+        // Half-cube has 6 closed manifold faces (bottom, 4 side halves, 1 cap)
+        // and all vertices have z <= 1e-4.
+        assert_eq!(m.num_faces(), 6);
+        for v in m.vert_ids() {
+            assert!(m.position(v).unwrap().z <= 1e-3);
+        }
+    }
+
+    #[test]
+    fn knife_cut_through_slices_front_and_back_of_cube() {
+        let mut m = BMesh::from_mesh_data(&primitives::cube(2.0));
+        let before = m.num_faces();
+        // Cut horizontally across the cube looking along +Y: must slice front, back, left, right!
+        let res = knife_cut_through(
+            &mut m,
+            &[Vec3::new(-1.5, -1.0, 0.0), Vec3::new(1.5, -1.0, 0.0)],
+            Vec3::Y,
+        )
+        .unwrap();
+        m.assert_valid();
+        assert!(
+            m.num_faces() == before + 4,
+            "expected all 4 side faces (front, back, left, right) split, got {} -> {}",
+            before,
+            m.num_faces()
+        );
+        assert!(res.verts.len() >= 4);
     }
 }

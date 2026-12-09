@@ -51,14 +51,63 @@ pub fn from_bmesh(bm: &BMesh) -> Option<UvData> {
                 .map(|i| pins.and_then(|f| f.get(i)).copied().unwrap_or(false))
                 .collect()
         },
+        stretch: Vec::with_capacity(bm.num_faces()),
     };
 
     data.offsets.push(0);
+    let mut area_3d: Vec<f64> = Vec::with_capacity(bm.num_faces());
+    let mut area_uv: Vec<f64> = Vec::with_capacity(bm.num_faces());
+    let mut total_3d = 0.0f64;
+    let mut total_uv = 0.0f64;
     for f in bm.face_ids() {
-        for l in bm.face_loops(f) {
-            data.corners.push(l.index());
+        let loops = bm.face_loops(f);
+        let mut pts = Vec::with_capacity(loops.len());
+        let mut fuvs = Vec::with_capacity(loops.len());
+        for l in &loops {
+            let slot = l.index();
+            data.corners.push(slot);
+            if let Some(p) = bm.loop_vert(*l).and_then(|v| bm.vert(v)).map(|v| v.co) {
+                pts.push(p);
+            }
+            fuvs.push(uvs.get(slot as usize).copied().unwrap_or_default());
         }
         data.offsets.push(data.corners.len() as u32);
+        let mut a3 = 0.0f64;
+        if pts.len() >= 3 {
+            let p0 = pts[0];
+            for i in 1..pts.len() - 1 {
+                a3 += 0.5 * (pts[i] - p0).cross(pts[i + 1] - p0).length() as f64;
+            }
+        }
+        let mut au = 0.0f64;
+        if fuvs.len() >= 3 {
+            let u0 = fuvs[0];
+            for i in 1..fuvs.len() - 1 {
+                let d1 = fuvs[i] - u0;
+                let d2 = fuvs[i + 1] - u0;
+                au += 0.5 * (d1.x * d2.y - d1.y * d2.x).abs() as f64;
+            }
+        }
+        total_3d += a3;
+        total_uv += au;
+        area_3d.push(a3);
+        area_uv.push(au);
+    }
+    if total_3d > 1e-12 && total_uv > 1e-12 {
+        for (a3, au) in area_3d.into_iter().zip(area_uv) {
+            let n3 = a3 / total_3d;
+            let nu = au / total_uv;
+            let s = if n3 <= 1e-12 && nu <= 1e-12 {
+                0.0
+            } else if n3 <= 1e-12 || nu <= 1e-12 {
+                1.0
+            } else {
+                (1.0 - (n3 / nu).min(nu / n3)).clamp(0.0, 1.0)
+            };
+            data.stretch.push(s as f32);
+        }
+    } else {
+        data.stretch.resize(area_3d.len(), 0.0);
     }
     Some(data)
 }

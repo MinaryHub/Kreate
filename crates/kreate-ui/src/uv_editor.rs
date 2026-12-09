@@ -45,6 +45,9 @@ pub struct UvView<'a> {
     pub corners: &'a [u32],
     /// Which corners are pinned, by corner slot. May be shorter than `uvs`.
     pub pinned: &'a [bool],
+    /// Per-face UV area distortion in `[0, 1]` (0 = distortion-free, 1 = severe
+    /// stretch/compression). May be empty.
+    pub stretch: &'a [f32],
 }
 
 impl UvView<'_> {
@@ -92,6 +95,7 @@ pub struct UvData {
     pub offsets: Vec<u32>,
     pub corners: Vec<u32>,
     pub pinned: Vec<bool>,
+    pub stretch: Vec<f32>,
 }
 
 impl UvData {
@@ -102,6 +106,7 @@ impl UvData {
             offsets: &self.offsets,
             corners: &self.corners,
             pinned: &self.pinned,
+            stretch: &self.stretch,
         }
     }
 }
@@ -134,6 +139,8 @@ pub struct UvState {
     pub sticky: bool,
     /// Draws an 8×8 UV checker grid inside the `[0, 1]` unit square.
     pub checker: bool,
+    /// Draws per-face UV stretch heatmap overlay (blue = low, red = high).
+    pub show_stretch: bool,
     /// Active material's base-colour texture to display behind the UV wires.
     pub texture: Option<egui::TextureId>,
 }
@@ -150,6 +157,7 @@ impl Default for UvState {
             band_deselect: false,
             sticky: true,
             checker: false,
+            show_stretch: false,
             texture: None,
         }
     }
@@ -349,20 +357,95 @@ pub fn uv_editor(
     // --- drawing ------------------------------------------------------------
     draw_unit_square(&painter, state, rect, &theme);
     let detail = detail_for(view.uvs.len(), rect);
+    let (uv_min, uv_max) = visible_uv_bounds(state, rect);
+    let clip_expanded = rect.expand(6.0);
+
+    // Optional UV stretch heatmap overlay (batched into a single egui::Mesh).
+    if state.show_stretch && !view.stretch.is_empty() {
+        let mut mesh = egui::Mesh::default();
+        let mut poly: Vec<Pos2> = Vec::with_capacity(8);
+        for face in 0..view.face_count() {
+            let slots = view.face(face);
+            if slots.len() < 3 {
+                continue;
+            }
+            let mut fmin = Vec2::splat(f32::INFINITY);
+            let mut fmax = Vec2::splat(f32::NEG_INFINITY);
+            poly.clear();
+            let mut valid = true;
+            for &slot in slots {
+                let Some(uv) = view.uv(slot) else {
+                    valid = false;
+                    break;
+                };
+                fmin = fmin.min(uv);
+                fmax = fmax.max(uv);
+                poly.push(to_screen(state, rect, uv));
+            }
+            if !valid
+                || fmax.x < uv_min.x
+                || fmin.x > uv_max.x
+                || fmax.y < uv_min.y
+                || fmin.y > uv_max.y
+            {
+                continue;
+            }
+            let s = view.stretch.get(face).copied().unwrap_or(0.0);
+            let col = stretch_color(s);
+            let base = mesh.vertices.len() as u32;
+            for &p in &poly {
+                mesh.colored_vertex(p, col);
+            }
+            for i in 1..poly.len() - 1 {
+                mesh.add_triangle(base, base + i as u32, base + i as u32 + 1);
+            }
+        }
+        if !mesh.indices.is_empty() {
+            painter.add(egui::Shape::mesh(mesh));
+        }
+    }
 
     if detail.draw_edges {
         let wire = theme.border_strong;
+        let skip_subpixel = view.face_count() > 10_000;
+        let mut seen_edges: std::collections::HashSet<(i32, i32, i32, i32)> =
+            std::collections::HashSet::with_capacity(view.corners.len().min(65_536));
         for face in 0..view.face_count() {
             let slots = view.face(face);
+            let n = slots.len();
+            if n < 2 {
+                continue;
+            }
             for (i, slot) in slots.iter().enumerate() {
-                let next = slots[(i + 1) % slots.len()];
+                let next = slots[(i + 1) % n];
                 let (Some(a), Some(b)) = (view.uv(*slot), view.uv(next)) else {
                     continue;
                 };
-                painter.line_segment(
-                    [to_screen(state, rect, a), to_screen(state, rect, b)],
-                    Stroke::new(1.0, wire),
-                );
+                // Frustum cull edge against visible UV bounds.
+                if a.x.max(b.x) < uv_min.x
+                    || a.x.min(b.x) > uv_max.x
+                    || a.y.max(b.y) < uv_min.y
+                    || a.y.min(b.y) > uv_max.y
+                {
+                    continue;
+                }
+                let pa = to_screen(state, rect, a);
+                let pb = to_screen(state, rect, b);
+                if skip_subpixel && (pb - pa).length_sq() < 0.5625 {
+                    continue;
+                }
+                // Deduplicate undirected shared edges at half-pixel resolution.
+                let ka = ((pa.x * 2.0).round() as i32, (pa.y * 2.0).round() as i32);
+                let kb = ((pb.x * 2.0).round() as i32, (pb.y * 2.0).round() as i32);
+                let key = if ka <= kb {
+                    (ka.0, ka.1, kb.0, kb.1)
+                } else {
+                    (kb.0, kb.1, ka.0, ka.1)
+                };
+                if !seen_edges.insert(key) {
+                    continue;
+                }
+                painter.line_segment([pa, pb], Stroke::new(1.0, wire));
             }
         }
     }
@@ -379,9 +462,12 @@ pub fn uv_editor(
                     let Some(uv) = view.uv(*slot) else {
                         continue;
                     };
+                    let at = to_screen(state, rect, uv);
+                    if !clip_expanded.contains(at) {
+                        continue;
+                    }
                     let colour = if pass { theme.accent } else { theme.text_dim };
                     let size = if pass { 3.5 } else { 2.5 };
-                    let at = to_screen(state, rect, uv);
                     painter.circle_filled(at, size, colour);
                     // A pin is a red square around the dot, as Blender draws it.
                     if view.is_pinned(*slot) {
@@ -598,6 +684,37 @@ fn centred_note(ui: &mut Ui, rect: Rect, message: &str, colour: egui::Color32) {
     painter.galley(at, galley, colour);
 }
 
+/// Visible UV rectangle for frustum culling against the viewport `rect`.
+pub fn visible_uv_bounds(state: &UvState, rect: Rect) -> (Vec2, Vec2) {
+    let tl = to_uv(state, rect, rect.min);
+    let br = to_uv(state, rect, rect.max);
+    let uv_min = Vec2::new(tl.x.min(br.x), tl.y.min(br.y));
+    let uv_max = Vec2::new(tl.x.max(br.x), tl.y.max(br.y));
+    (uv_min, uv_max)
+}
+
+/// Maps normalized per-face UV stretch in `[0, 1]` to a translucent heatmap
+/// colour (blue = distortion-free, cyan/green = mild, yellow/red = severe).
+pub fn stretch_color(stretch: f32) -> egui::Color32 {
+    let t = stretch.clamp(0.0, 1.0);
+    const STOPS: [[f32; 3]; 5] = [
+        [28.0, 74.0, 212.0],  // 0.00 blue
+        [24.0, 186.0, 214.0], // 0.25 cyan
+        [54.0, 206.0, 86.0],  // 0.50 green
+        [238.0, 206.0, 36.0], // 0.75 yellow
+        [228.0, 48.0, 42.0],  // 1.00 red
+    ];
+    let scaled = t * 4.0;
+    let idx = (scaled.floor() as usize).min(3);
+    let frac = scaled - idx as f32;
+    let a = STOPS[idx];
+    let b = STOPS[idx + 1];
+    let r = (a[0] + (b[0] - a[0]) * frac).round() as u8;
+    let g = (a[1] + (b[1] - a[1]) * frac).round() as u8;
+    let bl = (a[2] + (b[2] - a[2]) * frac).round() as u8;
+    egui::Color32::from_rgba_unmultiplied(r, g, bl, 135)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,7 +742,28 @@ mod tests {
             offsets,
             corners,
             pinned: &[],
+            stretch: &[],
         }
+    }
+
+    #[test]
+    fn stretch_heatmap_goes_from_blue_to_red_and_bounds_match_viewport() {
+        let low = stretch_color(0.0);
+        let high = stretch_color(1.0);
+        assert!(
+            low.b() > low.r() * 3,
+            "zero stretch should be blue: {low:?}"
+        );
+        assert!(
+            high.r() > high.b() * 3,
+            "max stretch should be red: {high:?}"
+        );
+
+        let mut state = UvState::default();
+        let rect = panel();
+        frame_unit_square(&mut state, rect);
+        let (uv_min, uv_max) = visible_uv_bounds(&state, rect);
+        assert!(uv_min.x < 0.0 && uv_min.y < 0.0 && uv_max.x > 1.0 && uv_max.y > 1.0);
     }
 
     fn panel() -> Rect {

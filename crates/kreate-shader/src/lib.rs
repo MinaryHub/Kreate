@@ -296,12 +296,30 @@ pub fn compile_with(
         10,
         &format!("material.values[{}].y", surface_slot + 5),
     )?;
+    let coat_roughness = out.input_expr(
+        output,
+        11,
+        &format!("material.values[{}].z", surface_slot + 3),
+    )?;
+    let specular = out.input_expr(
+        output,
+        12,
+        &format!("material.values[{}].x", surface_slot + 3),
+    )?;
+    let ior = out.input_expr(
+        output,
+        13,
+        &format!("material.values[{}].y", surface_slot + 2),
+    )?;
+    let sheen_color = out.input_expr(
+        output,
+        14,
+        &format!("material.values[{}].rgb", surface_slot + 4),
+    )?;
     let _ = writeln!(
         wgsl,
-        "    s.ior = max(material.values[{0}].y, 1.0);\n    s.specular = max(material.values[{1}].x, 0.0);\n    s.coat = clamp({coat}, 0.0, 1.0);\n    s.coat_roughness = clamp(material.values[{1}].z, 0.02, 1.0);\n    s.sheen_roughness = clamp(material.values[{1}].w, 0.02, 1.0);\n    s.sheen_color = max(material.values[{2}].rgb, vec3<f32>(0.0));\n    s.anisotropy = clamp({anisotropy}, 0.0, 1.0);\n    s.anisotropy_rotation = material.values[{3}].x;\n    s.subsurface = clamp({subsurface}, 0.0, 1.0);\n    s.subsurface_radius = max(material.values[{3}].z, 0.0);\n    s.attenuation_distance = max(material.values[{3}].w, 0.0);\n    s.subsurface_color = clamp(material.values[{4}].rgb, vec3<f32>(0.0), vec3<f32>(1.0));\n    s.attenuation_color = clamp(material.values[{5}].rgb, vec3<f32>(0.0), vec3<f32>(1.0));",
-        surface_slot + 2,
+        "    s.ior = max({ior}, 1.0);\n    s.specular = max({specular}, 0.0);\n    s.coat = clamp({coat}, 0.0, 1.0);\n    s.coat_roughness = clamp({coat_roughness}, 0.02, 1.0);\n    s.sheen_roughness = clamp(material.values[{0}].w, 0.02, 1.0);\n    s.sheen_color = max({sheen_color}, vec3<f32>(0.0));\n    s.anisotropy = clamp({anisotropy}, 0.0, 1.0);\n    s.anisotropy_rotation = material.values[{1}].x;\n    s.subsurface = clamp({subsurface}, 0.0, 1.0);\n    s.subsurface_radius = max(material.values[{1}].z, 0.0);\n    s.attenuation_distance = max(material.values[{1}].w, 0.0);\n    s.subsurface_color = clamp(material.values[{2}].rgb, vec3<f32>(0.0), vec3<f32>(1.0));\n    s.attenuation_color = clamp(material.values[{3}].rgb, vec3<f32>(0.0), vec3<f32>(1.0));",
         surface_slot + 3,
-        surface_slot + 4,
         surface_slot + 5,
         surface_slot + 6,
         surface_slot + 7,
@@ -603,6 +621,9 @@ impl Emitter<'_> {
                 self.constants.push([0.0; 4]);
                 let c = self.input_expr(node, 0, "vec3<f32>(0.0)")?;
                 let _ = writeln!(self.body, "    let n{node} = vec3<f32>(1.0) - {c};");
+            }
+            NodeKind::Reroute { .. } | NodeKind::Frame { .. } => {
+                self.constants.push([0.0; 4]);
             }
             NodeKind::Bump { strength, distance } => {
                 self.constants.push([strength, distance, 0.0, 0.0]);
@@ -996,6 +1017,19 @@ impl Emitter<'_> {
         socket: usize,
         fallback: &str,
     ) -> Result<String, CompileError> {
+        self.input_expr_depth(node, socket, fallback, 0)
+    }
+
+    fn input_expr_depth(
+        &self,
+        node: usize,
+        socket: usize,
+        fallback: &str,
+        depth: usize,
+    ) -> Result<String, CompileError> {
+        if depth > 64 {
+            return Ok(fallback.to_string());
+        }
         let Some(link) = self.graph.incoming(node, socket) else {
             return Ok(fallback.to_string());
         };
@@ -1009,6 +1043,14 @@ impl Emitter<'_> {
             .outputs()
             .get(link.from_socket)
             .ok_or(CompileError::BrokenLink)?;
+        if from.muted || matches!(from.kind, NodeKind::Reroute { .. }) {
+            // Bypass: forward the first input socket matching the requested output type,
+            // or fall back to the downstream socket's own default value.
+            if let Some(in_idx) = from.kind.inputs().iter().position(|&s| s == kind) {
+                return self.input_expr_depth(link.from_node, in_idx, fallback, depth + 1);
+            }
+            return Ok(fallback.to_string());
+        }
         Ok(match (&from.kind, kind) {
             // An image's two outputs come out of one sample, which is why the
             // statement names the whole `vec4` and the sockets slice it.
@@ -2596,6 +2638,88 @@ mod map_tests {
         }
         let boxed = compile(&graph).expect("Box projection with wired Vector compiles");
         assert!(boxed.wgsl.contains(&format!("let n{img}_p = (n{map}) *")));
+    }
+
+    #[test]
+    fn muted_reroute_frame_and_expanded_surface_sockets_compile() {
+        use kreate_scene::shader::{Link, Node};
+        let mut graph = ShaderGraph::for_material(&kreate_scene::Material::default());
+        let color = graph
+            .add_node(Node::new(
+                "C",
+                NodeKind::Color(kreate_math::SceneRgb::new(0.2, 0.5, 0.8)),
+            ))
+            .unwrap();
+        let inv = graph.add_node(Node::new("Inv", NodeKind::Invert)).unwrap();
+        let reroute = graph
+            .add_node(Node::new("R", NodeKind::new_of("reroute").unwrap()))
+            .unwrap();
+        let _frame = graph
+            .add_node(Node::new("Notes", NodeKind::new_of("frame").unwrap()))
+            .unwrap();
+        let val = graph
+            .add_node(Node::new("V", NodeKind::Value(0.25)))
+            .unwrap();
+        let val_reroute = graph
+            .add_node(Node::new("VR", NodeKind::new_of("reroute").unwrap()))
+            .unwrap();
+
+        graph
+            .link(Link {
+                from_node: color,
+                from_socket: 0,
+                to_node: inv,
+                to_socket: 0,
+            })
+            .unwrap();
+        graph
+            .link(Link {
+                from_node: inv,
+                from_socket: 0,
+                to_node: reroute,
+                to_socket: 0,
+            })
+            .unwrap();
+        graph
+            .link(Link {
+                from_node: reroute,
+                from_socket: 0,
+                to_node: 0,
+                to_socket: 0,
+            })
+            .unwrap();
+        // Auto-adapt val_reroute to Socket::Scalar and wire to Surface socket 11 (Coat Roughness).
+        graph
+            .link(Link {
+                from_node: val,
+                from_socket: 0,
+                to_node: val_reroute,
+                to_socket: 0,
+            })
+            .unwrap();
+        graph
+            .link(Link {
+                from_node: val_reroute,
+                from_socket: 0,
+                to_node: 0,
+                to_socket: 11,
+            })
+            .unwrap();
+
+        let unmuted = compile(&graph).expect("unmuted reroute + coat roughness compiles");
+        assert!(unmuted.wgsl.contains(&format!("s.base_color = n{inv};")));
+        assert!(unmuted
+            .wgsl
+            .contains(&format!("s.coat_roughness = clamp(n{val}, 0.02, 1.0);")));
+
+        // Muting `inv` bypasses Invert and feeds `color` straight to Surface.base_color!
+        graph.nodes[inv].muted = true;
+        let muted = compile(&graph).expect("muted invert bypass compiles");
+        assert!(
+            muted.wgsl.contains(&format!("s.base_color = n{color};")),
+            "expected muted Invert to bypass to Color node:\n{}",
+            muted.wgsl
+        );
     }
 }
 

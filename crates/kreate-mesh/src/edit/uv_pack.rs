@@ -226,25 +226,7 @@ pub fn pack(mesh: &mut BMesh, layer: &str, islands: &[Vec<LoopId>], margin: f32)
         return 0;
     }
 
-    // --- shelf-pack, tallest first -----------------------------------------
-    //
-    // Tallest first, because a shelf is as tall as its tallest member: a tall
-    // island on a shelf of short ones wastes the difference across the whole
-    // row. That is the standard result for shelf packing, and it is why the
-    // sort is here.
-    //
-    // **It is not measured.** Reversing this order changes the fill ratio by
-    // nothing at all on a cube, a slab, a sixteen- and a forty-eight-sided
-    // cylinder, and a sphere — the layouts come out identical, because with
-    // one to six islands the strip width decides everything and the order
-    // decides nothing. The sort is kept because it is correct for the case it
-    // is for — a character with forty pieces of varied height — and that case
-    // is not in these tests. Anyone tempted to trust it should know it rests
-    // on the literature and not on a test here.
-    //
-    // Deterministic either way, which *is* tested: an artist who repacks twice
-    // must get the same layout, or a texture already painted against it is
-    // invalidated.
+    // --- shelf-pack baseline, tallest first --------------------------------
     let order = {
         let mut idx: Vec<usize> = (0..placed.len()).collect();
         idx.sort_by(|a, b| {
@@ -259,24 +241,9 @@ pub fn pack(mesh: &mut BMesh, layer: &str, islands: &[Vec<LoopId>], margin: f32)
         idx
     };
 
-    // A strip about as wide as the total area is deep. Squarish shelves waste
-    // less than a very wide or very tall strip, and the whole thing is scaled
-    // to fit afterwards, so the absolute width is arbitrary.
     let total_area: f32 = placed.iter().map(|p| p.size.x * p.size.y).sum();
     let widest = placed.iter().map(|p| p.size.x).fold(0.0, f32::max);
     let strip = total_area.sqrt().max(widest).max(f32::MIN_POSITIVE);
-
-    // The gap goes *between* the islands, in layout units, so that scaling
-    // the whole layout down carries it along. Inset only the outer square —
-    // which is what this did at first — and adjacent islands touch exactly:
-    // their shared corners coincide, the island walk finds them continuous
-    // again, and six islands come back as five. Filtering would bleed across
-    // the join too, which is the reason a margin exists at all.
-    //
-    // Expressed against the strip so the pre-scale gap survives the scaling
-    // in roughly the proportion asked for; `used` ends up close to `strip`,
-    // so the final gap is close to `margin`. Close enough is the honest claim
-    // here — exact would need the layout and the scale to be solved together.
     let pad = margin * strip;
 
     let mut cursor = Vec2::ZERO;
@@ -295,21 +262,28 @@ pub fn pack(mesh: &mut BMesh, layer: &str, islands: &[Vec<LoopId>], margin: f32)
         used.y = used.y.max(cursor.y + size.y + pad);
     }
 
-    // --- one scale for everything ------------------------------------------
-    //
-    // `used` already carries one pad past each island, so the outer margin
-    // falls out of centring the result: half the trailing pad on each side.
-    // Against a floor rather than against zero. Every island being a point —
-    // a cluster seen exactly edge-on — leaves `used` at the denormal scraps of
-    // `f32::MIN_POSITIVE`, and one divided by a denormal overflows to infinity
-    // rather than failing a `> 0.0` test. That reached the layer as NaN, which
-    // reaches the GPU as a hole in the mesh.
     const FLOOR: f32 = 1e-9;
-    let scale = if used.x <= FLOOR || used.y <= FLOOR {
+    let mut scale = if used.x <= FLOOR || used.y <= FLOOR {
         1.0
     } else {
         (1.0 / used.x).min(1.0 / used.y)
     };
+
+    // --- occupancy-grid polygon tight packing (nests concave/L-shaped islands) --
+    if placed.len() >= 2 && used.x > FLOOR && used.y > FLOOR {
+        if let Some((occ_placements, occ_used, occ_scale)) =
+            pack_occupancy(mesh, &uvs, &placed, margin)
+        {
+            if occ_scale > scale * 1.005 && occ_scale.is_finite() {
+                for (p, (rot, at)) in placed.iter_mut().zip(occ_placements) {
+                    p.rotation = rot;
+                    p.at = at;
+                }
+                used = occ_used;
+                scale = occ_scale;
+            }
+        }
+    }
     debug_assert!(scale.is_finite(), "packing scale is {scale}");
 
     // Centred, so a map that does not fill the square is not jammed into one
@@ -351,6 +325,411 @@ pub fn pack(mesh: &mut BMesh, layer: &str, islands: &[Vec<LoopId>], margin: f32)
         }
     }
     count
+}
+
+/// Bitset occupancy grid dimensions (128 × 128 cells = 2 `u64` words/row).
+const OCC_GRID: usize = 128;
+
+#[derive(Clone)]
+struct IslandMask {
+    w: usize,
+    h: usize,
+    /// Two `u64` bitmask words per row (supports widths up to 128).
+    rows: Vec<[u64; 2]>,
+    rotation: f32,
+}
+
+fn rotate_pt(v: Vec2, angle: f32) -> Vec2 {
+    let (sin, cos) = angle.sin_cos();
+    Vec2::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos)
+}
+
+/// Rasterizes an island's 2D triangles (at `rotation`, translated to origin)
+/// into a dilated bitmask so concave islands nest without overlapping.
+fn rasterize_island(
+    tris: &[[Vec2; 3]],
+    rotation: f32,
+    cell: f32,
+    dilate: usize,
+) -> Option<IslandMask> {
+    let mut min = Vec2::splat(f32::INFINITY);
+    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    let mut rtris: Vec<[Vec2; 3]> = Vec::with_capacity(tris.len());
+    for tri in tris {
+        let rt = [
+            rotate_pt(tri[0], rotation),
+            rotate_pt(tri[1], rotation),
+            rotate_pt(tri[2], rotation),
+        ];
+        for p in rt {
+            min = min.min(p);
+            max = max.max(p);
+        }
+        rtris.push(rt);
+    }
+    let size = (max - min).max(Vec2::ZERO);
+    let raw_w = ((size.x / cell).ceil() as usize).max(1);
+    let raw_h = ((size.y / cell).ceil() as usize).max(1);
+    let w = raw_w + dilate * 2;
+    let h = raw_h + dilate * 2;
+    if w > OCC_GRID || h > OCC_GRID {
+        return None;
+    }
+    let mut raw = vec![[0u64; 2]; raw_h];
+    let set_bit = |buf: &mut [[u64; 2]], x: usize, y: usize| {
+        if x < OCC_GRID && y < buf.len() {
+            buf[y][x >> 6] |= 1u64 << (x & 63);
+        }
+    };
+    for tri in &rtris {
+        let a = (tri[0] - min) / cell;
+        let b = (tri[1] - min) / cell;
+        let c = (tri[2] - min) / cell;
+        let x0 = a.x.min(b.x).min(c.x).floor().max(0.0) as usize;
+        let y0 = a.y.min(b.y).min(c.y).floor().max(0.0) as usize;
+        let x1 = (a.x.max(b.x).max(c.x).ceil() as usize).min(raw_w);
+        let y1 = (a.y.max(b.y).max(c.y).ceil() as usize).min(raw_h);
+        let area2 = (b - a).perp_dot(c - a);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                // Conservative cell-box test: test cell centre + 4 corners so
+                // thin strips never slip between grid samples.
+                let hit = if area2.abs() > 1e-8 {
+                    let s = area2.signum();
+                    [
+                        p,
+                        Vec2::new(x as f32, y as f32),
+                        Vec2::new(x as f32 + 1.0, y as f32),
+                        Vec2::new(x as f32, y as f32 + 1.0),
+                        Vec2::new(x as f32 + 1.0, y as f32 + 1.0),
+                    ]
+                    .iter()
+                    .any(|&q| {
+                        let e0 = (b - a).perp_dot(q - a) * s;
+                        let e1 = (c - b).perp_dot(q - b) * s;
+                        let e2 = (a - c).perp_dot(q - c) * s;
+                        e0 >= -1e-4 && e1 >= -1e-4 && e2 >= -1e-4
+                    })
+                } else {
+                    true
+                };
+                if hit {
+                    set_bit(&mut raw, x, y);
+                }
+            }
+        }
+    }
+    // Dilate mask by `dilate` cells horizontally and vertically so adjacent
+    // islands keep at least `margin` clearance.
+    let mut rows = vec![[0u64; 2]; h];
+    if dilate == 0 {
+        rows.copy_from_slice(&raw);
+    } else {
+        for (ry, row) in raw.iter().enumerate() {
+            if row[0] == 0 && row[1] == 0 {
+                continue;
+            }
+            for rx in 0..raw_w {
+                if ((row[rx >> 6] >> (rx & 63)) & 1) == 0 {
+                    continue;
+                }
+                let cy = ry + dilate;
+                let cx = rx + dilate;
+                for dy in cy.saturating_sub(dilate)..=(cy + dilate).min(h - 1) {
+                    for dx in cx.saturating_sub(dilate)..=(cx + dilate).min(w - 1) {
+                        set_bit(&mut rows, dx, dy);
+                    }
+                }
+            }
+        }
+    }
+    Some(IslandMask {
+        w,
+        h,
+        rows,
+        rotation,
+    })
+}
+
+fn shift_row(row: [u64; 2], shift: usize) -> [u64; 2] {
+    if shift == 0 {
+        row
+    } else if shift < 64 {
+        [
+            row[0] << shift,
+            (row[1] << shift) | (row[0] >> (64 - shift)),
+        ]
+    } else {
+        let s = shift - 64;
+        [0, row[0] << s]
+    }
+}
+
+fn fits_at(grid: &[[u64; 2]; OCC_GRID], mask: &IslandMask, ox: usize, oy: usize) -> bool {
+    if ox + mask.w > OCC_GRID || oy + mask.h > OCC_GRID {
+        return false;
+    }
+    for (dy, &mrow) in mask.rows.iter().enumerate() {
+        let shifted = shift_row(mrow, ox);
+        let grow = grid[oy + dy];
+        if (grow[0] & shifted[0]) != 0 || (grow[1] & shifted[1]) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn stamp_at(grid: &mut [[u64; 2]; OCC_GRID], mask: &IslandMask, ox: usize, oy: usize) {
+    for (dy, &mrow) in mask.rows.iter().enumerate() {
+        let shifted = shift_row(mrow, ox);
+        grid[oy + dy][0] |= shifted[0];
+        grid[oy + dy][1] |= shifted[1];
+    }
+}
+
+type OccupancyPackResult = (Vec<(f32, Vec2)>, Vec2, f32);
+
+/// Attempts polygon-accurate occupancy-grid packing across 4 quarter-turn
+/// orientations per island. Returns `(Vec<(rotation, at)>, used_extent, scale)`.
+fn pack_occupancy(
+    mesh: &BMesh,
+    uvs: &[Vec2],
+    placed: &[Placed],
+    margin: f32,
+) -> Option<OccupancyPackResult> {
+    // Extract each island's 2D triangles from the BMesh faces touching its corners.
+    let mut island_tris: Vec<Vec<[Vec2; 3]>> = Vec::with_capacity(placed.len());
+    let mut island_areas: Vec<f32> = Vec::with_capacity(placed.len());
+    let mut seen_faces: Vec<FaceId> = Vec::new();
+    let mut max_dim = 0.0_f32;
+    let mut total_poly_area = 0.0_f32;
+
+    for p in placed {
+        seen_faces.clear();
+        for &l in &p.corners {
+            if let Some(f) = mesh.loop_face(l) {
+                if !seen_faces.contains(&f) {
+                    seen_faces.push(f);
+                }
+            }
+        }
+        let mut tris = Vec::new();
+        let mut poly_area = 0.0_f32;
+        for &f in &seen_faces {
+            let loops = mesh.face_loops(f);
+            if loops.len() < 3 {
+                continue;
+            }
+            let Some(&u0) = uvs.get(loops[0].index() as usize) else {
+                continue;
+            };
+            for k in 1..(loops.len() - 1) {
+                let (Some(&u1), Some(&u2)) = (
+                    uvs.get(loops[k].index() as usize),
+                    uvs.get(loops[k + 1].index() as usize),
+                ) else {
+                    continue;
+                };
+                poly_area += 0.5 * (u1 - u0).perp_dot(u2 - u0).abs();
+                tris.push([u0, u1, u2]);
+            }
+        }
+        if tris.is_empty() || poly_area <= 1e-12 {
+            return None;
+        }
+        max_dim = max_dim.max(p.size.x).max(p.size.y);
+        total_poly_area += poly_area;
+        island_areas.push(poly_area);
+        island_tris.push(tris);
+    }
+
+    // Sort largest polygon area first (deterministic tie-break by index).
+    let mut order: Vec<usize> = (0..placed.len()).collect();
+    order.sort_by(|a, b| {
+        island_areas[*b]
+            .partial_cmp(&island_areas[*a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(b))
+    });
+
+    let dilate = if margin > 0.0 {
+        ((margin * OCC_GRID as f32 * 0.6).ceil() as usize).clamp(1, 4)
+    } else {
+        0
+    };
+    let mut canvas = (total_poly_area / 0.68).sqrt().max(max_dim * 1.05);
+    let quarter_turns = [
+        0.0_f32,
+        std::f32::consts::FRAC_PI_2,
+        std::f32::consts::PI,
+        3.0 * std::f32::consts::FRAC_PI_2,
+    ];
+
+    for _attempt in 0..7 {
+        let cell = canvas / (OCC_GRID as f32 - (dilate * 2) as f32).max(16.0);
+        let mut grid = [[0u64; 2]; OCC_GRID];
+        let mut results = vec![(0.0_f32, Vec2::ZERO); placed.len()];
+        let mut used_cells_x = 0usize;
+        let mut used_cells_y = 0usize;
+        let mut all_fit = true;
+
+        for &idx in &order {
+            let base_rot = placed[idx].rotation;
+            let mut best: Option<(usize, usize, usize, usize, IslandMask)> = None;
+
+            for &q in &quarter_turns {
+                let rot = base_rot + q;
+                let Some(mask) = rasterize_island(&island_tris[idx], rot, cell, dilate) else {
+                    continue;
+                };
+                let max_y = OCC_GRID.saturating_sub(mask.h);
+                let max_x = OCC_GRID.saturating_sub(mask.w);
+                // Search bottom-left-first; stop early on first tight row match.
+                let mut found_for_rot = None;
+                'scan: for oy in 0..=max_y {
+                    let next_h = used_cells_y.max(oy + mask.h);
+                    if let Some((best_side, _, _, _, _)) = &best {
+                        if next_h > *best_side {
+                            break 'scan;
+                        }
+                    }
+                    for ox in 0..=max_x {
+                        if fits_at(&grid, &mask, ox, oy) {
+                            let next_w = used_cells_x.max(ox + mask.w);
+                            let side = next_w.max(next_h);
+                            let score = (side, next_w + next_h, oy, ox);
+                            found_for_rot = Some((score, ox, oy));
+                            break 'scan;
+                        }
+                    }
+                }
+                if let Some(((side, sum, oy, ox), px, py)) = found_for_rot {
+                    let take = match &best {
+                        None => true,
+                        Some((bs, bsum, boy, box_, _)) => {
+                            (side, sum, oy, ox) < (*bs, *bsum, *boy, *box_)
+                        }
+                    };
+                    if take {
+                        best = Some((side, sum, py, px, mask));
+                    }
+                }
+            }
+
+            if let Some((_, _, py, px, mask)) = best {
+                stamp_at(&mut grid, &mask, px, py);
+                used_cells_x = used_cells_x.max(px + mask.w);
+                used_cells_y = used_cells_y.max(py + mask.h);
+                let at = Vec2::new((px + dilate) as f32 * cell, (py + dilate) as f32 * cell);
+                results[idx] = (mask.rotation, at);
+            } else {
+                all_fit = false;
+                break;
+            }
+        }
+
+        if all_fit {
+            let mut max_ext = Vec2::ZERO;
+            let mut min_ext = Vec2::splat(f32::INFINITY);
+            for (idx, (rot, at)) in results.iter().enumerate() {
+                let sz = extent_at(
+                    &placed[idx]
+                        .corners
+                        .iter()
+                        .filter_map(|l| uvs.get(l.index() as usize).copied())
+                        .collect::<Vec<_>>(),
+                    *rot,
+                );
+                min_ext = min_ext.min(*at);
+                max_ext = max_ext.max(*at + sz);
+            }
+            let pad_world = if margin > 0.0 {
+                margin * (max_ext.x - min_ext.x).max(max_ext.y - min_ext.y)
+            } else {
+                0.0
+            };
+            for (_, at) in &mut results {
+                *at -= min_ext;
+            }
+            let used = (max_ext - min_ext) + Vec2::splat(pad_world);
+            if used.x > 1e-9 && used.y > 1e-9 {
+                let scale = (1.0 / used.x).min(1.0 / used.y);
+                return Some((results, used, scale));
+            }
+        }
+        canvas *= 1.18;
+    }
+    None
+}
+
+/// Computes per-face normalized UV stretch (`0.0` = undistorted, `1.0` = highly
+/// stretched or collapsed) by comparing each face's share of total 3D surface
+/// area against its share of total UV area.
+pub fn face_stretch(mesh: &crate::MeshData, layer: &str) -> Vec<f32> {
+    let n_faces = mesh.num_faces() as usize;
+    if n_faces == 0 {
+        return Vec::new();
+    }
+    let Some(uvs) = mesh.attributes().get_f32x2(layer) else {
+        return vec![0.0; n_faces];
+    };
+    let positions = mesh.positions();
+    let mut a3d = vec![0.0_f32; n_faces];
+    let mut auv = vec![0.0_f32; n_faces];
+    let mut total_3d = 0.0_f32;
+    let mut total_uv = 0.0_f32;
+    for (fi, w) in mesh.face_offsets().windows(2).enumerate() {
+        let range = w[0] as usize..w[1] as usize;
+        let corners = &mesh.corner_verts()[range.clone()];
+        let m = corners.len();
+        if m < 3 {
+            continue;
+        }
+        let mut n3 = Vec3::ZERO;
+        let mut uv_sum = 0.0_f32;
+        for i in 0..m {
+            let j = (i + 1) % m;
+            let p0 = positions
+                .get(corners[i] as usize)
+                .copied()
+                .unwrap_or(Vec3::ZERO);
+            let p1 = positions
+                .get(corners[j] as usize)
+                .copied()
+                .unwrap_or(Vec3::ZERO);
+            n3 += p0.cross(p1);
+            let c0 = range.start + i;
+            let c1 = range.start + j;
+            let u0 = uvs.get(c0).copied().unwrap_or(Vec2::ZERO);
+            let u1 = uvs.get(c1).copied().unwrap_or(Vec2::ZERO);
+            uv_sum += u0.x * u1.y - u1.x * u0.y;
+        }
+        let area3 = n3.length() * 0.5;
+        let areauv = (uv_sum * 0.5).abs();
+        a3d[fi] = area3;
+        auv[fi] = areauv;
+        total_3d += area3;
+        total_uv += areauv;
+    }
+    if total_3d <= 1e-12 || total_uv <= 1e-12 {
+        return vec![0.0; n_faces];
+    }
+    let mut out = vec![0.0_f32; n_faces];
+    for fi in 0..n_faces {
+        let r3 = a3d[fi] / total_3d;
+        let ru = auv[fi] / total_uv;
+        if r3 <= 1e-12 && ru <= 1e-12 {
+            out[fi] = 0.0;
+        } else if r3 <= 1e-12 || ru <= 1e-12 {
+            out[fi] = 1.0;
+        } else {
+            let ratio = (ru / r3).max(r3 / ru);
+            // Smooth 0..1 distortion score: 1.0 ratio -> 0.0, 4.0+ ratio -> ~1.0.
+            out[fi] = (1.0 - (1.0 / ratio)).clamp(0.0, 1.0);
+        }
+    }
+    out
 }
 
 /// The rotation, in `0..pi/2`, whose bounding box has the least area.
@@ -898,5 +1277,83 @@ mod tests {
                 "an island spans the map: {min:?}..{max:?}"
             );
         }
+    }
+
+    #[test]
+    fn concave_l_shaped_islands_nest_tighter_than_shelf_aabbs() {
+        // Two identical L-shaped islands (each made of 3 unit squares = area 3,
+        // bounding box 2x2 = area 4). Shelf AABB packing puts them side by side
+        // (4x2 -> scale 0.25 -> total UV area 6 * 0.0625 = 0.375).
+        // Occupancy tight packing rotates one 180° and nests them into ~2x3!
+        let make_l = |bm: &mut BMesh, ox: f32| -> Vec<LoopId> {
+            let quad = |bm: &mut BMesh, x0: f32, y0: f32| -> FaceId {
+                let v0 = bm.add_vert(Vec3::new(ox + x0, y0, 0.0));
+                let v1 = bm.add_vert(Vec3::new(ox + x0 + 1.0, y0, 0.0));
+                let v2 = bm.add_vert(Vec3::new(ox + x0 + 1.0, y0 + 1.0, 0.0));
+                let v3 = bm.add_vert(Vec3::new(ox + x0, y0 + 1.0, 0.0));
+                bm.add_face(&[v0, v1, v2, v3]).unwrap()
+            };
+            let f0 = quad(bm, 0.0, 0.0);
+            let f1 = quad(bm, 1.0, 0.0);
+            let f2 = quad(bm, 0.0, 1.0);
+            [f0, f1, f2]
+                .into_iter()
+                .flat_map(|f| bm.face_loops(f))
+                .collect()
+        };
+        let mut bm = BMesh::new();
+        let i0 = make_l(&mut bm, 0.0);
+        let i1 = make_l(&mut bm, 5.0);
+        ensure_layer(&mut bm, LAYER);
+        // Set raw world XY as initial UVs.
+        let mut uv_init = vec![Vec2::ZERO; bm.slot_count(Domain::Corner)];
+        for f in bm.face_ids() {
+            for l in bm.face_loops(f) {
+                let v = bm.loop_vert(l).unwrap();
+                let p = bm.position(v).unwrap();
+                uv_init[l.index() as usize] = Vec2::new(p.x, p.y);
+            }
+        }
+        bm.attributes_mut()
+            .make_mut_f32x2(LAYER)
+            .unwrap()
+            .copy_from_slice(&uv_init);
+
+        let n = pack(&mut bm, LAYER, &[i0, i1], 0.0);
+        assert_eq!(n, 24);
+        let total_uv_area: f32 = bm.face_ids().map(|f| uv_area(&bm, f)).sum();
+        // Shelf AABB gives 6 / 16 = 0.375. Nested occupancy packing beats 0.50!
+        assert!(
+            total_uv_area > 0.50,
+            "expected concave nesting > 50% coverage (shelf=37.5%), got {:.1}%",
+            total_uv_area * 100.0
+        );
+    }
+
+    #[test]
+    fn face_stretch_is_zero_for_uniform_cube_and_high_for_squashed_face() {
+        let mut bm = bmesh(&primitives::cube(2.0));
+        let faces = all_faces(&bm);
+        smart_project(&mut bm, &faces, LAYER, DEFAULT_ANGLE, DEFAULT_MARGIN);
+        let md = bm.to_mesh_data();
+        let uniform = face_stretch(&md, LAYER);
+        assert_eq!(uniform.len(), 6);
+        assert!(
+            uniform.iter().all(|&s| s < 0.05),
+            "expected near-zero stretch on smart-projected cube, got {uniform:?}"
+        );
+        // Squash face 0's UVs by 10x in U and verify stretch spikes on face 0.
+        let mut md2 = md.clone();
+        let f0_range = md2.face_offsets()[0] as usize..md2.face_offsets()[1] as usize;
+        let uv_slice = md2.attributes_mut().make_mut_f32x2(LAYER).unwrap();
+        for c in f0_range {
+            uv_slice[c].x *= 0.1;
+        }
+        let stretched = face_stretch(&md2, LAYER);
+        assert!(
+            stretched[0] > 0.80,
+            "expected high stretch on squashed face 0, got {:?}",
+            stretched
+        );
     }
 }
