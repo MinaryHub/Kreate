@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-09
+
 ### Added
 
 - **XDE STEP (`STEPCAFControl`) & Imported B-rep persistence**: STEP AP242
@@ -1685,7 +1687,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.25.0
 [0.24.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.24.0
 [0.23.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.23.0
 [0.22.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.22.0
