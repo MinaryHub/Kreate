@@ -10,3 +10,4 @@
 /design/*.html
 !/design/*.dc.html
 /dist
+__pycache__/
