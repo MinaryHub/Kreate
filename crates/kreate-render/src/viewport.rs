@@ -3330,10 +3330,14 @@ impl Viewport {
         self.sync_lazy_targets(device);
         // The temporal pass: on while moving — the mean's first frame — when
         // the last picture is of the same size and shading to carry over.
+        // Path tracing resolves directly into HDR and never updates `accum.mean`,
+        // so it must invalidate temporal history rather than letting the first
+        // raster frame after orbiting blend against stale accumulation memory.
         let key = (self.render_size, self.shading as u8);
         let previous = self.temporal_previous.take();
         self.temporal_now = false;
-        if self.temporal_aa && self.accum_applies && self.frame_sample == Some(1) {
+        let raster_accum = self.accum_applies && !self.path_tracing();
+        if self.temporal_aa && raster_accum && self.frame_sample == Some(1) {
             if let (Some((before, eye)), true) = (previous, self.temporal_key == Some(key)) {
                 let (jx, jy) = self.frame_jitter;
                 let moved = (camera.eye() - eye).as_vec3();
@@ -3351,7 +3355,10 @@ impl Viewport {
                 self.temporal_now = true;
             }
         }
-        if self.accum_applies && self.frame_sample.is_some() {
+        if self.path_tracing() {
+            self.temporal_previous = None;
+            self.temporal_key = None;
+        } else if self.accum_applies && self.frame_sample.is_some() {
             self.temporal_previous = Some((unnudged, camera.eye()));
             self.temporal_key = Some(key);
         } else {

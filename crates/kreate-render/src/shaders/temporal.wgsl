@@ -48,24 +48,35 @@ fn temporal_resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4
     let now = now_rgba.rgb;
     let now_a = now_rgba.a;
     // The colours this frame has around the pixel: what the history may be.
+    // Also take the nearest depth in the 3x3 neighbourhood (reversed-Z: largest
+    // depth is closest) so silhouette edges carry the foreground's motion while
+    // pure background pixels (no geometry anywhere in 3x3) skip reprojection.
     var lo = now;
     var hi = now;
+    var max_d = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let c = textureLoad(frame, clamp(px + vec2<i32>(x, y), vec2<i32>(0), last), 0).rgb;
+            let q = clamp(px + vec2<i32>(x, y), vec2<i32>(0), last);
+            let c = textureLoad(frame, q, 0).rgb;
             lo = min(lo, c);
             hi = max(hi, c);
+            max_d = max(max_d, textureLoad(depth, q, 0));
         }
     }
-    // Reversed-Z, infinitely far at zero: the sky is a point a long way off.
-    let d = max(textureLoad(depth, px, 0), 1e-7);
+    // Pure background (reversed-Z depth == 0 everywhere in the 3x3 neighbourhood):
+    // backdrops are screen-space gradients and skies are already smoothly filtered.
+    // Reprojecting d == 0 at 1e-7 loses f32 precision and clamps shifted dithered
+    // gradient pixels to the 3x3 min/max, producing crawling background noise.
+    if (max_d <= 0.0) {
+        return vec4<f32>(now, now_a);
+    }
     // The pixel's centre, not where this frame's nudge put its sample: the
     // history holds each pixel's samples from many nudges about its centre,
     // and following the nudge would slide the whole history by it every
     // frame — blurred, and drifting.
     let uv = position.xy / tp.region;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let here = tp.inv_current * vec4<f32>(ndc, d, 1.0);
+    let here = tp.inv_current * vec4<f32>(ndc, max_d, 1.0);
     let point = here.xyz / here.w;
     let before = tp.previous * vec4<f32>(point + tp.moved.xyz, 1.0);
     if (before.w <= 0.0) {
@@ -76,7 +87,12 @@ fn temporal_resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4
     if (any(was_uv < vec2<f32>(0.0)) || any(was_uv > vec2<f32>(1.0))) {
         return vec4<f32>(now, now_a);
     }
-    let old_rgba = textureSampleLevel(history, history_sampler, was_uv * tp.region / vec2<f32>(textureDimensions(history)), 0.0);
+    // Stay within valid texel centres of `tp.region` so bilinear taps never
+    // bleed from uninitialised padding beyond the active render region.
+    let half_texel = vec2<f32>(0.5) / tp.region;
+    let clamped_uv = clamp(was_uv, half_texel, vec2<f32>(1.0) - half_texel);
+    let hist_uv = clamped_uv * tp.region / vec2<f32>(textureDimensions(history));
+    let old_rgba = textureSampleLevel(history, history_sampler, hist_uv, 0.0);
     let kept = clamp(old_rgba.rgb, lo, hi);
     return vec4<f32>(mix(kept, now, tp.weight), mix(old_rgba.a, now_a, tp.weight));
 }

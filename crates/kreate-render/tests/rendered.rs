@@ -3326,6 +3326,127 @@ fn a_moving_view_is_smoothed_toward_the_settled_picture() {
     );
 }
 
+/// Regression: orbiting a dithered 8-bit sRGB Material viewport with a vertical
+/// studio backdrop must not reproject background pixels (`depth == 0`) through
+/// temporal AA — doing so shifts the screen-space gradient and snaps 90% of
+/// background pixels to the 3x3 min/max of the dither noise.
+#[test]
+fn orbiting_material_backdrop_has_no_temporal_noise() {
+    let gpu = gpu_or_skip!(gpu());
+    let srgb = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let run = |temporal: bool| -> Vec<u8> {
+        let mut viewport = Viewport::new(&gpu.device, srgb, SIZE, SIZE);
+        viewport.shading = ShadingMode::Material;
+        viewport.temporal_aa = temporal;
+        viewport.backdrop = Some([[0.35, 0.38, 0.42], [0.12, 0.13, 0.15]]);
+        viewport.ambient_occlusion = false;
+        viewport.show_grid = false;
+        viewport.show_ground_shadow = false;
+        viewport.show_wireframe = false;
+        viewport.show_outline = false;
+        let cube_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(0.5));
+        let cube = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &viewport.layouts,
+            &cube_cpu,
+            glam::Vec4::ONE,
+        );
+        one_material(&gpu, &mut viewport, grey());
+        let mut draws = vec![Draw::new(&cube, glam::DAffine3::IDENTITY)];
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("backdrop-srgb"),
+            size: wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: srgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let base = Camera {
+            distance: 8.0,
+            ..Camera::default()
+        };
+        for i in 0..12 {
+            let mut cam = base;
+            cam.orbit(0.03 * i as f64, 0.02 * i as f64);
+            viewport.prepare(&gpu.device, &gpu.queue, &cam, &mut draws);
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            viewport.render(&mut encoder, &view, &draws);
+            gpu.queue.submit([encoder.finish()]);
+        }
+        let row = (SIZE * 4).div_ceil(256) * 256;
+        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("backdrop-readback"),
+            size: (row * SIZE) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(SIZE),
+                },
+            },
+            wgpu::Extent3d {
+                width: SIZE,
+                height: SIZE,
+                depth_or_array_layers: 1,
+            },
+        );
+        gpu.queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range();
+        let mut out = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+        for y in 0..SIZE {
+            let start = (y * row) as usize;
+            out.extend_from_slice(&mapped[start..start + (SIZE * 4) as usize]);
+        }
+        out
+    };
+    let plain = run(false);
+    let temporal = run(true);
+    // Top 12 rows are pure backdrop (far above the centered 0.5-unit cube).
+    let mut diffs = 0usize;
+    for y in 0..12 {
+        for x in 0..SIZE {
+            let idx = ((y * SIZE + x) * 4) as usize;
+            if plain[idx..idx + 3] != temporal[idx..idx + 3] {
+                diffs += 1;
+            }
+        }
+    }
+    assert_eq!(
+        diffs, 0,
+        "temporal AA altered {diffs} pure-backdrop pixels while orbiting"
+    );
+}
+
 /// The cube on the floor under a lamp beside and above it, rendered through
 /// each camera in turn as the application would frame by frame; the last
 /// frame comes back.

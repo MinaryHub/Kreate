@@ -10,6 +10,16 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Viewport background noise while orbiting/panning**: Updated temporal
+  antialiasing (`temporal.wgsl`) to use 3×3 closest-depth dilation and bypass
+  temporal reprojection on pure background pixels (`depth == 0`), clamped
+  history UVs inside valid active render-region texel centers, and invalidated
+  stale temporal history when leaving path tracing (`viewport.rs`) so 8-bit
+  dithered backdrops and environment skies stay completely noise-free during
+  viewport navigation.
+
 ## [0.25.1] - 2026-12-09
 
 ### Fixed
