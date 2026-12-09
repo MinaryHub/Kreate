@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.25.2] - 2026-12-09
+
 ### Fixed
 
 - **Viewport background noise while orbiting/panning**: Updated temporal
@@ -1718,7 +1720,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.25.1...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.25.2...HEAD
+[0.25.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.25.2
 [0.25.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.25.1
 [0.25.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.25.0
 [0.24.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.24.0
