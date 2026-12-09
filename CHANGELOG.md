@@ -10,6 +10,25 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows & Linux OCCT runtime dependencies (`FreeImage.dll`)**: Replaced the
+  hardcoded Windows DLL glob with a recursive PE import bundler
+  (`scripts/bundle_windows_dlls.py`) and an isolated-`PATH` `kreate.exe --version`
+  loader smoke test in CI, ensuring `FreeImage.dll` and all transitive OCCT /
+  image-codec / MSVC runtime libraries pulled in by XDE STEP (`TKXCAF`) are
+  bundled beside `kreate.exe` (and matching transitive `.so` libraries on Linux).
+
+### Added
+
+- **Windows Setup Installer (`kreate-<version>-windows-x86_64-setup.exe`)**:
+  Added an Inno Setup 6 Windows installer (`packaging/windows/kreate.iss`)
+  published alongside the portable `.zip` and `.tar.gz` archives, with per-user
+  or admin install modes, Start Menu / optional Desktop shortcuts, and `.kreate`
+  file association.
+- **`--version` / `-V` CLI flag**: Prints the application version cleanly
+  without launching the GUI.
+
 ## [0.25.0] - 2026-12-09
 
 ### Added

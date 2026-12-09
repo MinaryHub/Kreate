@@ -209,11 +209,19 @@ jobs:
           cp target/${{ matrix.target }}/release/${{ matrix.mcp }} dist/
           # Third-party licence notices (OIDN Apache-2.0, OCCT LGPL-2.1).
           [ -f THIRD_PARTY.md ] && cp THIRD_PARTY.md dist/
-          # Bundle dynamically-linked OpenCASCADE libraries beside the executable
-          # (LGPL-2.1 compliance + self-contained runtime lookup via $ORIGIN / @loader_path).
+          # Bundle dynamically-linked OpenCASCADE libraries and their transitive
+          # non-system dependencies beside the executable (LGPL-2.1 compliance +
+          # self-contained runtime lookup via $ORIGIN / @loader_path).
           if [ "${{ steps.occt.outputs.enabled }}" = "true" ]; then
             if [ "$RUNNER_OS" = "Linux" ]; then
-              ldd "dist/${{ matrix.exe }}" | awk '/lib(TK|tbb)/ && $3 ~ /^\// { print $1, $3 }' | while read -r soname path; do
+              ldd "dist/${{ matrix.exe }}" | awk '$3 ~ /^\// { print $1, $3 }' | while read -r soname path; do
+                case "$soname" in
+                  linux-vdso*|ld-linux*|libc.so*|libm.so*|libdl.so*|librt.so*|libpthread.so*|libresolv.so*|libgcc_s.so*|libstdc++.so*|libgomp.so*|libatomic.so*|\
+                  libX*.so*|libxcb*.so*|libwayland*.so*|libGL*.so*|libEGL*.so*|libvulkan*.so*|libdrm*.so*|libgbm*.so*|libudev*.so*|libdbus*.so*|libxkbcommon*.so*|\
+                  libfontconfig*.so*|libfreetype*.so*|libexpat*.so*|libz.so*|libbz2*.so*|liblzma*.so*|libzstd*.so*|libglib*.so*|libgobject*.so*|libgio*.so*|\
+                  libsystemd*.so*|libcap*.so*|libgcrypt*.so*|libgpg-error*.so*|liblz4*.so*|libbsd*.so*|libmd*.so*|libuuid*.so*|libpcre*.so*|libffi*.so*|libmount*.so*|libblkid*.so*|libselinux*.so*)
+                    continue ;;
+                esac
                 if [ ! -e "dist/$soname" ] && [ -e "$path" ]; then
                   cp -L "$path" "dist/$soname"
                   patchelf --set-rpath '$ORIGIN' "dist/$soname" || echo "::warning::patchelf $soname"
@@ -267,20 +275,6 @@ jobs:
                 done
                 codesign --force --sign - "$bin" || echo "::warning::codesign $bin"
               done
-            elif [ "$RUNNER_OS" = "Windows" ]; then
-              # Copy OpenCASCADE runtime DLLs beside kreate.exe (LGPL-2.1 replaceable shared libs).
-              occt_bin="$PWD/occt-env/Library/bin"
-              if [ -d "$occt_bin" ]; then
-                for pattern in TK*.dll tbb*.dll freetype*.dll zlib*.dll libpng*.dll bz2*.dll; do
-                  for dll in "$occt_bin"/$pattern; do
-                    [ -e "$dll" ] || continue
-                    base=$(basename "$dll")
-                    if [ ! -e "dist/$base" ]; then
-                      cp -L "$dll" "dist/$base"
-                    fi
-                  done
-                done
-              fi
             fi
           fi
           # Windows: DirectX's shader compiler beside the program, from the
@@ -294,14 +288,58 @@ jobs:
             else
               echo "::warning::no dxcompiler.dll in the Windows SDK"
             fi
+            # Recursively bundle all transitive OCCT / FreeImage / TBB / MSVC runtime DLLs
+            # referenced by kreate.exe and fail the build if any non-system DLL is missing.
+            PY=""
+            for py in python3 python; do
+              if "$py" -c "" 2>/dev/null; then PY="$py"; break; fi
+            done
+            [ -n "$PY" ] || { echo "::error::python interpreter not found"; exit 1; }
+            "$PY" scripts/bundle_windows_dlls.py \
+              --dist dist \
+              --search-dir "$PWD/occt-env/Library/bin" \
+              --search-dir "$PWD/occt-env" \
+              --smoke-test
+          elif [ "$RUNNER_OS" = "Linux" ]; then
+            ./dist/kreate --version
           fi
-          cd dist && tar czf ../kreate-${{ matrix.name }}.tar.gz *
+          (cd dist && tar czf ../kreate-${{ matrix.name }}.tar.gz *)
           # The zip is what the application's updater fetches (`update::asset_name`):
           # the executables at its top level.
-          for py in python3 python; do
-            if "$py" -c "" 2>/dev/null; then "$py" -m zipfile -c ../kreate-${{ matrix.name }}.zip *; break; fi
-          done
-          test -f ../kreate-${{ matrix.name }}.zip
+          (
+            cd dist
+            for py in python3 python; do
+              if "$py" -c "" 2>/dev/null; then "$py" -m zipfile -c ../kreate-${{ matrix.name }}.zip *; break; fi
+            done
+          )
+          test -f kreate-${{ matrix.name }}.zip
+          # Build the Windows Setup installer (.exe) using Inno Setup 6.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            version=$(awk '/^\[workspace.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $3); print $3; exit}' Cargo.toml)
+            iscc=""
+            for cand in "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/c/Program Files/Inno Setup 6/ISCC.exe"; do
+              [ -x "$cand" ] && { iscc="$cand"; break; }
+            done
+            if [ -z "$iscc" ]; then
+              choco install innosetup -y --no-progress
+              for cand in "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/c/Program Files/Inno Setup 6/ISCC.exe"; do
+                [ -x "$cand" ] && { iscc="$cand"; break; }
+              done
+            fi
+            [ -n "$iscc" ] || { echo "::error::ISCC.exe not found"; exit 1; }
+            iscc_dir=$(dirname "$iscc")
+            extra_defs=()
+            if [ -f "$iscc_dir/Languages/Korean.isl" ]; then
+              extra_defs+=("/DHasKoreanIsl=1")
+            fi
+            MSYS_NO_PATHCONV=1 "$iscc" \
+              "/DAppVersion=$version" \
+              "/DDistDir=$(cygpath -w "$PWD/dist")" \
+              "/DOutDir=$(cygpath -w "$PWD")" \
+              "${extra_defs[@]}" \
+              "packaging\\windows\\kreate.iss"
+            test -f "kreate-${version}-windows-x86_64-setup.exe"
+          fi
 
       - uses: actions/upload-artifact@v4
         with:
@@ -309,6 +347,7 @@ jobs:
           path: |
             kreate-${{ matrix.name }}.tar.gz
             kreate-${{ matrix.name }}.zip
+            kreate-*-windows-x86_64-setup.exe
 
   # The Android APK, built as the Android workflow builds it, for the same
   # release.
@@ -343,4 +382,5 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.exe
             dist/*.apk

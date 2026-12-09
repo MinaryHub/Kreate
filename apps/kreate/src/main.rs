@@ -21281,6 +21281,11 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("kreate {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     install_panic_hook();
     // Held for the life of `main`. Dropping it detaches the handler and lets the
     // reporter exit, which is what should happen on a clean shutdown.
