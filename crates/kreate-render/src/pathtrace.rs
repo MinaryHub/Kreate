@@ -84,6 +84,9 @@ fn dispatch(count: u32) -> String {
     out.emission = vec3<f32>(0.0);
     out.alpha = 1.0;
     out.clip = 0.0;
+    out.transmission = 0.0;
+    out.ior = 1.5;
+    out.occlusion = 1.0;
 ",
     );
     if count > 0 {
@@ -107,6 +110,9 @@ fn dispatch(count: u32) -> String {
             out.emission = m.emission;
             out.alpha = m.alpha;
             out.clip = m.clip;
+            out.transmission = m.transmission;
+            out.ior = m.ior;
+            out.occlusion = m.occlusion;
         }}
 "
             ));
@@ -212,6 +218,10 @@ pub struct PtSurface {
     /// ray meets the surface — so the cut is a hole for shadows too, which
     /// the material's code, run only at the hit kept, cannot make.
     pub alpha_clip: f32,
+    /// True when the surface (or its compiled shader graph) may be partially
+    /// translucent or procedurally transmissive, requiring non-opaque hardware
+    /// ray-query candidate callbacks instead of the fixed-function opaque fast path.
+    pub translucent: bool,
 }
 
 /// An image a surface reads: four bytes a pixel, row by row; sRGB-encoded for
@@ -464,19 +474,16 @@ struct Layout {
     placings: Vec<(usize, DAffine3)>,
 }
 
-/// Sorts the meshes into stored runs and placings. A mesh whose shape comes
-/// more than once — and whose placing can be undone — is stored once and
-/// placed each time; the rest go into the world, together.
+/// Sorts the meshes into stored runs and placings. Every mesh whose transform
+/// is invertible is stored once in its own local space (deduplicated across
+/// instances) and placed via its transform so moving or rotating any object
+/// reuses its cached BLAS without rebuilding geometry; only singular
+/// transforms are baked into world space.
 fn lay_out(meshes: &[PtMesh<'_>]) -> Layout {
     let invertible = |m: &PtMesh<'_>| {
         let d = m.transform.matrix3.determinant();
         d.is_finite() && d.abs() > 1e-18 && m.transform.translation.is_finite()
     };
-    let mut uses: std::collections::HashMap<Shape, usize> = std::collections::HashMap::new();
-    for mesh in meshes.iter().filter(|m| invertible(m)) {
-        *uses.entry(Shape::of(mesh)).or_default() += 1;
-    }
-    let placed = |m: &PtMesh<'_>| invertible(m) && uses.get(&Shape::of(m)).is_some_and(|&n| n > 1);
     let mut out = Layout::default();
     let append = |out: &mut Layout, mesh: &PtMesh<'_>, to: DAffine3| {
         let base = out.positions.len() as u32;
@@ -528,7 +535,7 @@ fn lay_out(meshes: &[PtMesh<'_>]) -> Layout {
         s
     };
     let world = begin(&out);
-    for mesh in meshes.iter().filter(|m| !placed(m)) {
+    for mesh in meshes.iter().filter(|m| !invertible(m)) {
         append(&mut out, mesh, mesh.transform);
     }
     let world = end(&out, world);
@@ -537,7 +544,7 @@ fn lay_out(meshes: &[PtMesh<'_>]) -> Layout {
         out.placings.push((0, DAffine3::IDENTITY));
     }
     let mut stored_as: std::collections::HashMap<Shape, usize> = std::collections::HashMap::new();
-    for mesh in meshes.iter().filter(|m| placed(m)) {
+    for mesh in meshes.iter().filter(|m| invertible(m)) {
         let shape = Shape::of(mesh);
         let index = match stored_as.get(&shape) {
             Some(&i) => i,
@@ -571,10 +578,9 @@ fn placed_box(b: kreate_math::Aabb, m: DAffine3) -> kreate_math::Aabb {
     out
 }
 
-/// What the device's ray tracing holds of the scene: one bottom level per
-/// stored run, and the top level placing them. Kept alive with the scene.
+/// What the device's ray tracing holds of the scene: the top-level TLAS placing
+/// cached bottom-level acceleration structures owned by `PathTracer::hw_blas_cache`.
 struct HardwareScene {
-    _bottom: Vec<Option<wgpu::Blas>>,
     top: wgpu::Tlas,
 }
 
@@ -702,69 +708,105 @@ fn emitters_of(layout: &Layout, surfaces: &[PtSurface]) -> (Vec<[f32; 4]>, f32) 
     (out, total)
 }
 
-/// Builds the device's acceleration structure over the placings: a bottom
-/// level per stored run, its own positions and indices copied to buffers
-/// the build reads, and a top level placing them, each numbered as the
-/// shader's placings are.
-fn build_hardware(device: &wgpu::Device, queue: &wgpu::Queue, layout: &Layout) -> HardwareScene {
+/// Returns `true` when every triangle in `run` belongs to a strictly opaque
+/// surface (no glass transmission, no alpha cut-out, no translucency) so the
+/// hardware RT core can resolve hits without invoking shader candidate callbacks.
+fn run_is_opaque(layout: &Layout, run: Stored, surfaces: &[PtSurface]) -> bool {
+    let first = run.first_triangle as usize;
+    let end = (first + run.triangles as usize).min(layout.triangles.len());
+    layout.triangles[first..end].iter().all(|t| {
+        surfaces
+            .get(t[3] as usize)
+            .is_none_or(|s| s.transmission <= 0.0 && s.alpha_clip <= 0.0 && !s.translucent)
+    })
+}
+
+/// Builds (or updates) the device's acceleration structure over the placings:
+/// caches bottom-level acceleration structures by `(geometry_hash, opaque)` so
+/// object transforms and material edits rebuild only the top-level TLAS, and
+/// marks strictly opaque meshes with `OPAQUE` so rays resolve inside fixed-
+/// function RT hardware without returning to `rayQueryProceed`.
+fn build_hardware(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &Layout,
+    run_keys: &[u64],
+    surfaces: &[PtSurface],
+    cache: &mut std::collections::HashMap<(u64, bool), wgpu::Blas>,
+) -> HardwareScene {
     use wgpu::util::DeviceExt;
-    let vertices: Vec<[f32; 3]> = layout.positions.iter().map(|p| p.to_array()).collect();
-    let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("path trace build positions"),
-        contents: bytemuck::cast_slice(if vertices.is_empty() {
-            &[[0.0f32; 3]][..]
-        } else {
-            &vertices
-        }),
-        usage: wgpu::BufferUsages::BLAS_INPUT,
-    });
-    // Each run's indices counted from its own first vertex.
-    let mut indices: Vec<u32> = Vec::with_capacity(layout.triangles.len() * 3);
-    for run in &layout.stored {
-        let first = run.first_triangle as usize;
-        for t in &layout.triangles[first..first + run.triangles as usize] {
-            indices.extend([t[0], t[1], t[2]].map(|v| v - run.first_vertex));
-        }
-    }
-    if indices.is_empty() {
-        indices.extend([0, 0, 0]);
-    }
-    let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("path trace build indices"),
-        contents: bytemuck::cast_slice(&indices),
-        usage: wgpu::BufferUsages::BLAS_INPUT,
-    });
-    let sizes: Vec<wgpu::BlasTriangleGeometrySizeDescriptor> = layout
+    let run_cache_keys: Vec<Option<(u64, bool)>> = layout
         .stored
         .iter()
-        .map(|run| wgpu::BlasTriangleGeometrySizeDescriptor {
+        .zip(run_keys)
+        .map(|(&run, &key)| {
+            (run.triangles > 0).then(|| (key, run_is_opaque(layout, run, surfaces)))
+        })
+        .collect();
+
+    // Determine which stored runs are cache misses and need a GPU BLAS build.
+    let mut miss_runs: Vec<(usize, (u64, bool))> = Vec::new();
+    let mut seen_misses = std::collections::HashSet::new();
+    for (run_i, key) in run_cache_keys.iter().enumerate() {
+        if let Some(k) = *key {
+            if !cache.contains_key(&k) && seen_misses.insert(k) {
+                miss_runs.push((run_i, k));
+            }
+        }
+    }
+
+    // Only allocate BLAS build input buffers and create BLAS objects for misses.
+    let mut miss_sizes: Vec<((u64, bool), usize, wgpu::BlasTriangleGeometrySizeDescriptor)> =
+        Vec::with_capacity(miss_runs.len());
+    let mut miss_vertices: Vec<[f32; 3]> = Vec::new();
+    let mut miss_indices: Vec<u32> = Vec::new();
+    let mut miss_offsets: Vec<(u32, u32)> = Vec::with_capacity(miss_runs.len());
+    for &(run_i, k @ (_, opaque)) in &miss_runs {
+        let run = layout.stored[run_i];
+        let v_base = miss_vertices.len() as u32;
+        let i_base = miss_indices.len() as u32;
+        let v0 = run.first_vertex as usize;
+        let v1 = (v0 + run.vertices as usize).min(layout.positions.len());
+        miss_vertices.extend(layout.positions[v0..v1].iter().map(|p| p.to_array()));
+        let t0 = run.first_triangle as usize;
+        let t1 = (t0 + run.triangles as usize).min(layout.triangles.len());
+        for t in &layout.triangles[t0..t1] {
+            miss_indices.extend([t[0], t[1], t[2]].map(|v| v - run.first_vertex));
+        }
+        let flags = if opaque {
+            wgpu::AccelerationStructureGeometryFlags::OPAQUE
+        } else {
+            wgpu::AccelerationStructureGeometryFlags::empty()
+        };
+        let size = wgpu::BlasTriangleGeometrySizeDescriptor {
             vertex_format: wgpu::VertexFormat::Float32x3,
             vertex_count: run.vertices,
             index_format: Some(wgpu::IndexFormat::Uint32),
             index_count: Some(run.triangles * 3),
-            // Not opaque: every candidate comes back to the shader, which
-            // decides about cut-outs, glass and the triangle a ray leaves.
-            flags: wgpu::AccelerationStructureGeometryFlags::empty(),
-        })
-        .collect();
-    let bottom: Vec<Option<wgpu::Blas>> = sizes
-        .iter()
-        .map(|size| {
-            // A run with no triangles has nothing to build, and no placing.
-            (size.index_count != Some(0)).then(|| {
-                device.create_blas(
-                    &wgpu::CreateBlasDescriptor {
-                        label: Some("path trace mesh"),
-                        flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                        update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                    },
-                    wgpu::BlasGeometrySizeDescriptors::Triangles {
-                        descriptors: vec![size.clone()],
-                    },
-                )
-            })
-        })
-        .collect();
+            flags,
+        };
+        let blas = device.create_blas(
+            &wgpu::CreateBlasDescriptor {
+                label: Some("path trace mesh"),
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            },
+            wgpu::BlasGeometrySizeDescriptors::Triangles {
+                descriptors: vec![size.clone()],
+            },
+        );
+        cache.insert(k, blas);
+        miss_offsets.push((v_base, i_base));
+        miss_sizes.push((k, miss_offsets.len() - 1, size));
+    }
+
+    // Evict BLASes that are no longer referenced by any active run.
+    let active_keys: std::collections::HashSet<(u64, bool)> =
+        run_cache_keys.iter().flatten().copied().collect();
+    if cache.len() > active_keys.len() {
+        cache.retain(|k, _| active_keys.contains(k));
+    }
+
     let mut top = device.create_tlas(&wgpu::CreateTlasDescriptor {
         label: Some("path trace scene"),
         max_instances: layout.placings.len().max(1) as u32,
@@ -772,45 +814,64 @@ fn build_hardware(device: &wgpu::Device, queue: &wgpu::Queue, layout: &Layout) -
         update_mode: wgpu::AccelerationStructureUpdateMode::Build,
     });
     for (i, &(run, to)) in layout.placings.iter().enumerate() {
-        if let (Some(slot), Some(blas)) = (top.get_mut_single(i), &bottom[run]) {
-            *slot = Some(wgpu::TlasInstance::new(
-                blas,
-                rows(to).concat().try_into().unwrap_or([0.0; 12]),
-                i as u32,
-                0xff,
-            ));
+        if let (Some(slot), Some(key)) = (top.get_mut_single(i), run_cache_keys[run]) {
+            if let Some(blas) = cache.get(&key) {
+                *slot = Some(wgpu::TlasInstance::new(
+                    blas,
+                    rows(to).concat().try_into().unwrap_or([0.0; 12]),
+                    i as u32,
+                    0xff,
+                ));
+            }
         }
     }
-    let builds: Vec<wgpu::BlasBuildEntry<'_>> = layout
-        .stored
-        .iter()
-        .zip(&bottom)
-        .zip(&sizes)
-        .filter_map(|((run, blas), size)| Some((run, blas.as_ref()?, size)))
-        .map(|(run, blas, size)| wgpu::BlasBuildEntry {
-            blas,
-            geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
-                size,
-                vertex_buffer: &vertices,
-                first_vertex: run.first_vertex,
-                vertex_stride: 12,
-                index_buffer: Some(&indices),
-                first_index: Some(run.first_triangle * 3),
-                transform_buffer: None,
-                transform_buffer_offset: None,
-            }]),
-        })
-        .collect();
+
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("path trace scene build"),
     });
-    encoder.build_acceleration_structures(builds.iter(), [&top]);
-    queue.submit([encoder.finish()]);
-    HardwareScene {
-        _bottom: bottom,
-        top,
+    if !miss_sizes.is_empty() {
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("path trace build positions"),
+            contents: bytemuck::cast_slice(&miss_vertices),
+            usage: wgpu::BufferUsages::BLAS_INPUT,
+        });
+        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("path trace build indices"),
+            contents: bytemuck::cast_slice(&miss_indices),
+            usage: wgpu::BufferUsages::BLAS_INPUT,
+        });
+        let builds: Vec<wgpu::BlasBuildEntry<'_>> = miss_sizes
+            .iter()
+            .filter_map(|(key, off_idx, size)| {
+                let blas = cache.get(key)?;
+                let (v_base, i_base) = miss_offsets[*off_idx];
+                Some(wgpu::BlasBuildEntry {
+                    blas,
+                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                        wgpu::BlasTriangleGeometry {
+                            size,
+                            vertex_buffer: &vertices,
+                            first_vertex: v_base,
+                            vertex_stride: 12,
+                            index_buffer: Some(&indices),
+                            first_index: Some(i_base),
+                            transform_buffer: None,
+                            transform_buffer_offset: None,
+                        },
+                    ]),
+                })
+            })
+            .collect();
+        encoder.build_acceleration_structures(builds.iter(), [&top]);
+    } else {
+        encoder.build_acceleration_structures(std::iter::empty(), [&top]);
     }
+    queue.submit([encoder.finish()]);
+    HardwareScene { top }
 }
+
+/// Maximum path-tracing samples batched into one command encoder submission.
+pub const MAX_BATCH: u32 = 8;
 
 pub struct PathTracer {
     /// The environment's importance map (see `environment::ImportanceMap`),
@@ -827,10 +888,17 @@ pub struct PathTracer {
     resolve_layout: wgpu::BindGroupLayout,
     image_sampler: wgpu::Sampler,
     params: wgpu::Buffer,
+    /// Staging buffer holding up to `MAX_BATCH` sequential `Params` blocks
+    /// copied into `params` before each compute dispatch when batching.
+    batch_params: wgpu::Buffer,
+    batch_count: u32,
     resolve_params: wgpu::Buffer,
     scene: Option<Scene>,
     sum: wgpu::Buffer,
     sum_pixels: u32,
+    /// Incremented whenever `sum`/`aux` are reallocated so cached denoiser
+    /// bind groups know when to rebind.
+    fb_generation: u64,
     /// Per pixel: where its first hit is and whether it has one, that hit's
     /// normal, and the mean carried over from the frames before with how
     /// many frames it stands for. See [`HISTORY`].
@@ -871,6 +939,8 @@ pub struct PathTracer {
     /// Per-mesh bottom-level BVH cache keyed by geometry content hash so
     /// moving/rotating objects or tweaking materials reuses unchanged BLASes.
     blas_cache: std::collections::HashMap<u64, kreate_math::Bvh>,
+    /// Cached hardware ray-tracing BLASes keyed by `(geometry_hash, opaque)`.
+    hw_blas_cache: std::collections::HashMap<(u64, bool), wgpu::Blas>,
 }
 
 /// One gas's parameters, as `PtVolume` in the shader reads them.
@@ -1273,6 +1343,11 @@ impl PathTracer {
             std::mem::size_of::<Params>() as u64,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         );
+        let batch_params = buffer(
+            "path trace batch params",
+            std::mem::size_of::<Params>() as u64 * MAX_BATCH as u64,
+            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        );
         let resolve_params = buffer(
             "path trace resolve params",
             16,
@@ -1315,10 +1390,13 @@ impl PathTracer {
             scene_layout,
             resolve_layout,
             params,
+            batch_params,
+            batch_count: 1,
             resolve_params,
             scene: None,
             sum,
             sum_pixels: 1,
+            fb_generation: 0,
             aux,
             prev,
             previous: None,
@@ -1336,6 +1414,7 @@ impl PathTracer {
             volume,
             hardware,
             blas_cache: std::collections::HashMap::new(),
+            hw_blas_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -1526,9 +1605,8 @@ impl PathTracer {
             .iter()
             .map(|t| [t[0], t[1], t[2]])
             .collect();
-        // A tree per stored run, over its own triangles — cached by geometry
-        // content hash so object transforms and material edits skip rebuilding
-        // unchanged BLASes.
+        // Position-independent geometry content hash per stored run so adding,
+        // removing, or moving other meshes never invalidates unchanged BLASes.
         use rayon::prelude::*;
         let run_keys: Vec<u64> = layout
             .stored
@@ -1539,9 +1617,7 @@ impl PathTracer {
                     *h ^= v;
                     *h = h.wrapping_mul(0x100000001b3);
                 };
-                mix(&mut h, run.first_vertex as u64);
                 mix(&mut h, run.vertices as u64);
-                mix(&mut h, run.first_triangle as u64);
                 mix(&mut h, run.triangles as u64);
                 let v0 = run.first_vertex as usize;
                 let v1 = (v0 + run.vertices as usize).min(layout.positions.len());
@@ -1553,96 +1629,134 @@ impl PathTracer {
                 let t0 = run.first_triangle as usize;
                 let t1 = (t0 + run.triangles as usize).min(indices.len());
                 for tri in &indices[t0..t1] {
-                    mix(
-                        &mut h,
-                        (tri[0] as u64) | ((tri[1] as u64) << 21) | ((tri[2] as u64) << 42),
-                    );
+                    let a = (tri[0] - run.first_vertex) as u64;
+                    let b = (tri[1] - run.first_vertex) as u64;
+                    let c = (tri[2] - run.first_vertex) as u64;
+                    mix(&mut h, a | (b << 21) | (c << 42));
                 }
                 h
             })
             .collect();
-        let misses: Vec<(usize, u64)> = run_keys
-            .iter()
-            .enumerate()
-            .filter(|(_, k)| !self.blas_cache.contains_key(k))
-            .map(|(i, &k)| (i, k))
-            .collect();
-        if !misses.is_empty() {
-            let built: Vec<(u64, kreate_math::Bvh)> = misses
-                .par_iter()
-                .map(|&(run_i, key)| {
-                    let run = layout.stored[run_i];
-                    let first = run.first_triangle as usize;
-                    let bvh = kreate_math::Bvh::build(
-                        &layout.positions,
-                        &indices[first..first + run.triangles as usize],
-                    );
-                    (key, bvh)
-                })
-                .collect();
-            for (k, bvh) in built {
-                self.blas_cache.insert(k, bvh);
-            }
-        }
-        // Evict stale BLAS entries from removed/edited meshes so memory stays bounded.
-        if self.blas_cache.len() > run_keys.len() {
-            let active: std::collections::HashSet<u64> = run_keys.iter().copied().collect();
-            self.blas_cache.retain(|k, _| active.contains(k));
-        }
-        let trees: Vec<&kreate_math::Bvh> = run_keys
-            .iter()
-            .map(|k| self.blas_cache.get(k).expect("cached above"))
-            .collect();
-        // The placings a ray can meet: the ones whose run has a tree.
-        let placings: Vec<(usize, DAffine3)> = layout
-            .placings
-            .iter()
-            .copied()
-            .filter(|&(run, _)| !trees[run].is_empty())
-            .collect();
-        let layout = Layout { placings, ..layout };
-        let top = kreate_math::Bvh::build_boxes(
-            &layout
+
+        // Hardware ray queries trace `wgpu::Tlas` directly and never read
+        // `pt_nodes`/`pt_order`, so skip all CPU BVH2 builds when hardware RT
+        // is enabled.
+        let (layout, nodes, order, roots) = if self.hardware {
+            let placings: Vec<(usize, DAffine3)> = layout
                 .placings
                 .iter()
-                .map(|&(run, to)| placed_box(trees[run].bounds(), to))
-                .collect::<Vec<_>>(),
-        );
-        let node = |(b, first, count): (kreate_math::Aabb, u32, u32)| GpuNode {
-            min: b.min.to_array(),
-            first,
-            max: b.max.to_array(),
-            count,
-        };
-        // The placings' tree first, its root the walk's start; then each
-        // run's, its links moved to where it lands.
-        let mut nodes: Vec<GpuNode> = top.flat_nodes().into_iter().map(node).collect();
-        let mut order = top.order().to_vec();
-        // An empty scene still binds: one node that nothing enters.
-        if nodes.is_empty() {
-            // Far off, not inside out: the box test takes its corners in
-            // either order, and `[1, -1]` was the unit cube at the origin.
-            nodes.push(GpuNode {
+                .copied()
+                .filter(|&(run, _)| layout.stored[run].triangles > 0)
+                .collect();
+            let dummy_node = GpuNode {
                 min: [f32::MAX; 3],
                 first: 0,
                 max: [f32::MAX; 3],
                 count: 0,
-            });
-        }
-        let mut roots = Vec::with_capacity(trees.len());
-        for (run, tree) in layout.stored.iter().zip(&trees) {
-            let (node_base, order_base) = (nodes.len() as u32, order.len() as u32);
-            roots.push(node_base);
-            nodes.extend(tree.flat_nodes().into_iter().map(|n| {
-                let mut n = node(n);
-                n.first += if n.count > 0 { order_base } else { node_base };
-                n
-            }));
-            order.extend(tree.order().iter().map(|i| i + run.first_triangle));
-        }
-        if order.is_empty() {
-            order.push(0);
-        }
+            };
+            let roots = vec![0u32; layout.stored.len()];
+            (
+                Layout { placings, ..layout },
+                vec![dummy_node],
+                vec![0u32],
+                roots,
+            )
+        } else {
+            let mut misses: Vec<(usize, u64)> = Vec::new();
+            let mut seen_misses = std::collections::HashSet::new();
+            for (i, &k) in run_keys.iter().enumerate() {
+                if !self.blas_cache.contains_key(&k) && seen_misses.insert(k) {
+                    misses.push((i, k));
+                }
+            }
+            if !misses.is_empty() {
+                let built: Vec<(u64, kreate_math::Bvh)> = misses
+                    .par_iter()
+                    .map(|&(run_i, key)| {
+                        let run = layout.stored[run_i];
+                        let v0 = run.first_vertex as usize;
+                        let v1 = (v0 + run.vertices as usize).min(layout.positions.len());
+                        let t0 = run.first_triangle as usize;
+                        let t1 = (t0 + run.triangles as usize).min(indices.len());
+                        let local_tris: Vec<[u32; 3]> = indices[t0..t1]
+                            .iter()
+                            .map(|t| {
+                                [
+                                    t[0] - run.first_vertex,
+                                    t[1] - run.first_vertex,
+                                    t[2] - run.first_vertex,
+                                ]
+                            })
+                            .collect();
+                        let bvh = kreate_math::Bvh::build(&layout.positions[v0..v1], &local_tris);
+                        (key, bvh)
+                    })
+                    .collect();
+                for (k, bvh) in built {
+                    self.blas_cache.insert(k, bvh);
+                }
+            }
+            // Evict stale BLAS entries from removed/edited meshes so memory stays bounded.
+            if self.blas_cache.len() > run_keys.len() {
+                let active: std::collections::HashSet<u64> = run_keys.iter().copied().collect();
+                self.blas_cache.retain(|k, _| active.contains(k));
+            }
+            let trees: Vec<&kreate_math::Bvh> = run_keys
+                .iter()
+                .map(|k| self.blas_cache.get(k).expect("cached above"))
+                .collect();
+            // The placings a ray can meet: the ones whose run has a tree.
+            let placings: Vec<(usize, DAffine3)> = layout
+                .placings
+                .iter()
+                .copied()
+                .filter(|&(run, _)| !trees[run].is_empty())
+                .collect();
+            let layout = Layout { placings, ..layout };
+            let top = kreate_math::Bvh::build_boxes(
+                &layout
+                    .placings
+                    .iter()
+                    .map(|&(run, to)| placed_box(trees[run].bounds(), to))
+                    .collect::<Vec<_>>(),
+            );
+            let node = |(b, first, count): (kreate_math::Aabb, u32, u32)| GpuNode {
+                min: b.min.to_array(),
+                first,
+                max: b.max.to_array(),
+                count,
+            };
+            // The placings' tree first, its root the walk's start; then each
+            // run's, its links moved to where it lands.
+            let mut nodes: Vec<GpuNode> = top.flat_nodes().into_iter().map(node).collect();
+            let mut order = top.order().to_vec();
+            // An empty scene still binds: one node that nothing enters.
+            if nodes.is_empty() {
+                // Far off, not inside out: the box test takes its corners in
+                // either order, and `[1, -1]` was the unit cube at the origin.
+                nodes.push(GpuNode {
+                    min: [f32::MAX; 3],
+                    first: 0,
+                    max: [f32::MAX; 3],
+                    count: 0,
+                });
+            }
+            let mut roots = Vec::with_capacity(trees.len());
+            for (run, tree) in layout.stored.iter().zip(&trees) {
+                let (node_base, order_base) = (nodes.len() as u32, order.len() as u32);
+                roots.push(node_base);
+                nodes.extend(tree.flat_nodes().into_iter().map(|n| {
+                    let mut n = node(n);
+                    n.first += if n.count > 0 { order_base } else { node_base };
+                    n
+                }));
+                order.extend(tree.order().iter().map(|i| i + run.first_triangle));
+            }
+            if order.is_empty() {
+                order.push(0);
+            }
+            (layout, nodes, order, roots)
+        };
         let mut instances: Vec<GpuInstance> = layout
             .placings
             .iter()
@@ -1802,9 +1916,16 @@ impl PathTracer {
                     .map(move |p| (row.dot(p.as_dvec3()) + to.translation.z) as f32)
             })
             .fold(f32::INFINITY, f32::min);
-        let hardware = self
-            .hardware
-            .then(|| build_hardware(device, queue, &layout));
+        let hardware = self.hardware.then(|| {
+            build_hardware(
+                device,
+                queue,
+                &layout,
+                &run_keys,
+                surfaces,
+                &mut self.hw_blas_cache,
+            )
+        });
         let Layout {
             local,
             uvs,
@@ -1927,6 +2048,7 @@ impl PathTracer {
         self.aux = buffer("path trace aux", 48);
         self.prev = buffer("path trace previous", 80);
         self.sum_pixels = 1;
+        self.fb_generation = self.fb_generation.wrapping_add(1);
         self.size = (0, 0);
         self.scene_bind = None;
         self.resolve_bind = None;
@@ -1942,6 +2064,8 @@ impl PathTracer {
         self.scene_bind = None;
         self.sample = 0;
         self.history_ok = false;
+        self.blas_cache.clear();
+        self.hw_blas_cache.clear();
         self.release_framebuffers(device);
     }
 
@@ -1972,13 +2096,26 @@ impl PathTracer {
         &self.sum
     }
 
+    /// The per-pixel auxiliary first-hit guides (position, averaged shading
+    /// normal, carried mean); see `pt_aux` in the shader.
+    pub fn aux(&self) -> &wgpu::Buffer {
+        &self.aux
+    }
+
+    /// Monotonic counter incremented whenever `sum`/`aux` are reallocated.
+    pub fn fb_generation(&self) -> u64 {
+        self.fb_generation
+    }
+
     /// Samples in the sum so far.
     pub fn samples(&self) -> u32 {
         self.sample
     }
 
     /// This frame's view. `projection` and `view` are the rasteriser's,
-    /// unjittered; `eye` is where the camera is in world space.
+    /// unjittered; `eye` is where the camera is in world space. `batch`
+    /// controls how many consecutive samples starting at `sample` are traced
+    /// in one submission (`1..=MAX_BATCH`).
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -1990,6 +2127,7 @@ impl PathTracer {
         region: (u32, u32),
         light_count: u32,
         sample: u32,
+        batch: u32,
         lens: Option<Lens>,
     ) {
         let pixels = region.0.max(1) * region.1.max(1);
@@ -2012,6 +2150,7 @@ impl PathTracer {
                 self.aux = buffer("path trace aux", 3);
                 self.prev = buffer("path trace previous", 5);
                 self.sum_pixels = pixels;
+                self.fb_generation = self.fb_generation.wrapping_add(1);
             }
             self.size = region;
             self.scene_bind = None;
@@ -2114,7 +2253,9 @@ impl PathTracer {
                 ],
             }));
         }
-        self.sample = sample;
+        let batch = batch.clamp(1, MAX_BATCH);
+        self.batch_count = batch;
+        self.sample = sample + batch - 1;
         // A first sample of a moved view, the scene as it was: each pixel
         // finds its first hit on the last frame's picture and carries that
         // pixel's mean over, while its own samples are few.
@@ -2131,14 +2272,14 @@ impl PathTracer {
         let world = view.inverse();
         let (right, up) = (world.x_axis, world.y_axis);
         let lens = lens.filter(|l| l.radius > 0.0 && l.focus > 0.0);
-        let p = Params {
+        let base = Params {
             inv_view_proj: (projection * view).inverse().to_cols_array_2d(),
             eye: [eye.x as f32, eye.y as f32, eye.z as f32, 0.0],
             right: [right.x, right.y, right.z, 0.0],
             up: [up.x, up.y, up.z, 0.0],
             lens: lens.map_or([0.0; 4], |l| [l.radius, l.focus, 0.0, 0.0]),
             size: [region.0, region.1],
-            sample: self.sample,
+            sample,
             light_count,
             max_bounces: self.max_bounces.clamp(1, 64),
             emitter_count: self.scene.as_ref().map_or(0, |s| s.emitter_count),
@@ -2166,7 +2307,20 @@ impl PathTracer {
             ],
             tile: self.tile.unwrap_or([0, 0, region.0, region.1]),
         };
-        queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
+        if batch == 1 {
+            queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&base));
+        } else {
+            let mut batch_data = Vec::with_capacity(batch as usize);
+            for i in 0..batch {
+                let mut p = base;
+                p.sample = sample + i;
+                if i > 0 {
+                    p.reproject[0] = 0;
+                }
+                batch_data.push(p);
+            }
+            queue.write_buffer(&self.batch_params, 0, bytemuck::cast_slice(&batch_data));
+        }
         queue.write_buffer(
             &self.resolve_params,
             0,
@@ -2203,20 +2357,36 @@ impl PathTracer {
         let mut normal = Vec::with_capacity(pixels);
         for p in 0..pixels {
             let (s, stats) = (sums[p * 2], sums[p * 2 + 1]);
-            // The resolve pass's own arithmetic: the carried mean counts for
-            // the frames it stands for, less this pixel's own.
-            let c = aux[p * 3 + 2];
-            let k = (c[3] - s[3]).max(0.0);
-            let d = (s[3] + k).max(1.0);
-            color.push([0, 1, 2].map(|i| (s[i] + c[i] * k) / d));
+            let at = aux[p * 3 + 1];
+            if self.transparent_background {
+                // Match `pathtrace_resolve.wgsl`: divide radiance by primary-hit
+                // coverage so OIDN sees straight RGB without dark edge halos.
+                let hit_sum = at[3];
+                color.push(if hit_sum > 1e-4 {
+                    [0, 1, 2].map(|i| s[i] / hit_sum)
+                } else {
+                    [0.0; 3]
+                });
+            } else {
+                // The resolve pass's own arithmetic: the carried mean counts for
+                // the frames it stands for, less this pixel's own.
+                let c = aux[p * 3 + 2];
+                let k = (c[3] - s[3]).max(0.0);
+                let d = (s[3] + k).max(1.0);
+                color.push([0, 1, 2].map(|i| (s[i] + c[i] * k) / d));
+            }
             let n = s[3].max(1.0);
             albedo.push(if s[3] > 0.0 {
                 [0, 1, 2].map(|i| stats[i] / n)
             } else {
                 [1.0; 3]
             });
-            let at = aux[p * 3 + 1];
-            normal.push([at[0], at[1], at[2]]);
+            let n_len = (at[0] * at[0] + at[1] * at[1] + at[2] * at[2]).sqrt();
+            normal.push(if n_len > 1e-6 {
+                [at[0] / n_len, at[1] / n_len, at[2] / n_len]
+            } else {
+                [0.0; 3]
+            });
         }
         Ok(Gathered {
             width: w,
@@ -2242,12 +2412,19 @@ impl PathTracer {
         }
         let mut sums = gathered.sums.clone();
         for (p, m) in mean.iter().enumerate() {
-            let s = sums[p * 2];
-            let c = gathered.aux[p * 3 + 2];
-            let k = (c[3] - s[3]).max(0.0);
-            let d = (s[3] + k).max(1.0);
-            for i in 0..3 {
-                sums[p * 2][i] = m[i] * d - c[i] * k;
+            if self.transparent_background {
+                let hit_sum = gathered.aux[p * 3 + 1][3];
+                for i in 0..3 {
+                    sums[p * 2][i] = if hit_sum > 1e-4 { m[i] * hit_sum } else { 0.0 };
+                }
+            } else {
+                let s = sums[p * 2];
+                let c = gathered.aux[p * 3 + 2];
+                let k = (c[3] - s[3]).max(0.0);
+                let d = (s[3] + k).max(1.0);
+                for i in 0..3 {
+                    sums[p * 2][i] = m[i] * d - c[i] * k;
+                }
             }
         }
         queue.write_buffer(&self.sum, 0, bytemuck::cast_slice(&sums));
@@ -2266,7 +2443,7 @@ impl PathTracer {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -2281,7 +2458,8 @@ impl PathTracer {
         pass.draw(0..3, 0..1);
     }
 
-    /// One sample per pixel into the sum, then the mean onto `picture`.
+    /// Traces `batch_count` samples per pixel into the sum, then resolves the
+    /// running mean once onto `picture`.
     pub fn render(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2297,7 +2475,19 @@ impl PathTracer {
             encoder.copy_buffer_to_buffer(&self.sum, 0, &self.prev, 0, pixels * 32);
             encoder.copy_buffer_to_buffer(&self.aux, 0, &self.prev, pixels * 32, pixels * 48);
         }
-        {
+        let params_size = std::mem::size_of::<Params>() as u64;
+        let groups_x = self.size.0.div_ceil(8);
+        let groups_y = self.size.1.div_ceil(8);
+        for i in 0..self.batch_count.max(1) {
+            if self.batch_count > 1 {
+                encoder.copy_buffer_to_buffer(
+                    &self.batch_params,
+                    i as u64 * params_size,
+                    &self.params,
+                    0,
+                    params_size,
+                );
+            }
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("path trace"),
                 timestamp_writes: None,
@@ -2306,7 +2496,7 @@ impl PathTracer {
             pass.set_bind_group(0, scene_bind, &[]);
             pass.set_bind_group(1, &self.volume.bind, &[]);
             pass.set_bind_group(2, shading, &[]);
-            pass.dispatch_workgroups(self.size.0.div_ceil(8), self.size.1.div_ceil(8), 1);
+            pass.dispatch_workgroups(groups_x, groups_y, 1);
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("path trace resolve"),
@@ -2315,7 +2505,7 @@ impl PathTracer {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -2343,7 +2533,7 @@ pub struct Gathered {
     /// Each pixel's first surface's normal, in the world; zero where nothing.
     pub normal: Vec<[f32; 3]>,
     sums: Vec<[f32; 4]>,
-    aux: Vec<[f32; 4]>,
+    pub(crate) aux: Vec<[f32; 4]>,
 }
 
 /// The first `bytes` of a storage buffer, on the CPU.

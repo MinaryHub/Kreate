@@ -122,6 +122,7 @@ impl Materials {
                     // draws it; only a light's panel is one-sided.
                     one_sided: false,
                     alpha_clip: m.alpha_clip.unwrap_or(0.0),
+                    translucent: graph_translucent(m),
                     ..Default::default()
                 };
             }
@@ -774,4 +775,33 @@ fn graph_glass(m: &kreate_scene::Material) -> (f32, f32) {
             _ => None,
         })
         .unwrap_or((m.transmission, m.ior))
+}
+
+/// Whether the material (or its compiled shader graph) may transmit or pass
+/// rays through due to alpha < 1 or wired Alpha (socket 5) / Transmission
+/// (socket 9) inputs.
+fn graph_translucent(m: &kreate_scene::Material) -> bool {
+    if m.alpha < 0.999 || m.transmission > 0.0 || m.alpha_clip.is_some() {
+        return true;
+    }
+    let Some(g) = m.graph.as_ref() else {
+        return false;
+    };
+    let Some(out_id) = g.output() else {
+        return false;
+    };
+    if let kreate_scene::shader::NodeKind::Surface {
+        alpha,
+        clip,
+        transmission,
+        ..
+    } = g.nodes[out_id].kind
+    {
+        if alpha < 0.999 || clip > 0.0 || transmission > 0.0 {
+            return true;
+        }
+    }
+    g.links
+        .iter()
+        .any(|l| l.to_node == out_id && (l.to_socket == 5 || l.to_socket == 9))
 }

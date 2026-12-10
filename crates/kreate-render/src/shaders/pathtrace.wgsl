@@ -191,6 +191,10 @@ struct PtMaterialOut {
     // Opacity, and below what the surface is cut away (zero: never).
     alpha: f32,
     clip: f32,
+    // Transmissive glass share, index of refraction, and baked ambient occlusion.
+    transmission: f32,
+    ior: f32,
+    occlusion: f32,
 };
 
 // How the texture coordinate changes along `d`, a vector in the triangle's
@@ -1018,6 +1022,9 @@ fn pt_carried(at: vec4<f32>, normal: vec3<f32>) -> vec4<f32> {
     // off again failed every pixel of a view that dollied.
     let was_from_last = was.xyz;
     let d = length(from_last);
+    if (dot(was_normal, was_normal) < 1e-8 || dot(normal, normal) < 1e-8) {
+        return vec4<f32>(0.0);
+    }
     if (abs(length(was_from_last) - d) > 0.02 * d + 1e-3 || dot(normalize(was_normal), normalize(normal)) < 0.9) {
         return vec4<f32>(0.0);
     }
@@ -1113,6 +1120,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
     // squares apart by: white where the path met nothing, or glass first.
     var first_albedo = vec3<f32>(1.0);
     var met_surface = false;
+    var aux_captured = false;
     // Where that first surface is, from the eye, and which way it faces.
     var first_at = vec4<f32>(0.0);
     var first_normal = vec3<f32>(0.0);
@@ -1212,8 +1220,11 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 // facing up — unless glass was, in front of it.
                 if (!met_surface) {
                     met_surface = true;
-                    first_albedo = vec3<f32>(1.0);
                     first_at = vec4<f32>(g - pt.eye.xyz, 1.0);
+                }
+                if (!aux_captured) {
+                    aux_captured = true;
+                    first_albedo = clamp(throughput, vec3<f32>(0.0), vec3<f32>(1.0));
                     first_normal = vec3<f32>(0.0, 0.0, 1.0);
                 }
                 sight = false;
@@ -1455,7 +1466,10 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             var weight = 1.0;
             if (last_pdf >= 0.0) {
                 let cos_l = abs(dot(geometric, dir));
-                weight = pt_power(last_pdf, pt_emitter_pdf(glow, hit.t * hit.t, cos_l));
+                // Match the flat emission table used to build `pt_emitters`:
+                // a textured/procedural emitter not in `pt_emitters` has PDF 0,
+                // so BSDF hits receive full unbiased weight (1.0).
+                weight = pt_power(last_pdf, pt_emitter_pdf(pt_surfaces[m + 2u].rgb, hit.t * hit.t, cos_l));
             }
             radiance += throughput * glow * weight;
         }
@@ -1464,9 +1478,13 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         s.base_color = pt_surfaces[m].rgb;
         s.metallic = pt_surfaces[m].a;
         s.roughness = extra.x;
+        var mat_transmission = extra.w;
+        var mat_ior = pt_surfaces[m + 2u].w;
         if (material_index > 0.0) {
             s = made.surface;
             s.tangent = uv_tangent;
+            mat_transmission = clamp(made.transmission, 0.0, 1.0);
+            mat_ior = max(made.ior, 1.0);
         }
         // The images multiply the dials, as the rasterised material does: the
         // same corner of the same picture, wrapped the same way.
@@ -1489,16 +1507,25 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             + unpack4x8unorm(pt_colors[tri.z]) * hit.v;
         s.base_color *= tint.rgb;
         s.roughness = max(s.roughness, 0.02);
-        if (!met_surface && bounce == 0u && crossings == 0u) {
+        let surface_albedo = s.base_color * (1.0 - s.metallic) * 0.96
+            + mix(vec3<f32>(0.04), s.base_color, s.metallic);
+        // Primary hit (for coverage alpha and temporal reprojection): capture
+        // even after alpha cut-outs (`crossings > 0`) so foliage/cut-outs are
+        // never treated as sky.
+        if (!met_surface && bounce == 0u) {
             met_surface = true;
-            // What the surface returns of white light, its sheen
-            // included.
-            if (extra.w <= 0.0) {
-                let sheen = mix(vec3<f32>(0.04), s.base_color, s.metallic);
-                first_albedo = s.base_color * (1.0 - s.metallic) * 0.96 + sheen;
-                first_at = vec4<f32>(p - pt.eye.xyz, 1.0);
-                first_normal = geometric;
-            }
+            first_at = vec4<f32>(p - pt.eye.xyz, 1.0);
+            // Fallback aux guides if a glass ray reflects or exits to sky.
+            first_albedo = clamp(throughput * surface_albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+            first_normal = n;
+        }
+        // Denoiser albedo/normal guides: use the smooth/normal-mapped shading
+        // normal `n` and propagate through transmissive glass so details seen
+        // behind glass keep crisp OIDN guides.
+        if (!aux_captured && (mat_transmission < 0.5 || bounce > 0u)) {
+            aux_captured = true;
+            first_albedo = clamp(throughput * surface_albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+            first_normal = n;
         }
         var v = -dir;
         // Out from below: the face met from inside is where the light comes
@@ -1516,7 +1543,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             v = n;
         }
         let start = p + geometric * 1e-3 * max(1.0, length(p - pt.eye.xyz) * 0.01);
-        let transmission = select(extra.w, 0.0, emerging);
+        let transmission = select(mat_transmission, 0.0, emerging);
 
         // Glass, chosen as often as the surface is glass: the path reflects
         // or goes through by Fresnel, bent by the index of refraction, and
@@ -1525,7 +1552,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         // tint. Lights are not sampled here: a smooth dielectric's lobes are
         // too narrow for a lamp to land in.
         if (transmission > 0.0 && pt_random() < transmission) {
-            let ior = pt_surfaces[m + 2u].w;
+            let ior = mat_ior;
             let eta = select(ior, 1.0 / ior, entering);
             // Rough glass bends about a microfacet, as rough metal reflects
             // about one.
@@ -1803,17 +1830,21 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let sample = vec4<f32>(radiance, 1.0);
     let stats = vec4<f32>(first_albedo, rl * rl);
     // The first hit, for the next view to find this pixel by, and primary-hit
-    // coverage alpha summed into aux[+1].w for transparent background renders.
+    // coverage alpha + accumulated shading normal into aux[+1] for denoiser
+    // guides and transparent background renders.
     let hit_alpha = select(0.0, 1.0, met_surface);
-    let before_alpha = pt_aux[pixel * 3u + 1u].w;
-    pt_aux[pixel * 3u] = first_at;
+    let prev_aux1 = pt_aux[pixel * 3u + 1u];
     if (pt.sample <= 1u) {
+        pt_aux[pixel * 3u] = first_at;
         pt_aux[pixel * 3u + 1u] = vec4<f32>(first_normal, hit_alpha);
         pt_aux[pixel * 3u + 2u] = pt_carried(first_at, first_normal);
         pt_sum[pixel * 2u] = sample;
         pt_sum[pixel * 2u + 1u] = stats;
     } else {
-        pt_aux[pixel * 3u + 1u] = vec4<f32>(first_normal, before_alpha + hit_alpha);
+        if (first_at.w > 0.5) {
+            pt_aux[pixel * 3u] = first_at;
+        }
+        pt_aux[pixel * 3u + 1u] = vec4<f32>(prev_aux1.xyz + first_normal, prev_aux1.w + hit_alpha);
         pt_sum[pixel * 2u] = before + sample;
         pt_sum[pixel * 2u + 1u] = before_stats + stats;
     }

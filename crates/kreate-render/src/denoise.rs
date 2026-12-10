@@ -42,6 +42,7 @@ pub struct Denoise {
     filtered_layout: wgpu::BindGroupLayout,
     sums_layout: wgpu::BindGroupLayout,
     sums_bind: Option<wgpu::BindGroup>,
+    sums_generation: Option<u64>,
     /// Nothing, in group 1 of the step passes: they write the image the
     /// blend reads there, and a texture may not be bound and drawn into at
     /// once.
@@ -61,28 +62,32 @@ impl Denoise {
             label: Some("denoise"),
             source: wgpu::ShaderSource::Wgsl(SOURCE.into()),
         });
-        let texture = |binding: u32, depth: bool| wgpu::BindGroupLayoutEntry {
+        let texture = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
-                sample_type: if depth {
-                    wgpu::TextureSampleType::Depth
-                } else {
-                    wgpu::TextureSampleType::Float { filterable: false }
-                },
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
+            },
+            count: None,
+        };
+        let storage_ro = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
             },
             count: None,
         };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("denoise"),
             entries: &[
-                texture(0, false),
-                texture(1, false),
-                texture(2, true),
+                texture(0),
                 wgpu::BindGroupLayoutEntry {
-                    binding: 3,
+                    binding: 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -95,20 +100,11 @@ impl Denoise {
         });
         let filtered_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("denoise filtered"),
-            entries: &[texture(0, false)],
+            entries: &[texture(0)],
         });
         let sums_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("denoise sums"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
+            entries: &[storage_ro(0), storage_ro(1)],
         });
         let empty_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("denoise nothing"),
@@ -180,6 +176,7 @@ impl Denoise {
             filtered_layout,
             sums_layout,
             sums_bind: None,
+            sums_generation: None,
             empty,
             params,
             raw,
@@ -246,54 +243,71 @@ impl Denoise {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        normals: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
         region: (u32, u32),
         samples: u32,
         sums: &wgpu::Buffer,
+        aux: &wgpu::Buffer,
+        fb_generation: u64,
     ) {
-        self.sums_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("denoise sums"),
-            layout: &self.sums_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: sums.as_entire_binding(),
-            }],
-        }));
-        let bind = |source: &wgpu::TextureView, params: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("denoise"),
-                layout: &self.layout,
+        if self.sums_bind.is_none() || self.sums_generation != Some(fb_generation) {
+            self.sums_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("denoise sums"),
+                layout: &self.sums_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(source),
+                        resource: sums.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(normals),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(depth),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: params.as_entire_binding(),
+                        resource: aux.as_entire_binding(),
                     },
                 ],
-            })
-        };
-        // Pass i reads the raw picture first, then the image the pass before
-        // it wrote; the blend reads the raw again, beside the last.
-        let mut binds = Vec::with_capacity(PASSES + 1);
-        for i in 0..PASSES {
-            let source = if i == 0 {
-                &self.raw.1
-            } else {
-                &self.ping[(i - 1) % 2]
+            }));
+            self.sums_generation = Some(fb_generation);
+        }
+        if self.binds.is_empty() {
+            let bind = |source: &wgpu::TextureView, params: &wgpu::Buffer| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("denoise"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(source),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: params.as_entire_binding(),
+                        },
+                    ],
+                })
             };
-            binds.push(bind(source, &self.params[i]));
+            // Pass i reads the raw picture first, then the image the pass before
+            // it wrote; the blend reads the raw again, beside the last.
+            let mut binds = Vec::with_capacity(PASSES + 1);
+            for i in 0..PASSES {
+                let source = if i == 0 {
+                    &self.raw.1
+                } else {
+                    &self.ping[(i - 1) % 2]
+                };
+                binds.push(bind(source, &self.params[i]));
+            }
+            binds.push(bind(&self.raw.1, &self.params[PASSES]));
+            self.binds = binds;
+        }
+        if self.filtered_bind.is_none() {
+            self.filtered_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("denoise filtered"),
+                layout: &self.filtered_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.ping[(PASSES - 1) % 2]),
+                }],
+            }));
+        }
+        for (i, buf) in self.params.iter().enumerate().take(PASSES) {
             let p = Params {
                 region: [region.0 as f32, region.1 as f32],
                 step: (1u32 << i) as f32,
@@ -301,9 +315,8 @@ impl Denoise {
                 sigma: sigma(samples),
                 _pad: [0.0; 3],
             };
-            queue.write_buffer(&self.params[i], 0, bytemuck::bytes_of(&p));
+            queue.write_buffer(buf, 0, bytemuck::bytes_of(&p));
         }
-        binds.push(bind(&self.raw.1, &self.params[PASSES]));
         let p = Params {
             region: [region.0 as f32, region.1 as f32],
             step: 1.0,
@@ -312,15 +325,6 @@ impl Denoise {
             _pad: [0.0; 3],
         };
         queue.write_buffer(&self.params[PASSES], 0, bytemuck::bytes_of(&p));
-        self.binds = binds;
-        self.filtered_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("denoise filtered"),
-            layout: &self.filtered_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&self.ping[(PASSES - 1) % 2]),
-            }],
-        }));
     }
 
     /// Filters `picture` in place: copied out, filtered, blended back.

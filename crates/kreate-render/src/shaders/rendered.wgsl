@@ -54,6 +54,10 @@ struct RenderedObject {
 /// The solids as they were shaded, before anything that passes light was drawn
 /// over them: what is seen through glass. See `Viewport::encode_lit_scene`.
 @group(2) @binding(9) var behind: texture_2d<f32>;
+/// Screen-space GTAO computed from the depth prepass (`contact_depth`): shades
+/// only ambient/IBL lighting, leaving direct lamps, specular highlights, and
+/// emission untouched.
+@group(2) @binding(11) var screen_ao: texture_2d<f32>;
 
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
@@ -201,11 +205,16 @@ fn fs_rendered(in: VertexOut) -> RenderedOut {
     // What the surface emits, added to what it reflects: a glow is light the
     // surface makes, so no light, shadow or occlusion has a say in it.
     var lit = shade_point(surface, in.world, normal, view, vec2<u32>(in.clip.xy)) + shown_glow(sample.emission);
-    // An occlusion map shades only the light from the surroundings — what
-    // the environment pours in from every side and a crease cannot see —
-    // not a lamp's, which shadows already decide.
-    if (sample.occlusion < 1.0) {
-        lit -= (1.0 - sample.occlusion) * environment_ambient(surface, normal, view);
+    // Both baked material occlusion and screen-space GTAO shade ONLY the light
+    // from the surroundings — what the environment pours in from every side
+    // and a crease cannot see — never direct lamps, specular highlights, or
+    // emissive surfaces.
+    var occ = sample.occlusion;
+    if (shading.flags.w > 0.5) {
+        occ *= textureLoad(screen_ao, vec2<i32>(in.clip.xy), 0).r;
+    }
+    if (occ < 1.0) {
+        lit -= (1.0 - occ) * environment_ambient(surface, normal, view);
     }
     if (sample.transmission > 0.0) {
         lit = mix(lit, through_glass(surface, sample, in.world, normal, view, in.clip.xy), sample.transmission);
@@ -222,7 +231,7 @@ fn fs_rendered(in: VertexOut) -> RenderedOut {
             * (1.0 - sheen_weight(surface) * sheen_lookup(nov, surface.sheen_roughness)),
         1.0,
     );
-    out.environment = vec4<f32>(environment_specular(surface, normal, view) * sample.occlusion, 1.0);
+    out.environment = vec4<f32>(environment_specular(surface, normal, view) * occ, 1.0);
     // A cut-out: nothing here. Last, after every derivative this stage
     // takes — a derivative after a discard reads a neighbour that is gone.
     if (sample.clip > 0.0 && sample.alpha < sample.clip) {

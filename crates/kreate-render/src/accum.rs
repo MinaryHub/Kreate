@@ -349,8 +349,32 @@ impl Accum {
         &self.frame
     }
 
+    /// The running mean (`Rgba16Float`), for resolving linear HDR directly to
+    /// the display transform when accumulating before tonemapping.
+    pub fn mean_view(&self) -> &wgpu::TextureView {
+        &self.mean
+    }
+
+    /// Creates a bind group that reads an external source texture (such as the
+    /// linear HDR buffer) into [`Accum::add_from`].
+    pub fn bind_source(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        Self::bind(device, &self.layout, view)
+    }
+
     /// Averages the frame into the mean as its `n`th sample, one-based.
     pub fn add(&self, encoder: &mut wgpu::CommandEncoder, region: (u32, u32), n: u32) {
+        self.add_from(encoder, &self.frame_bind, region, n);
+    }
+
+    /// Averages an externally bound texture (such as linear HDR) into the mean
+    /// as its `n`th sample, one-based.
+    pub fn add_from(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        source_bind: &wgpu::BindGroup,
+        region: (u32, u32),
+        n: u32,
+    ) {
         let load = if n <= 1 {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
         } else {
@@ -366,11 +390,11 @@ impl Accum {
             a: w,
         });
         pass.set_pipeline(&self.add);
-        pass.set_bind_group(0, &self.frame_bind, &[]);
+        pass.set_bind_group(0, source_bind, &[]);
         pass.draw(0..3, 0..1);
     }
 
-    /// Sets up this frame's temporal pass: its depth and the two cameras.
+    /// Sets up this frame's temporal pass from `self.frame`: its depth and the two cameras.
     pub fn prepare_temporal(
         &mut self,
         device: &wgpu::Device,
@@ -378,14 +402,39 @@ impl Accum {
         depth: &wgpu::TextureView,
         params: &TemporalParams,
     ) {
+        self.prepare_temporal_from_view(device, queue, None, depth, params);
+    }
+
+    /// Sets up this frame's temporal pass from an external source texture (such
+    /// as the linear HDR buffer before tonemapping).
+    pub fn prepare_temporal_from(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        params: &TemporalParams,
+    ) {
+        self.prepare_temporal_from_view(device, queue, Some(source), depth, params);
+    }
+
+    fn prepare_temporal_from_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: Option<&wgpu::TextureView>,
+        depth: &wgpu::TextureView,
+        params: &TemporalParams,
+    ) {
         queue.write_buffer(&self.temporal_params, 0, bytemuck::bytes_of(params));
+        let frame_view = source.unwrap_or(&self.frame);
         self.temporal_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("temporal"),
             layout: &self.temporal_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&self.frame),
+                    resource: wgpu::BindingResource::TextureView(frame_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,

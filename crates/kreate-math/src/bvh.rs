@@ -368,58 +368,67 @@ impl Bvh {
         if count <= MAX_LEAF {
             return;
         }
-        let axis = centroid_bounds.max_extent_axis();
-        let lo = centroid_bounds.min[axis];
-        let hi = centroid_bounds.max[axis];
-        if hi - lo < 1e-9 {
-            // Every centroid is at the same place along the widest axis, so no
-            // split can separate them. A median split here would loop forever;
-            // a leaf is the honest answer.
-            return;
-        }
-        let scale = BINS as f32 / (hi - lo);
-
-        let mut bin_bounds = [Aabb::EMPTY; BINS];
-        let mut bin_count = [0usize; BINS];
-        for i in first..first + count {
-            let b = bin_of(centroids[i][axis], lo, scale);
-            bin_bounds[b] = bin_bounds[b].union(bounds[i]);
-            bin_count[b] += 1;
-        }
-
-        // Sweep the bin boundaries once from each side, so each candidate's
-        // left and right costs are available without an inner loop.
-        let mut left_area = [0.0f32; BINS - 1];
-        let mut left_count = [0usize; BINS - 1];
-        let mut running = Aabb::EMPTY;
-        let mut running_count = 0usize;
-        for i in 0..BINS - 1 {
-            running = running.union(bin_bounds[i]);
-            running_count += bin_count[i];
-            left_area[i] = running.surface_area();
-            left_count[i] = running_count;
-        }
-        let mut right_area = [0.0f32; BINS - 1];
-        let mut right_count = [0usize; BINS - 1];
-        running = Aabb::EMPTY;
-        running_count = 0;
-        for i in (1..BINS).rev() {
-            running = running.union(bin_bounds[i]);
-            running_count += bin_count[i];
-            right_area[i - 1] = running.surface_area();
-            right_count[i - 1] = running_count;
-        }
-
+        // Evaluate 12-bin SAH across all three axes so thin/elongated geometry
+        // and architectural scenes get optimal splits rather than splitting
+        // blindly along the widest centroid extent.
         let mut best_cost = f32::INFINITY;
+        let mut best_axis = 0usize;
         let mut best_split = 0usize;
-        for i in 0..BINS - 1 {
-            if left_count[i] == 0 || right_count[i] == 0 {
+        let mut best_lo = 0.0f32;
+        let mut best_scale = 0.0f32;
+
+        for axis in 0..3 {
+            let lo = centroid_bounds.min[axis];
+            let hi = centroid_bounds.max[axis];
+            if hi - lo < 1e-9 {
                 continue;
             }
-            let cost = left_area[i] * left_count[i] as f32 + right_area[i] * right_count[i] as f32;
-            if cost < best_cost {
-                best_cost = cost;
-                best_split = i;
+            let scale = BINS as f32 / (hi - lo);
+
+            let mut bin_bounds = [Aabb::EMPTY; BINS];
+            let mut bin_count = [0usize; BINS];
+            for i in first..first + count {
+                let b = bin_of(centroids[i][axis], lo, scale);
+                bin_bounds[b] = bin_bounds[b].union(bounds[i]);
+                bin_count[b] += 1;
+            }
+
+            // Sweep the bin boundaries once from each side, so each candidate's
+            // left and right costs are available without an inner loop.
+            let mut left_area = [0.0f32; BINS - 1];
+            let mut left_count = [0usize; BINS - 1];
+            let mut running = Aabb::EMPTY;
+            let mut running_count = 0usize;
+            for i in 0..BINS - 1 {
+                running = running.union(bin_bounds[i]);
+                running_count += bin_count[i];
+                left_area[i] = running.surface_area();
+                left_count[i] = running_count;
+            }
+            let mut right_area = [0.0f32; BINS - 1];
+            let mut right_count = [0usize; BINS - 1];
+            running = Aabb::EMPTY;
+            running_count = 0;
+            for i in (1..BINS).rev() {
+                running = running.union(bin_bounds[i]);
+                running_count += bin_count[i];
+                right_area[i - 1] = running.surface_area();
+                right_count[i - 1] = running_count;
+            }
+
+            for i in 0..BINS - 1 {
+                if left_count[i] == 0 || right_count[i] == 0 {
+                    continue;
+                }
+                let cost =
+                    left_area[i] * left_count[i] as f32 + right_area[i] * right_count[i] as f32;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_axis = axis;
+                    best_split = i;
+                    best_lo = lo;
+                    best_scale = scale;
+                }
             }
         }
         // A leaf costs its own area times its count. If no split beats that,
@@ -432,7 +441,7 @@ impl Bvh {
         // Partition in place, permuting the parallel arrays in lockstep.
         let mut mid = first;
         for i in first..first + count {
-            if bin_of(centroids[i][axis], lo, scale) <= best_split {
+            if bin_of(centroids[i][best_axis], best_lo, best_scale) <= best_split {
                 self.order.swap(i, mid);
                 bounds.swap(i, mid);
                 centroids.swap(i, mid);

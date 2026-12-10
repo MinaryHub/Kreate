@@ -174,6 +174,7 @@ impl App {
         v.transparent_background = settings.transparent_background;
         v.path_trace_tile = tile_uniform;
         v.path_trace_noise_threshold = quiet_enough(settings.samples);
+        v.path_trace_batch = 4;
         self.redraw.set(RedrawReason::SCENE_CHANGED);
     }
 
@@ -953,6 +954,7 @@ impl App {
             v.transparent_background = false;
             v.path_trace_tile = None;
             v.path_trace_noise_threshold = quiet_enough(0);
+            v.path_trace_batch = 1;
         }
         self.camera = saved.camera;
         self.motion = saved.motion;

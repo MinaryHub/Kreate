@@ -10,6 +10,26 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Path Tracer Performance & Hardware RT Acceleration (`pathtrace.rs`, `viewport.rs`, `render_jobs.rs`)**:
+  - Eliminated redundant full lit rasterization and shadow-map passes on every path-traced sample (running a lightweight depth-only prepass once on sample 1 only when interactive viewport overlays need depth, and skipping rasterization entirely for offline F12/tiled renders).
+  - Switched the interactive wavelet denoiser (`denoise.wgsl`) and path-traced EXR `Normal`/`Depth` passes (`read_passes`) to read PT-native `pt_aux` guides directly, caching denoiser bind groups across frames.
+  - Added multi-sample GPU batching (`path_trace_batch = 4` during offline F12/Ctrl+F12 renders) to reduce per-frame resolve and UI overhead.
+  - Upgraded scene acceleration to per-mesh local-space BLAS caching with position-independent geometry hashes, cached `wgpu::Blas` handles, `OPAQUE` hardware RT geometry flags for strictly opaque meshes, skipped redundant CPU BVH2 builds under hardware ray queries, and upgraded the software BVH builder (`kreate-math/src/bvh.rs`) to 3-axis 12-bin SAH.
+- **Linear HDR Pre-Tonemap TAA & Accumulation (`accum.rs`, `temporal.wgsl`, `viewport.rs`)**:
+  - Moved lit-mode progressive accumulation and temporal antialiasing into linear HDR (`Rgba16Float`) with reversible max-channel Karis tone weighting before `ScreenResolve`, applying AgX + 8-bit dithering once at final presentation.
+
+### Fixed
+
+- **OIDN & Path-Tracer Auxiliary Guides (`pathtrace.wgsl`, `pathtrace.rs`, `oidn.rs`)**:
+  - Accumulated smooth/normal-mapped shading normals across samples (replacing flat per-sample geometric normals), propagated albedo/normal guides through transmissive glass and alpha cut-outs, enabled OIDN auxiliary prefiltering (`cleanAux = true`), and matched transparent-background straight-RGB coverage division in `read_gathered`/`replace_mean`.
+- **Shader Graph → Path Tracer Parity (`pathtrace.rs`, `pathtrace.wgsl`)**:
+  - Wired compiled shader-graph `transmission`, `ior`, and `occlusion` outputs into `PtMaterialOut`, and matched emitter MIS PDF evaluation to `pt_emitters` so textured/procedural emitters receive unbiased BSDF weight.
+- **Lit-Mode GTAO & Normal Buffer Compositing (`ao.rs`, `rendered.wgsl`, `viewport.rs`)**:
+  - Computed screen-space GTAO from the `contact_depth` prepass and applied it exclusively to ambient/IBL lighting (`environment_ambient` / `environment_specular`), preventing GTAO from darkening direct lamps, specular highlights, or emissive surfaces.
+  - Preserved `gbuffer[0]` normals even when SSR (`show_reflections`) is disabled so raster EXR normal export stays valid.
+
 ## [0.25.2] - 2026-12-09
 
 ### Fixed

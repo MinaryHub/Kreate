@@ -40,6 +40,21 @@ fn temporal_vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4
     return vec4<f32>(x, y, 0.0, 1.0);
 }
 
+// Reversible max-channel Karis tone mapping (`y = x / (1 + max(x))` and exact
+// inverse `x = y / (1 - max(y))`) so unbounded linear HDR specular highlights
+// clamp and blend smoothly without flickering or blowing out the neighbourhood.
+fn taa_compress(c: vec3<f32>) -> vec3<f32> {
+    let clamped = max(c, vec3<f32>(0.0));
+    let m = max(clamped.r, max(clamped.g, clamped.b));
+    return clamped / (1.0 + m);
+}
+
+fn taa_expand(c: vec3<f32>) -> vec3<f32> {
+    let clamped = max(c, vec3<f32>(0.0));
+    let m = max(clamped.r, max(clamped.g, clamped.b));
+    return clamped / max(1.0 - m, 1e-4);
+}
+
 @fragment
 fn temporal_resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let px = vec2<i32>(position.xy);
@@ -51,13 +66,14 @@ fn temporal_resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4
     // Also take the nearest depth in the 3x3 neighbourhood (reversed-Z: largest
     // depth is closest) so silhouette edges carry the foreground's motion while
     // pure background pixels (no geometry anywhere in 3x3) skip reprojection.
-    var lo = now;
-    var hi = now;
+    let now_c = taa_compress(now);
+    var lo = now_c;
+    var hi = now_c;
     var max_d = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let q = clamp(px + vec2<i32>(x, y), vec2<i32>(0), last);
-            let c = textureLoad(frame, q, 0).rgb;
+            let c = taa_compress(textureLoad(frame, q, 0).rgb);
             lo = min(lo, c);
             hi = max(hi, c);
             max_d = max(max_d, textureLoad(depth, q, 0));
@@ -93,6 +109,7 @@ fn temporal_resolve(@builtin(position) position: vec4<f32>) -> @location(0) vec4
     let clamped_uv = clamp(was_uv, half_texel, vec2<f32>(1.0) - half_texel);
     let hist_uv = clamped_uv * tp.region / vec2<f32>(textureDimensions(history));
     let old_rgba = textureSampleLevel(history, history_sampler, hist_uv, 0.0);
-    let kept = clamp(old_rgba.rgb, lo, hi);
-    return vec4<f32>(mix(kept, now, tp.weight), mix(old_rgba.a, now_a, tp.weight));
+    let kept = clamp(taa_compress(old_rgba.rgb), lo, hi);
+    let mixed = mix(kept, now_c, tp.weight);
+    return vec4<f32>(taa_expand(mixed), mix(old_rgba.a, now_a, tp.weight));
 }

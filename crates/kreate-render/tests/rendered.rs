@@ -4743,3 +4743,255 @@ fn transparent_background_writes_zero_alpha_on_empty_pixels() {
         "cube center pixel should be opaque, got alpha {center_alpha}"
     );
 }
+
+/// Screen-space GTAO in lit mode shades only ambient/IBL lighting and never
+/// darkens direct lamps or emissive surfaces — even inside a deep geometric
+/// corner where ambient occlusion is strong.
+#[test]
+fn gtao_does_not_darken_emissive_or_direct_lit_surfaces() {
+    let gpu = gpu_or_skip!(gpu());
+    let run = |ao: bool, world: [f32; 3], light_power: f32, emissive: bool| -> f32 {
+        let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
+        viewport.shading = ShadingMode::Rendered;
+        viewport.ambient_occlusion = ao;
+        viewport.show_reflections = false;
+        viewport.show_bloom = false;
+        viewport.contact_shadows = false;
+        viewport.show_grid = false;
+        viewport.show_ground_shadow = false;
+        viewport.show_wireframe = false;
+        viewport.accumulate = false;
+        viewport.set_display(&gpu.queue, FRAMED);
+        viewport.set_world(world);
+
+        let floor_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(6.0, 2, 2));
+        let box_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
+        let floor = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &viewport.layouts,
+            &floor_cpu,
+            glam::Vec4::ONE,
+        );
+        let wall = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &viewport.layouts,
+            &box_cpu,
+            glam::Vec4::ONE,
+        );
+        let mut graph = kreate_scene::shader::ShaderGraph::standard(
+            "gtao-test",
+            grey().base_color,
+            grey().metallic,
+            grey().roughness,
+        );
+        if emissive {
+            if let kreate_scene::shader::NodeKind::Surface { emission, .. } =
+                &mut graph.nodes[0].kind
+            {
+                *emission = kreate_math::SceneRgb::new(1200.0, 1200.0, 1200.0);
+            }
+        }
+        graph_material(&gpu, &mut viewport, &graph);
+        // A cube standing directly on the floor creates a tight 90-degree crease.
+        let mut draws = vec![
+            Draw::new(&floor, glam::DAffine3::IDENTITY),
+            Draw::new(
+                &wall,
+                glam::DAffine3::from_translation(glam::DVec3::new(0.0, 1.0, 1.0)),
+            ),
+        ];
+        let camera = Camera {
+            pivot: glam::DVec3::new(0.0, -0.05, 0.0),
+            distance: 2.5,
+            rotation: glam::DQuat::from_rotation_x(0.85),
+            ..Camera::default()
+        };
+        let lights = if light_power > 0.0 {
+            vec![key_light(light_power)]
+        } else {
+            vec![]
+        };
+        viewport.set_lights(&gpu.device, &gpu.queue, camera.eye(), &lights);
+        viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+        let _ = read_frame(&gpu, &mut viewport, &draws);
+        let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
+        let passes = viewport
+            .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+            .expect("passes");
+        // Sample the floor right at the base of the wall (crease).
+        let mid = ((SIZE / 2) * SIZE + (SIZE / 2)) as usize;
+        passes.combined[mid][1]
+    };
+
+    // 1. Direct lamp with zero world ambient: GTAO must leave direct light untouched.
+    let direct_no_ao = run(false, [0.0; 3], 25_000.0, false);
+    let direct_with_ao = run(true, [0.0; 3], 25_000.0, false);
+    assert!(
+        direct_no_ao > 0.05 && (direct_with_ao - direct_no_ao).abs() < direct_no_ao * 0.01,
+        "GTAO darkened direct lamp light: without={direct_no_ao}, with={direct_with_ao}"
+    );
+
+    // 2. Pure emissive surface with zero world ambient: GTAO must leave emission untouched.
+    let glow_no_ao = run(false, [0.0; 3], 0.0, true);
+    let glow_with_ao = run(true, [0.0; 3], 0.0, true);
+    assert!(
+        glow_no_ao > 0.05 && (glow_with_ao - glow_no_ao).abs() < glow_no_ao * 0.01,
+        "GTAO darkened emissive surface: without={glow_no_ao}, with={glow_with_ao}"
+    );
+
+    // 3. Pure ambient world light with no lamps: GTAO must darken the crease.
+    let amb_no_ao = run(false, [500.0; 3], 0.0, false);
+    let amb_with_ao = run(true, [500.0; 3], 0.0, false);
+    assert!(
+        amb_with_ao < amb_no_ao * 0.97,
+        "GTAO failed to darken ambient crease: without={amb_no_ao}, with={amb_with_ao}"
+    );
+}
+
+/// Disabling SSR (`show_reflections = false`) must still preserve `gbuffer[0]`
+/// normals so `read_passes()` EXR export produces valid world normals.
+#[test]
+fn read_passes_returns_valid_normals_with_reflections_disabled() {
+    let gpu = gpu_or_skip!(gpu());
+    let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
+    viewport.shading = ShadingMode::Rendered;
+    viewport.show_reflections = false;
+    viewport.ambient_occlusion = false;
+    viewport.show_grid = false;
+    viewport.show_ground_shadow = false;
+    viewport.show_wireframe = false;
+    viewport.set_display(&gpu.queue, FRAMED);
+    let mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
+    let cube =
+        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &mesh, glam::Vec4::ONE);
+    one_material(&gpu, &mut viewport, grey());
+    let mut draws = vec![Draw::new(&cube, glam::DAffine3::IDENTITY)];
+    let camera = Camera {
+        distance: 6.0,
+        ..Camera::default()
+    };
+    viewport.set_lights(
+        &gpu.device,
+        &gpu.queue,
+        camera.eye(),
+        &[key_light(20_000.0)],
+    );
+    viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+    let _ = read_frame(&gpu, &mut viewport, &draws);
+    let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
+    let passes = viewport
+        .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+        .expect("passes");
+    let centre = ((SIZE / 2) * SIZE + (SIZE / 2)) as usize;
+    let n = glam::Vec3::from(passes.normal[centre]);
+    assert!(
+        n.length() > 0.9 && n.dot(-forward) > 0.3,
+        "expected camera-facing normal with show_reflections=false, got {n}"
+    );
+}
+
+/// Batched path tracing (`path_trace_batch = 4`) accumulates the exact same
+/// sample count and radiance as single-sample stepping while skipping raster
+/// passes and still exporting accurate PT-native depth and smooth normals.
+#[test]
+fn path_trace_batch_matches_single_sample_and_exports_native_passes() {
+    let gpu = traced_gpu_or_skip!(gpu());
+    let trace = |batch: u32, frames: u32| {
+        let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
+        viewport.shading = ShadingMode::Rendered;
+        viewport.path_trace = true;
+        viewport.path_trace_denoise = false;
+        viewport.path_trace_batch = batch;
+        viewport.sample_cap = Some(batch * frames);
+        viewport.show_bloom = false;
+        viewport.show_reflections = false;
+        viewport.ambient_occlusion = false;
+        viewport.show_grid = false;
+        viewport.show_ground_shadow = false;
+        viewport.show_wireframe = false;
+        viewport.show_outline = false;
+        viewport.set_display(&gpu.queue, FRAMED);
+        viewport.set_world([400.0; 3]);
+
+        let mesh_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
+        let cube = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &viewport.layouts,
+            &mesh_cpu,
+            glam::Vec4::ONE,
+        );
+        one_material(&gpu, &mut viewport, grey());
+        let positions: Vec<[f32; 3]> = mesh_cpu.positions.iter().map(|p| p.0).collect();
+        let normals: Vec<glam::Vec3> = mesh_cpu
+            .normals
+            .iter()
+            .map(|n| kreate_render::mesh_gpu::oct_decode(*n))
+            .collect();
+        let pt_meshes = [kreate_render::pathtrace::PtMesh {
+            positions: &positions,
+            uvs: &mesh_cpu.uvs,
+            normals: &normals,
+            colors: &[],
+            indices: &mesh_cpu.indices,
+            transform: glam::DAffine3::IDENTITY,
+            surface: 0,
+            runs: &[],
+        }];
+        let surf = kreate_render::pathtrace::PtSurface {
+            base_color: [0.6; 3],
+            roughness: 0.7,
+            ..Default::default()
+        };
+        viewport.set_path_trace_scene(
+            &gpu.device,
+            &gpu.queue,
+            &pt_meshes,
+            &[surf],
+            &[],
+            &Default::default(),
+        );
+        let camera = Camera {
+            distance: 6.0,
+            ..Camera::default()
+        };
+        let mut draws = vec![Draw::new(&cube, glam::DAffine3::IDENTITY)];
+        for _ in 0..frames {
+            viewport.set_lights(
+                &gpu.device,
+                &gpu.queue,
+                camera.eye(),
+                &[key_light(20_000.0)],
+            );
+            viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+            let _ = read_frame(&gpu, &mut viewport, &draws);
+        }
+        let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
+        let passes = viewport
+            .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+            .expect("passes");
+        (viewport.path_trace_samples(), passes)
+    };
+
+    let (n1, p1) = trace(1, 8);
+    let (n4, p4) = trace(4, 2);
+    assert_eq!(n1, 8);
+    assert_eq!(n4, 8);
+    let centre = ((SIZE / 2) * SIZE + (SIZE / 2)) as usize;
+    assert!(
+        (p1.combined[centre][1] - p4.combined[centre][1]).abs() < 1e-3,
+        "batched PT radiance diverged: 1spp={}, 4spp={}",
+        p1.combined[centre][1],
+        p4.combined[centre][1]
+    );
+    assert!(
+        p4.depth[centre] > 3.5 && p4.depth[centre] < 5.5,
+        "PT-native linear depth out of range: {}",
+        p4.depth[centre]
+    );
+    assert_eq!(p4.depth[0], 1e10, "empty corner should have miss depth");
+    let n = glam::Vec3::from(p4.normal[centre]);
+    assert!(
+        n.length() > 0.9,
+        "PT-native normal should be unit length, got {n}"
+    );
+}

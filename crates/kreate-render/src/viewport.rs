@@ -1560,6 +1560,10 @@ pub struct Viewport {
     /// rebuilt when the intermediate is, which is on a resize.
     screen_params: wgpu::Buffer,
     screen_bind: wgpu::BindGroup,
+    /// Display-transform bind group reading the linear HDR `accum.mean` target.
+    screen_accum_bind: wgpu::BindGroup,
+    /// Accumulation source bind group reading `self.hdr` directly in linear HDR.
+    hdr_accum_bind: wgpu::BindGroup,
     /// The world's radiance, linear. See [`Viewport::set_world`].
     ///
     /// What lights the scene when there is no environment, and it is not a
@@ -1737,6 +1741,13 @@ pub struct Viewport {
     /// error of its mean is under this fraction of it. Zero traces every
     /// pixel every sample.
     pub path_trace_noise_threshold: f32,
+    /// Number of path-tracing samples batched into a single frame submission
+    /// (`1..=pathtrace::MAX_BATCH`). Interactive views use `1`; offline F12
+    /// renders batch multiple samples to cut per-frame resolve/UI overhead.
+    pub path_trace_batch: u32,
+    /// First sample index and count scheduled for the current path-traced frame.
+    pt_batch_start: u32,
+    pt_batch_count: u32,
     /// The path tracer's lens, when the view is through a camera with an
     /// aperture: depth of field.
     pub path_trace_lens: Option<crate::pathtrace::Lens>,
@@ -2369,6 +2380,17 @@ impl Viewport {
                     },
                     count: None,
                 },
+                // Screen-space GTAO computed from the depth prepass (`contact_depth`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         // The path tracer reads the lights and the environment through the
@@ -2402,19 +2424,6 @@ impl Viewport {
         let environment_0 = crate::environment::Environment::placeholder(device);
         let contact_depth_0 = gpu::create_depth_texture(device, 1, 1);
         let behind_0 = behind_texture(device, 1, 1);
-        let shading_bind = shading_bind_group(
-            device,
-            &shading_layout,
-            &dfg_buf,
-            lights.buffer(),
-            &shading_globals_buf,
-            &shadow_buf_0,
-            shadows_0.array_view(),
-            tiles_0.buffer(),
-            &environment_0,
-            &contact_depth_0,
-            &behind_0.1,
-        );
         // The rendered pass has no pipeline of its own any more: a material's
         // code *is* the fragment stage's second half, so the pipeline is built
         // when the material is. What is kept here is everything that does not
@@ -2550,6 +2559,27 @@ impl Viewport {
             },
         );
         let screen_bind_0 = screen_0.bind_group(device, hdr_0.view(), &screen_params_buf);
+        let mut ao_0 =
+            crate::ao::Ao::new(device, color_format, &depth_0, width.max(1), height.max(1));
+        ao_0.set_contact_depth(device, &contact_depth_0);
+        let accum_0 = crate::accum::Accum::new(device, color_format, width.max(1), height.max(1));
+        let screen_accum_bind_0 =
+            screen_0.bind_group(device, accum_0.mean_view(), &screen_params_buf);
+        let hdr_accum_bind_0 = accum_0.bind_source(device, hdr_0.view());
+        let shading_bind = shading_bind_group(
+            device,
+            &shading_layout,
+            &dfg_buf,
+            lights.buffer(),
+            &shading_globals_buf,
+            &shadow_buf_0,
+            shadows_0.array_view(),
+            tiles_0.buffer(),
+            &environment_0,
+            &contact_depth_0,
+            &behind_0.1,
+            ao_0.resolved_view(),
+        );
 
         // Two of them: the opaque one, and X-ray's — blended over what is
         // behind and writing no depth, so every surface and every edge behind
@@ -2925,6 +2955,8 @@ impl Viewport {
             tiles: tiles_0,
             screen_params: screen_params_buf,
             screen_bind: screen_bind_0,
+            screen_accum_bind: screen_accum_bind_0,
+            hdr_accum_bind: hdr_accum_bind_0,
             hdr: hdr_0,
             screen: screen_0,
             // Black: a document with no world is lit only by its lamps.
@@ -2959,14 +2991,14 @@ impl Viewport {
             cluster_solid,
             cluster_globals_layout,
             cluster_instance_layout,
-            ao: crate::ao::Ao::new(device, color_format, &depth_0, width.max(1), height.max(1)),
+            ao: ao_0,
             ambient_occlusion: true,
             depth: depth_0,
             aa: crate::fxaa::Fxaa::new(device, color_format, width.max(1), height.max(1)),
             outline: outline_0,
             volumes: volumes_0,
             volume_signature: 0,
-            accum: crate::accum::Accum::new(device, color_format, width.max(1), height.max(1)),
+            accum: accum_0,
             accumulate: true,
             pathtracer: None,
             pt_env_map: None,
@@ -2978,6 +3010,9 @@ impl Viewport {
             transparent_background: false,
             path_trace_tile: None,
             path_trace_noise_threshold: 0.01,
+            path_trace_batch: 1,
+            pt_batch_start: 1,
+            pt_batch_count: 1,
             ssr: crate::ssr::Ssr::new(device, 1, 1),
             show_reflections: true,
             bloom: crate::bloom::Bloom::new(device),
@@ -3048,7 +3083,11 @@ impl Viewport {
             self.aa.resize(device, size.0, size.1);
             self.outline.resize(device, size.0, size.1);
             self.accum.resize(device, size.0, size.1);
+            self.screen_accum_bind =
+                self.screen
+                    .bind_group(device, self.accum.mean_view(), &self.screen_params);
             self.ao.resize(device, &self.depth, size.0, size.1);
+            self.rebuild_shading_bind(device);
         }
         self.render_size = self.render_size.fit_within(size);
     }
@@ -3076,6 +3115,7 @@ impl Viewport {
         if want_lit != self.lit_size {
             self.lit_size = want_lit;
             self.contact_depth = gpu::create_depth_texture(device, want_lit.0, want_lit.1);
+            self.ao.set_contact_depth(device, &self.contact_depth);
             self.behind = behind_texture(device, want_lit.0, want_lit.1);
             if !self.shading.lit() {
                 self.bloom.release();
@@ -3087,6 +3127,7 @@ impl Viewport {
             self.screen_bind = self
                 .screen
                 .bind_group(device, self.hdr.view(), &self.screen_params);
+            self.hdr_accum_bind = self.accum.bind_source(device, self.hdr.view());
         }
         let want_denoise = if self.path_tracing() && self.path_trace_denoise {
             self.size
@@ -3350,8 +3391,18 @@ impl Viewport {
                     weight: crate::accum::TEMPORAL_WEIGHT,
                     _pad: [0.0; 3],
                 };
-                self.accum
-                    .prepare_temporal(device, queue, &self.depth, &params);
+                if self.shading.lit() {
+                    self.accum.prepare_temporal_from(
+                        device,
+                        queue,
+                        self.hdr.view(),
+                        &self.depth,
+                        &params,
+                    );
+                } else {
+                    self.accum
+                        .prepare_temporal(device, queue, &self.depth, &params);
+                }
                 self.temporal_now = true;
             }
         }
@@ -3398,24 +3449,25 @@ impl Viewport {
                         camera.eye(),
                         self.render_size,
                         self.lights.count(),
-                        n,
+                        self.pt_batch_start,
+                        self.pt_batch_count,
                         self.path_trace_lens,
                     );
                     if self.path_trace_denoise {
                         self.denoise.prepare(
                             device,
                             queue,
-                            &self.ssr.gbuffer()[0],
-                            &self.depth,
                             self.render_size,
                             n,
                             pt.sums(),
+                            pt.aux(),
+                            pt.fb_generation(),
                         );
                     }
                 }
             }
         }
-        if self.shading.lit() && self.show_reflections {
+        if self.shading.lit() && self.show_reflections && !self.path_tracing() {
             // As far as the view is from what it turns about, twice: a floor
             // reflects what stands on it, not the horizon.
             self.ssr.prepare(
@@ -3838,19 +3890,7 @@ impl Viewport {
         let (w, h) = self.render_size;
         if self.tiles.resize(device, w, h) {
             // The lists moved, so the bind group over them is stale.
-            self.shading_bind = shading_bind_group(
-                device,
-                &self.shading_layout,
-                &self.dfg_buf,
-                self.lights.buffer(),
-                &self.shading_globals_buf,
-                &self.shadow_buf,
-                self.shadows.array_view(),
-                self.tiles.buffer(),
-                &self.environment,
-                &self.contact_depth,
-                &self.behind.1,
-            );
+            self.rebuild_shading_bind(device);
             // The globals carry how many tiles across the grid is, and it has
             // just changed.
             queue.write_buffer(
@@ -4146,19 +4186,7 @@ impl Viewport {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            self.shading_bind = shading_bind_group(
-                device,
-                &self.shading_layout,
-                &self.dfg_buf,
-                self.lights.buffer(),
-                &self.shading_globals_buf,
-                &self.shadow_buf,
-                self.shadows.array_view(),
-                self.tiles.buffer(),
-                &self.environment,
-                &self.contact_depth,
-                &self.behind.1,
-            );
+            self.rebuild_shading_bind(device);
             // The cull pass holds the light buffer too, and it has just moved.
             self.tiles.forget_bindings();
         }
@@ -4224,7 +4252,13 @@ impl Viewport {
                 },
                 // The still view's frame, for the shadow filter's turn.
                 self.accum_samples as f32,
-                0.0,
+                // Nonzero when `screen_ao` (GTAO from `contact_depth`) shades
+                // ambient/IBL lighting in `rendered.wgsl`.
+                if self.ambient_occlusion && !self.xray && !self.path_tracing() {
+                    1.0
+                } else {
+                    0.0
+                },
             ],
             backdrop: match self.backdrop {
                 Some([top, _]) => [top[0], top[1], top[2], 1.0],
@@ -4437,6 +4471,7 @@ impl Viewport {
             &self.environment,
             &self.contact_depth,
             &self.behind.1,
+            self.ao.resolved_view(),
         );
     }
 
@@ -5586,8 +5621,10 @@ impl Viewport {
                 pt.forget_history();
             }
         }
-        if self.accum_samples >= self.sample_limit() {
+        let limit = self.sample_limit();
+        if self.accum_samples >= limit {
             self.frame_sample = None;
+            self.pt_batch_count = 0;
             return view_proj;
         }
         // The mean's own nudges once still; while moving — every frame a
@@ -5601,7 +5638,16 @@ impl Viewport {
         };
         let (jx, jy) = crate::accum::jitter(nudge);
         self.frame_jitter = (jx, jy);
-        self.accum_samples += 1;
+        let batch = if self.path_tracing() {
+            self.path_trace_batch
+                .clamp(1, crate::pathtrace::MAX_BATCH)
+                .min(limit - self.accum_samples)
+        } else {
+            1
+        };
+        self.pt_batch_start = self.accum_samples + 1;
+        self.pt_batch_count = batch;
+        self.accum_samples += batch;
         self.frame_sample = Some(self.accum_samples);
         let (w, h) = (
             self.render_size.0.max(1) as f32,
@@ -5685,7 +5731,8 @@ impl Viewport {
             );
         }
 
-        if self.contact_applies() {
+        let want_screen_ao = self.ambient_occlusion && !self.xray;
+        if self.contact_applies() || want_screen_ao {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("contact depth"),
                 color_attachments: &[],
@@ -5727,8 +5774,13 @@ impl Viewport {
                 pass.draw_indexed(0..mesh.counts.triangles * 3, 0, 0..1);
             }
         }
+        if want_screen_ao {
+            self.ao.compute_from_contact(encoder, self.render_size);
+        }
 
-        let gbuffer_store = if self.show_reflections {
+        // Always preserve gbuffer[0] (world shading normals + roughness) so
+        // `read_passes()` EXR normal export stays valid even when SSR is off.
+        let ssr_store = if self.show_reflections {
             wgpu::StoreOp::Store
         } else {
             wgpu::StoreOp::Discard
@@ -5767,7 +5819,7 @@ impl Viewport {
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: gbuffer_store,
+                            store: wgpu::StoreOp::Store,
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
@@ -5776,7 +5828,7 @@ impl Viewport {
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: gbuffer_store,
+                            store: ssr_store,
                         },
                     }),
                     Some(wgpu::RenderPassColorAttachment {
@@ -5785,7 +5837,7 @@ impl Viewport {
                         resolve_target: None,
                         ops: wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: gbuffer_store,
+                            store: ssr_store,
                         },
                     }),
                 ],
@@ -5871,7 +5923,7 @@ impl Viewport {
                 label: Some("viewport rendered glass"),
                 color_attachments: &[
                     load(self.hdr.view(), true),
-                    load(&self.ssr.gbuffer()[0], self.show_reflections),
+                    load(&self.ssr.gbuffer()[0], true),
                     load(&self.ssr.gbuffer()[1], self.show_reflections),
                     load(&self.ssr.gbuffer()[2], self.show_reflections),
                 ],
@@ -5960,6 +6012,62 @@ impl Viewport {
         skipped
     }
 
+    /// Whether any active viewport overlay in `Rendered` mode tests against
+    /// `self.depth` while path tracing. Offline renders and clean viewports
+    /// return `false` and skip rasterization entirely.
+    fn pt_needs_raster_depth(&self, draws: &[Draw]) -> bool {
+        self.ground.is_some()
+            || self.show_elements
+            || (self.show_outline && draws.iter().any(|d| d.selected))
+            || draws.iter().any(|d| self.edge_show(d) != EdgeShow::None)
+    }
+
+    /// Lightweight depth-only prepass into `self.depth` for viewport overlays
+    /// (selection outlines, wireframes, edit elements) drawn over path-traced
+    /// frames. Runs at most once per still camera position (`pt_batch_start <= 1`)
+    /// with zero shadow maps and zero PBR fragment shading.
+    fn encode_depth_only(&self, encoder: &mut wgpu::CommandEncoder, draws: &[Draw]) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("viewport path-trace overlay depth"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(DEPTH_CLEAR as f32),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(
+            0.0,
+            0.0,
+            self.render_size.0 as f32,
+            self.render_size.1 as f32,
+            0.0,
+            1.0,
+        );
+        pass.set_pipeline(&self.contact_pipeline);
+        pass.set_bind_group(0, &self.globals_bind, &[]);
+        for (i, draw) in draws.iter().enumerate() {
+            let mesh = draw.mesh;
+            if mesh.counts.triangles == 0 || !draw.surface() {
+                continue;
+            }
+            pass.set_bind_group(
+                1,
+                &self.rendered_objects.bind,
+                &[self.rendered_objects.offset(i as u32)],
+            );
+            pass.set_vertex_buffer(0, mesh.positions.slice(..));
+            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.counts.triangles * 3, 0, 0..1);
+        }
+    }
+
     fn render_lit(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -5967,14 +6075,14 @@ impl Viewport {
         draws: &[Draw],
     ) {
         if self.path_tracing() {
-            // The path tracer's mean onto the picture — over the rasterised
-            // scene, which is still drawn for the depth the overlays test
-            // against. A full mean is left on the picture and shown again.
+            // The path tracer owns HDR, denoising guides (`pt_aux`), and EXR
+            // passes directly — no full lit rasterization or shadow maps are
+            // needed. Only populate `self.depth` once on the first sample when
+            // interactive overlays (outlines, wireframes, edit handles) test it.
             let again = self.resolve_again.replace(false);
             if again {
-                // A replaced mean: shown as it is, through the same glow and
-                // display transform, with nothing traced or filtered.
-                self.encode_lit_scene(encoder, draws);
+                // A replaced mean (e.g. after OIDN): shown through the same
+                // glow and display transform, with nothing traced or filtered.
                 if let Some(pt) = self.pathtracer.as_ref() {
                     pt.resolve(encoder, self.hdr.view());
                 }
@@ -5982,7 +6090,9 @@ impl Viewport {
                     self.bloom.apply(encoder, self.hdr.view());
                 }
             } else if self.frame_sample.is_some() || !self.accum_applies {
-                self.encode_lit_scene(encoder, draws);
+                if self.pt_needs_raster_depth(draws) && self.pt_batch_start <= 1 {
+                    self.encode_depth_only(encoder, draws);
+                }
                 // The tracer travels through the smoke itself — its shadows,
                 // the light it scatters and the flame's glow on what is near.
                 if let Some(pt) = self.pathtracer.as_ref() {
@@ -6002,37 +6112,35 @@ impl Viewport {
             }
             self.screen.draw_with(encoder, &self.screen_bind, target);
         } else if self.accum_applies && self.frame_sample.is_none() {
-            // A still view whose mean is full: the mean, and nothing redrawn.
-            self.accum.present(encoder, target, self.render_size);
+            // A still view whose linear HDR mean is full: resolve it through
+            // the display transform with nothing redrawn.
+            self.screen
+                .draw_with(encoder, &self.screen_accum_bind, target);
         } else {
             self.encode_lit_scene(encoder, draws);
             self.volumes.draw(encoder, self.hdr.view(), true);
-            // Reflections first, from the picture as lit; then corners and
-            // contact darkened, then the glow on top: occlusion shades light,
-            // it does not shade a lens's flare.
+            // Screen-space GTAO has already modulated ambient/IBL inside the
+            // lit pass; apply SSR reflections and pre-tonemap HDR bloom here.
             if self.show_reflections {
                 self.ssr.apply(encoder, self.hdr.view(), self.render_size);
-            }
-            if self.ambient_occlusion && !self.xray {
-                self.ao
-                    .apply_linear(encoder, self.hdr.view(), self.render_size);
             }
             if self.blooming() {
                 self.bloom.apply(encoder, self.hdr.view());
             }
             match self.frame_sample.filter(|_| self.accum_applies) {
-                // Into the mean, and the mean onto the target: the display
-                // transform's picture, averaged — which is what smooths the
-                // rendered view's edges.
+                // Accumulate and temporally resolve directly in linear HDR
+                // (`Rgba16Float`), then apply the display transform + dithering
+                // once onto the target so highlights are never compressed before
+                // averaging and 8-bit dither never feeds back into TAA.
                 Some(n) => {
-                    self.screen
-                        .draw_with(encoder, &self.screen_bind, self.accum.frame());
                     if self.temporal_now {
                         self.accum.temporal(encoder, self.render_size);
                     } else {
-                        self.accum.add(encoder, self.render_size, n);
+                        self.accum
+                            .add_from(encoder, &self.hdr_accum_bind, self.render_size, n);
                     }
-                    self.accum.present(encoder, target, self.render_size);
+                    self.screen
+                        .draw_with(encoder, &self.screen_accum_bind, target);
                 }
                 None => self.screen.draw_with(encoder, &self.screen_bind, target),
             }
@@ -6075,6 +6183,7 @@ fn shading_bind_group(
     environment: &crate::environment::Environment,
     contact_depth: &wgpu::TextureView,
     behind: &wgpu::TextureView,
+    screen_ao: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("shading data"),
@@ -6123,6 +6232,10 @@ fn shading_bind_group(
             wgpu::BindGroupEntry {
                 binding: 10,
                 resource: wgpu::BindingResource::TextureView(environment.image()),
+            },
+            wgpu::BindGroupEntry {
+                binding: 11,
+                resource: wgpu::BindingResource::TextureView(screen_ao),
             },
         ],
     })
@@ -6635,47 +6748,75 @@ impl Viewport {
                 ]
             })
             .collect();
-        let g = halves(&read_texture(
-            device,
-            queue,
-            self.ssr.gbuffer()[0].texture(),
-            wgpu::TextureAspect::All,
-            8,
-            size,
-        )?);
-        let normal = (0..n)
-            .map(|i| [g[i * 4], g[i * 4 + 1], g[i * 4 + 2]])
-            .collect();
-        let d = read_texture(
-            device,
-            queue,
-            self.depth.texture(),
-            wgpu::TextureAspect::DepthOnly,
-            4,
-            size,
-        )?;
-        let unproject = self
-            .depth_view_proj
-            .unwrap_or(glam::Mat4::IDENTITY)
-            .inverse();
         let forward = forward.normalize_or_zero();
-        let depth = (0..n)
-            .map(|i| {
-                let z = f32::from_le_bytes([d[i * 4], d[i * 4 + 1], d[i * 4 + 2], d[i * 4 + 3]]);
-                // Reversed-Z clears to zero: nothing was drawn here.
-                if z <= 0.0 {
-                    return 1e10;
+        let (normal, depth) = if self.path_tracing() {
+            if let Some(pt) = self.pathtracer.as_ref() {
+                if let Ok(gathered) = pt.read_gathered(device, queue) {
+                    if gathered.width == size.0 && gathered.height == size.1 {
+                        let depth = (0..n)
+                            .map(|i| {
+                                let at = gathered.aux[i * 3];
+                                if at[3] < 0.5 {
+                                    1e10
+                                } else {
+                                    glam::Vec3::new(at[0], at[1], at[2]).dot(forward)
+                                }
+                            })
+                            .collect();
+                        (gathered.normal, depth)
+                    } else {
+                        (vec![[0.0; 3]; n], vec![1e10; n])
+                    }
+                } else {
+                    (vec![[0.0; 3]; n], vec![1e10; n])
                 }
-                let (x, y) = ((i as u32 % size.0) as f32, (i as u32 / size.0) as f32);
-                let ndc = glam::Vec2::new(
-                    (x + 0.5) / size.0 as f32 * 2.0 - 1.0,
-                    1.0 - (y + 0.5) / size.1 as f32 * 2.0,
-                );
-                let p = unproject * glam::Vec4::new(ndc.x, ndc.y, z, 1.0);
-                // Eye-relative, so the eye is the origin.
-                (p.truncate() / p.w).dot(forward)
-            })
-            .collect();
+            } else {
+                (vec![[0.0; 3]; n], vec![1e10; n])
+            }
+        } else {
+            let g = halves(&read_texture(
+                device,
+                queue,
+                self.ssr.gbuffer()[0].texture(),
+                wgpu::TextureAspect::All,
+                8,
+                size,
+            )?);
+            let normal = (0..n)
+                .map(|i| [g[i * 4], g[i * 4 + 1], g[i * 4 + 2]])
+                .collect();
+            let d = read_texture(
+                device,
+                queue,
+                self.depth.texture(),
+                wgpu::TextureAspect::DepthOnly,
+                4,
+                size,
+            )?;
+            let unproject = self
+                .depth_view_proj
+                .unwrap_or(glam::Mat4::IDENTITY)
+                .inverse();
+            let depth = (0..n)
+                .map(|i| {
+                    let z =
+                        f32::from_le_bytes([d[i * 4], d[i * 4 + 1], d[i * 4 + 2], d[i * 4 + 3]]);
+                    // Reversed-Z clears to zero: nothing was drawn here.
+                    if z <= 0.0 {
+                        return 1e10;
+                    }
+                    let (x, y) = ((i as u32 % size.0) as f32, (i as u32 / size.0) as f32);
+                    let ndc = glam::Vec2::new(
+                        (x + 0.5) / size.0 as f32 * 2.0 - 1.0,
+                        1.0 - (y + 0.5) / size.1 as f32 * 2.0,
+                    );
+                    let p = unproject * glam::Vec4::new(ndc.x, ndc.y, z, 1.0);
+                    // Eye-relative, so the eye is the origin.
+                    (p.truncate() / p.w).dot(forward)
+                })
+                .collect();
+            (normal, depth)
+        };
         Ok(RenderPasses {
             width: size.0,
             height: size.1,

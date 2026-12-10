@@ -31,13 +31,16 @@ struct Params {
 pub struct Ao {
     estimate: wgpu::RenderPipeline,
     apply: wgpu::RenderPipeline,
-    /// The same, into the rendered view's linear picture.
-    apply_linear: wgpu::RenderPipeline,
+    /// The same, into an R8Unorm texture for the lit PBR pass to sample and
+    /// apply exclusively to ambient/IBL lighting.
+    resolve_r8: wgpu::RenderPipeline,
     depth_layout: wgpu::BindGroupLayout,
     occlusion_layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     occlusion: wgpu::TextureView,
+    resolved: wgpu::TextureView,
     depth_bind: wgpu::BindGroup,
+    contact_depth_bind: wgpu::BindGroup,
     occlusion_bind: wgpu::BindGroup,
     size: (u32, u32),
 }
@@ -157,12 +160,12 @@ impl Ao {
             surfaces,
             Some(multiply),
         );
-        let apply_linear = pipeline(
-            "ao apply linear",
+        let resolve_r8 = pipeline(
+            "ao resolve r8",
             &[Some(&depth_layout), Some(&occlusion_layout)],
             "ao_apply",
-            crate::display::HDR_FORMAT,
-            Some(multiply),
+            FORMAT,
+            None,
         );
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ao params"),
@@ -172,17 +175,21 @@ impl Ao {
         });
         let size = (width.max(1), height.max(1));
         let occlusion = Self::image(device, size);
+        let resolved = Self::image(device, size);
         let depth_bind = Self::depth_bind(device, &depth_layout, depth, &params);
+        let contact_depth_bind = Self::depth_bind(device, &depth_layout, depth, &params);
         let occlusion_bind = Self::occlusion_bind(device, &occlusion_layout, &occlusion);
         Self {
             estimate,
             apply,
-            apply_linear,
+            resolve_r8,
             depth_layout,
             occlusion_layout,
             params,
             occlusion,
+            resolved,
             depth_bind,
+            contact_depth_bind,
             occlusion_bind,
             size,
         }
@@ -258,10 +265,21 @@ impl Ao {
         if size != self.size {
             self.size = size;
             self.occlusion = Self::image(device, size);
+            self.resolved = Self::image(device, size);
             self.occlusion_bind =
                 Self::occlusion_bind(device, &self.occlusion_layout, &self.occlusion);
         }
         self.depth_bind = Self::depth_bind(device, &self.depth_layout, depth, &self.params);
+    }
+
+    /// Rebinds the depth prepass texture read by [`Ao::compute_from_contact`].
+    pub fn set_contact_depth(&mut self, device: &wgpu::Device, depth: &wgpu::TextureView) {
+        self.contact_depth_bind = Self::depth_bind(device, &self.depth_layout, depth, &self.params);
+    }
+
+    /// The bilaterally filtered screen-space ambient occlusion map (`R8Unorm`).
+    pub fn resolved_view(&self) -> &wgpu::TextureView {
+        &self.resolved
     }
 
     /// The view this frame: its projection, the region drawn, and how far the
@@ -295,17 +313,20 @@ impl Ao {
         surfaces: &wgpu::TextureView,
         region: (u32, u32),
     ) {
-        self.apply_with(encoder, surfaces, region, &self.apply);
+        self.apply_with(encoder, surfaces, region, &self.apply, &self.depth_bind);
     }
 
-    /// [`Ao::apply`], into the rendered view's linear picture.
-    pub fn apply_linear(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        picture: &wgpu::TextureView,
-        region: (u32, u32),
-    ) {
-        self.apply_with(encoder, picture, region, &self.apply_linear);
+    /// Estimates and bilaterally filters screen-space GTAO from the lit-mode
+    /// depth prepass (`contact_depth`) into [`Ao::resolved_view`], ready to
+    /// modulate only ambient/IBL lighting in `rendered.wgsl`.
+    pub fn compute_from_contact(&self, encoder: &mut wgpu::CommandEncoder, region: (u32, u32)) {
+        self.apply_with(
+            encoder,
+            &self.resolved,
+            region,
+            &self.resolve_r8,
+            &self.contact_depth_bind,
+        );
     }
 
     fn apply_with(
@@ -314,16 +335,17 @@ impl Ao {
         surfaces: &wgpu::TextureView,
         region: (u32, u32),
         apply: &wgpu::RenderPipeline,
+        depth_bind: &wgpu::BindGroup,
     ) {
         {
             let mut p = begin(encoder, &self.occlusion, "ao estimate", true, region);
             p.set_pipeline(&self.estimate);
-            p.set_bind_group(0, &self.depth_bind, &[]);
+            p.set_bind_group(0, depth_bind, &[]);
             p.draw(0..3, 0..1);
         }
         let mut p = begin(encoder, surfaces, "ao apply", false, region);
         p.set_pipeline(apply);
-        p.set_bind_group(0, &self.depth_bind, &[]);
+        p.set_bind_group(0, depth_bind, &[]);
         p.set_bind_group(1, &self.occlusion_bind, &[]);
         p.draw(0..3, 0..1);
     }

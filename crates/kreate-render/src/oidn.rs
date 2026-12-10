@@ -240,15 +240,17 @@ struct Held<'a> {
     api: &'a Api,
     device: Device,
     buffers: Vec<Buffer>,
-    filter: Filter,
+    filters: Vec<Filter>,
 }
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
         // SAFETY: each filter/buffer handle came from this API and is released once.
         unsafe {
-            if !self.filter.is_null() {
-                (self.api.release_filter)(self.filter);
+            for f in &self.filters {
+                if !f.is_null() {
+                    (self.api.release_filter)(*f);
+                }
             }
             for b in &self.buffers {
                 (self.api.release_buffer)(*b);
@@ -320,7 +322,7 @@ pub fn denoise(noisy: &Noisy<'_>) -> Result<Vec<[f32; 3]>, String> {
             api,
             device,
             buffers: Vec::new(),
-            filter: std::ptr::null_mut(),
+            filters: Vec::new(),
         };
         let mut image = |data: Option<&[[f32; 3]]>| -> Result<Buffer, String> {
             let buffer = (api.new_buffer)(held.device, bytes);
@@ -336,22 +338,15 @@ pub fn denoise(noisy: &Noisy<'_>) -> Result<Vec<[f32; 3]>, String> {
         let color = image(Some(noisy.color))?;
         let albedo = image(Some(noisy.albedo))?;
         let normal = image(Some(noisy.normal))?;
+        let albedo_clean = image(None)?;
+        let normal_clean = image(None)?;
         let output = image(None)?;
         let rt = CString::new("RT").expect("no nul");
-        held.filter = (api.new_filter)(held.device, rt.as_ptr());
-        if held.filter.is_null() {
-            return Err(held.error().unwrap_or_else(|| "no filter".into()));
-        }
         let stride = std::mem::size_of::<[f32; 3]>();
-        for (name, buffer) in [
-            ("color", color),
-            ("albedo", albedo),
-            ("normal", normal),
-            ("output", output),
-        ] {
+        let bind_img = |filter: Filter, name: &str, buffer: Buffer| {
             let name = CString::new(name).expect("no nul");
             (api.set_image)(
-                held.filter,
+                filter,
                 name.as_ptr(),
                 buffer,
                 FORMAT_FLOAT3,
@@ -361,13 +356,59 @@ pub fn denoise(noisy: &Noisy<'_>) -> Result<Vec<[f32; 3]>, String> {
                 stride,
                 stride * noisy.width,
             );
+        };
+
+        // Prefilter auxiliary albedo and normal guides so DOF, anti-aliased
+        // edges, and glossy reflections stay sharp under `cleanAux = true`.
+        let mut prefiltered = true;
+        for (kind, src, dst) in [
+            ("albedo", albedo, albedo_clean),
+            ("normal", normal, normal_clean),
+        ] {
+            let aux_filter = (api.new_filter)(held.device, rt.as_ptr());
+            if aux_filter.is_null() {
+                prefiltered = false;
+                let _ = held.error();
+                break;
+            }
+            held.filters.push(aux_filter);
+            bind_img(aux_filter, kind, src);
+            bind_img(aux_filter, "output", dst);
+            (api.commit_filter)(aux_filter);
+            (api.execute_filter)(aux_filter);
+            if held.error().is_some() {
+                prefiltered = false;
+                break;
+            }
         }
+
+        let beauty = (api.new_filter)(held.device, rt.as_ptr());
+        if beauty.is_null() {
+            return Err(held.error().unwrap_or_else(|| "no filter".into()));
+        }
+        held.filters.push(beauty);
+        bind_img(beauty, "color", color);
+        bind_img(
+            beauty,
+            "albedo",
+            if prefiltered { albedo_clean } else { albedo },
+        );
+        bind_img(
+            beauty,
+            "normal",
+            if prefiltered { normal_clean } else { normal },
+        );
+        bind_img(beauty, "output", output);
         let hdr = CString::new("hdr").expect("no nul");
-        (api.set_bool)(held.filter, hdr.as_ptr(), true);
+        (api.set_bool)(beauty, hdr.as_ptr(), true);
+        if prefiltered {
+            let clean_aux = CString::new("cleanAux").expect("no nul");
+            (api.set_bool)(beauty, clean_aux.as_ptr(), true);
+        }
         let quality = CString::new("quality").expect("no nul");
-        (api.set_int)(held.filter, quality.as_ptr(), QUALITY_HIGH);
-        (api.commit_filter)(held.filter);
-        (api.execute_filter)(held.filter);
+        (api.set_int)(beauty, quality.as_ptr(), QUALITY_HIGH);
+        (api.commit_filter)(beauty);
+        (api.execute_filter)(beauty);
         if let Some(e) = held.error() {
             return Err(e);
         }

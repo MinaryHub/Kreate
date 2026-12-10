@@ -35,22 +35,39 @@ struct Params {
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
-@group(0) @binding(1) var normals: texture_2d<f32>;
-@group(0) @binding(2) var depth: texture_depth_2d;
-@group(0) @binding(3) var<uniform> params: Params;
+@group(0) @binding(1) var<uniform> params: Params;
 // The blend's second picture: the filtered one, beside the raw `source`.
 @group(1) @binding(0) var filtered: texture_2d<f32>;
-// The tracer's sums.
+// The tracer's sums and auxiliary first-hit guides (`pt_aux`: three vec4s per pixel).
 @group(2) @binding(0) var<storage, read> pt_sum: array<vec4<f32>>;
+@group(2) @binding(1) var<storage, read> pt_aux: array<vec4<f32>>;
+
+fn pixel_index(q: vec2<i32>) -> u32 {
+    return u32(q.y) * u32(params.region.x) + u32(q.x);
+}
 
 fn slot(q: vec2<i32>) -> u32 {
-    return (u32(q.y) * u32(params.region.x) + u32(q.x)) * 2u;
+    return pixel_index(q) * 2u;
+}
+
+fn aux_slot(q: vec2<i32>) -> u32 {
+    return pixel_index(q) * 3u;
 }
 
 // The first surface's colour at `q`, averaged over its samples.
 fn albedo(q: vec2<i32>) -> vec3<f32> {
     let i = slot(q);
     return pt_sum[i + 1u].rgb / max(pt_sum[i].w, 1.0);
+}
+
+// The first surface's shading normal at `q`, averaged over its samples.
+fn normal_at(q: vec2<i32>) -> vec3<f32> {
+    let raw = pt_aux[aux_slot(q) + 1u].xyz;
+    let len2 = dot(raw, raw);
+    if (len2 > 1e-8) {
+        return raw * inverseSqrt(len2);
+    }
+    return vec3<f32>(0.0);
 }
 
 // How many samples the mean at `q` has.
@@ -88,12 +105,13 @@ fn denoise_step(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     let here_px = textureLoad(source, px, 0);
     let here = here_px.rgb;
     let here_a = here_px.a;
-    let d = textureLoad(depth, px, 0);
+    let at = pt_aux[aux_slot(px)];
     // The background: nothing to keep apart, and nothing noisy.
-    if (d <= 0.0) {
+    if (at.w < 0.5) {
         return vec4<f32>(here, here_a);
     }
-    let n = textureLoad(normals, px, 0).xyz;
+    let d = max(length(at.xyz), 1e-4);
+    let n = normal_at(px);
     let a = albedo(px);
     let l = luminance(here);
     // How much the light may differ between two taps and still be this
@@ -116,14 +134,15 @@ fn denoise_step(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     for (var y = -2; y <= 2; y++) {
         for (var x = -2; x <= 2; x++) {
             let q = clamp(px + vec2<i32>(x, y) * step, vec2<i32>(0), last);
-            let dq = textureLoad(depth, q, 0);
-            if (dq <= 0.0) {
+            let at_q = pt_aux[aux_slot(q)];
+            if (at_q.w < 0.5) {
                 continue;
             }
+            let dq = max(length(at_q.xyz), 1e-4);
             let c = textureLoad(source, q, 0).rgb;
-            let nq = textureLoad(normals, q, 0).xyz;
-            // Reversed-Z: the depth is a reciprocal of distance, so their
-            // ratio is how much nearer or farther the neighbour is.
+            let nq = normal_at(q);
+            // Relative eye-space distance difference keeps silhouettes sharp
+            // across both near macro shots and distant architecture.
             let w_depth = exp(-abs(d / dq - 1.0) / (0.02 * params.step));
             let w_normal = pow(max(dot(n, nq), 0.0), 32.0);
             let da = albedo(q) - a;
