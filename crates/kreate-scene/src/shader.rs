@@ -265,6 +265,8 @@ pub enum NodeKind {
     Reroute { socket: Socket },
     /// A non-evaluated visual comment/grouping backdrop box in the node editor.
     Frame { size: [f32; 2], color: SceneRgb },
+    /// CAD micro-edge normal rounding (ray-traced bevel normal in path tracing).
+    Bevel { radius: f32, samples: u32 },
     /// The surface that gets shaded. A graph has exactly one.
     ///
     /// Its inputs carry the values an unconnected socket takes, so a graph with
@@ -309,12 +311,24 @@ pub enum NodeKind {
         /// zero is clear.
         attenuation_color: SceneRgb,
         attenuation_distance: f32,
+        /// OpenPBR EON diffuse micro-roughness (0 = Lambert, 1 = rough matte).
+        diffuse_roughness: f32,
+        /// Clearcoat index of refraction (default 1.5) and substrate tint.
+        coat_ior: f32,
+        coat_tint: SceneRgb,
+        /// Thin-film iridescence strength, film IOR, and thickness in nm.
+        iridescence: f32,
+        iridescence_ior: f32,
+        iridescence_thickness: f32,
+        /// Nonzero (> 0.5) turns the surface into a product-compositing shadow catcher.
+        shadow_catcher: f32,
     },
 }
 
 /// The layers a standard surface can carry over its plain self: a specular
 /// weight, a varnish, a fabric's sheen, a brushed highlight, light that
-/// scatters inside, a tint on what passes through. What a
+/// scatters inside, a tint on what passes through, OpenPBR diffuse roughness,
+/// clearcoat IOR/tint, thin-film iridescence, and shadow catcher mode. What a
 /// [`Material`](crate::document::Material) keeps for them, and what
 /// [`ShaderGraph::for_material`] puts on its surface. The default is none of
 /// them — the plain surface every file before them describes.
@@ -336,6 +350,18 @@ pub struct SurfaceLayers {
     /// distance of zero is clear. glTF's `KHR_materials_volume`.
     pub attenuation_color: SceneRgb,
     pub attenuation_distance: f32,
+    /// OpenPBR Energy-Preserving Oren-Nayar diffuse roughness (0..=1).
+    pub diffuse_roughness: f32,
+    /// Clearcoat index of refraction (default 1.5) and tint (default white).
+    pub coat_ior: f32,
+    pub coat_tint: SceneRgb,
+    /// Thin-film iridescence strength (0..=1), film IOR (default 1.3), and
+    /// optical thickness in nanometres (default 400 nm).
+    pub iridescence: f32,
+    pub iridescence_ior: f32,
+    pub iridescence_thickness: f32,
+    /// Nonzero (> 0.5) enables shadow catcher mode for HDRI/alpha compositing.
+    pub shadow_catcher: f32,
 }
 
 impl Default for SurfaceLayers {
@@ -345,7 +371,7 @@ impl Default for SurfaceLayers {
 }
 
 /// How many numbers [`SurfaceLayers::to_vec`] writes.
-pub const SURFACE_LAYER_NUMBERS: usize = 18;
+pub const SURFACE_LAYER_NUMBERS: usize = 27;
 
 impl SurfaceLayers {
     /// Whether it is the plain surface: nothing to write, nothing to say.
@@ -374,6 +400,15 @@ impl SurfaceLayers {
             self.attenuation_color.g,
             self.attenuation_color.b,
             self.attenuation_distance,
+            self.diffuse_roughness,
+            self.coat_ior,
+            self.coat_tint.r,
+            self.coat_tint.g,
+            self.coat_tint.b,
+            self.iridescence,
+            self.iridescence_ior,
+            self.iridescence_thickness,
+            self.shadow_catcher,
         ]
     }
 
@@ -398,6 +433,13 @@ impl SurfaceLayers {
             subsurface_radius: at(13, 0.01).max(0.0),
             attenuation_color: SceneRgb::new(unit(14, 1.0), unit(15, 1.0), unit(16, 1.0)),
             attenuation_distance: at(17, 0.0).max(0.0),
+            diffuse_roughness: unit(18, 0.0),
+            coat_ior: at(19, 1.5).clamp(1.0, 4.0),
+            coat_tint: SceneRgb::new(unit(20, 1.0), unit(21, 1.0), unit(22, 1.0)),
+            iridescence: unit(23, 0.0),
+            iridescence_ior: at(24, 1.3).clamp(1.0, 4.0),
+            iridescence_thickness: at(25, 400.0).clamp(0.0, 1200.0),
+            shadow_catcher: unit(26, 0.0),
         }
     }
 }
@@ -666,10 +708,12 @@ impl NodeKind {
                 Socket::Scalar,
                 Socket::Vector,
             ],
+            NodeKind::Bevel { .. } => &[Socket::Scalar, Socket::Vector],
             // Base colour, metallic, roughness, normal, a tint on the glow,
             // opacity, occlusion, coat, anisotropy, transmission, subsurface,
-            // coat roughness, specular, IOR, and sheen — each new one last,
-            // so the sockets files name keep their numbers.
+            // coat roughness, specular, IOR, sheen, diffuse roughness, and
+            // iridescence — each new one last, so the sockets files name keep
+            // their numbers.
             NodeKind::Surface { .. } => &[
                 Socket::Color,
                 Socket::Scalar,
@@ -686,6 +730,8 @@ impl NodeKind {
                 Socket::Scalar,
                 Socket::Scalar,
                 Socket::Color,
+                Socket::Scalar,
+                Socket::Scalar,
             ],
         }
     }
@@ -724,7 +770,9 @@ impl NodeKind {
             NodeKind::Gradient { .. } => &[Socket::Color, Socket::Scalar],
             NodeKind::SeparateXyz => &[Socket::Scalar; 3],
             NodeKind::CombineXyz(_) => &[Socket::Coordinate],
-            NodeKind::NormalMap { .. } | NodeKind::Bump { .. } => &[Socket::Vector],
+            NodeKind::NormalMap { .. } | NodeKind::Bump { .. } | NodeKind::Bevel { .. } => {
+                &[Socket::Vector]
+            }
             // Blender's order: the noises lead with their number, the
             // patterns with their colour.
             NodeKind::Noise { .. } | NodeKind::Voronoi { .. } => &[Socket::Scalar, Socket::Color],
@@ -753,6 +801,7 @@ impl NodeKind {
             NodeKind::MultiplyValue => "multiply_value",
             NodeKind::NormalMap { .. } => "normal_map",
             NodeKind::Bump { .. } => "bump",
+            NodeKind::Bevel { .. } => "bevel",
             NodeKind::MixColor { .. } => "mix",
             NodeKind::Math { .. } => "math",
             NodeKind::Invert => "invert",
@@ -787,6 +836,7 @@ impl NodeKind {
             NodeKind::Value(v) => vec![*v],
             NodeKind::NormalMap { strength } => vec![*strength],
             NodeKind::Bump { strength, distance } => vec![*strength, *distance],
+            NodeKind::Bevel { radius, samples } => vec![*radius, *samples as f32],
             NodeKind::MixColor { factor } => vec![*factor],
             NodeKind::Math { op, a, b } => vec![op.index() as f32, *a, *b],
             NodeKind::Image {
@@ -864,6 +914,13 @@ impl NodeKind {
                 subsurface_radius,
                 attenuation_color,
                 attenuation_distance,
+                diffuse_roughness,
+                coat_ior,
+                coat_tint,
+                iridescence,
+                iridescence_ior,
+                iridescence_thickness,
+                shadow_catcher,
             } => {
                 vec![
                     base_color.r,
@@ -896,6 +953,15 @@ impl NodeKind {
                     attenuation_color.g,
                     attenuation_color.b,
                     *attenuation_distance,
+                    *diffuse_roughness,
+                    *coat_ior,
+                    coat_tint.r,
+                    coat_tint.g,
+                    coat_tint.b,
+                    *iridescence,
+                    *iridescence_ior,
+                    *iridescence_thickness,
+                    *shadow_catcher,
                 ]
             }
             NodeKind::Fresnel { ior } => vec![*ior],
@@ -951,6 +1017,10 @@ impl NodeKind {
             "bump" => NodeKind::Bump {
                 strength: at(0, 1.0),
                 distance: at(1, 0.1),
+            },
+            "bevel" => NodeKind::Bevel {
+                radius: at(0, 0.02).max(0.0),
+                samples: (at(1, 4.0).round() as i64).clamp(1, 16) as u32,
             },
             "mix" => NodeKind::MixColor { factor: at(0, 0.5) },
             "math" => NodeKind::Math {
@@ -1056,6 +1126,13 @@ impl NodeKind {
                 subsurface_radius: at(25, 0.01),
                 attenuation_color: SceneRgb::new(at(26, 1.0), at(27, 1.0), at(28, 1.0)),
                 attenuation_distance: at(29, 0.0),
+                diffuse_roughness: at(30, 0.0),
+                coat_ior: at(31, 1.5),
+                coat_tint: SceneRgb::new(at(32, 1.0), at(33, 1.0), at(34, 1.0)),
+                iridescence: at(35, 0.0),
+                iridescence_ior: at(36, 1.3),
+                iridescence_thickness: at(37, 400.0),
+                shadow_catcher: at(38, 0.0),
             },
             _ => return None,
         })
@@ -1069,7 +1146,7 @@ impl NodeKind {
     /// The kinds somebody can add, in the order the Add menu lists them.
     ///
     /// Not the surface: a graph has exactly one, and it is never added.
-    pub const ADDABLE: [&'static str; 27] = [
+    pub const ADDABLE: [&'static str; 28] = [
         "color",
         "value",
         "image",
@@ -1097,6 +1174,7 @@ impl NodeKind {
         "combine_rgb",
         "reroute",
         "frame",
+        "bevel",
     ];
 
     /// What each input is called, for a person.
@@ -1130,6 +1208,7 @@ impl NodeKind {
             NodeKind::CombineXyz(_) => &["X", "Y", "Z"],
             NodeKind::CombineRgb(_) => &["R", "G", "B"],
             NodeKind::Bump { .. } => &["Strength", "Distance", "Height", "Normal"],
+            NodeKind::Bevel { .. } => &["Radius", "Normal"],
             NodeKind::Checker { .. } => &["Color1", "Color2", "Scale", "Vector"],
             NodeKind::Wave { .. } => &["Scale", "Distortion", "Detail", "Detail Scale", "Vector"],
             NodeKind::Surface { .. } => &[
@@ -1148,6 +1227,8 @@ impl NodeKind {
                 "Specular",
                 "IOR",
                 "Sheen",
+                "Diffuse Roughness",
+                "Iridescence",
             ],
             NodeKind::Color(_) | NodeKind::Value(_) => &[],
             NodeKind::Image { .. } => &["Vector"],
@@ -1184,7 +1265,9 @@ impl NodeKind {
             NodeKind::Value(_) | NodeKind::MultiplyValue | NodeKind::Math { .. } => &["Value"],
             NodeKind::Image { .. } => &["Color", "Alpha"],
             NodeKind::SeparateRgb => &["R", "G", "B"],
-            NodeKind::NormalMap { .. } | NodeKind::Bump { .. } => &["Normal"],
+            NodeKind::NormalMap { .. } | NodeKind::Bump { .. } | NodeKind::Bevel { .. } => {
+                &["Normal"]
+            }
             NodeKind::Noise { .. } => &["Fac", "Color"],
             NodeKind::Voronoi { .. } => &["Distance", "Color"],
             NodeKind::Checker { .. } | NodeKind::Wave { .. } => &["Color", "Fac"],
@@ -1300,6 +1383,13 @@ impl ShaderGraph {
                     subsurface_radius: 0.01,
                     attenuation_color: SceneRgb::new(1.0, 1.0, 1.0),
                     attenuation_distance: 0.0,
+                    diffuse_roughness: 0.0,
+                    coat_ior: 1.5,
+                    coat_tint: SceneRgb::new(1.0, 1.0, 1.0),
+                    iridescence: 0.0,
+                    iridescence_ior: 1.3,
+                    iridescence_thickness: 400.0,
+                    shadow_catcher: 0.0,
                 },
             )],
             links: Vec::new(),
@@ -1350,6 +1440,13 @@ impl ShaderGraph {
             subsurface_radius,
             attenuation_color,
             attenuation_distance,
+            diffuse_roughness,
+            coat_ior,
+            coat_tint,
+            iridescence,
+            iridescence_ior,
+            iridescence_thickness,
+            shadow_catcher,
             ..
         } = &mut graph.nodes[0].kind
         {
@@ -1371,6 +1468,13 @@ impl ShaderGraph {
             *subsurface_radius = l.subsurface_radius;
             *attenuation_color = l.attenuation_color;
             *attenuation_distance = l.attenuation_distance;
+            *diffuse_roughness = l.diffuse_roughness;
+            *coat_ior = l.coat_ior;
+            *coat_tint = l.coat_tint;
+            *iridescence = l.iridescence;
+            *iridescence_ior = l.iridescence_ior;
+            *iridescence_thickness = l.iridescence_thickness;
+            *shadow_catcher = l.shadow_catcher;
         }
         // `standard` puts the surface at zero and adds nothing else, so every
         // link below reaches nodes that are certainly there, of the types the
@@ -2288,6 +2392,13 @@ mod tests {
                     subsurface_radius: 0.01,
                     attenuation_color: SceneRgb::new(1.0, 1.0, 1.0),
                     attenuation_distance: 0.0,
+                    diffuse_roughness: 0.0,
+                    coat_ior: 1.5,
+                    coat_tint: SceneRgb::new(1.0, 1.0, 1.0),
+                    iridescence: 0.0,
+                    iridescence_ior: 1.3,
+                    iridescence_thickness: 400.0,
+                    shadow_catcher: 0.0,
                 },
             )),
             None
@@ -2520,6 +2631,10 @@ mod tests {
                 strength: 0.7,
                 distance: 0.02,
             },
+            NodeKind::Bevel {
+                radius: 0.015,
+                samples: 4,
+            },
             NodeKind::ColorRamp {
                 interpolation: RampMode::Ease,
                 count: 3,
@@ -2574,6 +2689,13 @@ mod tests {
                 subsurface_radius: 0.02,
                 attenuation_color: SceneRgb::new(0.5, 0.8, 0.9),
                 attenuation_distance: 0.1,
+                diffuse_roughness: 0.4,
+                coat_ior: 1.7,
+                coat_tint: SceneRgb::new(0.9, 0.7, 0.5),
+                iridescence: 0.8,
+                iridescence_ior: 1.4,
+                iridescence_thickness: 520.0,
+                shadow_catcher: 1.0,
             },
         ];
         for kind in kinds {

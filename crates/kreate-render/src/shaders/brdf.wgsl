@@ -83,6 +83,15 @@ struct Surface {
     /// What light passing through keeps after the distance: tinted glass.
     attenuation_color: vec3<f32>,
     attenuation_distance: f32,
+    /// OpenPBR Energy-Preserving Oren-Nayar (EON) diffuse micro-roughness.
+    diffuse_roughness: f32,
+    /// Clearcoat index of refraction and tint.
+    coat_ior: f32,
+    coat_tint: vec3<f32>,
+    /// Thin-film iridescence (Belcour & Barla / glTF KHR_materials_iridescence).
+    iridescence: f32,
+    iridescence_ior: f32,
+    iridescence_thickness: f32,
     /// A weight on the diffuse lobe; one but in the path tracer's walk.
     diffuse_weight: f32,
 }
@@ -109,6 +118,12 @@ fn surface_default() -> Surface {
     s.subsurface_radius = 0.01;
     s.attenuation_color = vec3<f32>(1.0);
     s.attenuation_distance = 0.0;
+    s.diffuse_roughness = 0.0;
+    s.coat_ior = DIELECTRIC_IOR;
+    s.coat_tint = vec3<f32>(1.0);
+    s.iridescence = 0.0;
+    s.iridescence_ior = 1.3;
+    s.iridescence_thickness = 400.0;
     s.diffuse_weight = 1.0;
     return s;
 }
@@ -326,6 +341,88 @@ fn specular_share(f0: vec3<f32>, nov: f32, roughness: f32) -> vec3<f32> {
     return clamp(single * compensation, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn xyz_to_linear_srgb(xyz: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        3.2404542 * xyz.x - 1.5371385 * xyz.y - 0.4985314 * xyz.z,
+        -0.9692660 * xyz.x + 1.8760108 * xyz.y + 0.0415560 * xyz.z,
+        0.0556434 * xyz.x - 0.2040259 * xyz.y + 1.0572252 * xyz.z,
+    );
+}
+
+fn eval_sensitivity(opd_nm: f32, shift: vec3<f32>) -> vec3<f32> {
+    let phase = 2.0 * PI * opd_nm * 1.0e-3;
+    let phase2 = phase * phase;
+    let x = 0.8465823 * cos(1.6810 * phase + shift.x) * exp(-4.3278e-3 * phase2)
+        + 0.1538645 * cos(2.2399 * phase + shift.x) * exp(-4.5282e-3 * phase2);
+    let y = 1.0000185 * cos(1.7953 * phase + shift.y) * exp(-9.3046e-3 * phase2);
+    let z = 1.0009022 * cos(2.2084 * phase + shift.z) * exp(-6.6121e-3 * phase2);
+    return xyz_to_linear_srgb(vec3<f32>(x, y, z));
+}
+
+fn fresnel0_to_ior(f0: vec3<f32>) -> vec3<f32> {
+    let s = sqrt(clamp(f0, vec3<f32>(0.0), vec3<f32>(0.9999)));
+    return (vec3<f32>(1.0) + s) / max(vec3<f32>(1.0) - s, vec3<f32>(1e-4));
+}
+
+fn ior_to_fresnel0(transmitted_ior: f32, incident_ior: f32) -> f32 {
+    let r = (transmitted_ior - incident_ior) / max(transmitted_ior + incident_ior, 1e-4);
+    return r * r;
+}
+
+fn eval_iridescence(
+    outside_ior: f32,
+    eta2: f32,
+    cos_theta1: f32,
+    thin_film_thickness: f32,
+    base_f0: vec3<f32>,
+) -> vec3<f32> {
+    let iridescence_ior = max(eta2, 1.0);
+    let ratio = outside_ior / iridescence_ior;
+    let sin_theta2_sq = ratio * ratio * max(1.0 - cos_theta1 * cos_theta1, 0.0);
+    let cos_theta2_sq = 1.0 - sin_theta2_sq;
+    if cos_theta2_sq < 0.0 {
+        return vec3<f32>(1.0);
+    }
+    let cos_theta2 = sqrt(cos_theta2_sq);
+    let r0 = ior_to_fresnel0(iridescence_ior, outside_ior);
+    let m1 = clamp(1.0 - cos_theta1, 0.0, 1.0);
+    let m1_2 = m1 * m1;
+    let r12 = r0 + (1.0 - r0) * (m1_2 * m1_2 * m1);
+    let t121 = 1.0 - r12;
+    let phi12 = select(0.0, PI, iridescence_ior < outside_ior);
+    let phi21 = PI - phi12;
+
+    let base_ior = fresnel0_to_ior(base_f0);
+    let r1 = vec3<f32>(
+        ior_to_fresnel0(base_ior.x, iridescence_ior),
+        ior_to_fresnel0(base_ior.y, iridescence_ior),
+        ior_to_fresnel0(base_ior.z, iridescence_ior),
+    );
+    let r23 = fresnel(r1, cos_theta2);
+    let phi23 = select(vec3<f32>(0.0), vec3<f32>(PI), base_ior < vec3<f32>(iridescence_ior));
+
+    let opd = 2.0 * iridescence_ior * thin_film_thickness * cos_theta2;
+    let phi = vec3<f32>(phi21) + phi23;
+
+    let r123 = clamp(r12 * r23, vec3<f32>(1e-5), vec3<f32>(0.9999));
+    let r123_sqrt = sqrt(r123);
+    let rs = (t121 * t121) * r23 / (vec3<f32>(1.0) - r123);
+    var c0 = vec3<f32>(r12) + rs;
+    var cm = rs - vec3<f32>(t121);
+    for (var m = 1u; m <= 2u; m = m + 1u) {
+        let mf = f32(m);
+        cm *= r123_sqrt;
+        let sm = eval_sensitivity(mf * opd, mf * phi);
+        c0 += 2.0 * cm * sm;
+    }
+    return clamp(c0, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn eon_albedo_g(c: f32) -> f32 {
+    let c2 = c * c;
+    return 0.05710853 * c + 0.49188187 * c2 - 0.33218144 * c2 * c + 0.07144300 * c2 * c2;
+}
+
 /// The BRDF, per steradian, for one light direction.
 ///
 /// No cosine term and no illuminance: those belong to the caller, which is what
@@ -358,7 +455,18 @@ fn brdf_evaluate(s: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> Respon
     let alpha = surface_alpha(s);
     let roughness = surface_lobe_roughness(s);
     let f0 = surface_f0(s);
-    let f = fresnel(f0, voh);
+    var f = fresnel(f0, voh);
+    let irid = clamp(s.iridescence, 0.0, 1.0);
+    if irid > 0.0 && s.iridescence_thickness > 0.0 {
+        let f_irid = eval_iridescence(
+            1.0,
+            max(s.iridescence_ior, 1.0),
+            voh,
+            max(s.iridescence_thickness, 0.0),
+            f0,
+        );
+        f = mix(f, f_irid, irid);
+    }
     var d = distribution(noh, alpha);
     var vis = visibility(nov, nol, alpha);
     let st = stretch(s, n, alpha);
@@ -380,9 +488,26 @@ fn brdf_evaluate(s: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> Respon
     let share_l = specular_share(f0, nol, roughness);
     let avg_ab = dfg_average(roughness);
     let avg = clamp(f0 * avg_ab.x + vec3<f32>(avg_ab.y), vec3<f32>(0.0), vec3<f32>(0.99));
-    out.diffuse = surface_diffuse_albedo(s) * INV_PI
-        * (vec3<f32>(1.0) - share_v) * (vec3<f32>(1.0) - share_l)
-        / (vec3<f32>(1.0) - avg);
+    let albedo = surface_diffuse_albedo(s);
+    let diff_r = clamp(s.diffuse_roughness, 0.0, 1.0);
+    if diff_r > 0.0 {
+        let s_dot = dot(l, v) - nol * nov;
+        let t_fac = select(1.0, max(nol, nov), s_dot > 0.0);
+        let a_eon = 1.0 / (PI + (PI * 0.5 - 2.0 / 3.0) * diff_r);
+        let f_ss = a_eon * (1.0 + diff_r * (s_dot / max(t_fac, 1e-4)));
+        let e_v = clamp(PI * a_eon * (1.0 + diff_r * eon_albedo_g(nov)), 0.0, 1.0);
+        let e_l = clamp(PI * a_eon * (1.0 + diff_r * eon_albedo_g(nol)), 0.0, 1.0);
+        let e_avg = clamp(PI * a_eon * (1.0 + diff_r * 0.1720605), 0.0, 0.9999);
+        let ms_geom = INV_PI * (1.0 - e_v) * (1.0 - e_l) / max(1.0 - e_avg, 1e-4);
+        let rho_ms = albedo * albedo * e_avg / max(vec3<f32>(1.0) - albedo * (1.0 - e_avg), vec3<f32>(1e-4));
+        let f_eon = albedo * f_ss + rho_ms * ms_geom;
+        out.diffuse = f_eon * (vec3<f32>(1.0) - share_v) * (vec3<f32>(1.0) - share_l)
+            / (vec3<f32>(1.0) - avg);
+    } else {
+        out.diffuse = albedo * INV_PI
+            * (vec3<f32>(1.0) - share_v) * (vec3<f32>(1.0) - share_l)
+            / (vec3<f32>(1.0) - avg);
+    }
 
     // The sheen over the surface, under any varnish: see `brdf::evaluate`.
     let sw = sheen_weight(s);
@@ -400,7 +525,8 @@ fn brdf_evaluate(s: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> Respon
     if coat > 0.0 {
         let coat_roughness = clamp(s.coat_roughness, MIN_ROUGHNESS, 1.0);
         let coat_alpha = coat_roughness * coat_roughness;
-        let cf0 = vec3<f32>(DIELECTRIC_F0);
+        let cf0_scalar = dielectric_f0(s.coat_ior, 1.0);
+        let cf0 = vec3<f32>(cf0_scalar);
         let cf = fresnel(cf0, voh);
         let cd = distribution(noh, coat_alpha);
         let cv = visibility(nov, nol, coat_alpha);
@@ -408,10 +534,11 @@ fn brdf_evaluate(s: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> Respon
         let e_v = specular_share(cf0, nov, coat_roughness).x;
         let e_l = specular_share(cf0, nol, coat_roughness).x;
         let cab = dfg_average(coat_roughness);
-        let e_avg = clamp(DIELECTRIC_F0 * cab.x + cab.y, 0.0, 0.99);
+        let e_avg = clamp(cf0_scalar * cab.x + cab.y, 0.0, 0.99);
         let below = (1.0 - coat * e_v) * (1.0 - coat * e_l) / (1.0 - coat * e_avg);
-        out.diffuse *= below;
-        out.specular = out.specular * below + coat * cd * cv * cf * cc;
+        let tint = mix(vec3<f32>(1.0), clamp(s.coat_tint, vec3<f32>(0.0), vec3<f32>(1.0)), coat);
+        out.diffuse *= below * tint;
+        out.specular = out.specular * below * tint + coat * cd * cv * cf * cc;
     }
 
     return out;
@@ -463,12 +590,16 @@ struct Sample {
     params: vec4<f32>,
     /// x: the coat's roughness. y: the sheen's. z: anisotropy. w: its turn.
     more: vec4<f32>,
-    /// rgb: the sheen's colour.
+    /// rgb: the sheen's colour. w: diffuse_roughness.
     sheen: vec4<f32>,
-    /// xyz: the tangent.
+    /// xyz: the tangent. w: coat_ior.
     tangent: vec4<f32>,
     /// rgb: the subsurface colour. w: how much.
     subsurface: vec4<f32>,
+    /// rgb: coat_tint. w: iridescence.
+    coat_ext: vec4<f32>,
+    /// x: iridescence_ior. y: iridescence_thickness.
+    irid_ext: vec4<f32>,
     normal: vec4<f32>,
     view: vec4<f32>,
     light: vec4<f32>,
@@ -509,9 +640,15 @@ fn probe_brdf(@builtin(global_invocation_id) id: vec3<u32>) {
     s.anisotropy = sample.more.z;
     s.anisotropy_rotation = sample.more.w;
     s.sheen_color = sample.sheen.rgb;
+    s.diffuse_roughness = sample.sheen.w;
     s.tangent = sample.tangent.xyz;
+    s.coat_ior = sample.tangent.w;
     s.subsurface_color = sample.subsurface.rgb;
     s.subsurface = sample.subsurface.w;
+    s.coat_tint = sample.coat_ext.rgb;
+    s.iridescence = sample.coat_ext.w;
+    s.iridescence_ior = sample.irid_ext.x;
+    s.iridescence_thickness = sample.irid_ext.y;
 
     let r = brdf_evaluate(
         s,

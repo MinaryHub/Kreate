@@ -4995,3 +4995,318 @@ fn path_trace_batch_matches_single_sample_and_exports_native_passes() {
         "PT-native normal should be unit length, got {n}"
     );
 }
+
+#[test]
+fn phase2_rgb_sss_red_shifts_transmitted_light() {
+    let gpu = traced_gpu_or_skip!(gpu());
+    // Warm skin-like SSS color (red > green > blue) lit from behind should
+    // scatter deeper in red via per-channel RGB MFP spectral MIS.
+    let skin = kreate_math::SceneRgb::new(0.95, 0.45, 0.30);
+    let layers = kreate_scene::shader::SurfaceLayers {
+        subsurface: 1.0,
+        subsurface_color: skin,
+        subsurface_radius: 0.5,
+        ..Default::default()
+    };
+    SUN.with(|s| s.set(Some(glam::Vec3::new(0.0, -0.6, -0.8))));
+    let walked = layered_cube(&gpu, skin, 0.0, layers, 64);
+    let matte = layered_cube(&gpu, skin, 0.0, Default::default(), 32);
+    SUN.with(|s| s.set(None));
+    assert!(walked.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    let none = cube_shot(&gpu, CubeKind::None, true, 16);
+    let lum = |c: &[f32; 4]| c[0] + c[1] + c[2];
+    let mut cube: Vec<usize> = (0..none.len())
+        .filter(|&i| (lum(&matte[i]) - lum(&none[i])).abs() > 0.03)
+        .collect();
+    assert!(cube.len() > 50, "cube pixels: {}", cube.len());
+    cube.sort_by(|a, b| lum(&matte[*a]).total_cmp(&lum(&matte[*b])));
+    let shaded = &cube[..cube.len() / 5];
+    let mean_r = shaded.iter().map(|&i| walked[i][0]).sum::<f32>() / shaded.len() as f32;
+    let mean_b = shaded.iter().map(|&i| walked[i][2]).sum::<f32>() / shaded.len() as f32;
+    assert!(
+        mean_r > mean_b * 1.8,
+        "RGB SSS backlit cube should red-shift transmitted light: R={mean_r} B={mean_b}"
+    );
+}
+
+#[test]
+fn phase2_shadow_catcher_composites_shadow_onto_backdrop_and_transparent_alpha() {
+    let gpu = traced_gpu_or_skip!(gpu());
+    const TEST_SIZE: u32 = 96;
+    let floor_mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::plane(10.0));
+    let cube_mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(1.4));
+
+    let run = |transparent: bool| -> Vec<[f32; 4]> {
+        let mut viewport = Viewport::new(&gpu.device, FORMAT, TEST_SIZE, TEST_SIZE);
+        viewport.shading = ShadingMode::Rendered;
+        viewport.path_trace = true;
+        viewport.path_trace_denoise = false;
+        viewport.path_trace_batch = 4;
+        viewport.sample_cap = Some(16);
+        viewport.transparent_background = transparent;
+        viewport.show_bloom = false;
+        viewport.show_reflections = false;
+        viewport.ambient_occlusion = false;
+        viewport.show_grid = false;
+        viewport.show_ground_shadow = false;
+        viewport.show_wireframe = false;
+        viewport.show_outline = false;
+        viewport.set_display(&gpu.queue, FRAMED);
+        viewport.set_world([100.0; 3]);
+        viewport.backdrop = Some([[0.8, 0.8, 0.8], [0.8, 0.8, 0.8]]);
+
+        let g_floor = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &viewport.layouts,
+            &floor_mesh,
+            glam::Vec4::ONE,
+        );
+        let g_cube = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &viewport.layouts,
+            &cube_mesh,
+            glam::Vec4::ONE,
+        );
+        one_material(&gpu, &mut viewport, grey());
+
+        let f_pos: Vec<[f32; 3]> = floor_mesh.positions.iter().map(|p| p.0).collect();
+        let f_nrm: Vec<glam::Vec3> = floor_mesh
+            .normals
+            .iter()
+            .map(|n| kreate_render::mesh_gpu::oct_decode(*n))
+            .collect();
+        let c_pos: Vec<[f32; 3]> = cube_mesh.positions.iter().map(|p| p.0).collect();
+        let c_nrm: Vec<glam::Vec3> = cube_mesh
+            .normals
+            .iter()
+            .map(|n| kreate_render::mesh_gpu::oct_decode(*n))
+            .collect();
+        // Cube floating at z = 2.0 above the shadow-catcher floor at z = 0,
+        // with an overhead directional sun casting a shadow straight onto (0, 0, 0).
+        let cube_xf = glam::DAffine3::from_translation(glam::DVec3::new(0.0, 0.0, 2.0));
+        let pt_meshes = [
+            kreate_render::pathtrace::PtMesh {
+                positions: &f_pos,
+                uvs: &floor_mesh.uvs,
+                normals: &f_nrm,
+                colors: &[],
+                indices: &floor_mesh.indices,
+                transform: glam::DAffine3::IDENTITY,
+                surface: 0,
+                runs: &[],
+            },
+            kreate_render::pathtrace::PtMesh {
+                positions: &c_pos,
+                uvs: &cube_mesh.uvs,
+                normals: &c_nrm,
+                colors: &[],
+                indices: &cube_mesh.indices,
+                transform: cube_xf,
+                surface: 1,
+                runs: &[],
+            },
+        ];
+        let surfaces = [
+            kreate_render::pathtrace::PtSurface {
+                base_color: [0.8; 3],
+                roughness: 0.9,
+                shadow_catcher: true,
+                ..Default::default()
+            },
+            kreate_render::pathtrace::PtSurface {
+                base_color: [0.5; 3],
+                roughness: 0.5,
+                ..Default::default()
+            },
+        ];
+        viewport.set_path_trace_scene(
+            &gpu.device,
+            &gpu.queue,
+            &pt_meshes,
+            &surfaces,
+            &[],
+            &Default::default(),
+        );
+        // Look at the floor at a moderate pitch so the floating cube stays above
+        // the centre of the frame while its shadow falls right on (0, 0, 0).
+        let mut camera = Camera {
+            pivot: glam::DVec3::ZERO,
+            distance: 5.0,
+            ..Camera::default()
+        };
+        camera.orbit(0.0, 0.4);
+        let sun = PlacedLight {
+            falloff: Falloff::Parallel,
+            direction: glam::Vec3::NEG_Z,
+            angular_radius: 0.01,
+            amount: [20_000.0; 3],
+            cast_shadow: true,
+            ..PlacedLight::default()
+        };
+        let mut draws = vec![
+            Draw::new(&g_floor, glam::DAffine3::IDENTITY),
+            Draw::new(&g_cube, cube_xf),
+        ];
+        for _ in 0..4 {
+            viewport.set_lights(&gpu.device, &gpu.queue, camera.eye(), &[sun]);
+            viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+            let _ = read_frame(&gpu, &mut viewport, &draws);
+        }
+        let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
+        viewport
+            .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+            .expect("passes")
+            .combined
+    };
+
+    let trans = run(true);
+    let solid = run(false);
+    // Centre pixel looks right at (0, 0, 0) directly under the cube's shadow;
+    // lower-left corner looks at unshadowed shadow-catcher floor.
+    let shadow_px = ((TEST_SIZE / 2) * TEST_SIZE + (TEST_SIZE / 2)) as usize;
+    let lit_px = ((TEST_SIZE - 8) * TEST_SIZE + 8) as usize;
+    assert!(
+        trans[shadow_px][3] > 0.65 && trans[lit_px][3] < 0.15,
+        "transparent shadow catcher should have opaque shadow and clear lit floor: shadow_a={} lit_a={}",
+        trans[shadow_px][3],
+        trans[lit_px][3]
+    );
+    assert!(
+        solid[lit_px][0] > solid[shadow_px][0] * 3.0,
+        "backdrop shadow catcher should darken shadow relative to lit floor: lit={} shadow={}",
+        solid[lit_px][0],
+        solid[shadow_px][0]
+    );
+}
+
+#[test]
+fn phase2_bevel_node_rounds_sharp_cad_edge_normals() {
+    let gpu = traced_gpu_or_skip!(gpu());
+    const TEST_SIZE: u32 = 96;
+    let mesh_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
+
+    let trace_normals = |bevel_radius: f32| -> Vec<[f32; 3]> {
+        let mut viewport = Viewport::new(&gpu.device, FORMAT, TEST_SIZE, TEST_SIZE);
+        viewport.shading = ShadingMode::Rendered;
+        viewport.path_trace = true;
+        viewport.path_trace_denoise = false;
+        viewport.path_trace_batch = 4;
+        viewport.sample_cap = Some(16);
+        viewport.show_bloom = false;
+        viewport.show_reflections = false;
+        viewport.ambient_occlusion = false;
+        viewport.show_grid = false;
+        viewport.show_ground_shadow = false;
+        viewport.show_wireframe = false;
+        viewport.show_outline = false;
+        viewport.set_display(&gpu.queue, FRAMED);
+        viewport.set_world([400.0; 3]);
+
+        let mut graph =
+            kreate_scene::shader::ShaderGraph::standard("cad", grey().base_color, 1.0, 0.25);
+        if bevel_radius > 0.0 {
+            let bev = graph
+                .add_node(kreate_scene::shader::Node::new(
+                    "Bevel",
+                    kreate_scene::shader::NodeKind::Bevel {
+                        radius: bevel_radius,
+                        samples: 4,
+                    },
+                ))
+                .expect("add bevel");
+            graph
+                .link(kreate_scene::shader::Link {
+                    from_node: bev,
+                    from_socket: 0,
+                    to_node: 0,
+                    to_socket: 3,
+                })
+                .expect("wire bevel to normal");
+        }
+        let compiled = kreate_shader::compile(&graph).expect("compile bevel material");
+        let code = format!(
+            "{}{}",
+            kreate_shader::tracer_declarations(),
+            kreate_shader::for_tracer(&compiled, 0, 0, 0, 0)
+        );
+        let pt_mats = kreate_render::pathtrace::PtMaterials {
+            code: &code,
+            count: 1,
+            values: &compiled.constants,
+        };
+        let cube = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &viewport.layouts,
+            &mesh_cpu,
+            glam::Vec4::ONE,
+        );
+        one_material(&gpu, &mut viewport, grey());
+        let positions: Vec<[f32; 3]> = mesh_cpu.positions.iter().map(|p| p.0).collect();
+        let normals: Vec<glam::Vec3> = mesh_cpu
+            .normals
+            .iter()
+            .map(|n| kreate_render::mesh_gpu::oct_decode(*n))
+            .collect();
+        let pt_meshes = [kreate_render::pathtrace::PtMesh {
+            positions: &positions,
+            uvs: &mesh_cpu.uvs,
+            normals: &normals,
+            colors: &[],
+            indices: &mesh_cpu.indices,
+            transform: glam::DAffine3::IDENTITY,
+            surface: 0,
+            runs: &[],
+        }];
+        let surf = kreate_render::pathtrace::PtSurface {
+            base_color: [0.8; 3],
+            metallic: 1.0,
+            roughness: 0.25,
+            material: Some(0),
+            ..Default::default()
+        };
+        viewport.set_path_trace_scene(&gpu.device, &gpu.queue, &pt_meshes, &[surf], &[], &pt_mats);
+        let mut camera = Camera {
+            distance: 4.5,
+            ..Camera::default()
+        };
+        camera.orbit(0.65, 0.35);
+        let mut draws = vec![Draw::new(&cube, glam::DAffine3::IDENTITY)];
+        for _ in 0..4 {
+            viewport.set_lights(
+                &gpu.device,
+                &gpu.queue,
+                camera.eye(),
+                &[key_light(20_000.0)],
+            );
+            viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+            let _ = read_frame(&gpu, &mut viewport, &draws);
+        }
+        let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
+        viewport
+            .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+            .expect("passes")
+            .normal
+    };
+
+    let flat_n = trace_normals(0.0);
+    let bev_n = trace_normals(0.12);
+    let mut tilted_pixels = 0usize;
+    let mut untouched_flat_pixels = 0usize;
+    for (a, b) in flat_n.iter().zip(&bev_n) {
+        let va = glam::Vec3::from(*a);
+        let vb = glam::Vec3::from(*b);
+        if va.length() < 0.5 || vb.length() < 0.5 {
+            continue;
+        }
+        let d = va.normalize().dot(vb.normalize());
+        if d < 0.985 {
+            tilted_pixels += 1;
+        } else if d > 0.998 {
+            untouched_flat_pixels += 1;
+        }
+    }
+    assert!(
+        tilted_pixels >= 20 && untouched_flat_pixels >= 200,
+        "Bevel node should round edge normals without disturbing flat face interiors: tilted={tilted_pixels}, flat={untouched_flat_pixels}"
+    );
+}

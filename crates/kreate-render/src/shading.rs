@@ -117,11 +117,13 @@ pub fn ambient_from(
     let coat = surface.coat.clamp(0.0, 1.0);
     let coat_share = if coat > 0.0 {
         let r = surface.coat_roughness.clamp(brdf::MIN_ROUGHNESS, 1.0);
-        brdf::specular_share([brdf::DIELECTRIC_F0; 3], nov, r)[0]
+        let cf0 = brdf::dielectric_f0(surface.coat_ior, 1.0);
+        brdf::specular_share([cf0; 3], nov, r)[0]
     } else {
         0.0
     };
     let below = 1.0 - coat * coat_share;
+    let coat_tint = surface.coat_tint.to_array();
     // The sheen over the surface: broad enough that the irradiance stands
     // for what it reflects, and it takes its albedo from what is below.
     let sheen = surface.sheen_color.to_array();
@@ -134,7 +136,8 @@ pub fn ambient_from(
             + albedo[c] * (1.0 - share[c]) * irradiance[c] / std::f32::consts::PI;
         let sheened = base * sheen_below
             + sheen[c].clamp(0.0, 1.0) * sheen_e * irradiance[c] / std::f32::consts::PI;
-        out[c] = sheened * below + coat_prefiltered[c] * coat * coat_share;
+        let tint = 1.0 * (1.0 - coat) + coat_tint[c].clamp(0.0, 1.0) * coat;
+        out[c] = sheened * below * tint + coat_prefiltered[c] * coat * coat_share;
     }
     out
 }

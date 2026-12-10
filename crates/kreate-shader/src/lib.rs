@@ -251,7 +251,7 @@ pub fn compile_with(
     }
     let _ = writeln!(
         wgsl,
-        "struct MaterialSample {{ surface: Surface, normal: vec3<f32>, gradient: vec3<f32>, emission: vec3<f32>, transmission: f32, ior: f32, alpha: f32, clip: f32, occlusion: f32 }}"
+        "struct MaterialSample {{ surface: Surface, normal: vec3<f32>, gradient: vec3<f32>, emission: vec3<f32>, transmission: f32, ior: f32, alpha: f32, clip: f32, occlusion: f32, bevel_radius: f32, shadow_catcher: f32 }}"
     );
     let _ = writeln!(wgsl);
     wgsl.push_str(&out.functions);
@@ -274,7 +274,7 @@ pub fn compile_with(
     // Clamped away from zero at the bottom, because a roughness of exactly zero
     // is a delta lobe and the microfacet arithmetic divides by its square.
     let _ = writeln!(wgsl, "    s.roughness = clamp({roughness}, 0.02, 1.0);");
-    // The layers, from their slots (or wired sockets 7..=10): see where the
+    // The layers, from their slots (or wired sockets 7..=16): see where the
     // constants are pushed.
     let coat = out.input_expr(
         output,
@@ -316,13 +316,25 @@ pub fn compile_with(
         14,
         &format!("material.values[{}].rgb", surface_slot + 4),
     )?;
+    let diffuse_roughness = out.input_expr(
+        output,
+        15,
+        &format!("material.values[{}].x", surface_slot + 8),
+    )?;
+    let iridescence = out.input_expr(
+        output,
+        16,
+        &format!("material.values[{}].z", surface_slot + 8),
+    )?;
     let _ = writeln!(
         wgsl,
-        "    s.ior = max({ior}, 1.0);\n    s.specular = max({specular}, 0.0);\n    s.coat = clamp({coat}, 0.0, 1.0);\n    s.coat_roughness = clamp({coat_roughness}, 0.02, 1.0);\n    s.sheen_roughness = clamp(material.values[{0}].w, 0.02, 1.0);\n    s.sheen_color = max({sheen_color}, vec3<f32>(0.0));\n    s.anisotropy = clamp({anisotropy}, 0.0, 1.0);\n    s.anisotropy_rotation = material.values[{1}].x;\n    s.subsurface = clamp({subsurface}, 0.0, 1.0);\n    s.subsurface_radius = max(material.values[{1}].z, 0.0);\n    s.attenuation_distance = max(material.values[{1}].w, 0.0);\n    s.subsurface_color = clamp(material.values[{2}].rgb, vec3<f32>(0.0), vec3<f32>(1.0));\n    s.attenuation_color = clamp(material.values[{3}].rgb, vec3<f32>(0.0), vec3<f32>(1.0));",
+        "    s.ior = max({ior}, 1.0);\n    s.specular = max({specular}, 0.0);\n    s.coat = clamp({coat}, 0.0, 1.0);\n    s.coat_roughness = clamp({coat_roughness}, 0.02, 1.0);\n    s.sheen_roughness = clamp(material.values[{0}].w, 0.02, 1.0);\n    s.sheen_color = max({sheen_color}, vec3<f32>(0.0));\n    s.anisotropy = clamp({anisotropy}, 0.0, 1.0);\n    s.anisotropy_rotation = material.values[{1}].x;\n    s.subsurface = clamp({subsurface}, 0.0, 1.0);\n    s.subsurface_radius = max(material.values[{1}].z, 0.0);\n    s.attenuation_distance = max(material.values[{1}].w, 0.0);\n    s.subsurface_color = clamp(material.values[{2}].rgb, vec3<f32>(0.0), vec3<f32>(1.0));\n    s.attenuation_color = clamp(material.values[{3}].rgb, vec3<f32>(0.0), vec3<f32>(1.0));\n    s.diffuse_roughness = clamp({diffuse_roughness}, 0.0, 1.0);\n    s.coat_ior = clamp(material.values[{4}].y, 1.0, 4.0);\n    s.iridescence = clamp({iridescence}, 0.0, 1.0);\n    s.iridescence_ior = clamp(material.values[{4}].w, 1.0, 4.0);\n    s.coat_tint = clamp(material.values[{5}].rgb, vec3<f32>(0.0), vec3<f32>(1.0));\n    s.iridescence_thickness = clamp(material.values[{5}].w, 0.0, 1200.0);",
         surface_slot + 3,
         surface_slot + 5,
         surface_slot + 6,
         surface_slot + 7,
+        surface_slot + 8,
+        surface_slot + 9,
     );
     // Straight up when nothing is wired: the geometric normal, unchanged.
     let normal = out.input_expr(output, 3, "vec3<f32>(0.0, 0.0, 1.0)")?;
@@ -331,6 +343,8 @@ pub fn compile_with(
     let _ = writeln!(wgsl, "    out.normal = {normal};");
     let gradient = out.gradient_expr(output, 3)?;
     let _ = writeln!(wgsl, "    out.gradient = {gradient};");
+    let bevel_radius = out.bevel_expr(output, 3)?;
+    let _ = writeln!(wgsl, "    out.bevel_radius = max({bevel_radius}, 0.0);");
     // In the roughness's slot, beside it: emitted light, in nits — tinted by
     // whatever is wired to the Emission socket, so a texture can say where a
     // surface glows and the material says how brightly.
@@ -378,6 +392,11 @@ pub fn compile_with(
     // nothing says otherwise.
     let occlusion = out.input_expr(output, 6, "1.0")?;
     let _ = writeln!(wgsl, "    out.occlusion = clamp({occlusion}, 0.0, 1.0);");
+    let _ = writeln!(
+        wgsl,
+        "    out.shadow_catcher = clamp(material.values[{}].x, 0.0, 1.0);",
+        surface_slot + 10
+    );
     let _ = writeln!(wgsl, "    return out;\n}}");
 
     Ok(Compiled {
@@ -666,6 +685,13 @@ impl Emitter<'_> {
                 let n = self.input_expr(node, 3, "vec3<f32>(0.0, 0.0, 1.0)")?;
                 let _ = writeln!(self.body, "    let n{node} = {n};");
             }
+            NodeKind::Bevel { radius, samples } => {
+                self.constants.push([radius, samples as f32, 0.0, 0.0]);
+                let r = self.input_expr(node, 0, &format!("material.values[{slot}].x"))?;
+                let n = self.input_expr(node, 1, "vec3<f32>(0.0, 0.0, 1.0)")?;
+                let _ = writeln!(self.body, "    let n{node}_bevel = max({r}, 0.0);");
+                let _ = writeln!(self.body, "    let n{node} = {n};");
+            }
             NodeKind::NormalMap { strength } => {
                 self.constants.push([strength, 0.0, 0.0, 0.0]);
                 // Unwired is the flat normal's encoding, so the node alone is
@@ -907,6 +933,13 @@ impl Emitter<'_> {
                 subsurface_radius,
                 attenuation_color,
                 attenuation_distance,
+                diffuse_roughness,
+                coat_ior,
+                coat_tint,
+                iridescence,
+                iridescence_ior,
+                iridescence_thickness,
+                shadow_catcher,
             } => {
                 // Two slots: the colour and the metallic share one, the
                 // roughness has the next. Always both, so that the layout is
@@ -942,6 +975,12 @@ impl Emitter<'_> {
                     attenuation_color.b,
                     0.0,
                 ]);
+                // OpenPBR extensions + shadow catcher flag (slots +8..=+10).
+                self.constants
+                    .push([diffuse_roughness, coat_ior, iridescence, iridescence_ior]);
+                self.constants
+                    .push([coat_tint.r, coat_tint.g, coat_tint.b, iridescence_thickness]);
+                self.constants.push([shadow_catcher, 0.0, 0.0, 0.0]);
             }
         }
         self.emitted[node] = Some(slot);
@@ -1006,7 +1045,34 @@ impl Emitter<'_> {
                     format!("(n{}_g + {below})", link.from_node)
                 }
             }
+            NodeKind::Bevel { .. } => self.gradient_expr(link.from_node, 1)?,
             _ => "vec3<f32>(0.0)".to_string(),
+        })
+    }
+
+    /// The CAD bevel rounding radius carried along a normal wire (zero when no
+    /// [`NodeKind::Bevel`] feeds the normal chain).
+    fn bevel_expr(&self, node: usize, socket: usize) -> Result<String, CompileError> {
+        let Some(link) = self.graph.incoming(node, socket) else {
+            return Ok("0.0".to_string());
+        };
+        let from = self
+            .graph
+            .nodes
+            .get(link.from_node)
+            .ok_or(CompileError::BrokenLink)?;
+        if from.muted {
+            return match from.kind {
+                NodeKind::Bevel { .. } => self.bevel_expr(link.from_node, 1),
+                NodeKind::Bump { .. } => self.bevel_expr(link.from_node, 3),
+                _ => Ok("0.0".to_string()),
+            };
+        }
+        Ok(match from.kind {
+            NodeKind::Bevel { .. } => format!("n{}_bevel", link.from_node),
+            NodeKind::Bump { .. } => self.bevel_expr(link.from_node, 3)?,
+            NodeKind::Reroute { .. } => self.bevel_expr(link.from_node, 0)?,
+            _ => "0.0".to_string(),
         })
     }
 
@@ -1102,7 +1168,7 @@ impl Emitter<'_> {
 /// [`for_tracer`] strips them from each material.
 pub fn tracer_declarations() -> String {
     format!(
-        "struct MaterialGeometry {{ position: vec3<f32>, normal: vec3<f32>, position_dx: vec3<f32>, position_dy: vec3<f32>, facing: f32 }}\nstruct MaterialSample {{ surface: Surface, normal: vec3<f32>, gradient: vec3<f32>, emission: vec3<f32>, transmission: f32, ior: f32, alpha: f32, clip: f32, occlusion: f32 }}\n{TEXEL}{PROCEDURAL}"
+        "struct MaterialGeometry {{ position: vec3<f32>, normal: vec3<f32>, position_dx: vec3<f32>, position_dy: vec3<f32>, facing: f32 }}\nstruct MaterialSample {{ surface: Surface, normal: vec3<f32>, gradient: vec3<f32>, emission: vec3<f32>, transmission: f32, ior: f32, alpha: f32, clip: f32, occlusion: f32, bevel_radius: f32, shadow_catcher: f32 }}\n{TEXEL}{PROCEDURAL}"
     )
 }
 
@@ -1548,7 +1614,7 @@ mod tests {
     /// this one only says the generated text is WGSL at all.
     fn parses(compiled: &Compiled) {
         let source = format!(
-            "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.diffuse_weight = 1.0; return s; }}\n{}",
+            "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_roughness: f32, coat_ior: f32, coat_tint: vec3<f32>, iridescence: f32, iridescence_ior: f32, iridescence_thickness: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.coat_ior = 1.5; s.coat_tint = vec3<f32>(1.0); s.iridescence_ior = 1.3; s.iridescence_thickness = 400.0; s.diffuse_weight = 1.0; return s; }}\n{}",
             compiled.wgsl
         );
         naga::front::wgsl::parse_str(&source)
@@ -1558,7 +1624,7 @@ mod tests {
     /// Parses and validates, against the stand-in `Surface`.
     fn validates(compiled: &Compiled) {
         let source = format!(
-            "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.diffuse_weight = 1.0; return s; }}\n{}",
+            "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_roughness: f32, coat_ior: f32, coat_tint: vec3<f32>, iridescence: f32, iridescence_ior: f32, iridescence_thickness: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.coat_ior = 1.5; s.coat_tint = vec3<f32>(1.0); s.iridescence_ior = 1.3; s.iridescence_thickness = 400.0; s.diffuse_weight = 1.0; return s; }}\n{}",
             compiled.wgsl
         );
         let module = naga::front::wgsl::parse_str(&source)
@@ -1809,7 +1875,7 @@ mod tests {
         // layers seven and eight.
         assert!(b.contains(", 7, ") && b.contains(", 8, "), "{b}");
         let source = format!(
-            "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.diffuse_weight = 1.0; return s; }}
+            "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_roughness: f32, coat_ior: f32, coat_tint: vec3<f32>, iridescence: f32, iridescence_ior: f32, iridescence_thickness: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.coat_ior = 1.5; s.coat_tint = vec3<f32>(1.0); s.iridescence_ior = 1.3; s.iridescence_thickness = 400.0; s.diffuse_weight = 1.0; return s; }}
 @group(0) @binding(0) var<storage, read> pt_material_values: array<vec4<f32>>;
 @group(0) @binding(1) var pt_colour_images: texture_2d_array<f32>;
 @group(0) @binding(2) var pt_data_images: texture_2d_array<f32>;
@@ -1963,7 +2029,7 @@ mod tests {
             }
             let compiled = compile(&g).expect("compiles");
             let source = format!(
-                "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.diffuse_weight = 1.0; return s; }}
+                "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_roughness: f32, coat_ior: f32, coat_tint: vec3<f32>, iridescence: f32, iridescence_ior: f32, iridescence_thickness: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.coat_ior = 1.5; s.coat_tint = vec3<f32>(1.0); s.iridescence_ior = 1.3; s.iridescence_thickness = 400.0; s.diffuse_weight = 1.0; return s; }}
 {}",
                 compiled.wgsl
             );
@@ -2034,7 +2100,13 @@ mod tests {
                 // ...the colour it would come back...
                 [0.8, 0.8, 0.8, 0.0],
                 // ...and clear.
-                [1.0, 1.0, 1.0, 0.0]
+                [1.0, 1.0, 1.0, 0.0],
+                // OpenPBR extensions: diffuse roughness, coat IOR, iridescence, iridescence IOR;
+                [0.0, 1.5, 0.0, 1.3],
+                // coat tint and thin-film thickness (nm);
+                [1.0, 1.0, 1.0, 400.0],
+                // shadow catcher flag.
+                [0.0, 0.0, 0.0, 0.0]
             ]
         );
         assert!(compiled.images.is_empty());
@@ -2406,7 +2478,7 @@ mod map_tests {
 
     fn parses(compiled: &Compiled) {
         let source = format!(
-            "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.diffuse_weight = 1.0; return s; }}\n{}",
+            "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_roughness: f32, coat_ior: f32, coat_tint: vec3<f32>, iridescence: f32, iridescence_ior: f32, iridescence_thickness: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.coat_ior = 1.5; s.coat_tint = vec3<f32>(1.0); s.iridescence_ior = 1.3; s.iridescence_thickness = 400.0; s.diffuse_weight = 1.0; return s; }}\n{}",
             compiled.wgsl
         );
         naga::front::wgsl::parse_str(&source)

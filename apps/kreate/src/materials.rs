@@ -123,6 +123,7 @@ impl Materials {
                     one_sided: false,
                     alpha_clip: m.alpha_clip.unwrap_or(0.0),
                     translucent: graph_translucent(m),
+                    shadow_catcher: m.layers.shadow_catcher > 0.5,
                     ..Default::default()
                 };
             }
@@ -372,6 +373,8 @@ impl Materials {
                     ior: graph_glass(m).1,
                     one_sided: false,
                     alpha_clip: m.alpha_clip.unwrap_or(0.0),
+                    translucent: graph_translucent(m),
+                    shadow_catcher: m.layers.shadow_catcher > 0.5,
                     ..Default::default()
                 };
             }

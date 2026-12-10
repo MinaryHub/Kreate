@@ -110,6 +110,21 @@ pub struct Surface {
     /// distance of zero are clear. glTF's `KHR_materials_volume`.
     pub attenuation_color: SceneRgb,
     pub attenuation_distance: f32,
+    /// OpenPBR Energy-Preserving Oren-Nayar (EON) diffuse micro-roughness,
+    /// zero (pure Lambert) to one (chalk, concrete, terracotta, cloth).
+    pub diffuse_roughness: f32,
+    /// Clearcoat index of refraction (default 1.5 -> F0 = 0.04).
+    pub coat_ior: f32,
+    /// Tint applied to light passing through the clearcoat layer to/from the
+    /// substrate (default white = untinted clear varnish).
+    pub coat_tint: SceneRgb,
+    /// Thin-film iridescence strength, zero to one (Belcour & Barla / glTF
+    /// `KHR_materials_iridescence`).
+    pub iridescence: f32,
+    /// Thin-film index of refraction (default 1.3).
+    pub iridescence_ior: f32,
+    /// Thin-film optical thickness in nanometres (default 400 nm).
+    pub iridescence_thickness: f32,
     /// A weight on the diffuse lobe, one but where a pass has taken part of
     /// it elsewhere — the path tracer, for the share that walks below the
     /// surface. Not a material's.
@@ -138,6 +153,12 @@ impl Default for Surface {
             subsurface_radius: 0.01,
             attenuation_color: SceneRgb::new(1.0, 1.0, 1.0),
             attenuation_distance: 0.0,
+            diffuse_roughness: 0.0,
+            coat_ior: DIELECTRIC_IOR,
+            coat_tint: SceneRgb::new(1.0, 1.0, 1.0),
+            iridescence: 0.0,
+            iridescence_ior: 1.3,
+            iridescence_thickness: 400.0,
             diffuse_weight: 1.0,
         }
     }
@@ -615,6 +636,130 @@ pub fn specular_share(f0: [f32; 3], nov: f32, roughness: f32) -> [f32; 3] {
     out
 }
 
+fn xyz_to_linear_srgb(xyz: [f32; 3]) -> [f32; 3] {
+    [
+        3.240_454_2 * xyz[0] - 1.537_138_5 * xyz[1] - 0.498_531_4 * xyz[2],
+        -0.969_266 * xyz[0] + 1.876_010_8 * xyz[1] + 0.041_556 * xyz[2],
+        0.055_643_4 * xyz[0] - 0.204_025_9 * xyz[1] + 1.057_225_2 * xyz[2],
+    ]
+}
+
+/// Spectral sensitivity integral for Belcour & Barla / glTF `KHR_materials_iridescence`,
+/// evaluated in micrometres so all intermediate factors stay O(1) in `f32`.
+fn eval_sensitivity(opd_nm: f32, shift: [f32; 3]) -> [f32; 3] {
+    let phase = 2.0 * std::f32::consts::PI * opd_nm * 1.0e-3;
+    let phase2 = phase * phase;
+    let x = 0.846_582_3 * (1.6810 * phase + shift[0]).cos() * (-4.3278e-3 * phase2).exp()
+        + 0.153_864_5 * (2.2399 * phase + shift[0]).cos() * (-4.5282e-3 * phase2).exp();
+    let y = 1.000_018_5 * (1.7953 * phase + shift[1]).cos() * (-9.3046e-3 * phase2).exp();
+    let z = 1.000_902_2 * (2.2084 * phase + shift[2]).cos() * (-6.6121e-3 * phase2).exp();
+    xyz_to_linear_srgb([x, y, z])
+}
+
+fn fresnel0_to_ior(f0: [f32; 3]) -> [f32; 3] {
+    let mut out = [1.0f32; 3];
+    for c in 0..3 {
+        let s = f0[c].clamp(0.0, 0.9999).sqrt();
+        out[c] = (1.0 + s) / (1.0 - s).max(1e-4);
+    }
+    out
+}
+
+fn ior_to_fresnel0(transmitted_ior: f32, incident_ior: f32) -> f32 {
+    let r = (transmitted_ior - incident_ior) / (transmitted_ior + incident_ior).max(1e-4);
+    r * r
+}
+
+/// Airy thin-film interference Fresnel reflectance (glTF `KHR_materials_iridescence`).
+fn eval_iridescence(
+    outside_ior: f32,
+    eta2: f32,
+    cos_theta1: f32,
+    thin_film_thickness: f32,
+    base_f0: [f32; 3],
+) -> [f32; 3] {
+    let iridescence_ior = eta2.max(1.0);
+    let ratio = outside_ior / iridescence_ior;
+    let sin_theta2_sq = ratio * ratio * (1.0 - cos_theta1 * cos_theta1).max(0.0);
+    let cos_theta2_sq = 1.0 - sin_theta2_sq;
+    if cos_theta2_sq < 0.0 {
+        return [1.0; 3];
+    }
+    let cos_theta2 = cos_theta2_sq.sqrt();
+    let r0 = ior_to_fresnel0(iridescence_ior, outside_ior);
+    let m1 = (1.0 - cos_theta1).clamp(0.0, 1.0);
+    let m1_2 = m1 * m1;
+    let r12 = r0 + (1.0 - r0) * (m1_2 * m1_2 * m1);
+    let t121 = 1.0 - r12;
+    let phi12 = if iridescence_ior < outside_ior {
+        std::f32::consts::PI
+    } else {
+        0.0
+    };
+    let phi21 = std::f32::consts::PI - phi12;
+
+    let base_ior = fresnel0_to_ior(base_f0);
+    let r1 = [
+        ior_to_fresnel0(base_ior[0], iridescence_ior),
+        ior_to_fresnel0(base_ior[1], iridescence_ior),
+        ior_to_fresnel0(base_ior[2], iridescence_ior),
+    ];
+    let r23 = fresnel(r1, cos_theta2);
+    let phi23 = [
+        if base_ior[0] < iridescence_ior {
+            std::f32::consts::PI
+        } else {
+            0.0
+        },
+        if base_ior[1] < iridescence_ior {
+            std::f32::consts::PI
+        } else {
+            0.0
+        },
+        if base_ior[2] < iridescence_ior {
+            std::f32::consts::PI
+        } else {
+            0.0
+        },
+    ];
+
+    let opd = 2.0 * iridescence_ior * thin_film_thickness * cos_theta2;
+    let phi = [phi21 + phi23[0], phi21 + phi23[1], phi21 + phi23[2]];
+
+    let mut r123_sqrt = [0.0f32; 3];
+    let mut c0 = [0.0f32; 3];
+    let mut cm = [0.0f32; 3];
+    for c in 0..3 {
+        let r123 = (r12 * r23[c]).clamp(1e-5, 0.9999);
+        r123_sqrt[c] = r123.sqrt();
+        let rs = (t121 * t121) * r23[c] / (1.0 - r123);
+        c0[c] = r12 + rs;
+        cm[c] = rs - t121;
+    }
+    for m in 1..=2 {
+        let mf = m as f32;
+        for c in 0..3 {
+            cm[c] *= r123_sqrt[c];
+        }
+        let sm = eval_sensitivity(mf * opd, [mf * phi[0], mf * phi[1], mf * phi[2]]);
+        for c in 0..3 {
+            c0[c] += 2.0 * cm[c] * sm[c];
+        }
+    }
+    [
+        c0[0].clamp(0.0, 1.0),
+        c0[1].clamp(0.0, 1.0),
+        c0[2].clamp(0.0, 1.0),
+    ]
+}
+
+/// Directional albedo polynomial `G(cos_theta)` for Portsmouth et al. (2024)
+/// Energy-Preserving Oren-Nayar (EON) diffuse roughness.
+fn eon_albedo_g(c: f32) -> f32 {
+    let c2 = c * c;
+    0.057_108_53 * c + 0.491_881_87 * c2 - 0.332_181_44 * c2 * c + 0.071_443 * c2 * c2
+}
+
 /// The BRDF, per steradian, for one light direction.
 ///
 /// `n`, `v` and `l` are unit vectors in the same space: the surface normal, the
@@ -653,7 +798,20 @@ pub fn evaluate(surface: &Surface, n: glam::Vec3, v: glam::Vec3, l: glam::Vec3) 
 
     let alpha = surface.alpha();
     let f0 = surface.f0();
-    let f = fresnel(f0, voh);
+    let mut f = fresnel(f0, voh);
+    let irid = surface.iridescence.clamp(0.0, 1.0);
+    if irid > 0.0 && surface.iridescence_thickness > 0.0 {
+        let f_irid = eval_iridescence(
+            1.0,
+            surface.iridescence_ior.max(1.0),
+            voh,
+            surface.iridescence_thickness.max(0.0),
+            f0,
+        );
+        for c in 0..3 {
+            f[c] = f[c] * (1.0 - irid) + f_irid[c] * irid;
+        }
+    }
     // Stretched along the tangent where the surface says so; the energy
     // terms below stay the round lobe's, which is close for the widths a
     // brushed metal has and keeps one table.
@@ -672,7 +830,8 @@ pub fn evaluate(surface: &Surface, n: glam::Vec3, v: glam::Vec3, l: glam::Vec3) 
         d * vis * f[2] * compensation[2],
     ];
 
-    // Lambert, coupled to what the specular lobe took.
+    // Lambert (or OpenPBR Energy-Preserving Oren-Nayar when `diffuse_roughness > 0`),
+    // coupled to what the specular lobe took.
     //
     // Kelemen–Szirmay-Kalos: `(1 - E(NoV))(1 - E(NoL)) / (1 - E_avg)`. Two
     // properties, and neither of the obvious forms has both.
@@ -689,15 +848,38 @@ pub fn evaluate(surface: &Surface, n: glam::Vec3, v: glam::Vec3, l: glam::Vec3) 
     let (avg_a, avg_b) = albedo_table().average(roughness);
     let albedo = surface.diffuse_albedo();
     let inv_pi = std::f32::consts::FRAC_1_PI;
+    let diff_r = surface.diffuse_roughness.clamp(0.0, 1.0);
     let mut diffuse = [0.0f32; 3];
-    for c in 0..3 {
-        // The average share for this material. Uncompensated, which is a
-        // choice and an exact one where it matters: the coupling only does
-        // anything when there is a diffuse lobe, and then the material is not
-        // a metal and `F0` is four percent, where the compensation is one to
-        // within a thousandth.
-        let avg = (f0[c] * avg_a + avg_b).clamp(0.0, 0.99);
-        diffuse[c] = albedo[c] * inv_pi * (1.0 - share_v[c]) * (1.0 - share_l[c]) / (1.0 - avg);
+    if diff_r > 0.0 {
+        let s_dot = l.dot(v) - nol * nov;
+        let t_fac = if s_dot > 0.0 { nol.max(nov) } else { 1.0 };
+        let a_eon =
+            1.0 / (std::f32::consts::PI + (std::f32::consts::FRAC_PI_2 - 2.0 / 3.0) * diff_r);
+        let f_ss = a_eon * (1.0 + diff_r * (s_dot / t_fac.max(1e-4)));
+        let e_v =
+            (std::f32::consts::PI * a_eon * (1.0 + diff_r * eon_albedo_g(nov))).clamp(0.0, 1.0);
+        let e_l =
+            (std::f32::consts::PI * a_eon * (1.0 + diff_r * eon_albedo_g(nol))).clamp(0.0, 1.0);
+        let e_avg =
+            (std::f32::consts::PI * a_eon * (1.0 + diff_r * 0.172_060_5)).clamp(0.0, 0.9999);
+        let ms_geom = inv_pi * (1.0 - e_v) * (1.0 - e_l) / (1.0 - e_avg).max(1e-4);
+        for c in 0..3 {
+            let avg = (f0[c] * avg_a + avg_b).clamp(0.0, 0.99);
+            let rho_ms =
+                albedo[c] * albedo[c] * e_avg / (1.0 - albedo[c] * (1.0 - e_avg)).max(1e-4);
+            let f_eon = albedo[c] * f_ss + rho_ms * ms_geom;
+            diffuse[c] = f_eon * (1.0 - share_v[c]) * (1.0 - share_l[c]) / (1.0 - avg);
+        }
+    } else {
+        for c in 0..3 {
+            // The average share for this material. Uncompensated, which is a
+            // choice and an exact one where it matters: the coupling only does
+            // anything when there is a diffuse lobe, and then the material is not
+            // a metal and `F0` is four percent, where the compensation is one to
+            // within a thousandth.
+            let avg = (f0[c] * avg_a + avg_b).clamp(0.0, 0.99);
+            diffuse[c] = albedo[c] * inv_pi * (1.0 - share_v[c]) * (1.0 - share_l[c]) / (1.0 - avg);
+        }
     }
 
     let mut specular = specular;
@@ -719,9 +901,8 @@ pub fn evaluate(surface: &Surface, n: glam::Vec3, v: glam::Vec3, l: glam::Vec3) 
     }
     let coat = surface.coat.clamp(0.0, 1.0);
     if coat > 0.0 {
-        // The varnish: a colourless GGX lobe of its own roughness, at a
-        // dielectric's four per cent — a clear coat is about 1.5 — and the
-        // surface below lit by what it lets through.
+        // The varnish: a dielectric GGX lobe of its own roughness and IOR,
+        // with optional coat tinting of light traversing to/from the base.
         //
         // Below it, both lobes are scaled the way the diffuse is coupled to
         // the specular above: `(1 − c·E(NoV))(1 − c·E(NoL)) / (1 − c·Ē)`.
@@ -730,7 +911,8 @@ pub fn evaluate(surface: &Surface, n: glam::Vec3, v: glam::Vec3, l: glam::Vec3) 
         // take, so a white matte under a full coat still returns all of it.
         let coat_roughness = surface.coat_roughness.clamp(MIN_ROUGHNESS, 1.0);
         let coat_alpha = coat_roughness * coat_roughness;
-        let cf0 = [DIELECTRIC_F0; 3];
+        let cf0_scalar = dielectric_f0(surface.coat_ior, 1.0);
+        let cf0 = [cf0_scalar; 3];
         let cf = fresnel(cf0, voh);
         let cd = distribution(noh, coat_alpha);
         let cv = visibility(nov, nol, coat_alpha);
@@ -738,11 +920,13 @@ pub fn evaluate(surface: &Surface, n: glam::Vec3, v: glam::Vec3, l: glam::Vec3) 
         let e_v = specular_share(cf0, nov, coat_roughness)[0];
         let e_l = specular_share(cf0, nol, coat_roughness)[0];
         let (ca, cb) = albedo_table().average(coat_roughness);
-        let e_avg = (DIELECTRIC_F0 * ca + cb).clamp(0.0, 0.99);
+        let e_avg = (cf0_scalar * ca + cb).clamp(0.0, 0.99);
         let below = (1.0 - coat * e_v) * (1.0 - coat * e_l) / (1.0 - coat * e_avg);
+        let ct = surface.coat_tint.to_array();
         for c in 0..3 {
-            diffuse[c] *= below;
-            specular[c] = specular[c] * below + coat * cd * cv * cf[c] * cc[c];
+            let tint = 1.0 * (1.0 - coat) + ct[c].clamp(0.0, 1.0) * coat;
+            diffuse[c] *= below * tint;
+            specular[c] = specular[c] * below * tint + coat * cd * cv * cf[c] * cc[c];
         }
     }
 

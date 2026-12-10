@@ -1641,6 +1641,7 @@ fn emit_material(
             (ext.others.contains_key(SHEEN), SHEEN),
             (ext.others.contains_key(ANISOTROPY), ANISOTROPY),
             (ext.others.contains_key(VOLUME), VOLUME),
+            (ext.others.contains_key(IRIDESCENCE), IRIDESCENCE),
         ];
         for (on, name) in used {
             if on && !root.extensions_used.iter().any(|e| e == name) {
@@ -1657,6 +1658,7 @@ const CLEARCOAT: &str = "KHR_materials_clearcoat";
 const SHEEN: &str = "KHR_materials_sheen";
 const ANISOTROPY: &str = "KHR_materials_anisotropy";
 const VOLUME: &str = "KHR_materials_volume";
+const IRIDESCENCE: &str = "KHR_materials_iridescence";
 
 /// The layer extensions a material needs, as raw JSON: only those whose
 /// factor is not the plain surface's.
@@ -1700,6 +1702,16 @@ fn layer_extensions(
                 // A volume with no thickness is a thin wall, which would
                 // take nothing; the attenuation is meant through the solid.
                 "thicknessFactor": l.attenuation_distance,
+            }),
+        );
+    }
+    if l.iridescence > 0.0 {
+        out.insert(
+            IRIDESCENCE.into(),
+            json!({
+                "iridescenceFactor": l.iridescence,
+                "iridescenceIor": l.iridescence_ior,
+                "iridescenceThicknessMaximum": l.iridescence_thickness,
             }),
         );
     }

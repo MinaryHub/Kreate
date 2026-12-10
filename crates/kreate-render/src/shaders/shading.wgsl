@@ -530,8 +530,10 @@ fn ambient_from(
     let sheen_e = sheen_lookup(nov, s.sheen_roughness);
     let sheened = base * (1.0 - sheen_weight(s) * sheen_e)
         + clamp(s.sheen_color, vec3<f32>(0.0), vec3<f32>(1.0)) * sheen_e * irradiance / PI_SHADING;
+    let coat = clamp(s.coat, 0.0, 1.0);
     let coat_share = coat_reflects(s, nov);
-    return sheened * (1.0 - s.coat * coat_share) + coat_prefiltered * (clamp(s.coat, 0.0, 1.0) * coat_share);
+    let coat_tint = mix(vec3<f32>(1.0), clamp(s.coat_tint, vec3<f32>(0.0), vec3<f32>(1.0)), coat);
+    return sheened * (1.0 - coat * coat_share) * coat_tint + coat_prefiltered * (coat * coat_share);
 }
 
 /// The direction a reflection of the surroundings is looked up in: the
@@ -557,7 +559,8 @@ fn coat_reflects(s: Surface, nov: f32) -> f32 {
         return 0.0;
     }
     let r = clamp(s.coat_roughness, MIN_ROUGHNESS, 1.0);
-    return specular_share(vec3<f32>(DIELECTRIC_F0), nov, r).x;
+    let cf0 = dielectric_f0(s.coat_ior, 1.0);
+    return specular_share(vec3<f32>(cf0), nov, r).x;
 }
 
 const PI_SHADING: f32 = 3.14159265359;

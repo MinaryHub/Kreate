@@ -124,12 +124,16 @@ pub struct ImportanceMap {
 }
 
 impl ImportanceMap {
-    pub const COLUMNS: u32 = 256;
-    pub const ROWS: u32 = 128;
+    /// Maximum grid resolution of the equirectangular importance CDF.
+    /// Raising the cap from 256x128 to 1024x512 gives 16x sharper solid-angle
+    /// localization for small HDRI suns and studio light cards.
+    pub const COLUMNS: u32 = 1024;
+    pub const ROWS: u32 = 512;
 
     /// The map of an `Rgba16Float` equirectangular image.
     pub fn of(width: u32, height: u32, pixels: &[u8]) -> Self {
-        let (columns, rows) = (Self::COLUMNS, Self::ROWS);
+        let columns = width.clamp(1, Self::COLUMNS);
+        let rows = height.clamp(1, Self::ROWS);
         let mut sum = vec![0.0f64; (columns * rows) as usize];
         let mut count = vec![0u32; (columns * rows) as usize];
         if width > 0 && height > 0 {

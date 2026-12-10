@@ -195,6 +195,9 @@ struct PtMaterialOut {
     transmission: f32,
     ior: f32,
     occlusion: f32,
+    // CAD micro-edge normal bevel radius (0 = off) and shadow catcher flag.
+    bevel_radius: f32,
+    shadow_catcher: f32,
 };
 
 // How the texture coordinate changes along `d`, a vector in the triangle's
@@ -604,12 +607,40 @@ struct PtWalk {
     carried: vec3<f32>,
 };
 
-fn pt_walk(entry: vec3<f32>, inward: vec3<f32>, s: Surface) -> PtWalk {
+// Henyey-Greenstein phase function sampling about travel direction `d`.
+fn pt_sample_hg(d: vec3<f32>, g: f32) -> vec3<f32> {
+    let u1 = pt_random();
+    let u2 = pt_random();
+    var cos_t = 1.0 - 2.0 * u1;
+    if (abs(g) > 1e-3) {
+        let sq = (1.0 - g * g) / max(1.0 - g + 2.0 * g * u1, 1e-6);
+        cos_t = clamp((1.0 + g * g - sq * sq) / (2.0 * g), -1.0, 1.0);
+    }
+    let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+    let phi = 6.2831853 * u2;
+    let frame = pt_orthonormal(d);
+    return normalize(frame * vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), cos_t));
+}
+
+fn pt_walk(entry: vec3<f32>, inward: vec3<f32>, s: Surface, home_instance: u32) -> PtWalk {
     var out: PtWalk;
     out.out = 0u;
     out.carried = vec3<f32>(1.0);
     let albedo = pt_walk_albedo(s.subsurface_color);
-    let sigma = 1.0 / max(s.subsurface_radius, 1e-5);
+    // Forward-peaked Henyey-Greenstein anisotropy typical of organic/wax media;
+    // scaling the per-channel mean free path by `(1 - g)` preserves the exact
+    // similarity-relation transport MFP equal to `subsurface_radius`.
+    const SSS_G: f32 = 0.25;
+    let sc = clamp(s.subsurface_color, vec3<f32>(0.0), vec3<f32>(1.0));
+    let sc_max = max(max(sc.r, sc.g), sc.b);
+    let mfp_scale = select(
+        vec3<f32>(1.0),
+        clamp(sc / max(sc_max, 1e-4), vec3<f32>(0.15), vec3<f32>(1.0)),
+        sc_max > 1e-4,
+    );
+    let mfp = max(vec3<f32>(s.subsurface_radius * (1.0 - SSS_G)) * mfp_scale, vec3<f32>(1e-5));
+    let sigma_t = vec3<f32>(1.0) / mfp;
+
     // In by a cosine-weighted direction about the inward normal: the light
     // that crosses a rough boundary.
     let frame = pt_orthonormal(inward);
@@ -620,16 +651,57 @@ fn pt_walk(entry: vec3<f32>, inward: vec3<f32>, s: Surface) -> PtWalk {
     var d = frame * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - r1, 0.0)));
     var at = entry;
     for (var k = 0u; k < 256u; k = k + 1u) {
-        let length = -log(max(1.0 - pt_random(), 1e-7)) / sigma;
-        let met = pt_trace(at, d, length, false, PT_NOWHERE);
-        if (met.t >= 0.0) {
+        // Unbiased spectral-MIS channel selection proportional to current throughput.
+        let w_sum = max(out.carried.r + out.carried.g + out.carried.b, 0.0);
+        let p_ch = select(vec3<f32>(1.0 / 3.0), out.carried / w_sum, w_sum > 1e-7);
+        let u_ch = pt_random();
+        var s_ch = sigma_t.b;
+        if (u_ch < p_ch.r) {
+            s_ch = sigma_t.r;
+        } else if (u_ch < p_ch.r + p_ch.g) {
+            s_ch = sigma_t.g;
+        }
+        let dist = -log(max(1.0 - pt_random(), 1e-7)) / s_ch;
+
+        // Trace inside the volume while ignoring hits from foreign instances so
+        // adjacent or overlapping objects cannot prematurely clip the walk.
+        var step_origin = at;
+        var remaining = dist;
+        var step_skip = PT_NOWHERE;
+        var exited = false;
+        var exit_at = at;
+        var exit_t = 0.0;
+        for (var skip_try = 0u; skip_try < 4u; skip_try = skip_try + 1u) {
+            let met = pt_trace(step_origin, d, remaining, false, step_skip);
+            if (met.t < 0.0) {
+                break;
+            }
+            if (met.instance == home_instance) {
+                exited = true;
+                exit_at = step_origin;
+                exit_t = (dist - remaining) + met.t;
+                break;
+            }
+            step_origin = step_origin + d * met.t;
+            remaining = max(remaining - met.t, 0.0);
+            step_skip = vec2<u32>(met.instance, met.triangle);
+            if (remaining <= 1e-6) {
+                break;
+            }
+        }
+        if (exited) {
+            let tr = exp(-sigma_t * exit_t);
+            let pdf_exit = max(dot(p_ch, tr), 1e-7);
+            out.carried *= tr / pdf_exit;
             out.out = 1u;
-            out.at = at;
+            out.at = exit_at;
             out.dir = d;
             return out;
         }
-        at = at + d * length;
-        out.carried *= albedo;
+        let tr = exp(-sigma_t * dist);
+        let pdf_scatter = max(dot(p_ch, sigma_t * tr), 1e-7);
+        out.carried *= albedo * sigma_t * tr / pdf_scatter;
+        at = at + d * dist;
         // Long walks in a pale medium carry little each: ended at random,
         // the survivors made heavier, as the path itself is.
         if (k >= 8u) {
@@ -639,10 +711,7 @@ fn pt_walk(entry: vec3<f32>, inward: vec3<f32>, s: Surface) -> PtWalk {
             }
             out.carried /= keep;
         }
-        let z = 1.0 - 2.0 * pt_random();
-        let sr = sqrt(max(1.0 - z * z, 0.0));
-        let a = 6.2831853 * pt_random();
-        d = vec3<f32>(sr * cos(a), sr * sin(a), z);
+        d = pt_sample_hg(d, SSS_G);
     }
     return out;
 }
@@ -707,31 +776,143 @@ fn pt_pick_lamp(at: vec3<f32>, geometric: vec3<f32>, u: f32) -> PtLampChoice {
     return choice;
 }
 
+// Exact discrete probability that `pt_pick_lamp` chose lamp `lamp_idx` at `(at, geometric)`.
+fn pt_lamp_pick_prob(lamp_idx: u32, at: vec3<f32>, geometric: vec3<f32>) -> f32 {
+    let n = pt.light_count;
+    if (n == 0u) {
+        return 0.0;
+    }
+    let even = 1.0 / f32(n);
+    if (n > PT_LAMPS_WEIGHED) {
+        return even;
+    }
+    var total = 0.0;
+    for (var k = 0u; k < n; k = k + 1u) {
+        total += pt_lamp_weight(k, at, geometric);
+    }
+    if (!(total > 0.0)) {
+        return even;
+    }
+    return 0.9 * pt_lamp_weight(lamp_idx, at, geometric) / total + 0.1 * even;
+}
+
+// Exact unpolarized dielectric Fresnel reflectance for `eta = n_i / n_t`.
+fn pt_fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
+    let ci = clamp(cos_i, 0.0, 1.0);
+    let sin2_t = eta * eta * max(1.0 - ci * ci, 0.0);
+    if (sin2_t >= 1.0) {
+        return 1.0;
+    }
+    let ct = sqrt(max(1.0 - sin2_t, 0.0));
+    let rs = (eta * ci - ct) / max(eta * ci + ct, 1e-6);
+    let rp = (ci - eta * ct) / max(ci + eta * ct, 1e-6);
+    return clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
+}
+
+// Smith GGX masking/shadowing lambda for isotropic microfacet glass.
+fn pt_ggx_lambda(cos_t: f32, alpha: f32) -> f32 {
+    let c = max(abs(cos_t), 1e-4);
+    let a2 = alpha * alpha;
+    let tan2 = max(1.0 - c * c, 0.0) / (c * c);
+    return 0.5 * (-1.0 + sqrt(1.0 + a2 * tan2));
+}
+
+// Bounded VNDF (Tokuyoshi & Eto 2023) spherical-cap factor `k` for Smith-GGX
+// reflections. Uses `min(ax, ay)` so anisotropic lobes stay strictly conservative.
+fn pt_vndf_k(v_local: vec3<f32>, ax: f32, ay: f32) -> f32 {
+    let a = clamp(min(ax, ay), 0.0, 1.0);
+    let s = 1.0 + length(v_local.xy);
+    let a2 = a * a;
+    let s2 = s * s;
+    return (1.0 - a2) * s2 / max(s2 + a2 * v_local.z * v_local.z, 1e-7);
+}
+
+// Exact solid-angle PDF of Bounded VNDF reflection for an isotropic GGX lobe.
+fn pt_vndf_pdf_iso(nov: f32, noh: f32, alpha: f32) -> f32 {
+    let vz = clamp(nov, 1e-4, 1.0);
+    let a = clamp(alpha, 0.0, 1.0);
+    let a2 = a * a;
+    let s = 1.0 + sqrt(max(1.0 - vz * vz, 0.0));
+    let s2 = s * s;
+    let k = (1.0 - a2) * s2 / max(s2 + a2 * vz * vz, 1e-7);
+    let len = sqrt(vz * vz * (1.0 - a2) + a2);
+    return distribution(noh, alpha) / max(2.0 * (len + k * vz), 1e-7);
+}
+
+// Exact solid-angle PDF of Bounded VNDF reflection for a stretched GGX lobe.
+fn pt_vndf_pdf_aniso(
+    tov: f32,
+    bov: f32,
+    nov: f32,
+    toh: f32,
+    boh: f32,
+    noh: f32,
+    at: f32,
+    ab: f32,
+) -> f32 {
+    let vz = clamp(nov, 1e-4, 1.0);
+    let a = clamp(min(at, ab), 0.0, 1.0);
+    let a2 = a * a;
+    let s = 1.0 + sqrt(max(tov * tov + bov * bov, 0.0));
+    let s2 = s * s;
+    let k = (1.0 - a2) * s2 / max(s2 + a2 * vz * vz, 1e-7);
+    let len = sqrt((at * tov) * (at * tov) + (ab * bov) * (ab * bov) + vz * vz);
+    return distribution_stretched(toh, boh, noh, at, ab) / max(2.0 * (len + k * vz), 1e-7);
+}
+
+// Spherical-cap VNDF half-vector in tangent space (`+Z` = normal).
+// When `bounded` is true, applies Tokuyoshi & Eto (2023) reflection capping;
+// when false, samples the full Dupuy & Benyoub (2023) VNDF needed for glass.
+fn pt_vndf_local(v_local: vec3<f32>, ax: f32, ay: f32, bounded: bool) -> vec3<f32> {
+    let u1 = pt_random();
+    let u2 = pt_random();
+    let vz = max(v_local.z, 1e-4);
+    let v_std = normalize(vec3<f32>(ax * v_local.x, ay * v_local.y, vz));
+    let phi = 6.2831853 * u1;
+    let k = select(1.0, pt_vndf_k(v_local, ax, ay), bounded);
+    let b = k * v_std.z;
+    let z = (1.0 - u2) * (1.0 + b) - b;
+    let sin_t = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
+    let c = vec3<f32>(sin_t * cos(phi), sin_t * sin(phi), z);
+    let h_std = c + v_std;
+    return normalize(vec3<f32>(ax * h_std.x, ay * h_std.y, max(h_std.z, 1e-6)));
+}
+
 // The probability per solid angle that the bounce sampling below picks `l`:
-// the specular lobe's GGX half-vector density and the cosine lobe's, mixed as
+// the specular lobe's Bounded VNDF density and the cosine lobe's, mixed as
 // the sampler mixes them.
 fn pt_bsdf_pdf(s: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> f32 {
     let nol = dot(n, l);
-    if (nol <= 0.0) {
+    let nov = dot(n, v);
+    if (nol <= 0.0 || nov <= 0.0) {
         return 0.0;
     }
     let lobes = pt_lobes(s, n, v);
     let h = normalize(v + l);
     let noh = max(dot(n, h), 1e-4);
-    let voh = max(dot(v, h), 1e-4);
     // The BRDF's own width, floor and all, so the samples are spread as the
     // lobe they stand for is.
     let alpha = surface_alpha(s);
-    var d = distribution(noh, alpha);
     let st = stretch(s, n, alpha);
+    var spec = 0.0;
     if (st.on) {
-        d = distribution_stretched(dot(st.along, h), dot(st.across, h), noh, st.at, st.ab);
+        spec = pt_vndf_pdf_aniso(
+            dot(st.along, v),
+            dot(st.across, v),
+            nov,
+            dot(st.along, h),
+            dot(st.across, h),
+            noh,
+            st.at,
+            st.ab,
+        );
+    } else {
+        spec = pt_vndf_pdf_iso(nov, noh, alpha);
     }
-    let spec = d * noh / (4.0 * voh);
     var pdf = lobes.y * spec + lobes.z * nol / PI;
     if (lobes.x > 0.0) {
         let ca = pt_coat_alpha(s);
-        pdf += lobes.x * distribution(noh, ca) * noh / (4.0 * voh);
+        pdf += lobes.x * pt_vndf_pdf_iso(nov, noh, ca);
     }
     return pdf;
 }
@@ -745,7 +926,8 @@ fn pt_lobes(s: Surface, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
     if (s.coat > 0.0) {
         let nov = clamp(dot(n, v), 1e-4, 1.0);
         let m = 1.0 - nov;
-        let f = DIELECTRIC_F0 + (1.0 - DIELECTRIC_F0) * m * m * m * m * m;
+        let cf0 = dielectric_f0(s.coat_ior, 1.0);
+        let f = cf0 + (1.0 - cf0) * m * m * m * m * m;
         p_coat = clamp(clamp(s.coat, 0.0, 1.0) * (0.25 + f), 0.05, 0.6);
     }
     var p_spec = clamp(mix(0.15, 1.0, s.metallic) * (1.0 - 0.5 * s.roughness), 0.1, 0.95);
@@ -760,27 +942,84 @@ fn pt_coat_alpha(s: Surface) -> f32 {
     return r * r;
 }
 
-// A half vector from the stretched GGX lobe: slopes drawn for a width of
-// one and stretched by the two widths, which is a draw in proportion to
-// `D(h)·NoH` exactly as the round lobe's is.
-fn pt_ggx_half_stretched(st: Stretch, n: vec3<f32>) -> vec3<f32> {
-    let r1 = pt_random();
-    let r2 = pt_random();
-    let r = sqrt(r1 / max(1.0 - r1, 1e-7));
-    let phi = 6.2831853 * r2;
-    let sx = st.at * r * cos(phi);
-    let sy = st.ab * r * sin(phi);
-    return normalize(st.along * (-sx) + st.across * (-sy) + n);
+// Ray-traced CAD micro-edge normal rounding (Cycles-style bevel shader):
+// probes 4 local rays within a sphere of radius `radius` around `p`,
+// accepting only hits on the same instance so adjacent parts do not bleed
+// normals across seams, and blends nearby face normals by a smooth radial
+// kernel so flat faces stay sharp while 90° edges catch studio highlights.
+fn pt_bevel_normal(
+    p: vec3<f32>,
+    geometric: vec3<f32>,
+    n: vec3<f32>,
+    home_instance: u32,
+    radius: f32,
+) -> vec3<f32> {
+    let r = max(radius, 0.0);
+    if (r <= 1e-5) {
+        return n;
+    }
+    let frame = pt_orthonormal(geometric);
+    let phi = 6.2831853 * pt_random();
+    let cp = cos(phi);
+    let sp = sin(phi);
+    let ax_t = frame[0] * cp + frame[1] * sp;
+    let ax_b = -frame[0] * sp + frame[1] * cp;
+    var sum = n;
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        let u1 = pt_random();
+        let u2 = pt_random();
+        let rad = r * sqrt(u1);
+        let ang = 6.2831853 * u2;
+        let dx = rad * cos(ang);
+        let dy = rad * sin(ang);
+        var ray_dir = -geometric;
+        var ray_o = p + ax_t * dx + ax_b * dy + geometric * r;
+        if (i == 0u) {
+            ray_dir = -ax_t;
+            ray_o = p + ax_b * dx + geometric * dy + ax_t * r;
+        } else if (i == 1u) {
+            ray_dir = -ax_b;
+            ray_o = p + ax_t * dx + geometric * dy + ax_b * r;
+        } else if (i == 2u) {
+            ray_dir = ax_t;
+            ray_o = p + ax_b * dx + geometric * dy - ax_t * r;
+        }
+        let h = pt_trace(ray_o, ray_dir, 2.0 * r, false, PT_NOWHERE);
+        if (h.t >= 0.0 && h.instance == home_instance) {
+            let hp = ray_o + ray_dir * h.t;
+            let dist = length(hp - p);
+            if (dist < r) {
+                let tri = pt_triangles[h.triangle];
+                let bw = 1.0 - h.u - h.v;
+                let hn = pt_normal_world(
+                    h.instance,
+                    pt_normals[tri.x].xyz * bw + pt_normals[tri.y].xyz * h.u + pt_normals[tri.z].xyz * h.v,
+                );
+                if (dot(hn, geometric) > -0.1) {
+                    let k = 1.0 - dist / r;
+                    sum += hn * (k * k);
+                }
+            }
+        }
+    }
+    if (dot(sum, sum) < 1e-12) {
+        return n;
+    }
+    return normalize(sum);
 }
 
-// A GGX half vector about `frame`'s Z, for `alpha`.
-fn pt_ggx_half(frame: mat3x3<f32>, alpha: f32) -> vec3<f32> {
-    let r1 = pt_random();
-    let r2 = pt_random();
-    let cos_h = sqrt((1.0 - r1) / (1.0 + (alpha * alpha - 1.0) * r1));
-    let sin_h = sqrt(max(1.0 - cos_h * cos_h, 0.0));
-    let phi = 6.2831853 * r2;
-    return frame * vec3<f32>(sin_h * cos(phi), sin_h * sin(phi), cos_h);
+// A Bounded VNDF half vector for a stretched GGX lobe.
+fn pt_ggx_half_stretched(st: Stretch, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    let v_local = vec3<f32>(dot(st.along, v), dot(st.across, v), max(dot(n, v), 1e-4));
+    let h_local = pt_vndf_local(v_local, st.at, st.ab, true);
+    return normalize(st.along * h_local.x + st.across * h_local.y + n * h_local.z);
+}
+
+// A Bounded VNDF half vector about `frame`'s Z, for isotropic `alpha`.
+fn pt_ggx_half(frame: mat3x3<f32>, v: vec3<f32>, alpha: f32) -> vec3<f32> {
+    let v_local = vec3<f32>(dot(frame[0], v), dot(frame[1], v), max(dot(frame[2], v), 1e-4));
+    let h_local = pt_vndf_local(v_local, alpha, alpha, true);
+    return normalize(frame * h_local);
 }
 
 fn pt_power(a: f32, b: f32) -> f32 {
@@ -1121,6 +1360,8 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
     var first_albedo = vec3<f32>(1.0);
     var met_surface = false;
     var aux_captured = false;
+    // Negative uses binary `met_surface`; shadow catchers set exact shadow matte alpha.
+    var coverage_alpha = -1.0;
     // Where that first surface is, from the eye, and which way it faces.
     var first_at = vec4<f32>(0.0);
     var first_normal = vec3<f32>(0.0);
@@ -1147,10 +1388,16 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
     // the raw environment with no shadow under it.
     var sight = true;
     var floor_back = vec3<f32>(-1.0);
-    // What the medium the path is travelling through takes per metre: the
-    // inside of a tinted glass, from the face it entered by until the face it
-    // leaves by. Zero in air.
-    var medium = vec3<f32>(0.0);
+    // Nested dielectrics stack (index 0 = air: IOR 1.0, zero absorption).
+    // Pushing/popping by surface index handles nested glass/liquid/ice
+    // boundaries and restores enclosing Beer-Lambert absorption on exit.
+    var med_ior = array<f32, 4>(1.0, 1.0, 1.0, 1.0);
+    var med_abs = array<vec3<f32>, 4>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    var med_mat = array<u32, 4>(PT_NONE, PT_NONE, PT_NONE, PT_NONE);
+    var med_depth = 0u;
+    // Previous surface point/normal (eye-relative) for exact sun-disc MIS on sky miss.
+    var prev_hit_at = vec3<f32>(0.0);
+    var prev_hit_geo = vec3<f32>(0.0);
     // The path has walked below a surface and is leaving by the face it meets
     // next: that face is lit as the point the light comes out of, not
     // shaded as the material.
@@ -1343,10 +1590,34 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 weight = pt_power(last_pdf, pt_env_share() * pt_env_pdf(dir));
             }
             radiance += throughput * pt_environment(dir) * weight;
+            // Analytic finite-angle parallel sun discs seen via reflections or
+            // bounces, weighted by Veach MIS against lamp NEE so glossy/mirror
+            // surfaces reflect physical sun discs without double-counting.
+            if ((bounce > 0u || !sight) && pt.light_count > 0u) {
+                let lamp_share = pt_lamp_share();
+                for (var k = 0u; k < pt.light_count; k = k + 1u) {
+                    let light = lights[k];
+                    if (light.falloff != FALLOFF_PARALLEL
+                        || (light.flags & FLAG_GEOMETRY) != 0u
+                        || light.direction.w <= 1e-4) {
+                        continue;
+                    }
+                    let cos_s = cos(light.direction.w);
+                    if (dot(dir, -light.direction.xyz) >= cos_s) {
+                        let omega = max(2.0 * PI * (1.0 - cos_s), 1e-7);
+                        var sun_w = 1.0;
+                        if (last_pdf >= 0.0) {
+                            let p_sun = pt_lamp_pick_prob(k, prev_hit_at, prev_hit_geo) * lamp_share / omega;
+                            sun_w = pt_power(last_pdf, p_sun);
+                        }
+                        radiance += throughput * (light.amount.rgb / omega) * sun_w;
+                    }
+                }
+            }
             break;
         }
         // Through a tinted medium, what it took over the way here.
-        throughput *= exp(-medium * hit.t);
+        throughput *= exp(-med_abs[med_depth] * hit.t);
         let tri = pt_triangles[hit.triangle];
         let w = 1.0 - hit.u - hit.v;
         let p = origin + dir * hit.t;
@@ -1454,6 +1725,14 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (turned) {
             n = -n;
         }
+        // CAD micro-edge normal rounding (Bevel shader node): probe same-instance
+        // neighbors within `made.bevel_radius` so hard 90° edges catch highlights.
+        if (material_index > 0.0 && made.bevel_radius > 1e-5 && !leaving_below) {
+            let n_bev = pt_bevel_normal(p, geometric, n, hit.instance, made.bevel_radius);
+            if (dot(n_bev, -dir) > 0.05) {
+                n = n_bev;
+            }
+        }
         // A glowing surface adds its light wherever a path meets it — whole
         // when nothing could have aimed at it, weighted against the aiming
         // otherwise. See `pt_emitter_pdf`.
@@ -1480,11 +1759,13 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         s.roughness = extra.x;
         var mat_transmission = extra.w;
         var mat_ior = pt_surfaces[m + 2u].w;
+        var mat_shadow_catcher = pt_surfaces[m + 3u].w;
         if (material_index > 0.0) {
             s = made.surface;
             s.tangent = uv_tangent;
             mat_transmission = clamp(made.transmission, 0.0, 1.0);
             mat_ior = max(made.ior, 1.0);
+            mat_shadow_catcher = max(mat_shadow_catcher, made.shadow_catcher);
         }
         // The images multiply the dials, as the rasterised material does: the
         // same corner of the same picture, wrapped the same way.
@@ -1543,29 +1824,111 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             v = n;
         }
         let start = p + geometric * 1e-3 * max(1.0, length(p - pt.eye.xyz) * 0.01);
+
+        // Shadow catcher material (primary camera rays): estimates occluded vs
+        // unoccluded illumination from scene lamps and sky so the mesh blends
+        // seamlessly into the backdrop/HDRI (or outputs a pure shadow matte
+        // alpha channel when rendering with transparent background). Indirect
+        // bounces still see the mesh's diffuse surface for realistic bounce fill.
+        if (mat_shadow_catcher > 0.5 && bounce == 0u && sight && !emerging) {
+            var unoccluded_lum = 0.0;
+            var lit_lum = 0.0;
+            let rel = p - pt.eye.xyz;
+            for (var k = 0u; k < pt.light_count; k = k + 1u) {
+                let light = lights[k];
+                if ((light.flags & FLAG_GEOMETRY) != 0u) {
+                    continue;
+                }
+                let to_light = direction_to(light, rel);
+                let facing = max(dot(to_light, n), 0.0);
+                let e = pt_luminance(illuminance_at(light, rel)) * facing;
+                if (e <= 0.0) {
+                    continue;
+                }
+                var aim = to_light;
+                var reach = 1e30;
+                let around = pt_orthonormal(to_light);
+                if (light.falloff == FALLOFF_PARALLEL) {
+                    let spread = light.direction.w;
+                    if (spread > 0.0) {
+                        let cos_t = 1.0 - pt_random() * (1.0 - cos(spread));
+                        let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
+                        let a = 6.2831853 * pt_random();
+                        aim = around * vec3<f32>(sin_t * cos(a), sin_t * sin(a), cos_t);
+                    }
+                } else {
+                    let r = sqrt(pt_random()) * light.position.w;
+                    let a = 6.2831853 * pt_random();
+                    let point = light.position.xyz + around * vec3<f32>(r * cos(a), r * sin(a), 0.0);
+                    let offset = point - rel;
+                    reach = length(offset) * 0.999;
+                    aim = offset / max(length(offset), 1e-6);
+                }
+                unoccluded_lum += e;
+                if (!casts_shadow(light) || pt_trace(start, aim, reach, true, PT_NOWHERE).t < 0.0) {
+                    lit_lum += e;
+                }
+            }
+            // Sky ambient contribution (cosine-weighted hemisphere sample).
+            let sc_frame = pt_orthonormal(n);
+            let r1 = pt_random();
+            let phi = 6.2831853 * pt_random();
+            let rr = sqrt(r1);
+            let sky_dir = normalize(sc_frame * vec3<f32>(rr * cos(phi), rr * sin(phi), sqrt(max(1.0 - r1, 0.0))));
+            let sky_lum = pt_luminance(pt_environment(sky_dir)) * PI;
+            if (sky_lum > 0.0) {
+                unoccluded_lum += sky_lum;
+                if (pt_trace(start, sky_dir, 1e30, true, PT_NOWHERE).t < 0.0) {
+                    lit_lum += sky_lum;
+                }
+            }
+            let shadow_factor = select(1.0, clamp(lit_lum / unoccluded_lum, 0.0, 1.0), unoccluded_lum > 1e-6);
+            if (pt.reproject.z != 0u) {
+                // Transparent background: clear where lit, opaque black where shadowed.
+                coverage_alpha = clamp(1.0 - shadow_factor, 0.0, 1.0);
+            } else {
+                let bg = select(pt_environment(dir), backdrop_at(ndc.y), shading.backdrop.w > 0.0);
+                radiance += throughput * bg * shadow_factor;
+            }
+            break;
+        }
+
         let transmission = select(mat_transmission, 0.0, emerging);
 
-        // Glass, chosen as often as the surface is glass: the path reflects
-        // or goes through by Fresnel, bent by the index of refraction, and
-        // tinted by the colour on the way in. Its weight is one either way —
-        // the choice is the distribution — so the throughput only takes the
-        // tint. Lights are not sampled here: a smooth dielectric's lobes are
-        // too narrow for a lamp to land in.
+        // Glass, chosen as often as the surface is glass: uses exact unpolarized
+        // dielectric Fresnel, VNDF microfacet normal sampling with Smith G2/G1
+        // weighting, and a 4-level nested dielectrics stack for glass/liquid
+        // interfaces and enclosing Beer-Lambert absorption.
         if (transmission > 0.0 && pt_random() < transmission) {
-            let ior = mat_ior;
-            let eta = select(ior, 1.0 / ior, entering);
-            // Rough glass bends about a microfacet, as rough metal reflects
-            // about one.
+            let cur_ior = med_ior[med_depth];
+            // When exiting, find the matching medium in the stack to determine
+            // the enclosing medium's IOR (supports both nested and overlapping
+            // liquid-in-glass boundaries).
+            var exit_idx = med_depth;
+            var next_ior = 1.0;
+            if (!entering && med_depth > 0u) {
+                for (var si = med_depth; si >= 1u; si = si - 1u) {
+                    if (med_mat[si] == tri.w) {
+                        exit_idx = si;
+                        break;
+                    }
+                }
+                next_ior = med_ior[exit_idx - 1u];
+            }
+            let eta = select(mat_ior / next_ior, cur_ior / mat_ior, entering);
+            // Sample visible microfacet normal via full Dupuy-Benyoub VNDF
+            // (unbounded, since refracted rays use microfacets across the full
+            // visible hemisphere).
             let alpha = s.roughness * s.roughness;
-            let r1 = pt_random();
-            let r2 = pt_random();
-            let cos_h = sqrt((1.0 - r1) / (1.0 + (alpha * alpha - 1.0) * r1));
-            let sin_h = sqrt(max(1.0 - cos_h * cos_h, 0.0));
-            let phi = 6.2831853 * r2;
-            var h = pt_orthonormal(n) * vec3<f32>(sin_h * cos(phi), sin_h * sin(phi), cos_h);
+            let gframe = pt_orthonormal(n);
+            let v_local = vec3<f32>(dot(gframe[0], v), dot(gframe[1], v), max(dot(n, v), 1e-4));
+            var h = n;
+            if (alpha > 1e-4) {
+                let h_local = pt_vndf_local(v_local, alpha, alpha, false);
+                h = normalize(gframe * h_local);
+            }
             let cos_i = clamp(dot(v, h), 0.0, 1.0);
-            let f0 = (1.0 - eta) / (1.0 + eta);
-            let fresnel = f0 * f0 + (1.0 - f0 * f0) * pow(1.0 - cos_i, 5.0);
+            let fresnel = pt_fresnel_dielectric(cos_i, eta);
             let bent = refract(dir, h, eta);
             var next = reflect(dir, h);
             var through = false;
@@ -1573,13 +1936,30 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 next = bent;
                 through = true;
             }
+            // Smith height-correlated microfacet weight `G2(v, l) / G1(v)` for
+            // rough glass (equals 1.0 for smooth glass).
+            if (alpha > 1e-4) {
+                let lv = pt_ggx_lambda(v_local.z, alpha);
+                let ll = pt_ggx_lambda(dot(n, next), alpha);
+                throughput *= (1.0 + lv) / max(1.0 + lv + ll, 1e-6);
+            }
             if (through) {
                 if (entering) {
                     throughput *= s.base_color;
-                    // Inside now: what the glass takes per metre, until out.
-                    medium = pt_absorption(s);
-                } else {
-                    medium = vec3<f32>(0.0);
+                    if (med_depth < 3u) {
+                        med_depth += 1u;
+                        med_ior[med_depth] = mat_ior;
+                        med_abs[med_depth] = pt_absorption(s);
+                        med_mat[med_depth] = tri.w;
+                    }
+                } else if (med_depth > 0u) {
+                    // Remove `exit_idx` and preserve any enclosing/inner entries.
+                    for (var si = exit_idx; si < med_depth; si = si + 1u) {
+                        med_ior[si] = med_ior[si + 1u];
+                        med_abs[si] = med_abs[si + 1u];
+                        med_mat[si] = med_mat[si + 1u];
+                    }
+                    med_depth -= 1u;
                 }
                 // From the surface itself, leaving this triangle behind: an
                 // offset through would step past whatever lies flush against
@@ -1618,7 +1998,12 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             if (pt_random() < p_below) {
                 let share = specular_share(surface_f0(s), clamp(dot(n, v), 1e-4, 1.0), surface_lobe_roughness(s));
                 throughput *= (vec3<f32>(1.0) - share) * (pt_below_weight(s) / p_below);
-                let walked = pt_walk(p - geometric * 1e-4 * max(1.0, length(p - pt.eye.xyz) * 0.01), -geometric, s);
+                let walked = pt_walk(
+                    p - geometric * 1e-4 * max(1.0, length(p - pt.eye.xyz) * 0.01),
+                    -geometric,
+                    s,
+                    hit.instance,
+                );
                 if (walked.out == 0u) {
                     break;
                 }
@@ -1654,38 +2039,72 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
         if (aim_at_glow) {
-            let entry = pt_emitters[pt_pick_emitter(pt_random())];
-            let picked = vec2<u32>(bitcast<u32>(entry.z), bitcast<u32>(entry.x));
-            let et = pt_triangles[picked.y];
-            let ea = pt_world(picked.x, et.x);
-            let eb = pt_world(picked.x, et.y);
-            let ec = pt_world(picked.x, et.z);
-            let r1 = sqrt(pt_random());
-            let r2 = pt_random();
-            let q = ea * (1.0 - r1) + eb * (r1 * (1.0 - r2)) + ec * (r1 * r2);
-            let face = cross(eb - ea, ec - ea);
-            let to = q - p;
-            let dist2 = dot(to, to);
-            let l = to * inverseSqrt(max(dist2, 1e-12));
-            let cos_l = abs(dot(normalize(face), l));
-            var le = pt_surfaces[et.w * PT_SURFACE + 2u].rgb;
-            // A one-sided panel lights only what its normals face.
-            if (pt_surfaces[et.w * PT_SURFACE + 3u].x != 0.0) {
-                let front = pt_normal_world(picked.x, pt_normals[et.x].xyz + pt_normals[et.y].xyz + pt_normals[et.z].xyz);
-                if (dot(front, -l) <= 0.0) {
-                    le = vec3<f32>(0.0);
+            // 2-candidate Resampled Importance Sampling (RIS) over emissive
+            // triangles: picks candidates weighted by local solid-angle
+            // contribution (luminance * facing * cos_emit / dist^2) before
+            // casting a single shadow ray, while keeping Veach MIS unbiased.
+            let ris_m = select(1u, 2u, pt.emitter_count > 1u);
+            var w_sum = 0.0;
+            var win_picked = PT_NOWHERE;
+            var win_l = vec3<f32>(0.0);
+            var win_dist2 = 0.0;
+            var win_cos_l = 0.0;
+            var win_le = vec3<f32>(0.0);
+            var win_p_hat = 0.0;
+            for (var c = 0u; c < ris_m; c = c + 1u) {
+                let entry = pt_emitters[pt_pick_emitter(pt_random())];
+                let picked = vec2<u32>(bitcast<u32>(entry.z), bitcast<u32>(entry.x));
+                let et = pt_triangles[picked.y];
+                let ea = pt_world(picked.x, et.x);
+                let eb = pt_world(picked.x, et.y);
+                let ec = pt_world(picked.x, et.z);
+                let r1 = sqrt(pt_random());
+                let r2 = pt_random();
+                let u_res = pt_random();
+                let q = ea * (1.0 - r1) + eb * (r1 * (1.0 - r2)) + ec * (r1 * r2);
+                let face = cross(eb - ea, ec - ea);
+                let to = q - p;
+                let dist2 = dot(to, to);
+                let l = to * inverseSqrt(max(dist2, 1e-12));
+                let cos_l = abs(dot(normalize(face), l));
+                var le = pt_surfaces[et.w * PT_SURFACE + 2u].rgb;
+                // A one-sided panel lights only what its normals face.
+                if (pt_surfaces[et.w * PT_SURFACE + 3u].x != 0.0) {
+                    let front = pt_normal_world(picked.x, pt_normals[et.x].xyz + pt_normals[et.y].xyz + pt_normals[et.z].xyz);
+                    if (dot(front, -l) <= 0.0) {
+                        le = vec3<f32>(0.0);
+                    }
+                }
+                if (any(picked != vec2<u32>(hit.instance, hit.triangle))
+                    && dot(l, geometric) > 0.0
+                    && cos_l > 1e-6
+                    && pt_luminance(le) > 0.0) {
+                    let p_prop = pt_emitter_pdf(le, dist2, cos_l);
+                    let p_hat = pt_luminance(le) * (max(dot(n, l), 0.0) + 0.05 * max(dot(geometric, l), 0.0));
+                    let w_c = select(0.0, p_hat / p_prop, p_prop > 0.0);
+                    w_sum += w_c;
+                    if (w_c > 0.0 && (ris_m == 1u || u_res * w_sum <= w_c)) {
+                        win_picked = picked;
+                        win_l = l;
+                        win_dist2 = dist2;
+                        win_cos_l = cos_l;
+                        win_le = le;
+                        win_p_hat = p_hat;
+                    }
                 }
             }
-            if (any(picked != vec2<u32>(hit.instance, hit.triangle)) && dot(l, geometric) > 0.0 && cos_l > 1e-6 && pt_luminance(le) > 0.0) {
-                let visible = pt_trace(start, l, sqrt(dist2) * 0.999, true, picked).t < 0.0;
+            if (w_sum > 0.0 && win_p_hat > 0.0) {
+                let dist = sqrt(win_dist2);
+                let visible = pt_trace(start, win_l, dist * 0.999, true, win_picked).t < 0.0;
                 if (visible) {
-                    let pdf = pt_emitter_pdf(le, dist2, cos_l);
+                    let inv_pdf = (w_sum / f32(ris_m)) / win_p_hat;
+                    let pdf_mis = pt_emitter_pdf(win_le, win_dist2, win_cos_l);
                     // The light arriving, as the lux a lamp would deliver
                     // perpendicular to the ray: what `brdf_shade` takes —
                     // less what smoke between keeps back.
-                    let e = le / pdf * pt_transmittance(start, l, sqrt(dist2));
-                    let weight = pt_power(pdf, pt_bsdf_pdf(s, n, v, l));
-                    radiance += throughput * brdf_shade(s, n, v, l, e, true, true) * weight;
+                    let e = win_le * inv_pdf * pt_transmittance(start, win_l, dist);
+                    let weight = pt_power(pdf_mis, pt_bsdf_pdf(s, n, v, win_l));
+                    radiance += throughput * brdf_shade(s, n, v, win_l, e, true, true) * weight;
                 }
             }
         }
@@ -1719,14 +2138,21 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 // rasterised view.
                 var aim = to_light;
                 var reach = 1e30;
+                var sun_mis = 1.0;
                 let around = pt_orthonormal(to_light);
                 if (light.falloff == FALLOFF_PARALLEL) {
                     let spread = light.direction.w;
                     if (spread > 0.0) {
-                        let cos_t = 1.0 - pt_random() * (1.0 - cos(spread));
+                        let cos_s = cos(spread);
+                        let cos_t = 1.0 - pt_random() * (1.0 - cos_s);
                         let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
                         let a = 6.2831853 * pt_random();
                         aim = around * vec3<f32>(sin_t * cos(a), sin_t * sin(a), cos_t);
+                        if (spread > 1e-4) {
+                            let omega = max(2.0 * PI * (1.0 - cos_s), 1e-7);
+                            let p_sun = chosen.p * pt_lamp_share() / omega;
+                            sun_mis = pt_power(p_sun, pt_bsdf_pdf(s, n, v, aim));
+                        }
                     }
                 } else {
                     let r = sqrt(pt_random()) * light.position.w;
@@ -1736,14 +2162,15 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                     reach = length(offset) * 0.999;
                     aim = offset / max(length(offset), 1e-6);
                 }
+                let shade_dir = select(to_light, aim, dot(aim, geometric) > 0.0);
                 let lit = !casts_shadow(light) || pt_trace(start, aim, reach, true, PT_NOWHERE).t < 0.0;
                 if (lit) {
                     var through = 1.0;
                     if (casts_shadow(light)) {
                         through = pt_transmittance(start, aim, reach);
                     }
-                    radiance += throughput * through
-                        * brdf_shade(s, n, v, to_light, e, lights_diffuse(light), lights_specular(light));
+                    radiance += throughput * through * sun_mis
+                        * brdf_shade(s, n, v, shade_dir, e, lights_diffuse(light), lights_specular(light));
                 }
             }
         }
@@ -1759,15 +2186,15 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         var next = vec3<f32>(0.0);
         let lobe = pt_random();
         if (lobe < lobes.x + lobes.y) {
-            // GGX: a half vector from the distribution — the varnish's or
-            // the surface's — and the mirror of the view about it.
+            // Bounded VNDF GGX: a visible half vector from the distribution —
+            // the varnish's or the surface's — and the mirror of the view.
             let st = stretch(s, n, surface_alpha(s));
             if (lobe < lobes.x) {
-                next = reflect(-v, pt_ggx_half(frame, pt_coat_alpha(s)));
+                next = reflect(-v, pt_ggx_half(frame, v, pt_coat_alpha(s)));
             } else if (st.on) {
-                next = reflect(-v, pt_ggx_half_stretched(st, n));
+                next = reflect(-v, pt_ggx_half_stretched(st, n, v));
             } else {
-                next = reflect(-v, pt_ggx_half(frame, surface_alpha(s)));
+                next = reflect(-v, pt_ggx_half(frame, v, surface_alpha(s)));
             }
         } else {
             let r1 = pt_random();
@@ -1788,6 +2215,8 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let f = brdf_evaluate(s, n, v, next);
         throughput *= (f.diffuse + f.specular) * nol / pdf;
         last_pdf = pdf;
+        prev_hit_at = p - pt.eye.xyz;
+        prev_hit_geo = geometric;
         // Paths that carry little are ended, the survivors made heavier so the
         // sum stays right.
         if (bounce >= 3u) {
@@ -1832,7 +2261,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
     // The first hit, for the next view to find this pixel by, and primary-hit
     // coverage alpha + accumulated shading normal into aux[+1] for denoiser
     // guides and transparent background renders.
-    let hit_alpha = select(0.0, 1.0, met_surface);
+    let hit_alpha = select(select(0.0, 1.0, met_surface), coverage_alpha, coverage_alpha >= 0.0);
     let prev_aux1 = pt_aux[pixel * 3u + 1u];
     if (pt.sample <= 1u) {
         pt_aux[pixel * 3u] = first_at;

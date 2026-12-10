@@ -663,6 +663,13 @@ impl Material {
                     subsurface_radius,
                     attenuation_color,
                     attenuation_distance,
+                    diffuse_roughness,
+                    coat_ior,
+                    coat_tint,
+                    iridescence,
+                    iridescence_ior,
+                    iridescence_thickness,
+                    shadow_catcher,
                     ..
                 } => Some(SurfaceLayers {
                     specular: *specular,
@@ -677,6 +684,13 @@ impl Material {
                     subsurface_radius: *subsurface_radius,
                     attenuation_color: *attenuation_color,
                     attenuation_distance: *attenuation_distance,
+                    diffuse_roughness: *diffuse_roughness,
+                    coat_ior: *coat_ior,
+                    coat_tint: *coat_tint,
+                    iridescence: *iridescence,
+                    iridescence_ior: *iridescence_ior,
+                    iridescence_thickness: *iridescence_thickness,
+                    shadow_catcher: *shadow_catcher,
                 }),
                 _ => None,
             }

@@ -11989,6 +11989,13 @@ fn graph_view(
                             max: 1.0,
                             label: String::new(),
                         }),
+                        (NodeKind::Bevel { radius, .. }, 0) => Some(FieldView::Value {
+                            field: 0,
+                            value: *radius,
+                            min: 0.0,
+                            max: 0.25,
+                            label: String::new(),
+                        }),
                         (NodeKind::Checker { color1, .. }, 0) => Some(FieldView::Color {
                             field: 0,
                             swatch: swatch(*color1),
@@ -12302,6 +12309,7 @@ fn graph_view(
                     | NodeKind::Reroute { .. } => Family::Converter,
                     NodeKind::NormalMap { .. }
                     | NodeKind::Bump { .. }
+                    | NodeKind::Bevel { .. }
                     | NodeKind::Mapping { .. } => Family::Vector,
                     NodeKind::Surface { .. } => Family::Shader,
                     NodeKind::Group(_) | NodeKind::Frame { .. } => Family::Group,

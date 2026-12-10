@@ -949,6 +949,15 @@ fn layers_of(material: &gltf::Material<'_>) -> kreate_scene::shader::SurfaceLaye
         out.attenuation_distance =
             number("KHR_materials_volume", "attenuationDistance").unwrap_or(0.0);
     }
+    if material
+        .extension_value("KHR_materials_iridescence")
+        .is_some()
+    {
+        out.iridescence = number("KHR_materials_iridescence", "iridescenceFactor").unwrap_or(0.0);
+        out.iridescence_ior = number("KHR_materials_iridescence", "iridescenceIor").unwrap_or(1.3);
+        out.iridescence_thickness =
+            number("KHR_materials_iridescence", "iridescenceThicknessMaximum").unwrap_or(400.0);
+    }
     SurfaceLayers::from_slice(&out.to_vec())
 }
 

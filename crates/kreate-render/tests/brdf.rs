@@ -79,6 +79,8 @@ struct Sample {
     sheen: [f32; 4],
     tangent: [f32; 4],
     subsurface: [f32; 4],
+    coat_ext: [f32; 4],
+    irid_ext: [f32; 4],
     normal: [f32; 4],
     view: [f32; 4],
     light: [f32; 4],
@@ -102,18 +104,28 @@ fn sample_of(surface: &Surface, n: glam::Vec3, v: glam::Vec3, l: glam::Vec3) -> 
         ],
         sheen: {
             let c = surface.sheen_color.to_array();
-            [c[0], c[1], c[2], 0.0]
+            [c[0], c[1], c[2], surface.diffuse_roughness]
         },
         tangent: [
             surface.tangent[0],
             surface.tangent[1],
             surface.tangent[2],
-            0.0,
+            surface.coat_ior,
         ],
         subsurface: {
             let c = surface.subsurface_color.to_array();
             [c[0], c[1], c[2], surface.subsurface]
         },
+        coat_ext: {
+            let c = surface.coat_tint.to_array();
+            [c[0], c[1], c[2], surface.iridescence]
+        },
+        irid_ext: [
+            surface.iridescence_ior,
+            surface.iridescence_thickness,
+            0.0,
+            0.0,
+        ],
         normal: [n.x, n.y, n.z, 0.0],
         view: [v.x, v.y, v.z, 0.0],
         light: [l.x, l.y, l.z, 0.0],
@@ -580,4 +592,124 @@ fn a_mirror_is_finite_on_the_device() {
         "a mirror should be bright: {specular:?}"
     );
     assert!(close_within(specular[0], want.specular[0], MIRROR_RELATIVE));
+}
+
+#[test]
+fn openpbr_diffuse_roughness_iridescence_and_coat_extensions_agree_on_gpu() {
+    let gpu = gpu_or_skip!(gpu());
+    let n = glam::Vec3::Z;
+    let pairs = [
+        (
+            glam::Vec3::new(0.2, 0.0, 0.98).normalize(),
+            glam::Vec3::new(0.25, 0.1, 0.96).normalize(),
+        ),
+        (
+            glam::Vec3::new(0.85, 0.0, 0.52).normalize(),
+            glam::Vec3::new(-0.7, 0.3, 0.65).normalize(),
+        ),
+        (
+            glam::Vec3::new(0.95, 0.0, 0.31).normalize(),
+            glam::Vec3::new(0.8, -0.2, 0.56).normalize(),
+        ),
+    ];
+
+    let eon_rough = Surface {
+        base_color: kreate_math::SceneRgb::new(0.8, 0.6, 0.4),
+        metallic: 0.0,
+        roughness: 0.7,
+        diffuse_roughness: 1.0,
+        ..Default::default()
+    };
+    let lambert = Surface {
+        diffuse_roughness: 0.0,
+        ..eon_rough
+    };
+    let irid = Surface {
+        base_color: kreate_math::SceneRgb::new(0.9, 0.9, 0.9),
+        metallic: 1.0,
+        roughness: 0.2,
+        iridescence: 1.0,
+        iridescence_ior: 1.4,
+        iridescence_thickness: 420.0,
+        ..Default::default()
+    };
+    let tinted_coat = Surface {
+        base_color: kreate_math::SceneRgb::new(0.9, 0.9, 0.9),
+        metallic: 0.0,
+        roughness: 0.4,
+        coat: 1.0,
+        coat_roughness: 0.08,
+        coat_ior: 2.0,
+        coat_tint: kreate_math::SceneRgb::new(1.0, 0.25, 0.25),
+        ..Default::default()
+    };
+
+    let surfaces = [eon_rough, lambert, irid, tinted_coat];
+    let mut samples = Vec::new();
+    let mut meta = Vec::new();
+    for (si, s) in surfaces.iter().enumerate() {
+        for &(v, l) in &pairs {
+            samples.push(sample_of(s, n, v, l));
+            meta.push((si, *s, v, l));
+        }
+    }
+    let got = on_gpu(&gpu, &samples);
+    let tol = if gpu.software { 5e-3 } else { RELATIVE };
+    for ((si, s, v, l), (gpu_d, gpu_s)) in meta.iter().zip(&got) {
+        let cpu = brdf::evaluate(s, n, *v, *l);
+        // Reciprocity check on CPU for every new lobe
+        let cpu_rev = brdf::evaluate(s, n, *l, *v);
+        for c in 0..3 {
+            assert!(
+                close_within(gpu_d[c], cpu.diffuse[c], tol),
+                "surface {si} ch {c} diffuse mismatch: GPU {} vs CPU {}",
+                gpu_d[c],
+                cpu.diffuse[c]
+            );
+            assert!(
+                close_within(gpu_s[c], cpu.specular[c], tol),
+                "surface {si} ch {c} specular mismatch: GPU {} vs CPU {}",
+                gpu_s[c],
+                cpu.specular[c]
+            );
+            assert!(
+                close_within(cpu.diffuse[c], cpu_rev.diffuse[c], 1e-4),
+                "surface {si} diffuse not reciprocal: {} vs {}",
+                cpu.diffuse[c],
+                cpu_rev.diffuse[c]
+            );
+        }
+    }
+
+    // EON retro-reflection brightens backscattering (`v ≈ l`) relative to Lambert
+    let back_eon = brdf::evaluate(&eon_rough, n, pairs[2].0, pairs[2].0).diffuse[0];
+    let back_lam = brdf::evaluate(&lambert, n, pairs[2].0, pairs[2].0).diffuse[0];
+    assert!(
+        back_eon > back_lam * 1.05,
+        "EON retro-reflection should brighten grazing backscatter: EON {back_eon} vs Lambert {back_lam}"
+    );
+
+    // Thin-film iridescence shifts chromaticity across angles on neutral white metal
+    let irid_normal = brdf::evaluate(&irid, n, glam::Vec3::Z, glam::Vec3::Z).specular;
+    let irid_grazing = brdf::evaluate(
+        &irid,
+        n,
+        glam::Vec3::new(0.8, 0.0, 0.6).normalize(),
+        glam::Vec3::new(-0.8, 0.0, 0.6).normalize(),
+    )
+    .specular;
+    let ratio_n = irid_normal[0] / irid_normal[2].max(1e-6);
+    let ratio_g = irid_grazing[0] / irid_grazing[2].max(1e-6);
+    assert!(
+        (ratio_n - ratio_g).abs() > 0.15,
+        "iridescence should shift R/B chromaticity with angle: normal={ratio_n} grazing={ratio_g}"
+    );
+
+    // Tinted coat attenuates green/blue substrate diffuse relative to red
+    let ct_resp = brdf::evaluate(&tinted_coat, n, pairs[0].0, pairs[0].1);
+    assert!(
+        ct_resp.diffuse[0] > ct_resp.diffuse[1] * 2.5,
+        "red coat tint should strongly tint substrate diffuse: {:?}",
+        ct_resp.diffuse
+    );
 }

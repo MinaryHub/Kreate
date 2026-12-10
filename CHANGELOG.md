@@ -10,8 +10,24 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **OpenPBR Surface Extensions (`brdf.rs`, `brdf.wgsl`, `kreate-scene`, `kreate-shader`)**:
+  - Added **Energy-Preserving Oren-Nayar (EON) Diffuse Roughness** (`diffuse_roughness`) for chalk, concrete, terracotta, and matte fabrics while preserving exact Lambert equivalence at `0.0`.
+  - Added **Thin-Film Iridescence** (`iridescence`, `iridescence_ior`, `iridescence_thickness` in nm) using Belcour & Barla / glTF `KHR_materials_iridescence` Airy interference Fresnel with CPU↔GPU BRDF parity.
+  - Added **Clearcoat IOR & Tint** (`coat_ior`, `coat_tint`) across direct shading, raster IBL (`shading.rs`/`shading.wgsl`), and path-tracer lobe importance sampling.
+- **CAD Procedural `Bevel` Shader Node (`kreate-scene`, `kreate-shader`, `pathtrace.wgsl`, `kreate-ops`, `shell.rs`)**:
+  - Added `NodeKind::Bevel` (`"bevel"`) with ray-traced same-instance local normal rounding (`pt_bevel_normal`) so sharp mechanical CAD edges catch realistic studio specular highlights without modifying mesh topology.
+- **Shadow Catcher Material (`SurfaceLayers::shadow_catcher`, `PtSurface::shadow_catcher`, `pathtrace.wgsl`)**:
+  - Any mesh can act as a physical shadow catcher over backdrop/HDRI backgrounds or output a pure shadow-density alpha matte when rendering with transparent backgrounds, while preserving indirect bounce fill onto hero objects.
+
 ### Changed
 
+- **Path Tracer Photoreal Physics & Sampling (`pathtrace.wgsl`, `environment.rs`)**:
+  - Replaced standard GGX half-vector sampling with **Bounded Spherical-Cap VNDF** (Dupuy & Benyoub 2023 / Tokuyoshi & Eto 2023) for isotropic, anisotropic, and clearcoat lobes, sharply reducing below-horizon rejections and grazing-angle variance.
+  - Upgraded glass transmission with **exact unpolarized dielectric Fresnel**, VNDF microfacet sampling with height-correlated **Smith `G2 / G1(v)` weighting**, and a **4-level Nested Dielectrics stack** for accurate glass/liquid/ice IOR ratios and enclosing Beer-Lambert absorption.
+  - Upgraded random-walk subsurface scattering (`pt_walk`) to **RGB per-channel mean free paths** with unbiased spectral-MIS channel selection, **Henyey-Greenstein forward scattering**, and **instance-ID hit filtering** so adjacent objects never clip internal walks.
+  - Raised the HDRI `ImportanceMap` cap from `256×128` to native resolution up to **`1024×512`** (16× sharper HDRI sun localization), added **2-candidate Emitter RIS** for multi-emitter scenes, shaded analytic lamps along actual jittered disc directions, and added **analytic Sun-disc Veach MIS** for glossy/mirror reflections.
 - **Path Tracer Performance & Hardware RT Acceleration (`pathtrace.rs`, `viewport.rs`, `render_jobs.rs`)**:
   - Eliminated redundant full lit rasterization and shadow-map passes on every path-traced sample (running a lightweight depth-only prepass once on sample 1 only when interactive viewport overlays need depth, and skipping rasterization entirely for offline F12/tiled renders).
   - Switched the interactive wavelet denoiser (`denoise.wgsl`) and path-traced EXR `Normal`/`Depth` passes (`read_passes`) to read PT-native `pt_aux` guides directly, caching denoiser bind groups across frames.

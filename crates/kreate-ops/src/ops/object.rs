@@ -1531,6 +1531,7 @@ impl Operator for SetMaterial {
             reflectance(params.subsurface_color),
             reflectance(params.attenuation_color),
         );
+        let prev = material.layers;
         material.layers = kreate_scene::shader::SurfaceLayers::from_slice(&[
             params.specular as f32,
             params.coat as f32,
@@ -1550,6 +1551,15 @@ impl Operator for SetMaterial {
             through.g,
             through.b,
             params.attenuation_distance as f32,
+            prev.diffuse_roughness,
+            prev.coat_ior,
+            prev.coat_tint.r,
+            prev.coat_tint.g,
+            prev.coat_tint.b,
+            prev.iridescence,
+            prev.iridescence_ior,
+            prev.iridescence_thickness,
+            prev.shadow_catcher,
         ]);
         let layers = material.layers;
         let (glass, bend) = (material.transmission, material.ior);

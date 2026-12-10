@@ -435,6 +435,7 @@ pub fn default_name(kind: &NodeKind) -> &'static str {
         NodeKind::Checker { .. } => "Checker Texture",
         NodeKind::Wave { .. } => "Wave Texture",
         NodeKind::Bump { .. } => "Bump",
+        NodeKind::Bevel { .. } => "Bevel",
         NodeKind::ColorRamp { .. } => "Color Ramp",
         NodeKind::TexCoord => "Texture Coordinate",
         NodeKind::Mapping { .. } => "Mapping",
@@ -917,6 +918,10 @@ impl Operator for SetNodeValue {
             }
             (NodeKind::Bump { strength, .. }, 0) => *strength = v.clamp(0.0, 1.0),
             (NodeKind::Bump { distance, .. }, 1) => *distance = v,
+            (NodeKind::Bevel { radius, .. }, 0) => *radius = v.max(0.0),
+            (NodeKind::Bevel { samples, .. }, 1) => {
+                *samples = (v.round() as i64).clamp(1, 16) as u32
+            }
             (NodeKind::Image { projection, .. }, 0) => {
                 *projection =
                     kreate_scene::shader::Projection::from_index(v.round().max(0.0) as u32)

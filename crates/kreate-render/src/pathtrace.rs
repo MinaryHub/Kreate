@@ -87,6 +87,8 @@ fn dispatch(count: u32) -> String {
     out.transmission = 0.0;
     out.ior = 1.5;
     out.occlusion = 1.0;
+    out.bevel_radius = 0.0;
+    out.shadow_catcher = 0.0;
 ",
     );
     if count > 0 {
@@ -113,6 +115,8 @@ fn dispatch(count: u32) -> String {
             out.transmission = m.transmission;
             out.ior = m.ior;
             out.occlusion = m.occlusion;
+            out.bevel_radius = m.bevel_radius;
+            out.shadow_catcher = m.shadow_catcher;
         }}
 "
             ));
@@ -222,6 +226,9 @@ pub struct PtSurface {
     /// translucent or procedurally transmissive, requiring non-opaque hardware
     /// ray-query candidate callbacks instead of the fixed-function opaque fast path.
     pub translucent: bool,
+    /// True when this surface acts as a shadow catcher over the backdrop /
+    /// transparent alpha for HDRI product compositing.
+    pub shadow_catcher: bool,
 }
 
 /// An image a surface reads: four bytes a pixel, row by row; sRGB-encoded for
@@ -643,7 +650,7 @@ fn pack_surface_data(surfaces: &[PtSurface], layer_of: &[i32]) -> Vec<[f32; 4]> 
                     // One past the material, so zero is none.
                     s.material.map_or(0.0, |m| m as f32 + 1.0),
                     s.alpha_clip.clamp(0.0, 1.0),
-                    0.0,
+                    if s.shadow_catcher { 1.0 } else { 0.0 },
                 ],
             ]
         })
