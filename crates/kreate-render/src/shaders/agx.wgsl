@@ -66,10 +66,23 @@ const OUTSET_2 = vec3<f32>(-0.14132976, -0.11060664, 1.2519364);
 const VIEW_AGX: u32 = 0u;
 const VIEW_STANDARD: u32 = 1u;
 const VIEW_AGX_PUNCHY: u32 = 2u;
+const VIEW_AGX_HIGH_CONTRAST: u32 = 3u;
+const VIEW_KHRONOS_PBR_NEUTRAL: u32 = 4u;
+const VIEW_ACES2: u32 = 5u;
 
-// Blender's Punchy look, as `kreate_math::agx` applies it.
+// Blender's Punchy and High-Contrast looks, as `kreate_math::agx` applies them.
 const PUNCHY_POWER: f32 = 1.35;
 const PUNCHY_SATURATION: f32 = 1.4;
+const HIGH_CONTRAST_POWER: f32 = 1.55;
+const HIGH_CONTRAST_SATURATION: f32 = 1.25;
+
+const ACES_IN_0 = vec3<f32>(0.59719, 0.35458, 0.04823);
+const ACES_IN_1 = vec3<f32>(0.07600, 0.90834, 0.01566);
+const ACES_IN_2 = vec3<f32>(0.02840, 0.13383, 0.83777);
+
+const ACES_OUT_0 = vec3<f32>(1.60475, -0.53108, -0.07367);
+const ACES_OUT_1 = vec3<f32>(-0.10208, 1.10813, -0.00605);
+const ACES_OUT_2 = vec3<f32>(-0.00327, -0.07276, 1.07602);
 
 struct Display {
     /// Stops. The picture's exposure, not a light's — see the Rust module.
@@ -86,13 +99,6 @@ fn row3(r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>, v: vec3<f32>) -> vec3<f32> 
     return vec3<f32>(dot(r0, v), dot(r1, v), dot(r2, v));
 }
 
-/// A non-negative, non-NaN value.
-///
-/// `max(v, 0.0)` would *not* do this: with a NaN operand `max` is allowed to
-/// return either one, so a NaN can survive it. The comparison is explicit for
-/// that reason — a NaN reaching a texture poisons every mip above it and
-/// surfaces somewhere else entirely, while a black pixel is a bug that can be
-/// chased.
 fn nonneg(v: f32) -> f32 {
     if v > 0.0 {
         return v;
@@ -104,13 +110,6 @@ fn nonneg3(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(nonneg(v.x), nonneg(v.y), nonneg(v.z));
 }
 
-/// AgX's contrast curve: a sixth-order fit, monotonic on [0, 1].
-///
-/// A polynomial rather than the reference implementation's pair of
-/// exponentials because it is branchless, monotonic, and the same cost here as
-/// in Rust. It undershoots by about 0.0023 at zero and reaches about 0.9986 at
-/// one, so it never exceeds the range at the top; `nonneg` after the outset
-/// floors the bottom, and the display range is enforced once at the end.
 fn contrast(x: f32) -> f32 {
     let x2 = x * x;
     let x4 = x2 * x2;
@@ -118,27 +117,17 @@ fn contrast(x: f32) -> f32 {
         + 0.4298 * x2 + 0.1191 * x - 0.00232;
 }
 
-fn punchy_look(c: vec3<f32>) -> vec3<f32> {
-    let p = pow(nonneg3(c), vec3<f32>(PUNCHY_POWER));
+fn apply_look(c: vec3<f32>, power: f32, saturation: f32) -> vec3<f32> {
+    let p = pow(nonneg3(c), vec3<f32>(power));
     let luma = dot(p, vec3<f32>(0.2126, 0.7152, 0.0722));
-    return vec3<f32>(luma) + PUNCHY_SATURATION * (p - vec3<f32>(luma));
+    return vec3<f32>(luma) + saturation * (p - vec3<f32>(luma));
 }
 
-fn agx(color: vec3<f32>, punchy: bool) -> vec3<f32> {
+fn agx_look(color: vec3<f32>, power: f32, saturation: f32) -> vec3<f32> {
     var c = row3(R709_TO_R2020_0, R709_TO_R2020_1, R709_TO_R2020_2, color);
-    // A primaries conversion can send a saturated colour slightly negative.
     c = nonneg3(c);
     c = row3(INSET_0, INSET_1, INSET_2, c);
 
-    // Log encoding.
-    //
-    // The floor is load-bearing *here*, unlike on the CPU. WGSL leaves log2(0)
-    // implementation-defined — it may be minus infinity or a NaN — and a NaN
-    // through `clamp` is unspecified too, so on some adapter black would leave
-    // this function as a NaN and the next matrix would make three of them.
-    //
-    // The Rust side keeps the same line even though its `clamp` already
-    // handles the infinity, so that the two stay a line-for-line mirror.
     let range = MAX_EV - MIN_EV;
     c = vec3<f32>(
         log2(max(c.x, 1e-10)),
@@ -147,31 +136,55 @@ fn agx(color: vec3<f32>, punchy: bool) -> vec3<f32> {
     );
     c = clamp((c - vec3<f32>(MIN_EV)) / vec3<f32>(range), vec3<f32>(0.0), vec3<f32>(1.0));
     c = vec3<f32>(contrast(c.x), contrast(c.y), contrast(c.z));
-    if punchy {
-        c = punchy_look(c);
+    if power != 1.0 || saturation != 1.0 {
+        c = apply_look(c, power, saturation);
     }
 
     c = row3(OUTSET_0, OUTSET_1, OUTSET_2, c);
-    // Undoes AgX's own 2.2 display encoding, so the primaries conversion below
-    // happens in linear light — where a primaries conversion is linear. This is
-    // not the sRGB transfer function and must not be replaced by it: it is a
-    // property of the curve above.
     c = pow(nonneg3(c), vec3<f32>(2.2)); // srgb-exempt: AgX's own encoding, not sRGB
     return row3(R2020_TO_R709_0, R2020_TO_R709_1, R2020_TO_R709_2, c);
 }
 
-/// Scene-linear light to a display-referred colour, in the display's range.
-///
-/// The contract the Rust side states and the device test checks: whatever
-/// arrives — an absurd magnitude, a negative channel, a NaN from a division
-/// upstream — a displayable colour comes out.
+fn khronos_pbr_neutral(color: vec3<f32>) -> vec3<f32> {
+    let start_compression = 0.76;
+    let desaturation = 0.15;
+    let x = min(color.x, min(color.y, color.z));
+    var offset = 0.04;
+    if x < 0.08 {
+        offset = x - 6.25 * x * x;
+    }
+    var c = color - vec3<f32>(offset);
+    let peak = max(c.x, max(c.y, c.z));
+    if peak < start_compression {
+        return c;
+    }
+    let d = 1.0 - start_compression;
+    let new_peak = 1.0 - d * d / (peak + d - start_compression);
+    c = c * (new_peak / peak);
+    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return mix(c, vec3<f32>(new_peak), g);
+}
+
+fn aces2_filmic(color: vec3<f32>) -> vec3<f32> {
+    let v = row3(ACES_IN_0, ACES_IN_1, ACES_IN_2, color);
+    let a = v * (v + vec3<f32>(0.0245786)) - vec3<f32>(0.000090537);
+    let b = v * (0.983729 * v + vec3<f32>(0.432951)) + vec3<f32>(0.238081);
+    return row3(ACES_OUT_0, ACES_OUT_1, ACES_OUT_2, a / b);
+}
+
 fn display_transform(color: vec3<f32>, params: Display) -> vec3<f32> {
     let exposed = nonneg3(color * exp2(params.exposure));
     var display = exposed;
     if params.view == VIEW_AGX {
-        display = agx(exposed, false);
+        display = agx_look(exposed, 1.0, 1.0);
     } else if params.view == VIEW_AGX_PUNCHY {
-        display = agx(exposed, true);
+        display = agx_look(exposed, PUNCHY_POWER, PUNCHY_SATURATION);
+    } else if params.view == VIEW_AGX_HIGH_CONTRAST {
+        display = agx_look(exposed, HIGH_CONTRAST_POWER, HIGH_CONTRAST_SATURATION);
+    } else if params.view == VIEW_KHRONOS_PBR_NEUTRAL {
+        display = khronos_pbr_neutral(exposed);
+    } else if params.view == VIEW_ACES2 {
+        display = aces2_filmic(exposed);
     }
     return clamp(display, vec3<f32>(0.0), vec3<f32>(1.0));
 }

@@ -295,7 +295,7 @@ impl MediaRig {
                             &mut enc,
                             spec.doc,
                             of,
-                            false,
+                            kreate_math::ViewTransform::AgX,
                         );
                         self.gpu.queue.submit(Some(enc.finish()));
                         self.gpu

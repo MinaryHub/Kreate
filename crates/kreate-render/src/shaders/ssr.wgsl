@@ -74,8 +74,8 @@ fn ssr_trace(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let px = vec2<i32>(position.xy);
     let info = textureLoad(surface, px, 0);
     let roughness = info.a;
-    // Nothing drawn here, or too rough for a sharp reflection to mean much.
-    if (dot(info.xyz, info.xyz) < 0.5 || roughness > 0.6) {
+    // Nothing drawn here, or fully diffuse where screen-space reflection adds little.
+    if (dot(info.xyz, info.xyz) < 0.5 || roughness > 0.85) {
         return vec4<f32>(0.0);
     }
     let here = view_at(px);
@@ -83,26 +83,37 @@ fn ssr_trace(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0);
     }
     let n = normalize((params.view * vec4<f32>(info.xyz, 0.0)).xyz);
-    // Started a hair off the surface along its normal, scaled by how far
-    // away it is: from the surface itself, depth's rounding found the ray
-    // behind its own neighbours, and a curved metal reflected dark specks
-    // of itself.
     let p = here.xyz + n * (0.002 * abs(here.z));
     let start = vec2<f32>(position.xy);
-    // Away from the eye: -Z everywhere in an orthographic view.
     let v = select(normalize(p), vec3<f32>(0.0, 0.0, -1.0), params.projection[2][3] == 0.0);
-    let r = reflect(v, n);
 
-    // March with a per-pixel offset into the first step: the accumulation
-    // averages the offsets into a smooth result instead of bands.
+    // Temporally jittered GGX micro-normal perturbation so rough surfaces trace
+    // a physically spreading cone that converges cleanly under TAA.
+    let h1 = fract(52.9829189 * fract(0.06711056 * position.x + 0.00583715 * position.y)
+        + params.seed * 0.618034);
+    let h2 = fract(52.9829189 * fract(0.03711056 * position.y + 0.00913715 * position.x)
+        + params.seed * 0.381966);
+    var trace_n = n;
+    if roughness > 0.04 {
+        let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.z) > 0.95);
+        let t_x = normalize(cross(up_ref, n));
+        let t_y = cross(n, t_x);
+        let a = roughness * roughness * 0.45;
+        let phi = 6.2831853 * h2;
+        let cos_theta = sqrt((1.0 - h1) / max(1.0 + (a * a - 1.0) * h1, 1e-4));
+        let sin_theta = sqrt(max(0.0, 1.0 - cos_theta * cos_theta));
+        let h_vec = normalize(t_x * (sin_theta * cos(phi)) + t_y * (sin_theta * sin(phi)) + n * cos_theta);
+        if dot(h_vec, n) > 0.1 {
+            trace_n = h_vec;
+        }
+    }
+    let r = reflect(v, trace_n);
+
     const STEPS: i32 = 48;
     let step = params.reach / f32(STEPS);
-    // Turned by the frame: a fixed offset per pixel never averaged out, and
-    // showed as a dither across every reflection's edge.
-    let noise = fract(52.9829189 * fract(0.06711056 * position.x + 0.00583715 * position.y)
-        + params.seed * 0.618034);
-    var t = step * (0.5 + noise);
+    var t = step * (0.5 + h1);
     var hit = vec2<f32>(-1.0);
+    var hit_z = 0.0;
     var before = 0.0;
     for (var i = 0; i < STEPS; i++) {
         let q = p + r * t;
@@ -111,9 +122,7 @@ fn ssr_trace(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             break;
         }
         let scene = view_at(vec2<i32>(s.xy));
-        // Behind what the screen shows there, and not far behind it.
         if (scene.w != 0.0 && q.z < scene.z && scene.z - q.z < params.thickness) {
-            // A few halvings between the last step in front and this one.
             var lo = before;
             var hi = t;
             for (var k = 0; k < 5; k++) {
@@ -127,10 +136,10 @@ fn ssr_trace(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                     lo = mid;
                 }
             }
-            hit = to_pixel(p + r * hi).xy;
+            let hit_p = p + r * hi;
+            hit = to_pixel(hit_p).xy;
+            hit_z = hit_p.z;
             t = hi;
-            // A hit on the pixels it started from is the surface finding
-            // itself, not a reflection.
             if (distance(hit, start) < 2.5) {
                 hit = vec2<f32>(-1.0);
             }
@@ -142,18 +151,33 @@ fn ssr_trace(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     if (hit.x < 0.0) {
         return vec4<f32>(0.0);
     }
-    // Faded towards the screen's edge, the ray's reach, and roughness; and a
-    // ray coming back at the camera is the screen's least reliable guess.
     let edge = min(min(hit.x, params.region.x - hit.x), min(hit.y, params.region.y - hit.y));
     var confidence = clamp(edge / (0.08 * min(params.region.x, params.region.y)), 0.0, 1.0);
     confidence *= 1.0 - smoothstep(0.6, 1.0, t / params.reach);
-    confidence *= 1.0 - smoothstep(0.3, 0.6, roughness);
+    confidence *= 1.0 - smoothstep(0.55, 0.85, roughness);
     confidence *= 1.0 - smoothstep(0.2, 0.8, r.z);
-    let seen = textureLoad(picture, vec2<i32>(hit), 0).rgb;
+
+    // 5-tap depth-aware Vogel gather scaled by roughness & hit distance for frosted reflections.
+    let max_px = vec2<i32>(params.region) - vec2<i32>(1);
+    let cone_r = roughness * roughness * clamp(t * 2.5, 0.0, 10.0);
+    var seen = textureLoad(picture, clamp(vec2<i32>(hit), vec2<i32>(0), max_px), 0).rgb;
+    if cone_r > 0.5 {
+        var sum = seen;
+        var w_sum = 1.0;
+        let base_ang = h2 * 6.2831853;
+        for (var k = 0; k < 4; k++) {
+            let ang = base_ang + f32(k) * 1.5707963;
+            let tap_p = clamp(vec2<i32>(hit + vec2<f32>(cos(ang), sin(ang)) * cone_r), vec2<i32>(0), max_px);
+            let tap_v = view_at(tap_p);
+            let dz = abs(tap_v.z - hit_z);
+            let w = select(0.0, 1.0 / (1.0 + dz * 4.0), tap_v.w != 0.0);
+            sum += textureLoad(picture, tap_p, 0).rgb * w;
+            w_sum += w;
+        }
+        seen = sum / w_sum;
+    }
     let weight = textureLoad(share, px, 0).rgb;
     let sky = textureLoad(environment, px, 0).rgb;
-    // The swap: what the surface reflects of the thing it sees, less what it
-    // was reflecting of the sky — times how sure the ray is.
     return vec4<f32>((weight * seen - sky) * confidence, 0.0);
 }
 

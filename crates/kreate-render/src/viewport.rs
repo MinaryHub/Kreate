@@ -1759,6 +1759,10 @@ pub struct Viewport {
     bloom: crate::bloom::Bloom,
     /// Whether the rendered view glows around its brightest light.
     pub show_bloom: bool,
+    /// Real-time optical post-processing pass (Bokeh DOF, CA, vignette, grain, grading).
+    optics: crate::optics::Optics,
+    /// Optical post-processing and colour grading parameters.
+    pub optics_settings: crate::optics::OpticsSettings,
     /// Whether the rendered view darkens where things touch, past what the
     /// shadow maps resolve. See `shading.wgsl`'s `contact_shadow`.
     pub contact_shadows: bool,
@@ -3017,6 +3021,8 @@ impl Viewport {
             show_reflections: true,
             bloom: crate::bloom::Bloom::new(device),
             show_bloom: true,
+            optics: crate::optics::Optics::new(device),
+            optics_settings: crate::optics::OpticsSettings::default(),
             contact_shadows: true,
             contact_depth: contact_depth_0,
             contact_pipeline,
@@ -3119,6 +3125,7 @@ impl Viewport {
             self.behind = behind_texture(device, want_lit.0, want_lit.1);
             if !self.shading.lit() {
                 self.bloom.release();
+                self.optics.release();
                 let _ = self.tiles.resize(device, 1, 1);
             }
             self.rebuild_shading_bind(device);
@@ -3483,10 +3490,6 @@ impl Viewport {
             );
         }
         if self.blooming() {
-            // Two stops over white once exposed: the picture's own exposure,
-            // so what glows is what the display cannot show — not a white
-            // floor, which AgX shows short of white and the old threshold of
-            // one set glowing at its edges.
             self.bloom.prepare(
                 device,
                 queue,
@@ -3496,6 +3499,25 @@ impl Viewport {
                 self.display.exposure,
                 self.bloom_intensity,
                 4.0,
+                self.optics_settings.bloom_anamorphic,
+            );
+        }
+        if !self
+            .optics_settings
+            .is_neutral(self.path_trace_lens.is_some())
+        {
+            self.optics.prepare(
+                device,
+                queue,
+                &self.depth,
+                self.render_size,
+                self.size,
+                self.optics_settings,
+                self.path_trace_lens,
+                camera.near_plane() as f32,
+                matches!(camera.projection, crate::camera::Projection::Orthographic),
+                self.display.exposure,
+                self.accum_samples,
             );
         }
         self.aa.set_region(queue, self.render_size);
@@ -6089,6 +6111,17 @@ impl Viewport {
                 if self.blooming() {
                     self.bloom.apply(encoder, self.hdr.view());
                 }
+                if !self
+                    .optics_settings
+                    .is_neutral(self.path_trace_lens.is_some())
+                {
+                    self.optics.run(
+                        encoder,
+                        self.hdr.texture(),
+                        self.hdr.view(),
+                        self.render_size,
+                    );
+                }
             } else if self.frame_sample.is_some() || !self.accum_applies {
                 if self.pt_needs_raster_depth(draws) && self.pt_batch_start <= 1 {
                     self.encode_depth_only(encoder, draws);
@@ -6109,6 +6142,17 @@ impl Viewport {
                 if self.blooming() {
                     self.bloom.apply(encoder, self.hdr.view());
                 }
+                if !self
+                    .optics_settings
+                    .is_neutral(self.path_trace_lens.is_some())
+                {
+                    self.optics.run(
+                        encoder,
+                        self.hdr.texture(),
+                        self.hdr.view(),
+                        self.render_size,
+                    );
+                }
             }
             self.screen.draw_with(encoder, &self.screen_bind, target);
         } else if self.accum_applies && self.frame_sample.is_none() {
@@ -6126,6 +6170,17 @@ impl Viewport {
             }
             if self.blooming() {
                 self.bloom.apply(encoder, self.hdr.view());
+            }
+            if !self
+                .optics_settings
+                .is_neutral(self.path_trace_lens.is_some())
+            {
+                self.optics.run(
+                    encoder,
+                    self.hdr.texture(),
+                    self.hdr.view(),
+                    self.render_size,
+                );
             }
             match self.frame_sample.filter(|_| self.accum_applies) {
                 // Accumulate and temporally resolve directly in linear HDR

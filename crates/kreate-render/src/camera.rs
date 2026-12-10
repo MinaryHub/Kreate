@@ -113,6 +113,9 @@ pub struct Camera {
     pub fov_y: f64,
     pub projection: Projection,
     pub orbit_style: OrbitStyle,
+    /// Architectural tilt-shift lens offsets in normalized sensor fractions.
+    pub shift_x: f64,
+    pub shift_y: f64,
 }
 
 impl Default for Camera {
@@ -124,6 +127,8 @@ impl Default for Camera {
             fov_y: 45f64.to_radians(),
             projection: Projection::Perspective,
             orbit_style: OrbitStyle::Turntable,
+            shift_x: 0.0,
+            shift_y: 0.0,
         };
         // Identity looks straight down -Z, i.e. a top view. Start at a three
         // quarter view instead, which is what a modeller wants on a new scene.
@@ -377,6 +382,11 @@ impl Camera {
         DMat4::from(rebased).as_mat4()
     }
 
+    /// Active near clip plane distance in metres (used by real-time Bokeh DOF).
+    pub fn near_plane(&self) -> f64 {
+        self.near()
+    }
+
     /// Projection matrix, reversed-Z. Depth is 1 at the near plane.
     ///
     /// For perspective this is the infinite-far form: there is no far plane to
@@ -391,20 +401,16 @@ impl Camera {
             Projection::Perspective => {
                 let f = 1.0 / (self.fov_y * 0.5).tan();
                 let n = self.near();
-                // Column-major. Gives z_clip = n and w_clip = -z_view, so
-                // depth = n / -z_view: 1 at the near plane, tending to 0.
+                // Column-major with optional off-axis architectural tilt-shift shear.
                 DMat4::from_cols(
                     glam::DVec4::new(f / aspect, 0.0, 0.0, 0.0),
                     glam::DVec4::new(0.0, f, 0.0, 0.0),
-                    glam::DVec4::new(0.0, 0.0, 0.0, -1.0),
+                    glam::DVec4::new(self.shift_x * 2.0, self.shift_y * 2.0, 0.0, -1.0),
                     glam::DVec4::new(0.0, 0.0, n, 0.0),
                 )
                 .as_mat4()
             }
             Projection::Orthographic => {
-                // Orthographic has no perspective divide to exploit, so it needs
-                // a real far plane. Deriving it from the distance keeps the
-                // depth range tight around whatever is being looked at.
                 let h = self.ortho_height() * 0.5;
                 let w = h * aspect;
                 let near = -self.distance * 10.0;
@@ -414,7 +420,7 @@ impl Camera {
                     glam::DVec4::new(1.0 / w, 0.0, 0.0, 0.0),
                     glam::DVec4::new(0.0, 1.0 / h, 0.0, 0.0),
                     glam::DVec4::new(0.0, 0.0, 1.0 / d, 0.0),
-                    glam::DVec4::new(0.0, 0.0, far / d, 1.0),
+                    glam::DVec4::new(-self.shift_x * 2.0, -self.shift_y * 2.0, far / d, 1.0),
                 )
                 .as_mat4()
             }

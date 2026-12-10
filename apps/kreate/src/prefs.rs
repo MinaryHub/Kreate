@@ -207,6 +207,7 @@ pub fn default_trace_when_still() -> bool {
 pub struct ViewportPrefs {
     pub resolution_scale: Option<f32>,
     pub punchy: bool,
+    pub view_transform: kreate_math::ViewTransform,
     pub trace_when_still: bool,
     pub room: kreate_render::studio::Preset,
 }
@@ -216,6 +217,7 @@ impl Default for ViewportPrefs {
         Self {
             resolution_scale: None,
             punchy: true,
+            view_transform: kreate_math::ViewTransform::AgXPunchy,
             trace_when_still: default_trace_when_still(),
             room: kreate_render::studio::Preset::default(),
         }
@@ -228,6 +230,7 @@ pub fn load_viewport_prefs(path: &Path) -> ViewportPrefs {
     let Ok(text) = std::fs::read_to_string(path) else {
         return prefs;
     };
+    let mut explicit_vt = false;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -241,7 +244,23 @@ pub fn load_viewport_prefs(path: &Path) -> ViewportPrefs {
                     }
                 }
             }
-            "look" => prefs.punchy = value != "base",
+            "look" => {
+                prefs.punchy = value != "base";
+                if !explicit_vt {
+                    prefs.view_transform = if prefs.punchy {
+                        kreate_math::ViewTransform::AgXPunchy
+                    } else {
+                        kreate_math::ViewTransform::AgX
+                    };
+                }
+            }
+            "view_transform" => {
+                if let Some(vt) = kreate_math::ViewTransform::from_id(value) {
+                    prefs.view_transform = vt;
+                    prefs.punchy = vt == kreate_math::ViewTransform::AgXPunchy;
+                    explicit_vt = true;
+                }
+            }
             "trace_when_still" => prefs.trace_when_still = value != "false",
             "environment" => {
                 if let Some(room) = kreate_render::studio::Preset::from_name(value) {
@@ -262,10 +281,10 @@ pub fn load_resolution_scale(path: &Path) -> f32 {
 
 pub fn save_resolution_scale(path: &Path, scale: f32) -> Result<(), std::io::Error> {
     let current = load_viewport_prefs(path);
-    save_viewport(
+    save_viewport_view(
         path,
         scale,
-        current.punchy,
+        current.view_transform,
         current.trace_when_still,
         current.room,
     )
@@ -299,11 +318,32 @@ pub fn save_viewport(
     trace_when_still: bool,
     room: kreate_render::studio::Preset,
 ) -> Result<(), std::io::Error> {
-    let look = if punchy { "punchy" } else { "base" };
+    let vt = if punchy {
+        kreate_math::ViewTransform::AgXPunchy
+    } else {
+        kreate_math::ViewTransform::AgX
+    };
+    save_viewport_view(path, scale, vt, trace_when_still, room)
+}
+
+/// Persists viewport preferences including the full 6-profile [`kreate_math::ViewTransform`].
+pub fn save_viewport_view(
+    path: &Path,
+    scale: f32,
+    view_transform: kreate_math::ViewTransform,
+    trace_when_still: bool,
+    room: kreate_render::studio::Preset,
+) -> Result<(), std::io::Error> {
+    let look = if view_transform == kreate_math::ViewTransform::AgXPunchy {
+        "punchy"
+    } else {
+        "base"
+    };
     write_atomic(
         path,
         &format!(
-            "resolution_scale = {scale}\nlook = {look}\ntrace_when_still = {trace_when_still}\nenvironment = {}\n",
+            "resolution_scale = {scale}\nlook = {look}\nview_transform = {}\ntrace_when_still = {trace_when_still}\nenvironment = {}\n",
+            view_transform.id(),
             room.name()
         ),
     )

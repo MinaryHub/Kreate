@@ -437,6 +437,157 @@ pub fn equirect() -> Vec<u8> {
     equirect_of(Preset::Studio)
 }
 
+/// Parametric physical atmosphere controls (Nishita/Preetham-inspired daylight sky).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkyParams {
+    /// Sun elevation above the horizon in degrees (`-5.0..=90.0`).
+    pub elevation_deg: f32,
+    /// Sun azimuth around +Z in degrees (`0.0..=360.0`).
+    pub azimuth_deg: f32,
+    /// Atmospheric turbidity (`1.5` = pristine mountain air, `8.0` = hazy).
+    pub turbidity: f32,
+    /// Observer altitude above sea level in metres (`0.0..=20_000.0`).
+    pub altitude_m: f32,
+    /// Ozone density multiplier (`1.0` = standard Earth, higher deepens twilight blue).
+    pub ozone: f32,
+    /// Dust / aerosol density multiplier (`1.0` = standard, higher warms/hazes horizon).
+    pub dust: f32,
+    /// Relative solar disc intensity multiplier (`1.0` = default).
+    pub sun_disc_intensity: f32,
+}
+
+impl Default for SkyParams {
+    fn default() -> Self {
+        Self {
+            elevation_deg: 40.5,
+            azimuth_deg: 233.0,
+            turbidity: 3.0,
+            altitude_m: 0.0,
+            ozone: 1.0,
+            dust: 1.0,
+            sun_disc_intensity: 1.0,
+        }
+    }
+}
+
+impl SkyParams {
+    /// Default physical sky parameters matching a built-in sky preset.
+    pub fn for_preset(preset: Preset) -> Option<Self> {
+        match preset {
+            Preset::Outdoor => Some(Self::default()),
+            Preset::Sunset => Some(Self {
+                elevation_deg: 6.0,
+                azimuth_deg: 233.6,
+                turbidity: 4.0,
+                altitude_m: 0.0,
+                ozone: 1.3,
+                dust: 1.4,
+                sun_disc_intensity: 0.5,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Unit vector pointing towards the sun.
+    pub fn sun_direction(&self) -> Vec3 {
+        let el = self.elevation_deg.clamp(-5.0, 89.5).to_radians();
+        let az = self.azimuth_deg.to_radians();
+        let c = el.cos();
+        Vec3::new(az.cos() * c, az.sin() * c, el.sin()).normalize_or_zero()
+    }
+
+    pub fn effective_turbidity(&self) -> f32 {
+        (self.turbidity * (0.6 + 0.4 * self.dust.clamp(0.0, 4.0))).clamp(1.5, 10.0)
+    }
+
+    /// Normalized linear RGB sun colour after Rayleigh, aerosol, and ozone transmittance.
+    pub fn sun_color(&self) -> [f32; 3] {
+        let sun = self.sun_direction();
+        let base = Vec3::from(sun_color(sun, self.effective_turbidity()));
+        let air = 1.0 / (sun.z.max(0.03) + 0.15);
+        let ozone_abs =
+            (-Vec3::new(0.022, 0.052, 0.003) * self.ozone.clamp(0.0, 3.0) * air.min(10.0)).exp();
+        let kept = base * ozone_abs;
+        let lum = 0.2126 * kept.x + 0.7152 * kept.y + 0.0722 * kept.z;
+        if lum <= 1e-6 {
+            return [1.0, 0.4, 0.1];
+        }
+        (kept / lum).to_array()
+    }
+
+    /// Key directional illuminance in lux scaled smoothly by sun elevation.
+    pub fn key_lux(&self) -> f32 {
+        let sin_e = self.sun_direction().z.clamp(0.0, 1.0);
+        4.0 + 42.0 * sin_e.powf(0.75)
+    }
+
+    /// Suggested display exposure in stops matching the sky brightness.
+    pub fn suggested_exposure(&self) -> f32 {
+        let sin_e = self.sun_direction().z.clamp(0.0, 1.0);
+        -0.35 - 1.35 * sin_e.powf(0.6)
+    }
+}
+
+/// Physical atmosphere sky radiance along `dir` incorporating Preetham sky
+/// distribution, Nishita-style altitude density falloff, and ozone absorption.
+pub fn sky_radiance_physical(dir: Vec3, params: &SkyParams) -> Vec3 {
+    let d = dir.normalize_or_zero();
+    let sun = params.sun_direction();
+    let t = params.effective_turbidity();
+    let alt_r = (-params.altitude_m.max(0.0) / 8000.0).exp();
+    let base = sky_radiance(Vec3::new(d.x, d.y, d.z.max(0.002)), sun, t);
+    let zenith_factor = 0.15 + 0.85 * alt_r;
+    let air_dir = 1.0 / (d.z.max(0.04) + 0.15);
+    let ozone_abs =
+        (-Vec3::new(0.022, 0.052, 0.003) * params.ozone.clamp(0.0, 3.0) * air_dir.min(8.0)).exp();
+    base * zenith_factor * ozone_abs
+}
+
+/// Parametric physical sky radiance including the sun disc and ground bounce.
+pub fn radiance_sky(params: &SkyParams, dir: Vec3) -> [f32; 3] {
+    let d = dir.normalize_or_zero();
+    let sun = params.sun_direction();
+    let sun_col = Vec3::from(params.sun_color());
+    let ground = Vec3::new(0.18, 0.16, 0.14);
+    let mut c = if d.z >= 0.0 {
+        sky_radiance_physical(d, params)
+    } else {
+        let overhead = sky_radiance_physical(Vec3::Z, params);
+        ground * (overhead * 2.0 + sun_col * sun.z.max(0.0) * 2.0)
+    };
+    let ahead = d.dot(sun);
+    if ahead > 0.05 && params.sun_disc_intensity > 0.0 {
+        let right = sun.cross(Vec3::Z).normalize_or_zero();
+        let up = right.cross(sun);
+        let (x, y) = (d.dot(right) / ahead, d.dot(up) / ahead);
+        let r2 = x * x + y * y;
+        let disc = 1.0 - smooth(0.024 * 0.024, 0.032 * 0.032, r2);
+        if disc > 0.0 {
+            let strength = (350.0 + 600.0 * sun.z.clamp(0.0, 1.0)) * params.sun_disc_intensity;
+            c += sun_col * (strength * disc);
+        }
+    }
+    c.to_array()
+}
+
+/// Parametric physical sky rendered as a `1024×512` `Rgba16Float` equirectangular HDRI.
+pub fn equirect_sky(params: &SkyParams) -> Vec<u8> {
+    let mut out = Vec::with_capacity((WIDTH * HEIGHT * 8) as usize);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let dir = direction_of(
+                (x as f32 + 0.5) / WIDTH as f32,
+                (y as f32 + 0.5) / HEIGHT as f32,
+            );
+            let [r, g, b] = radiance_sky(params, dir);
+            for v in [r, g, b, 1.0] {
+                out.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
 /// A room as an `Rgba16Float` equirectangular image, row-major, top row
 /// straight up: what [`crate::viewport::Viewport::set_environment`] takes.
 pub fn equirect_of(preset: Preset) -> Vec<u8> {
@@ -535,5 +686,29 @@ mod tests {
             assert!(key[0] > away[0], "{p:?}: {key:?} {away:?}");
             assert_eq!(Preset::from_name(p.name()), Some(p));
         }
+    }
+
+    #[test]
+    fn phase3_physical_sky_responds_to_altitude_and_ozone() {
+        let sea = SkyParams::default();
+        let high_alt = SkyParams {
+            altitude_m: 10_000.0,
+            ..sea
+        };
+        let high_ozone = SkyParams { ozone: 2.8, ..sea };
+        let z_sea = sky_radiance_physical(Vec3::Z, &sea);
+        let z_alt = sky_radiance_physical(Vec3::Z, &high_alt);
+        let z_oz = sky_radiance_physical(Vec3::Z, &high_ozone);
+        assert!(z_sea.is_finite() && z_alt.is_finite() && z_oz.is_finite());
+        assert!(
+            z_alt.length() < z_sea.length(),
+            "higher altitude should darken zenith sky: alt={z_alt} sea={z_sea}"
+        );
+        assert!(
+            z_oz.z / z_oz.y > z_sea.z / z_sea.y,
+            "higher ozone should shift sky bluer (absorb green/red): oz={z_oz} sea={z_sea}"
+        );
+        let sun_rad = radiance_sky(&sea, sea.sun_direction());
+        assert!(sun_rad[0] > 50.0, "sun disc should be bright: {sun_rad:?}");
     }
 }

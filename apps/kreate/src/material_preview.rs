@@ -132,7 +132,7 @@ impl MaterialPreview {
         encoder: &mut wgpu::CommandEncoder,
         doc: &Document,
         of: PreviewOf,
-        punchy: bool,
+        view: kreate_math::ViewTransform,
     ) -> bool {
         let compiled = match of {
             PreviewOf::Material(id) => match doc.material(id) {
@@ -150,11 +150,7 @@ impl MaterialPreview {
             .map(|id| doc.image(*id).map_or(0, |i| i.revision()))
             .collect();
         let display = kreate_render::display::Display {
-            view: if punchy {
-                kreate_math::ViewTransform::AgXPunchy
-            } else {
-                kreate_math::ViewTransform::AgX
-            },
+            view,
             exposure: crate::scenelights::STUDIO_EXPOSURE,
         };
         let now = Drawn {

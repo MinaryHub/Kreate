@@ -2345,11 +2345,22 @@ pub struct SetCameraParams {
     /// Sensor width in millimetres. 36 is a full 35mm frame.
     #[param(min = 1.0, soft_max = 100.0)]
     pub sensor_width_mm: f64,
+    /// Which sensor dimension maps to the image frame.
+    #[param(variants("auto", "horizontal", "vertical"))]
+    pub sensor_fit: u32,
+    /// Horizontal architectural lens shift (tilt-shift).
+    #[param(min = -1.0, max = 1.0)]
+    pub shift_x: f64,
+    /// Vertical architectural lens shift (tilt-shift).
+    #[param(min = -1.0, max = 1.0)]
+    pub shift_y: f64,
+    /// Near clipping plane distance in metres.
+    #[param(min = 0.001, soft_max = 10.0, unit = "length")]
+    pub clip_near: f64,
+    /// Far clipping plane distance in metres.
+    #[param(min = 1.0, soft_max = 10_000.0, unit = "length")]
+    pub clip_far: f64,
     /// Whether the exposure is metered off the scene.
-    ///
-    /// On by default and the reason a lamp added from the menu is visible at
-    /// all: the lights are photometric and the dials below are photographic, so
-    /// no fixed pair of defaults suits both a bulb and the sun.
     pub auto_exposure: bool,
     /// The f-number. Zero is a pinhole: everything in focus, and no cost.
     #[param(min = 0.0, soft_max = 22.0)]
@@ -2357,13 +2368,13 @@ pub struct SetCameraParams {
     /// How far away the plane of focus is, in metres.
     #[param(min = 0.0, soft_max = 100.0, unit = "length")]
     pub focus_distance: f64,
+    /// Motion blur shutter fraction per frame (0.5 = 180° shutter).
+    #[param(min = 0.0, max = 1.0)]
+    pub shutter: f64,
     /// Sensitivity. Doubling it is one stop.
     #[param(min = 1.0, soft_max = 12_800.0)]
     pub iso: f64,
     /// The ±EV dial, in stops.
-    ///
-    /// Applies whether or not the meter is on, which is what it means on a
-    /// camera: a deliberate departure from what the meter said.
     #[param(soft_min = -5.0, soft_max = 5.0)]
     pub exposure_compensation: f64,
 }
@@ -2371,17 +2382,7 @@ pub struct SetCameraParams {
 impl Default for SetCameraParams {
     fn default() -> Self {
         let c = kreate_scene::Camera::new("");
-        Self {
-            orthographic: c.projection == kreate_scene::camera::Projection::Orthographic,
-            ortho_scale: c.ortho_scale,
-            focal_length_mm: c.focal_length_mm,
-            sensor_width_mm: c.sensor_width_mm,
-            auto_exposure: c.auto_exposure,
-            f_stop: c.f_stop.unwrap_or(0.0),
-            focus_distance: c.focus_distance,
-            iso: c.iso,
-            exposure_compensation: c.exposure_compensation,
-        }
+        camera_params(&c)
     }
 }
 
@@ -2425,12 +2426,19 @@ impl Operator for SetCamera {
         camera.ortho_scale = params.ortho_scale.max(0.01);
         camera.focal_length_mm = params.focal_length_mm.max(1.0);
         camera.sensor_width_mm = params.sensor_width_mm.max(1.0);
+        camera.sensor_fit = match params.sensor_fit {
+            1 => kreate_scene::camera::SensorFit::Horizontal,
+            2 => kreate_scene::camera::SensorFit::Vertical,
+            _ => kreate_scene::camera::SensorFit::Auto,
+        };
+        camera.shift_x = params.shift_x.clamp(-1.0, 1.0);
+        camera.shift_y = params.shift_y.clamp(-1.0, 1.0);
+        camera.clip_near = params.clip_near.max(1e-4);
+        camera.clip_far = params.clip_far.max(camera.clip_near + 0.1);
         camera.auto_exposure = params.auto_exposure;
-        // Zero is a pinhole and `None` is how that is spelled, because "off"
-        // and "f/1000" want different code paths: one skips the depth of field
-        // sampling entirely rather than sampling a lens that is nearly a point.
         camera.f_stop = (params.f_stop > 0.0).then_some(params.f_stop);
         camera.focus_distance = params.focus_distance.max(0.0);
+        camera.shutter = params.shutter.clamp(0.0, 1.0);
         camera.iso = params.iso.max(1.0);
         camera.exposure_compensation = params.exposure_compensation;
         Ok(OpResult::Finished)
@@ -2453,9 +2461,19 @@ pub fn camera_params(camera: &kreate_scene::Camera) -> SetCameraParams {
         ortho_scale: camera.ortho_scale,
         focal_length_mm: camera.focal_length_mm,
         sensor_width_mm: camera.sensor_width_mm,
+        sensor_fit: match camera.sensor_fit {
+            kreate_scene::camera::SensorFit::Auto => 0,
+            kreate_scene::camera::SensorFit::Horizontal => 1,
+            kreate_scene::camera::SensorFit::Vertical => 2,
+        },
+        shift_x: camera.shift_x,
+        shift_y: camera.shift_y,
+        clip_near: camera.clip_near,
+        clip_far: camera.clip_far,
         auto_exposure: camera.auto_exposure,
         f_stop: camera.f_stop.unwrap_or(0.0),
         focus_distance: camera.focus_distance,
+        shutter: camera.shutter,
         iso: camera.iso,
         exposure_compensation: camera.exposure_compensation,
     }

@@ -273,11 +273,25 @@ fn through_glass(
         }
     }
     let last = max(region - vec2<f32>(1.0), vec2<f32>(0.0));
-    let seen = textureLoad(behind, vec2<i32>(clamp(at, vec2<f32>(0.0), last)), 0).rgb;
-    // What is not reflected goes in, tinted by the colour: Schlick's Fresnel
-    // for the dielectric the clear surface is.
+    var seen = textureLoad(behind, vec2<i32>(clamp(at, vec2<f32>(0.0), last)), 0).rgb;
+    // Frosted-glass blur: roughness-scaled 7-tap Vogel disc gather over `behind`.
+    let blur_r = surface.roughness * surface.roughness * 14.0;
+    if blur_r > 0.4 {
+        var acc = seen;
+        let rot = fract(52.9829189 * fract(0.06711056 * pixel.x + 0.00583715 * pixel.y)) * 6.2831853;
+        for (var k = 1; k <= 6; k++) {
+            let rad = blur_r * sqrt(f32(k) / 6.0);
+            let ang = rot + f32(k) * 2.3999632;
+            let tap = clamp(at + vec2<f32>(cos(ang), sin(ang)) * rad, vec2<f32>(0.0), last);
+            acc += textureLoad(behind, vec2<i32>(tap), 0).rgb;
+        }
+        seen = acc / 7.0;
+    }
+    // IOR-based Schlick Fresnel for dielectric refraction.
     let nov = clamp(dot(normal, view), 1e-4, 1.0);
-    let f = DIELECTRIC_F0 + (1.0 - DIELECTRIC_F0) * pow(1.0 - nov, 5.0);
+    let r0_s = (sample.ior - 1.0) / max(sample.ior + 1.0, 1e-4);
+    let f0 = clamp(r0_s * r0_s, 0.02, 0.5);
+    let f = f0 + (1.0 - f0) * pow(1.0 - nov, 5.0);
     // A tinted glass's colour, as through a thickness of its own distance:
     // the rasteriser does not know how thick the solid is where it is seen
     // through, and the distance is the depth the colour was given for.

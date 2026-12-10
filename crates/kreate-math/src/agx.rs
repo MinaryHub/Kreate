@@ -149,7 +149,7 @@ const OUTSET: [[f32; 3]; 3] = [
 const AGX_GAMMA: f32 = 2.2;
 
 /// Which view transform.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ViewTransform {
     /// Scene-referred light to a picture. See the module docs.
     #[default]
@@ -168,12 +168,50 @@ pub enum ViewTransform {
     /// picture that reads as finished rather than as a neutral grade waiting
     /// for one. The same curve, so a highlight still desaturates to white.
     AgXPunchy,
+    /// AgX with high-contrast dramatic look (steeper toe/shoulder power 1.55).
+    AgXHighContrast,
+    /// Khronos PBR Neutral tone mapper: 1:1 hue/chroma fidelity in midtones
+    /// for e-commerce, product visualization, and CAD lookdev.
+    KhronosPbrNeutral,
+    /// ACES 2.0-inspired cinema filmic curve (AP1 working space RRT/ODT fit).
+    Aces2,
+}
+
+impl ViewTransform {
+    /// All supported view transforms in UI presentation order.
+    pub const ALL: [ViewTransform; 6] = [
+        ViewTransform::AgX,
+        ViewTransform::AgXPunchy,
+        ViewTransform::AgXHighContrast,
+        ViewTransform::KhronosPbrNeutral,
+        ViewTransform::Aces2,
+        ViewTransform::Standard,
+    ];
+
+    /// Stable machine identifier for preferences and locale keys.
+    pub fn id(self) -> &'static str {
+        match self {
+            ViewTransform::AgX => "agx",
+            ViewTransform::AgXPunchy => "agx-punchy",
+            ViewTransform::AgXHighContrast => "agx-high-contrast",
+            ViewTransform::KhronosPbrNeutral => "khronos-pbr-neutral",
+            ViewTransform::Aces2 => "aces2",
+            ViewTransform::Standard => "standard",
+        }
+    }
+
+    /// Parses a persisted view transform identifier.
+    pub fn from_id(id: &str) -> Option<ViewTransform> {
+        ViewTransform::ALL.into_iter().find(|v| v.id() == id)
+    }
 }
 
 /// The Punchy look's power and saturation, applied as Blender applies its
 /// AgX looks: in the curve's encoded space, after it and before the outset.
 pub const PUNCHY_POWER: f32 = 1.35;
 pub const PUNCHY_SATURATION: f32 = 1.4;
+pub const HIGH_CONTRAST_POWER: f32 = 1.55;
+pub const HIGH_CONTRAST_SATURATION: f32 = 1.25;
 
 /// How scene-linear light is turned into a picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -197,39 +235,14 @@ impl DisplayTransform {
         }
     }
 
-    /// The brightest scene-linear radiance that still comes out as black.
-    ///
-    /// Every value at or below this maps to the same output as zero, so a
-    /// renderer that stops computing light there changes no pixel. That makes
-    /// it the honest place to put a cutoff — the question "is this worth
-    /// computing" is a question about the display, and the light does not know
-    /// the answer.
-    ///
-    /// Exact rather than a guess, and different for the two transforms. AgX
-    /// log-encodes over `[MIN_EV, MAX_EV]` and clamps below, so everything
-    /// under `2^MIN_EV` enters the curve at the same place and leaves it as
-    /// black. `Standard` only clamps, so the bound is the display's own step:
-    /// the linear value that *encodes* to half a code value.
-    ///
-    /// That distinction is the whole of the second case and it is easy to get
-    /// backwards. A code value is a number in the encoded picture, and what
-    /// this returns is linear light — so it goes through the transfer
-    /// function's toe, which is a factor of 12.92 steeper than the identity.
-    /// Writing the step directly gives a value that shows up as code value six.
-    ///
-    /// A *quarter* of a step and not a half, which is where the boundary
-    /// actually is. Exactly half is the point at which rounding decides, and
-    /// which way it decides is a property of the rounding mode — a GPU's and
-    /// Rust's need not agree, and this file exists partly because that class of
-    /// disagreement is real. The bound sits where no rounding mode has an
-    /// opinion.
-    ///
-    /// Both are then divided by the exposure, because `apply` multiplies by it:
-    /// a picture opened up by six stops shows light six stops dimmer.
     pub fn black_radiance(&self) -> f32 {
         let floor = match self.view {
-            ViewTransform::AgX | ViewTransform::AgXPunchy => exp2(MIN_EV),
-            ViewTransform::Standard => 0.25 / 255.0 / SRGB_TOE_SLOPE,
+            ViewTransform::AgX | ViewTransform::AgXPunchy | ViewTransform::AgXHighContrast => {
+                exp2(MIN_EV)
+            }
+            ViewTransform::Standard | ViewTransform::KhronosPbrNeutral | ViewTransform::Aces2 => {
+                0.25 / 255.0 / SRGB_TOE_SLOPE
+            }
         };
         floor / exp2(self.exposure)
     }
@@ -248,8 +261,13 @@ impl DisplayTransform {
             nonneg(color.b * scale),
         ];
         let display = match self.view {
-            ViewTransform::AgX => agx(exposed, false),
-            ViewTransform::AgXPunchy => agx(exposed, true),
+            ViewTransform::AgX => agx_look(exposed, 1.0, 1.0),
+            ViewTransform::AgXPunchy => agx_look(exposed, PUNCHY_POWER, PUNCHY_SATURATION),
+            ViewTransform::AgXHighContrast => {
+                agx_look(exposed, HIGH_CONTRAST_POWER, HIGH_CONTRAST_SATURATION)
+            }
+            ViewTransform::KhronosPbrNeutral => khronos_pbr_neutral(exposed),
+            ViewTransform::Aces2 => aces2_filmic(exposed),
             ViewTransform::Standard => exposed,
         };
         DisplayRgb::new(
@@ -328,7 +346,7 @@ fn contrast(x: f32) -> f32 {
 const SRGB_TOE_SLOPE: f32 = 12.92;
 
 /// The transform proper, on non-negative Rec.709 linear light.
-fn agx(color: [f32; 3], punchy: bool) -> [f32; 3] {
+fn agx_look(color: [f32; 3], power: f32, saturation: f32) -> [f32; 3] {
     let mut c = transform(&REC709_TO_REC2020, color);
     // A primaries conversion can send a saturated colour slightly negative.
     for v in &mut c {
@@ -343,8 +361,8 @@ fn agx(color: [f32; 3], punchy: bool) -> [f32; 3] {
         let log = v.max(1e-10).log2();
         *v = contrast(((log - MIN_EV) / range).clamp(0.0, 1.0));
     }
-    if punchy {
-        c = punchy_look(c);
+    if power != 1.0 || saturation != 1.0 {
+        c = apply_look(c, power, saturation);
     }
 
     c = transform(&OUTSET, c);
@@ -356,21 +374,69 @@ fn agx(color: [f32; 3], punchy: bool) -> [f32; 3] {
     transform(&REC2020_TO_REC709, c)
 }
 
-/// The Punchy look on the curve's output: a power for contrast, then a
-/// saturation about the Rec.709 luminance. Mirrored line for line in the
-/// shader.
-fn punchy_look(c: [f32; 3]) -> [f32; 3] {
+fn apply_look(c: [f32; 3], power: f32, saturation: f32) -> [f32; 3] {
     let p = [
-        nonneg(c[0]).powf(PUNCHY_POWER),
-        nonneg(c[1]).powf(PUNCHY_POWER),
-        nonneg(c[2]).powf(PUNCHY_POWER),
+        nonneg(c[0]).powf(power),
+        nonneg(c[1]).powf(power),
+        nonneg(c[2]).powf(power),
     ];
     let luma = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
     [
-        luma + PUNCHY_SATURATION * (p[0] - luma),
-        luma + PUNCHY_SATURATION * (p[1] - luma),
-        luma + PUNCHY_SATURATION * (p[2] - luma),
+        luma + saturation * (p[0] - luma),
+        luma + saturation * (p[1] - luma),
+        luma + saturation * (p[2] - luma),
     ]
+}
+
+/// Khronos PBR Neutral tone mapper (official glTF reference formula).
+fn khronos_pbr_neutral(mut c: [f32; 3]) -> [f32; 3] {
+    const START_COMPRESSION: f32 = 0.8 - 0.04;
+    const DESATURATION: f32 = 0.15;
+    let x = c[0].min(c[1]).min(c[2]);
+    let offset = if x < 0.08 { x - 6.25 * x * x } else { 0.04 };
+    c[0] -= offset;
+    c[1] -= offset;
+    c[2] -= offset;
+    let peak = c[0].max(c[1]).max(c[2]);
+    if peak < START_COMPRESSION {
+        return c;
+    }
+    let d = 1.0 - START_COMPRESSION;
+    let new_peak = 1.0 - d * d / (peak + d - START_COMPRESSION);
+    let scale = new_peak / peak;
+    c[0] *= scale;
+    c[1] *= scale;
+    c[2] *= scale;
+    let g = 1.0 - 1.0 / (DESATURATION * (peak - new_peak) + 1.0);
+    [
+        c[0] + (new_peak - c[0]) * g,
+        c[1] + (new_peak - c[1]) * g,
+        c[2] + (new_peak - c[2]) * g,
+    ]
+}
+
+const ACES_IN: [[f32; 3]; 3] = [
+    [0.597_19, 0.354_58, 0.048_23],
+    [0.076_00, 0.908_34, 0.015_66],
+    [0.028_40, 0.133_83, 0.837_77],
+];
+
+const ACES_OUT: [[f32; 3]; 3] = [
+    [1.604_75, -0.531_08, -0.073_67],
+    [-0.102_08, 1.108_13, -0.006_05],
+    [-0.003_27, -0.072_76, 1.076_02],
+];
+
+/// ACES Filmic RRT/ODT rational fit in AP1 working space.
+fn aces2_filmic(color: [f32; 3]) -> [f32; 3] {
+    let v = transform(&ACES_IN, color);
+    let rrt = |x: f32| {
+        let a = x * (x + 0.024_578_6) - 0.000_090_537;
+        let b = x * (0.983_729 * x + 0.432_951) + 0.238_081;
+        a / b
+    };
+    let mapped = [rrt(v[0]), rrt(v[1]), rrt(v[2])];
+    transform(&ACES_OUT, mapped)
 }
 
 #[cfg(test)]

@@ -1305,6 +1305,7 @@ impl App {
             .resolution_scale
             .unwrap_or_else(|| kreate::prefs::default_resolution_scale(3.0));
         app.ui.punchy = viewport_prefs.punchy;
+        app.ui.view_transform = viewport_prefs.view_transform;
         app.ui.studio_preset = viewport_prefs.room;
         if let Some(p) = kreate::prefs::environments_path() {
             let (files, chosen) = kreate::prefs::load_environments(&p);
@@ -4463,6 +4464,8 @@ impl App {
         let mut destination = self.camera;
         destination.rotation = rotation.normalize();
         if let Some(cam) = scene_cam {
+            destination.shift_x = cam.shift_x;
+            destination.shift_y = cam.shift_y;
             let fov = cam.fov_y(aspect);
             if fov.is_finite() && fov > 0.0 {
                 destination.fov_y = fov;
@@ -4485,6 +4488,8 @@ impl App {
                 }
             }
         } else {
+            destination.shift_x = 0.0;
+            destination.shift_y = 0.0;
             destination.projection = kreate_render::Projection::Perspective;
             destination.distance = self.camera.distance.max(1.0);
         }
@@ -15407,6 +15412,55 @@ impl App {
                 }
             }
         }
+        if self.ui.picking_focus {
+            self.ui.picking_focus = false;
+            let camera_of = |o: &kreate_scene::Object| match o.data {
+                kreate_scene::document::ObjectData::Camera(cid) => Some(cid),
+                _ => None,
+            };
+            let cam_obj = self
+                .doc
+                .selection
+                .active
+                .filter(|&id| self.doc.object(id).and_then(camera_of).is_some())
+                .or_else(|| {
+                    self.doc
+                        .objects()
+                        .find(|(_, o)| camera_of(o).is_some())
+                        .map(|(id, _)| id)
+                });
+            if let Some(cam_id) = cam_obj {
+                let cam_eye = self.doc.world_transform(cam_id).translation;
+                let target_pt = self
+                    .cursor_ndc()
+                    .and_then(|ndc| {
+                        let aspect = self.viewport_aspect();
+                        self.pick
+                            .raycast_ndc(&self.doc, &self.evaluated, &self.camera, ndc, aspect)
+                            .map(|r| r.point)
+                    })
+                    .or_else(|| {
+                        hit.and_then(|h| {
+                            self.doc
+                                .objects()
+                                .find(|(id, _)| shell::object_key(*id) == h.object)
+                                .map(|(id, _)| self.doc.world_transform(id).translation)
+                        })
+                    });
+                if let (Some(pt), Some(cam_data_id)) =
+                    (target_pt, self.doc.object(cam_id).and_then(camera_of))
+                {
+                    if let Some(camera) = self.doc.camera(cam_data_id) {
+                        let dist = (pt - cam_eye).length().max(0.01);
+                        let mut p = kreate_ops::ops::object::camera_params(camera);
+                        p.focus_distance = dist;
+                        let params = kreate_reflect::OpParams::to_map(&p);
+                        self.run_op("camera.set_properties", params);
+                    }
+                }
+            }
+            return true;
+        }
         // Exhaustive on what the mode acts on, so a mode that acts on bones
         // has to say what a click does rather than landing in a default.
         match self.op_ctx.mode.acts_on() {
@@ -17100,20 +17154,45 @@ impl App {
             v.viewport.studio_lit = studio_rendered;
             v.viewport.path_trace_when_still = self.ui.trace_when_still;
         }
+        gfx.viewport.optics_settings = self.ui.optics;
+        for v in gfx.extra.values_mut() {
+            v.viewport.optics_settings = self.ui.optics;
+        }
         let room = self.ui.studio_preset;
-        // The room in use: one of the program's, or a picture of the user's.
-        let studio = match &self.ui.environment_file {
-            Some(file) => StudioKey::File(file.clone()),
-            None => StudioKey::Room(room),
+        let sky_key = |s: &kreate_render::studio::SkyParams| -> [u32; 7] {
+            [
+                s.elevation_deg.to_bits(),
+                s.azimuth_deg.to_bits(),
+                s.turbidity.to_bits(),
+                s.altitude_m.to_bits(),
+                s.ozone.to_bits(),
+                s.dust.to_bits(),
+                s.sun_disc_intensity.to_bits(),
+            ]
+        };
+        // The room in use: custom physical sky, one of the program's rooms, or a picture of the user's.
+        let studio = if self.ui.custom_sky {
+            StudioKey::Sky(sky_key(&self.ui.sky_params))
+        } else {
+            match &self.ui.environment_file {
+                Some(file) => StudioKey::File(file.clone()),
+                None => StudioKey::Room(room),
+            }
         };
         let custom = matches!(studio, StudioKey::File(_));
+        let is_sky = matches!(studio, StudioKey::Sky(_));
         let preview = match gfx.viewport.shading {
+            kreate_render::ShadingMode::Material if is_sky => {
+                Some(scenelights::physical_sky_preview(&self.ui.sky_params))
+            }
             kreate_render::ShadingMode::Material if custom => Some(scenelights::file_environment()),
             kreate_render::ShadingMode::Material => {
                 Some(scenelights::material_preview_in(self.camera.rotation, room))
             }
             kreate_render::ShadingMode::Rendered if scenelights::uses_studio(&self.doc) => {
-                Some(if custom {
+                Some(if is_sky {
+                    scenelights::physical_sky_preview(&self.ui.sky_params)
+                } else if custom {
                     scenelights::file_environment()
                 } else {
                     scenelights::rendered_studio_in(&self.doc, room)
@@ -17147,6 +17226,11 @@ impl App {
                 // — read once, when it comes into use.
                 let pixels: Option<(u32, u32, Vec<u8>)> = if upload || fresh {
                     match &studio {
+                        StudioKey::Sky(_) => Some((
+                            kreate_render::studio::WIDTH,
+                            kreate_render::studio::HEIGHT,
+                            kreate_render::studio::equirect_sky(&self.ui.sky_params),
+                        )),
                         StudioKey::Room(room) => Some((
                             kreate_render::studio::WIDTH,
                             kreate_render::studio::HEIGHT,
@@ -17577,11 +17661,7 @@ impl App {
                 .as_ref()
                 .map_or(shot.exposure as f32, |p| p.exposure);
             let display = kreate_render::display::Display {
-                view: if self.ui.punchy {
-                    kreate_math::ViewTransform::AgXPunchy
-                } else {
-                    kreate_math::ViewTransform::AgX
-                },
+                view: self.ui.view_transform,
                 exposure,
             };
             gfx.viewport.set_display(&gfx.gpu.queue, display);
@@ -17783,7 +17863,7 @@ impl App {
                 &mut encoder,
                 &self.doc,
                 of,
-                self.ui.punchy,
+                self.ui.view_transform,
             );
             gfx.material_preview_busy = drew && preview.accumulating();
             self.ui.material_preview = Some(preview.id);
@@ -25907,4 +25987,5 @@ fn mesh_to_occt_shape(mesh: &MeshData, world: glam::DAffine3) -> Option<kreate_o
 enum StudioKey {
     Room(kreate_render::studio::Preset),
     File(std::path::PathBuf),
+    Sky([u32; 7]),
 }

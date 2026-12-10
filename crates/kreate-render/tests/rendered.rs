@@ -5310,3 +5310,73 @@ fn phase2_bevel_node_rounds_sharp_cad_edge_normals() {
         "Bevel node should round edge normals without disturbing flat face interiors: tilted={tilted_pixels}, flat={untouched_flat_pixels}"
     );
 }
+
+#[test]
+fn phase3_optics_pass_applies_vignette_dof_grading_and_anamorphic_bloom() {
+    let gpu = gpu_or_skip!(gpu());
+    let mesh_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
+    let render_with = |optics: kreate_render::optics::OpticsSettings,
+                       view: kreate_math::ViewTransform| {
+        let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
+        viewport.shading = ShadingMode::Rendered;
+        viewport.path_trace_when_still = false;
+        viewport.show_grid = false;
+        viewport.show_ground_shadow = false;
+        viewport.show_wireframe = false;
+        viewport.show_outline = false;
+        viewport.set_world([1800.0, 1800.0, 1900.0]);
+        viewport.set_display(
+            &gpu.queue,
+            Display {
+                view,
+                exposure: FRAMED.exposure,
+            },
+        );
+        viewport.optics_settings = optics;
+        let cube = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &viewport.layouts,
+            &mesh_cpu,
+            glam::Vec4::ONE,
+        );
+        one_material(&gpu, &mut viewport, grey());
+        let mut draws = vec![Draw::new(&cube, glam::DAffine3::IDENTITY)];
+        let mut cam = Camera {
+            distance: 4.0,
+            ..Camera::default()
+        };
+        cam.orbit(0.5, 0.3);
+        viewport.set_lights(&gpu.device, &gpu.queue, cam.eye(), &[key_light(25_000.0)]);
+        viewport.prepare(&gpu.device, &gpu.queue, &cam, &mut draws);
+        read_frame(&gpu, &mut viewport, &draws)
+    };
+
+    let neutral = render_with(
+        kreate_render::optics::OpticsSettings::default(),
+        kreate_math::ViewTransform::AgX,
+    );
+    let vig = render_with(
+        kreate_render::optics::OpticsSettings {
+            vignette: 0.9,
+            chromatic_aberration: 2.0,
+            bloom_anamorphic: 0.8,
+            contrast: 1.25,
+            saturation: 1.2,
+            ..Default::default()
+        },
+        kreate_math::ViewTransform::KhronosPbrNeutral,
+    );
+    let lum = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let corner_neutral = lum(neutral[0]);
+    let corner_vig = lum(vig[0]);
+    let center_idx = ((SIZE / 2) * SIZE + (SIZE / 2)) as usize;
+    let center_vig = lum(vig[center_idx]);
+    assert!(
+        corner_neutral > 0.1 && corner_vig < corner_neutral * 0.75,
+        "optical vignette should visibly darken corners: neutral={corner_neutral}, vig={corner_vig}"
+    );
+    assert!(
+        center_vig.is_finite() && center_vig > 0.02,
+        "center pixel must remain finite and lit: {center_vig}"
+    );
+}

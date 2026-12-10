@@ -84,6 +84,9 @@ fn view_id(view: kreate_math::ViewTransform) -> u32 {
         kreate_math::ViewTransform::AgX => 0,
         kreate_math::ViewTransform::Standard => 1,
         kreate_math::ViewTransform::AgXPunchy => 2,
+        kreate_math::ViewTransform::AgXHighContrast => 3,
+        kreate_math::ViewTransform::KhronosPbrNeutral => 4,
+        kreate_math::ViewTransform::Aces2 => 5,
     }
 }
 

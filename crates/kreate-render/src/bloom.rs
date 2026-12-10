@@ -23,6 +23,7 @@ struct Params {
     region: [f32; 2],
     alloc: [f32; 2],
     settings: [f32; 4],
+    extra: [f32; 4],
 }
 
 pub struct Bloom {
@@ -194,6 +195,7 @@ impl Bloom {
         exposure: f32,
         intensity: f32,
         threshold: f32,
+        anamorphic: f32,
     ) {
         if self.made_for != (region, alloc) || self.picture_bind.is_none() {
             self.made_for = (region, alloc);
@@ -228,6 +230,7 @@ impl Bloom {
             region: [region.0 as f32, region.1 as f32],
             alloc: [alloc.0 as f32, alloc.1 as f32],
             settings: [exposure, intensity, threshold, 0.5],
+            extra: [anamorphic.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
     }

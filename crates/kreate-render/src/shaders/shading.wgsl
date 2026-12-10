@@ -335,136 +335,50 @@ fn environment_texel(d: vec3<f32>) -> vec3<f32> {
 /// pushing the comparison toward the light, so a shadow stays attached to what
 /// casts it. It is measured in texels, so it scales with the scene by
 /// construction — which is exactly what the depth bias cannot do.
-fn shadow_factor(index: u32, position: vec3<f32>, normal: vec3<f32>, to_light: vec3<f32>) -> f32 {
-    // Read from the buffer at each use, never copied whole into a local. DXC
-    // compiled `let info = shadows[index];` so that `info.view_proj[i]`
-    // with `i` a variable read another frame's matrix: every sun shadow
-    // came out of the wrong cascade, as a hard straight band across lit
-    // faces, while FXC drew it right.
-    //
-    // A light with no frame this frame. Redundant with the empty faces such a
-    // light carries — every layer is -1 and the test below catches it — and
-    // kept because the intent should be stated rather than implied. See
-    // `GpuShadow::NONE`.
-    if shadows[index].params.w == 0.0 {
-        return 1.0;
-    }
-
-    // Which of the light's frames covers this fragment.
-    //
-    // Three kinds of answer, and the slot is the same slot: a point light's
-    // frames are the faces of a cube and the direction picks one; a parallel
-    // light's are slices of the view and the *first that contains the point* is
-    // the tightest, because the slices are nested; and everything else has one
-    // frame in slot zero.
-    //
-    // Searching rather than comparing against stored split distances. A split
-    // is a number this file and the one that fitted the frames would both have
-    // to agree about, and asking the frame itself cannot disagree with it.
-    let light = lights[index];
-    var face = 0;
-    if is_cube(light) {
-        face = cube_face(-to_light);
-        if shadows[index].layers[face] < 0 {
-            // A face this light was not given — either nothing is in it, or
-            // the frame budget ran out before it. Lit, for the same reason as
-            // outside a frustum: the map says nothing about it.
-            return 1.0;
-        }
-    } else if light.falloff == FALLOFF_PARALLEL {
-        var found = -1;
-        for (var i = 0; i < 6; i = i + 1) {
-            if shadows[index].layers[i] < 0 {
-                continue;
-            }
-            let c = shadows[index].view_proj[i] * vec4<f32>(position, 1.0);
-            let n = c.xyz / c.w;
-            if c.w > 0.0 && abs(n.x) <= 1.0 && abs(n.y) <= 1.0 && n.z > 0.0 {
-                found = i;
-                break;
-            }
-        }
-        if found < 0 {
-            // Past the last cascade, which is where a sun stops shadowing.
-            // Lit, not black: the far distance is where a shadow is a few
-            // pixels wide and a hard edge across the picture would be the
-            // loudest thing in it.
-            //
-            // No test reaches this line, and that is recorded rather than
-            // worked around. A viewport camera looks *down* at what it is
-            // framing, so the ground it shows runs out well before the three
-            // hundred metres the cascades cover — even over a floor a mile
-            // wide. Turning this into `0.0` changes no pixel of any fixture
-            // here. It becomes reachable the first time somebody puts the
-            // camera near the ground and looks along it, which is a framing
-            // worth a fixture of its own rather than a contortion of these.
-            return 1.0;
-        }
-        face = found;
-    } else if shadows[index].layers[0] < 0 {
-        return 1.0;
-    }
+fn shadow_sample_face(
+    index: u32,
+    face: i32,
+    position: vec3<f32>,
+    normal: vec3<f32>,
+    to_light: vec3<f32>,
+) -> f32 {
     let layer = shadows[index].layers[face];
+    if layer < 0 {
+        return 1.0;
+    }
     let frame = shadows[index].view_proj[face];
-    // One texel in metres, here: for an orthographic frustum `w` is one and
-    // the size is constant; for a perspective one `w` is the distance along the
-    // light's axis and a texel grows with it.
     let first = frame * vec4<f32>(position, 1.0);
     let texel_world = shadows[index].texels[face] * max(first.w, 1.0);
-    // More offset at a glancing angle, where one texel spans more surface.
     let incidence = clamp(dot(normal, to_light), 1e-3, 1.0);
     let lateral = sqrt(1.0 - incidence * incidence);
     let offset = texel_world * (1.0 + 2.0 * lateral) * NORMAL_OFFSET_TEXELS;
     let clip = frame * vec4<f32>(position + normal * offset, 1.0);
     if clip.w <= 0.0 {
-        // Behind the light's near plane: the map says nothing about it, and
-        // claiming shadow there would put a dark band behind every spot.
         return 1.0;
     }
     let ndc = clip.xyz / clip.w;
     if abs(ndc.x) > 1.0 || abs(ndc.y) > 1.0 || ndc.z <= 0.0 {
-        // Outside what the light was framed for. Lit rather than shadowed,
-        // because the alternative is a hard black edge at the frustum's border
-        // — which reads as a bug and is one.
         return 1.0;
     }
 
-    // Clip to texture coordinates: y flips, because clip space is up and a
-    // texture is down.
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let size = vec2<f32>(textureDimensions(shadow_maps));
     let texel = vec2<i32>(uv * size);
 
-    // Slope-scaled, and clamped: at ninety degrees the tangent is infinite and
-    // the bias would push the comparison past the far plane, unshadowing the
-    // whole surface.
     let slope = min(lateral / incidence, 8.0);
     let bias = shadows[index].params.z * (1.0 + slope);
 
-    // How wide to filter. A source with size casts a penumbra that grows with
-    // how far the thing casting it is from the thing it falls on — which is why
-    // a box sitting on a floor has a sharp shadow at its base and a soft one
-    // further out, with no separate rule for either.
-    //
-    // One texel is the floor and not zero: below that the filter is narrower
-    // than the map can express, and a shadow cannot be sharper than its own
-    // resolution however small the source is.
     var radius = 1.0;
     let spin = tap_spin(position, texel_world);
     let scale = shadows[index].penumbra[face];
     if scale > 0.0 {
         let blocker = average_blocker(layer, texel, size, ndc.z + bias, spin);
         if blocker < 0.0 {
-            // Nothing between this point and the light, anywhere the search
-            // looked. Fully lit, and the filter below is skipped entirely —
-            // which is most of the picture and most of the saving.
             return 1.0;
         }
         radius = clamp(scale * (blocker - ndc.z), 1.0, MAX_PENUMBRA_TEXELS);
     }
 
-    // A turned disc of taps over that radius: no grid for the edge to step
-    // along, and each point's grain different, for the frames to average.
     var lit = 0.0;
     for (var i = 0u; i < FILTER_TAPS; i = i + 1u) {
         let o = vogel(i, FILTER_TAPS, spin + 1.7) * radius;
@@ -474,11 +388,56 @@ fn shadow_factor(index: u32, position: vec3<f32>, normal: vec3<f32>, to_light: v
             vec2<i32>(size) - vec2<i32>(1, 1),
         );
         let stored = textureLoad(shadow_maps, at, layer, 0);
-        // Reversed-Z: nearer the light is *greater*. This fragment is lit
-        // if nothing was closer.
         lit += select(0.0, 1.0, ndc.z + bias >= stored);
     }
     return lit / f32(FILTER_TAPS);
+}
+
+fn shadow_factor(index: u32, position: vec3<f32>, normal: vec3<f32>, to_light: vec3<f32>) -> f32 {
+    if shadows[index].params.w == 0.0 {
+        return 1.0;
+    }
+
+    let light = lights[index];
+    var face = 0;
+    var blend_next = 0.0;
+    if is_cube(light) {
+        face = cube_face(-to_light);
+        if shadows[index].layers[face] < 0 {
+            return 1.0;
+        }
+    } else if light.falloff == FALLOFF_PARALLEL {
+        var found = -1;
+        var edge = 0.0;
+        for (var i = 0; i < 6; i = i + 1) {
+            if shadows[index].layers[i] < 0 {
+                continue;
+            }
+            let c = shadows[index].view_proj[i] * vec4<f32>(position, 1.0);
+            let n = c.xyz / c.w;
+            if c.w > 0.0 && abs(n.x) <= 1.0 && abs(n.y) <= 1.0 && n.z > 0.0 {
+                found = i;
+                edge = max(abs(n.x), abs(n.y));
+                break;
+            }
+        }
+        if found < 0 {
+            return 1.0;
+        }
+        face = found;
+        // Smoothly cross-fade the outer 15% border into the next coarser cascade.
+        if edge > 0.85 && face + 1 < 6 && shadows[index].layers[face + 1] >= 0 {
+            blend_next = smoothstep(0.85, 1.0, edge);
+        }
+    } else if shadows[index].layers[0] < 0 {
+        return 1.0;
+    }
+    let primary = shadow_sample_face(index, face, position, normal, to_light);
+    if blend_next > 0.0 {
+        let next = shadow_sample_face(index, face + 1, position, normal, to_light);
+        return mix(primary, next, blend_next);
+    }
+    return primary;
 }
 
 /// Which way the light is, from `at`.

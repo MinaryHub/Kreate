@@ -44,7 +44,14 @@ fn shot_material_preview() {
             let mut encoder = gpu
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-            let drew = preview.draw(&gpu.device, &gpu.queue, &mut encoder, &doc, of, false);
+            let drew = preview.draw(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &doc,
+                of,
+                kreate_math::ViewTransform::AgX,
+            );
             gpu.queue.submit([encoder.finish()]);
             if !drew {
                 break;

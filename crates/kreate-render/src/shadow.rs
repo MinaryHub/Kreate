@@ -224,10 +224,26 @@ pub fn sun_view_of(
         (max.y - min.y).max(1e-4) * 0.5 + MARGIN,
         0.0,
     );
-    let texel = half.x.max(half.y) * 2.0 / SHADOW_RESOLUTION as f32;
-    // Centred on the scene, which is what stops the box wasting half its width
-    // when the scene is off to one side.
-    let centre = glam::Vec3::new((min.x + max.x) * 0.5, (min.y + max.y) * 0.5, 0.0);
+    let texel_x = half.x * 2.0 / SHADOW_RESOLUTION as f32;
+    let texel_y = half.y * 2.0 / SHADOW_RESOLUTION as f32;
+    let texel = texel_x.max(texel_y);
+    // Snap centre to light-space texel grid so orbiting/panning the camera
+    // never causes shadow edges to crawl or shimmer across texel boundaries.
+    let raw_cx = (min.x + max.x) * 0.5;
+    let raw_cy = (min.y + max.y) * 0.5;
+    let centre = glam::Vec3::new(
+        if texel_x > 1e-6 {
+            (raw_cx / texel_x).floor() * texel_x
+        } else {
+            raw_cx
+        },
+        if texel_y > 1e-6 {
+            (raw_cy / texel_y).floor() * texel_y
+        } else {
+            raw_cy
+        },
+        0.0,
+    );
     let recentre = glam::Mat4::from_translation(-centre);
     Some(ShadowView {
         view_proj: ortho_reversed(half, near, far) * recentre * view,
@@ -806,7 +822,7 @@ const OBJECT_SIZE: u64 = 80;
 #[cfg(target_os = "android")]
 pub const MAX_SHADOWS: usize = 8;
 #[cfg(not(target_os = "android"))]
-pub const MAX_SHADOWS: usize = 16;
+pub const MAX_SHADOWS: usize = 32;
 
 /// The layer the ground shadow's map is drawn into: the last, kept from the
 /// lights, so the floor has its shadow however many lamps take theirs.

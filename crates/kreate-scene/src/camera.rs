@@ -181,6 +181,10 @@ pub struct Camera {
     /// for: the triangle sets the look — how much is in focus, how much is
     /// blurred — and this sets the brightness without disturbing either.
     pub exposure_compensation: f64,
+    /// Horizontal and vertical architectural lens shift (tilt-shift), in
+    /// normalised sensor fractions (`-1.0..=1.0`).
+    pub shift_x: f64,
+    pub shift_y: f64,
 }
 
 /// The aperture the exposure assumes when depth of field is off.
@@ -220,6 +224,8 @@ impl Default for Camera {
             iso: 100.0,
             auto_exposure: true,
             exposure_compensation: 0.0,
+            shift_x: 0.0,
+            shift_y: 0.0,
         }
     }
 }

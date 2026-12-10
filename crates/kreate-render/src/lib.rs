@@ -20,6 +20,7 @@ pub mod gpu;
 pub mod hiz;
 pub mod lights;
 pub mod markers;
+pub mod optics;
 pub mod reshape;
 pub mod skin;
 pub mod solid_textures;

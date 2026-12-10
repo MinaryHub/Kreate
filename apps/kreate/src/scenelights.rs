@@ -97,6 +97,27 @@ pub fn file_environment() -> Preview {
     }
 }
 
+/// A parametric physical sky (Nishita-style altitude/ozone + Preetham dome)
+/// paired with its matching shadow-casting directional sun lamp.
+pub fn physical_sky_preview(params: &kreate_render::studio::SkyParams) -> Preview {
+    let from = params.sun_direction();
+    let lux = params.key_lux();
+    Preview {
+        world: [0.5, 0.5, 0.52],
+        lights: vec![PlacedLight {
+            falloff: Falloff::Parallel,
+            direction: -from.normalize(),
+            amount: params.sun_color().map(|c| c * lux),
+            angular_radius: 0.01,
+            cast_shadow: true,
+            ..Default::default()
+        }],
+        exposure: params.suggested_exposure(),
+        yaw: 0.0,
+        backdrop: None,
+    }
+}
+
 /// The preview light for a view turned by `view`: the studio turns with it
 /// about up, as Blender's preview light does, so the key is always over the
 /// viewer's left shoulder and the side being looked at is lit.

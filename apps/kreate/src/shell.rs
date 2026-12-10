@@ -377,9 +377,20 @@ pub struct ShellState {
     /// The viewport drawn at this fraction of its pixels on each side, and
     /// stretched to fit: Blender's Resolution Scale, for a slow machine.
     pub resolution_scale: f32,
-    /// Whether the lit views use the Punchy look of AgX. See
-    /// `prefs::load_punchy`.
+    /// Whether the lit views use the Punchy look of AgX (legacy mirror of
+    /// `view_transform == ViewTransform::AgXPunchy`). See `prefs::load_punchy`.
     pub punchy: bool,
+    /// Active display view transform (AgX, AgX Punchy, AgX High Contrast,
+    /// Khronos PBR Neutral, ACES 2.0, Standard).
+    pub view_transform: kreate_math::ViewTransform,
+    /// Parametric physical sky settings (Nishita-style altitude/ozone + Preetham dome).
+    pub sky_params: kreate_render::studio::SkyParams,
+    /// Whether the viewport uses the custom parametric physical sky instead of a studio preset.
+    pub custom_sky: bool,
+    /// Real-time optical post-processing & colour grading settings.
+    pub optics: kreate_render::optics::OpticsSettings,
+    /// When true, the next click in the 3D viewport sets the active camera's focus distance.
+    pub picking_focus: bool,
     /// The room the lit views and renders show a part in when the scene
     /// brings no light of its own. See `prefs::load_room`.
     pub studio_preset: kreate_render::studio::Preset,
@@ -1144,6 +1155,11 @@ impl Default for ShellState {
             node_clipboard: None,
             resolution_scale: 1.0,
             punchy: true,
+            view_transform: kreate_math::ViewTransform::AgXPunchy,
+            sky_params: kreate_render::studio::SkyParams::default(),
+            custom_sky: false,
+            optics: kreate_render::optics::OpticsSettings::default(),
+            picking_focus: false,
             studio_preset: Default::default(),
             environment_files: Vec::new(),
             environment_file: None,
@@ -10158,6 +10174,127 @@ fn draw_render_tab(
             choose_environment_file(state, None);
         }
     });
+    // View Transform (AgX / AgX Punchy / AgX High Contrast / Khronos PBR Neutral / ACES 2.0 / Standard).
+    ui.horizontal(|ui| {
+        ui.label(state.catalog.get("prefs-view-transform"));
+        let current_label = state
+            .catalog
+            .get(&format!("view-transform-{}", state.view_transform.id()));
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("render-view-transform")
+            .selected_text(current_label)
+            .show_ui(ui, |ui| {
+                for vt in kreate_math::ViewTransform::ALL {
+                    let label = state.catalog.get(&format!("view-transform-{}", vt.id()));
+                    if ui
+                        .selectable_label(state.view_transform == vt, label)
+                        .clicked()
+                    {
+                        chosen = Some(vt);
+                    }
+                }
+            });
+        if let Some(vt) = chosen {
+            state.view_transform = vt;
+            state.punchy = vt == kreate_math::ViewTransform::AgXPunchy;
+            if let Some(path) = crate::prefs::viewport_path() {
+                let _ = crate::prefs::save_viewport_view(
+                    &path,
+                    state.resolution_scale,
+                    vt,
+                    state.trace_when_still,
+                    state.studio_preset,
+                );
+            }
+        }
+    });
+    // Physical Sky (Nishita-style altitude/ozone + Preetham dome).
+    egui::CollapsingHeader::new(state.catalog.get("render-sky-heading"))
+        .id_salt("render-physical-sky")
+        .default_open(state.custom_sky)
+        .show(ui, |ui| {
+            let mut use_sky = state.custom_sky;
+            if ui
+                .checkbox(&mut use_sky, state.catalog.get("render-sky-custom"))
+                .changed()
+            {
+                state.custom_sky = use_sky;
+            }
+            ui.add_enabled_ui(state.custom_sky, |ui| {
+                let sky = &mut state.sky_params;
+                ui.add(
+                    egui::Slider::new(&mut sky.elevation_deg, -2.0..=89.0)
+                        .text(state.catalog.get("render-sky-elevation"))
+                        .suffix("°"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut sky.azimuth_deg, 0.0..=360.0)
+                        .text(state.catalog.get("render-sky-azimuth"))
+                        .suffix("°"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut sky.turbidity, 1.5..=10.0)
+                        .text(state.catalog.get("render-sky-turbidity")),
+                );
+                ui.add(
+                    egui::Slider::new(&mut sky.altitude_m, 0.0..=15_000.0)
+                        .text(state.catalog.get("render-sky-altitude")),
+                );
+                ui.add(
+                    egui::Slider::new(&mut sky.ozone, 0.0..=3.0)
+                        .text(state.catalog.get("render-sky-ozone")),
+                );
+                ui.add(
+                    egui::Slider::new(&mut sky.dust, 0.0..=4.0)
+                        .text(state.catalog.get("render-sky-dust")),
+                );
+                ui.add(
+                    egui::Slider::new(&mut sky.sun_disc_intensity, 0.0..=2.0)
+                        .text(state.catalog.get("render-sky-sun-disc")),
+                );
+                if ui.button(state.catalog.get("render-sky-reset")).clicked() {
+                    *sky = kreate_render::studio::SkyParams::default();
+                }
+            });
+        });
+    // Optical Post-Processing & Colour Grading (zero GPU cost when neutral).
+    egui::CollapsingHeader::new(state.catalog.get("render-optics-heading"))
+        .id_salt("render-optics")
+        .default_open(false)
+        .show(ui, |ui| {
+            let opt = &mut state.optics;
+            ui.checkbox(&mut opt.dof_enabled, state.catalog.get("render-optics-dof"));
+            ui.add(
+                egui::Slider::new(&mut opt.bloom_anamorphic, 0.0..=1.0)
+                    .text(state.catalog.get("render-optics-anamorphic")),
+            );
+            ui.add(
+                egui::Slider::new(&mut opt.chromatic_aberration, 0.0..=6.0)
+                    .text(state.catalog.get("render-optics-ca")),
+            );
+            ui.add(
+                egui::Slider::new(&mut opt.vignette, 0.0..=1.0)
+                    .text(state.catalog.get("render-optics-vignette")),
+            );
+            ui.add(
+                egui::Slider::new(&mut opt.film_grain, 0.0..=1.0)
+                    .text(state.catalog.get("render-optics-grain")),
+            );
+            ui.add(
+                egui::Slider::new(&mut opt.contrast, 0.5..=2.0)
+                    .text(state.catalog.get("render-optics-contrast")),
+            );
+            ui.add(
+                egui::Slider::new(&mut opt.saturation, 0.0..=2.0)
+                    .text(state.catalog.get("render-optics-saturation")),
+            );
+            if ui
+                .button(state.catalog.get("render-optics-reset"))
+                .clicked()
+            {
+                *opt = kreate_render::optics::OpticsSettings::default();
+            }
+        });
     // The quality in one choice: samples, bounces and the denoiser together.
     ui.horizontal(|ui| {
         ui.label(state.catalog.get("render-quality"));
@@ -15145,6 +15282,15 @@ fn draw_camera_data(
     ) {
         let dragging = ui.ctx().input(|i| i.pointer.any_down());
         send_edit(state, "camera.set_properties", params, dragging);
+    }
+    ui.add_space(6.0);
+    let label = if state.picking_focus {
+        state.catalog.get("camera-pick-focus-active")
+    } else {
+        state.catalog.get("camera-pick-focus")
+    };
+    if ui.selectable_label(state.picking_focus, label).clicked() {
+        state.picking_focus = !state.picking_focus;
     }
 }
 
@@ -21964,10 +22110,10 @@ fn draw_preferences_contents(
                                 }
                                 if resp.drag_stopped() || resp.lost_focus() {
                                     if let Some(path) = crate::prefs::viewport_path() {
-                                        let _ = crate::prefs::save_viewport(
+                                        let _ = crate::prefs::save_viewport_view(
                                             &path,
                                             state.resolution_scale,
-                                            state.punchy,
+                                            state.view_transform,
                                             state.trace_when_still,
                                             state.studio_preset,
                                         );
@@ -21975,10 +22121,32 @@ fn draw_preferences_contents(
                                 }
                             });
                             ui.add_space(6.0);
-                            let punchy = ui
-                                .checkbox(&mut state.punchy, state.catalog.get("prefs-punchy"))
-                                .on_hover_text(state.catalog.get("prefs-punchy-desc"))
-                                .changed();
+                            let mut vt_changed = false;
+                            ui.horizontal(|ui| {
+                                ui.label(state.catalog.get("prefs-view-transform"))
+                                    .on_hover_text(state.catalog.get("prefs-view-transform-desc"));
+                                let current_label = state
+                                    .catalog
+                                    .get(&format!("view-transform-{}", state.view_transform.id()));
+                                egui::ComboBox::from_id_salt("prefs-view-transform")
+                                    .selected_text(current_label)
+                                    .show_ui(ui, |ui| {
+                                        for vt in kreate_math::ViewTransform::ALL {
+                                            let label = state
+                                                .catalog
+                                                .get(&format!("view-transform-{}", vt.id()));
+                                            if ui
+                                                .selectable_label(state.view_transform == vt, label)
+                                                .clicked()
+                                            {
+                                                state.view_transform = vt;
+                                                state.punchy =
+                                                    vt == kreate_math::ViewTransform::AgXPunchy;
+                                                vt_changed = true;
+                                            }
+                                        }
+                                    });
+                            });
                             let still = ui
                                 .checkbox(
                                     &mut state.trace_when_still,
@@ -21986,12 +22154,12 @@ fn draw_preferences_contents(
                                 )
                                 .on_hover_text(state.catalog.get("prefs-trace-when-still-desc"))
                                 .changed();
-                            if punchy || still {
+                            if vt_changed || still {
                                 if let Some(path) = crate::prefs::viewport_path() {
-                                    let _ = crate::prefs::save_viewport(
+                                    let _ = crate::prefs::save_viewport_view(
                                         &path,
                                         state.resolution_scale,
-                                        state.punchy,
+                                        state.view_transform,
                                         state.trace_when_still,
                                         state.studio_preset,
                                     );
@@ -24440,15 +24608,16 @@ mod ribbon {
 /// tab's choice, and the connector's.
 pub fn choose_environment(state: &mut ShellState, room: kreate_render::studio::Preset) {
     state.studio_preset = room;
+    state.custom_sky = false;
     // A room chosen is in place of a file.
     if state.environment_file.is_some() {
         choose_environment_file(state, None);
     }
     if let Some(path) = crate::prefs::viewport_path() {
-        let _ = crate::prefs::save_viewport(
+        let _ = crate::prefs::save_viewport_view(
             &path,
             state.resolution_scale,
-            state.punchy,
+            state.view_transform,
             state.trace_when_still,
             room,
         );

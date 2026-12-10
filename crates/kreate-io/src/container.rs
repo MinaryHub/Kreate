@@ -1145,6 +1145,10 @@ pub struct CameraRecord {
     /// The ±EV dial, in stops.
     #[serde(default)]
     pub exposure_compensation: f64,
+    #[serde(default)]
+    pub shift_x: f64,
+    #[serde(default)]
+    pub shift_y: f64,
     /// Whether the exposure is metered off the scene.
     ///
     /// Defaulted to *on*, which is what a file written before this existed
@@ -2200,6 +2204,8 @@ pub fn write_to<W: Write + Seek>(
                 shutter: camera.shutter,
                 iso: camera.iso,
                 exposure_compensation: camera.exposure_compensation,
+                shift_x: camera.shift_x,
+                shift_y: camera.shift_y,
                 auto_exposure: camera.auto_exposure,
                 extra: BTreeMap::new(),
             })
@@ -3012,6 +3018,8 @@ fn read_as_written_inner<R: Read + Seek>(
             shutter: record.shutter,
             iso: record.iso,
             exposure_compensation: record.exposure_compensation,
+            shift_x: record.shift_x,
+            shift_y: record.shift_y,
         };
         camera_ids.push(document.restore_camera(camera, kreate_scene::Uid::from_raw(record.uid)));
     }

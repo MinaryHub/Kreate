@@ -14,6 +14,8 @@ struct Params {
     // x: the exposure in stops, y: how strong, z: the threshold, once
     // exposed (1 is white), w: the knee.
     settings: vec4<f32>,
+    // x: anamorphic horizontal stretch (0..1)
+    extra: vec4<f32>,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -48,7 +50,6 @@ fn tap(uv: vec2<f32>) -> vec3<f32> {
 @fragment
 fn bloom_prefilter(in: Out) -> @location(0) vec4<f32> {
     let f = in.clip.xy / level_size(0u);
-    // Into the picture's own coordinates: the region within the allocation.
     let scale = params.region / params.alloc;
     let texel = 1.0 / params.alloc;
     let uv = f * scale;
@@ -59,7 +60,6 @@ fn bloom_prefilter(in: Out) -> @location(0) vec4<f32> {
         c += tap(min(uv + o, limit));
     }
     c *= 0.25;
-    // Exposed, thresholded with a soft knee, and back to scene units.
     let gain = exp2(params.settings.x);
     let bright = max(max(c.r, c.g), c.b) * gain;
     let t = params.settings.z;
@@ -83,11 +83,14 @@ fn bloom_down(in: Out) -> @location(0) vec4<f32> {
     return vec4<f32>(c / 8.0, 1.0);
 }
 
-// Chain image `level + 1` added into `level`: a tent of eight taps.
+// Chain image `level + 1` added into `level`: a tent of eight taps with
+// optional horizontal anamorphic streak stretch (`params.extra.x`).
 @fragment
 fn bloom_up(in: Out) -> @location(0) vec4<f32> {
     let uv = in.clip.xy / level_size(in.level);
-    let texel = 0.5 / level_size(in.level + 1u);
+    let anam = clamp(params.extra.x, 0.0, 1.0);
+    let stretch = vec2<f32>(1.0 + anam * 2.5, 1.0 - anam * 0.65);
+    let texel = (0.5 / level_size(in.level + 1u)) * stretch;
     var c = vec3<f32>(0.0);
     c += tap(uv + vec2<f32>(-2.0, 0.0) * texel);
     c += tap(uv + vec2<f32>(2.0, 0.0) * texel);

@@ -20,6 +20,15 @@ use; `scripts/release.sh` turns that section into the next release.
   - Added `NodeKind::Bevel` (`"bevel"`) with ray-traced same-instance local normal rounding (`pt_bevel_normal`) so sharp mechanical CAD edges catch realistic studio specular highlights without modifying mesh topology.
 - **Shadow Catcher Material (`SurfaceLayers::shadow_catcher`, `PtSurface::shadow_catcher`, `pathtrace.wgsl`)**:
   - Any mesh can act as a physical shadow catcher over backdrop/HDRI backgrounds or output a pure shadow-density alpha matte when rendering with transparent backgrounds, while preserving indirect bounce fill onto hero objects.
+- **Display View Transform Suite (`agx.rs`, `agx.wgsl`, `display.rs`, `prefs.rs`, `shell.rs`)**:
+  - Expanded colour management to 6 display transforms with full CPU↔WGSL parity and preference persistence: **AgX (Neutral)**, **AgX Punchy**, **AgX High Contrast**, **Khronos PBR Neutral** (product/CAD hue accuracy), **ACES 2.0 Filmic**, and **Standard (sRGB)**.
+- **Real-Time Optical Post-Processing & Colour Grading (`optics.rs`, `optics.wgsl`, `bloom.rs`, `viewport.rs`, `shell.rs`)**:
+  - Added a single-pass scene-linear HDR optical pass with **16-tap Bokeh Depth of Field**, **Anamorphic Bloom glare stretch**, radial **Chromatic Aberration**, **Optical Vignette**, **Film Grain**, and **Contrast / Saturation / Lift-Gamma-Gain** grading (automatically skipped at zero GPU cost when neutral).
+- **Interactive Physical Sky (`studio.rs`, `scenelights.rs`, `shell.rs`, `main.rs`)**:
+  - Added Nishita-style altitude density falloff, ozone absorption, dust/turbidity, sun elevation/azimuth, and sun disc controls with synchronized shadow-casting sunlight.
+- **Real-Time Lookdev & Camera Completeness (`shadow.rs`, `shading.wgsl`, `ssr.wgsl`, `rendered.wgsl`, `camera.rs`, `container.rs`, `shell.rs`)**:
+  - Added **CSM world-space texel snapping**, **15% parallel cascade cross-fading**, and **32 desktop shadow slots**; upgraded real-time SSR to **temporally jittered rough-cone GGX reflections** (up to roughness `0.85`) and **frosted real-time glass** (`through_glass` 7-tap Vogel disc blur + exact IOR Schlick Fresnel).
+  - Added architectural **Tilt-Shift Lens (`shift_x`, `shift_y`)** with `.kreate` persistence, exposed `sensor_fit`, `clip_near`, `clip_far`, and `shutter` in Camera Inspector, and added a 1-click **Viewport Focus Eyedropper** (`Pick Focus in Viewport`).
 
 ### Changed
 
