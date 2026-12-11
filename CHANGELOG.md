@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-11
+
 ### Added
 
 - **OpenPBR Surface Extensions (`brdf.rs`, `brdf.wgsl`, `kreate-scene`, `kreate-shader`)**:
@@ -1778,7 +1780,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.25.2...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.0...HEAD
+[0.26.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.0
 [0.25.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.25.2
 [0.25.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.25.1
 [0.25.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.25.0
