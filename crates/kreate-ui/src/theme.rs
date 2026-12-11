@@ -343,6 +343,12 @@ impl Theme {
         visuals.window_stroke = Stroke::new(1.0, self.border);
         visuals.window_corner_radius = CornerRadius::same(10);
         visuals.menu_corner_radius = CornerRadius::same(8);
+        visuals.popup_shadow = egui::epaint::Shadow {
+            offset: [0, if self.dark() { 6 } else { 5 }],
+            blur: if self.dark() { 18 } else { 16 },
+            spread: 0,
+            color: Color32::from_black_alpha(if self.dark() { 145 } else { 42 }),
+        };
 
         visuals.widgets.noninteractive = widget(self.base, self.base, self.border, self.text_dim);
         visuals.widgets.inactive = widget(self.raised, self.raised, self.border, self.text);
@@ -359,7 +365,12 @@ impl Theme {
             self.accent,
             self.text,
         );
-        visuals.widgets.open = widget(self.sunken, self.sunken, self.border_strong, self.text);
+        visuals.widgets.open = widget(
+            self.accent_wash,
+            self.accent_wash,
+            self.accent.gamma_multiply(0.55),
+            self.text,
+        );
 
         visuals.selection = egui::style::Selection {
             bg_fill: self.accent_wash,

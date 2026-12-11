@@ -54,46 +54,319 @@ pub struct Group {
     pub entries: Vec<Entry>,
 }
 
-/// Draws a command as a button with its shortcut and tooltip.
-///
-/// The shortcut goes on the right of the row in a dimmer colour, which is where
-/// every application in this category puts it and therefore where the eye
-/// already looks.
-///
-/// Returns the row's response and whether it was chosen. Both, because the
-/// button inside the row takes a click on its label for itself: the row's own
-/// response never sees it, and a menu that asked only the row ran nothing
-/// when its name was clicked — which is where everyone clicks.
-pub fn command_button(ui: &mut egui::Ui, info: &CommandInfo, wide: bool) -> (egui::Response, bool) {
-    let shown = ui.scope(|ui| {
-        if wide {
-            // A menu row fills the popup so the shortcut can sit at its far
-            // edge. The popup's own width is what bounds it — see
-            // `MENU_WIDTH` in the shell — because an unconstrained row
-            // stretches to the window and takes the shortcut with it.
-            ui.set_min_width(ui.available_width());
-        }
-        ui.horizontal(|ui| {
-            let clicked = ui.button(&info.name).clicked();
-            if !info.shortcut.is_empty() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(&info.shortcut);
-                });
-            }
-            clicked
-        })
-        .inner
-    });
-    let button_clicked = shown.inner;
-    let response = shown.response;
+/// Applies a consistent, refined visual style to an open dropdown or context
+/// menu popup: transparent idle rows, rounded accent-wash hover highlight,
+/// subtle spacing, and comfortable minimum width.
+pub fn style_menu_popup(ui: &mut egui::Ui, touch: bool) {
+    let theme = crate::theme::from_ui(ui);
+    ui.set_min_width(if touch { 264.0 } else { 228.0 });
+    let spacing = ui.spacing_mut();
+    spacing.item_spacing = egui::vec2(6.0, 2.0);
+    spacing.button_padding = if touch {
+        egui::vec2(12.0, 7.0)
+    } else {
+        egui::vec2(10.0, 4.0)
+    };
+    spacing.interact_size.y = if touch { 36.0 } else { 26.0 };
 
-    // The whole row is the hover target, not just the button: a user pointing at
-    // the shortcut is pointing at the command.
-    let response = response.interact(egui::Sense::click());
-    if info.has_tooltip() {
-        response.clone().on_hover_text(info.tooltip());
+    let w = &mut ui.visuals_mut().widgets;
+    let r = egui::CornerRadius::same(5);
+    w.inactive.bg_fill = egui::Color32::TRANSPARENT;
+    w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    w.inactive.bg_stroke = egui::Stroke::NONE;
+    w.inactive.corner_radius = r;
+
+    w.hovered.bg_fill = theme.accent_wash;
+    w.hovered.weak_bg_fill = theme.accent_wash;
+    w.hovered.bg_stroke = egui::Stroke::NONE;
+    w.hovered.corner_radius = r;
+
+    w.active.bg_fill = theme.accent.gamma_multiply(0.28);
+    w.active.weak_bg_fill = theme.accent.gamma_multiply(0.28);
+    w.active.bg_stroke = egui::Stroke::NONE;
+    w.active.corner_radius = r;
+
+    w.open.bg_fill = theme.accent_wash;
+    w.open.weak_bg_fill = theme.accent_wash;
+    w.open.bg_stroke = egui::Stroke::NONE;
+    w.open.corner_radius = r;
+}
+
+/// Subtle inset horizontal divider between menu sections.
+pub fn menu_separator(ui: &mut egui::Ui) {
+    let theme = crate::theme::from_ui(ui);
+    let width = ui.available_width().max(64.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 9.0), egui::Sense::hover());
+    let y = rect.center().y.round();
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left() + 8.0, y),
+            egui::pos2(rect.right() - 8.0, y),
+        ],
+        egui::Stroke::new(1.0, theme.border.gamma_multiply(0.85)),
+    );
+}
+
+/// Compact section header inside a grouped menu or popover.
+pub fn menu_section_header(ui: &mut egui::Ui, title: &str) {
+    let theme = crate::theme::from_ui(ui);
+    let width = ui.available_width().max(64.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
+    let font = egui::FontId::proportional(11.0);
+    ui.painter().text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        font,
+        theme.text_dim,
+    );
+}
+
+/// Paints a right-aligned monospace keycap badge for a menu shortcut and
+/// returns its occupied width (including left gap).
+fn paint_shortcut_badge(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    shortcut: &str,
+    theme: &crate::theme::Theme,
+    hovered: bool,
+    enabled: bool,
+) -> f32 {
+    if shortcut.is_empty() {
+        return 0.0;
     }
-    let chosen = button_clicked || response.clicked();
+    let font = egui::FontId::monospace(10.5);
+    let text_color = if !enabled {
+        theme.text_dim.gamma_multiply(0.45)
+    } else if hovered {
+        theme.text
+    } else {
+        theme.text_dim
+    };
+    let galley = painter.layout_no_wrap(shortcut.to_string(), font, text_color);
+    let pad_x = 5.0;
+    let badge_w = galley.size().x + pad_x * 2.0;
+    let badge_h = (galley.size().y + 4.0).clamp(16.0, (rect.height() - 6.0).max(16.0));
+    let badge_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            rect.right() - 8.0 - badge_w,
+            rect.center().y - badge_h * 0.5,
+        ),
+        egui::vec2(badge_w, badge_h),
+    );
+    let bg = if hovered && enabled {
+        theme.raised.gamma_multiply(0.95)
+    } else {
+        theme.sunken.gamma_multiply(0.85)
+    };
+    let stroke = if hovered && enabled {
+        theme.accent.gamma_multiply(0.45)
+    } else {
+        theme.border.gamma_multiply(0.85)
+    };
+    painter.rect(
+        badge_rect,
+        4.0,
+        bg,
+        egui::Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(
+            badge_rect.left() + pad_x,
+            badge_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        text_color,
+    );
+    badge_w + 16.0
+}
+
+/// Full-width styled menu row with transparent idle state, rounded hover
+/// highlight with left accent bar, and right-aligned monospace shortcut keycap.
+pub fn menu_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    wide: bool,
+) -> egui::Response {
+    let theme = crate::theme::from_ui(ui);
+    let row_h = ui.spacing().interact_size.y.clamp(24.0, 40.0);
+    let label_font = egui::TextStyle::Button.resolve(ui.style());
+    let label_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), label_font.clone(), theme.text)
+        .size()
+        .x;
+    let shortcut_w = if shortcut.is_empty() {
+        0.0
+    } else {
+        ui.painter()
+            .layout_no_wrap(
+                shortcut.to_string(),
+                egui::FontId::monospace(10.5),
+                theme.text_dim,
+            )
+            .size()
+            .x
+            + 28.0
+    };
+    let needed_w = label_w + shortcut_w + 22.0;
+    let row_w = if wide {
+        ui.available_width().max(needed_w)
+    } else {
+        needed_w.max(ui.available_width())
+    };
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(row_w, row_h), sense);
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let hovered = enabled && (response.hovered() || response.has_focus());
+        if enabled && response.is_pointer_button_down_on() {
+            painter.rect_filled(rect, 5.0, theme.accent.gamma_multiply(0.28));
+        } else if hovered {
+            painter.rect_filled(rect, 5.0, theme.accent_wash);
+        }
+        if hovered {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 1.5, rect.top() + 4.5),
+                egui::pos2(rect.left() + 4.0, rect.bottom() - 4.5),
+            );
+            painter.rect_filled(bar, 1.5, theme.accent);
+        }
+
+        let badge_space = paint_shortcut_badge(painter, rect, shortcut, &theme, hovered, enabled);
+        let text_color = if enabled {
+            theme.text
+        } else {
+            theme.text_dim.gamma_multiply(0.55)
+        };
+        let label_left = rect.left() + 10.0;
+        let max_label_w = (rect.right() - badge_space - 8.0 - label_left).max(20.0);
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(label_left, rect.top()),
+            egui::pos2(label_left + max_label_w, rect.bottom()),
+        );
+        let galley = painter.layout_no_wrap(label.to_string(), label_font, text_color);
+        painter.with_clip_rect(clip).galley(
+            egui::pos2(label_left, rect.center().y - galley.size().y * 0.5),
+            galley,
+            text_color,
+        );
+    }
+    response
+}
+
+/// Full-width styled menu toggle row (checkbox + label + optional right-aligned
+/// shortcut keycap) for viewport overlay and option popovers.
+pub fn menu_toggle_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    shortcut: &str,
+    checked: bool,
+) -> egui::Response {
+    let theme = crate::theme::from_ui(ui);
+    let row_h = ui.spacing().interact_size.y.clamp(24.0, 40.0);
+    let label_font = egui::TextStyle::Button.resolve(ui.style());
+    let label_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), label_font.clone(), theme.text)
+        .size()
+        .x;
+    let shortcut_w = if shortcut.is_empty() {
+        0.0
+    } else {
+        ui.painter()
+            .layout_no_wrap(
+                shortcut.to_string(),
+                egui::FontId::monospace(10.5),
+                theme.text_dim,
+            )
+            .size()
+            .x
+            + 28.0
+    };
+    let row_w = ui.available_width().max(label_w + shortcut_w + 42.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let hovered = response.hovered() || response.has_focus();
+        if response.is_pointer_button_down_on() {
+            painter.rect_filled(rect, 5.0, theme.accent.gamma_multiply(0.28));
+        } else if hovered {
+            painter.rect_filled(rect, 5.0, theme.accent_wash);
+        }
+
+        // Vector checkbox on the left.
+        let box_side = 14.0;
+        let box_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 16.0, rect.center().y),
+            egui::vec2(box_side, box_side),
+        );
+        if checked {
+            painter.rect_filled(box_rect, 3.5, theme.accent);
+            let check_color = if theme.dark() {
+                egui::Color32::from_rgb(18, 20, 24)
+            } else {
+                egui::Color32::WHITE
+            };
+            let stroke = egui::Stroke::new(1.8, check_color);
+            let p0 = egui::pos2(box_rect.left() + 3.2, box_rect.center().y + 0.3);
+            let p1 = egui::pos2(box_rect.center().x - 0.8, box_rect.bottom() - 3.4);
+            let p2 = egui::pos2(box_rect.right() - 2.8, box_rect.top() + 3.4);
+            painter.line_segment([p0, p1], stroke);
+            painter.line_segment([p1, p2], stroke);
+        } else {
+            let stroke_col = if hovered {
+                theme.text_dim
+            } else {
+                theme.control_edge
+            };
+            painter.rect(
+                box_rect,
+                3.5,
+                theme.sunken,
+                egui::Stroke::new(1.0, stroke_col),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let badge_space = paint_shortcut_badge(painter, rect, shortcut, &theme, hovered, true);
+        let label_left = box_rect.right() + 8.0;
+        let max_label_w = (rect.right() - badge_space - 8.0 - label_left).max(20.0);
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(label_left, rect.top()),
+            egui::pos2(label_left + max_label_w, rect.bottom()),
+        );
+        let galley = painter.layout_no_wrap(label.to_string(), label_font, theme.text);
+        painter.with_clip_rect(clip).galley(
+            egui::pos2(label_left, rect.center().y - galley.size().y * 0.5),
+            galley,
+            theme.text,
+        );
+    }
+    response
+}
+
+/// Draws a command as a full-width styled menu row with its shortcut keycap
+/// and tooltip.
+///
+/// The shortcut goes on the right of the row in a subtle monospace keycap
+/// badge, which is where every application in this category puts it and
+/// therefore where the eye already looks.
+pub fn command_button(ui: &mut egui::Ui, info: &CommandInfo, wide: bool) -> (egui::Response, bool) {
+    let response = menu_row(ui, &info.name, &info.shortcut, true, wide);
+    let response = if info.has_tooltip() {
+        response.on_hover_text(info.tooltip())
+    } else {
+        response
+    };
+    let chosen = response.clicked();
     (response, chosen)
 }
 
@@ -145,19 +418,22 @@ pub fn choose(entry: &Entry, queue: &mut CommandQueue) {
 pub fn menu_body(ui: &mut egui::Ui, groups: &[Group], queue: &mut CommandQueue) -> bool {
     let mut chosen = false;
     let max_h = (ui.ctx().content_rect().height() - 48.0).max(200.0);
+    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
     egui::ScrollArea::vertical()
         .id_salt("context-menu-scroll")
         .max_height(max_h)
         .show(ui, |ui| {
-            for (index, group) in groups.iter().enumerate() {
+            let mut drew_any = false;
+            for group in groups {
                 if group.entries.is_empty() {
                     continue;
                 }
-                if index > 0 {
-                    ui.separator();
+                if drew_any {
+                    menu_separator(ui);
                 }
+                drew_any = true;
                 if !group.title.is_empty() {
-                    ui.weak(&group.title);
+                    menu_section_header(ui, &group.title);
                 }
                 for entry in &group.entries {
                     let (_, clicked) = command_button(ui, &entry.info, true);

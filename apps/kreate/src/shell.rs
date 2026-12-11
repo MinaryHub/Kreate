@@ -5094,19 +5094,31 @@ fn menu_item_enabled(
     for (name, value) in params {
         map.set(name, value.clone());
     }
+    let shortcut = menu_shortcut(state, id, &map);
     let tooltip = menu_tooltip(state, id, &map);
-    let response = ui.add_enabled(enabled, egui::Button::new(label));
+    let response = kreate_ui::context_menu::menu_row(ui, label, &shortcut, enabled, true);
     let response = if tooltip.is_empty() {
         response
     } else {
         response.on_hover_text(kreate_ui::text::wrap_tooltip(ui, &tooltip))
     };
-    if response.clicked() {
+    if enabled && response.clicked() {
         ui.close();
         true
     } else {
         false
     }
+}
+
+/// The shortcut label bound to a menu entry, if any.
+fn menu_shortcut(state: &ShellState, id: &str, map: &PropertyMap) -> String {
+    let variant = kreate_ui::command_info::variant_id(id, map);
+    state
+        .command_info
+        .get(&variant)
+        .or_else(|| state.command_info.get(id))
+        .map(|info| info.shortcut.clone())
+        .unwrap_or_default()
 }
 
 /// What a menu entry's tooltip says: its description and its key.
@@ -5118,20 +5130,14 @@ fn menu_tooltip(state: &ShellState, id: &str, map: &PropertyMap) -> String {
         .find(|key| state.catalog.has(key))
         .map(|key| state.catalog.format(&key, TextKind::Tooltip, &[]))
         .unwrap_or_default();
-    let shortcut = state
-        .command_info
-        .get(&variant)
-        .or_else(|| state.command_info.get(id))
-        .map(|info| info.shortcut.clone())
-        .unwrap_or_default();
-    let tooltip = match (description.is_empty(), shortcut.is_empty()) {
+    let shortcut = menu_shortcut(state, id, map);
+    match (description.is_empty(), shortcut.is_empty()) {
         (true, true) => String::new(),
         (false, true) => description,
         (true, false) => shortcut,
         // i18n-exempt: a translated sentence over a key name
         (false, false) => format!("{description}\n{shortcut}"),
-    };
-    tooltip
+    }
 }
 
 // --- the menus, as data ------------------------------------------------------
@@ -5862,6 +5868,7 @@ pub fn flatten(menus: &[TopMenu]) -> Vec<(String, MenuEntry)> {
 
 /// Draws a tree into an open menu.
 fn draw_nodes(ui: &mut Ui, state: &mut ShellState, l: &Labels, nodes: &[MenuNode]) {
+    kreate_ui::context_menu::style_menu_popup(ui, state.touch);
     for node in nodes {
         match node {
             MenuNode::Entry(e) => {
@@ -5873,7 +5880,7 @@ fn draw_nodes(ui: &mut Ui, state: &mut ShellState, l: &Labels, nodes: &[MenuNode
                 ui.menu_button(label, |ui| draw_nodes(ui, state, l, children));
             }
             MenuNode::Separator => {
-                ui.separator();
+                kreate_ui::context_menu::menu_separator(ui);
             }
             MenuNode::Recover => draw_recover_menu(ui, state, l),
             MenuNode::Recent => draw_recent_menu(ui, state, l),
@@ -5887,6 +5894,7 @@ fn draw_nodes(ui: &mut Ui, state: &mut ShellState, l: &Labels, nodes: &[MenuNode
 /// to just after it; "Original" is before the first.
 fn draw_undo_history(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
     ui.menu_button(&l.undo_history, |ui| {
+        kreate_ui::context_menu::style_menu_popup(ui, state.touch);
         let at = state.history_at;
         // The most recent at the bottom, as in Blender, and only the last
         // several dozen — a history of thousands is not a menu.
@@ -6780,75 +6788,126 @@ fn draw_shading_pills(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
 fn draw_overlays_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
     let on = state.view_status.overlays;
     ui.menu_button(&l.overlays, |ui| {
-        for (op, label, checked) in [
-            ("view.toggle_grid", &l.overlay_grid, on.grid),
+        kreate_ui::context_menu::style_menu_popup(ui, state.touch);
+        let empty = PropertyMap::new();
+        type OverlayItem<'a> = (&'a str, &'a str, bool);
+        let sections: [(&str, &[OverlayItem<'_>]); 3] = [
             (
-                "view.toggle_ground_shadow",
-                &l.overlay_ground_shadow,
-                on.ground_shadow,
-            ),
-            ("view.toggle_wireframe", &l.overlay_wireframe, on.wireframe),
-            (
-                "view.toggle_face_orientation",
-                &l.overlay_face_orientation,
-                on.face_orientation,
-            ),
-            (
-                "view.toggle_statistics",
-                &l.overlay_statistics,
-                on.statistics,
-            ),
-            (
-                "view.toggle_dimensions",
-                &l.overlay_dimensions,
-                on.dimensions,
-            ),
-            ("view.toggle_cursor", &l.overlay_cursor, on.cursor),
-            ("view.toggle_ao", &l.overlay_ao, on.ambient_occlusion),
-            ("view.toggle_xray", &l.overlay_xray, on.xray),
-            ("view.toggle_outline", &l.overlay_outline, on.outline),
-            ("view.toggle_bloom", &l.overlay_bloom, on.bloom),
-            (
-                "view.toggle_reflections",
-                &l.overlay_reflections,
-                on.reflections,
+                "overlay-section-geometry",
+                &[
+                    (
+                        "view.toggle_wireframe",
+                        l.overlay_wireframe.as_str(),
+                        on.wireframe,
+                    ),
+                    ("view.toggle_xray", l.overlay_xray.as_str(), on.xray),
+                    (
+                        "view.toggle_face_orientation",
+                        l.overlay_face_orientation.as_str(),
+                        on.face_orientation,
+                    ),
+                    (
+                        "view.toggle_outline",
+                        l.overlay_outline.as_str(),
+                        on.outline,
+                    ),
+                    (
+                        "view.toggle_textures",
+                        l.overlay_textures.as_str(),
+                        on.textures,
+                    ),
+                ],
             ),
             (
-                "view.toggle_contact_shadows",
-                &l.overlay_contact_shadows,
-                on.contact_shadows,
+                "overlay-section-guides",
+                &[
+                    ("view.toggle_grid", l.overlay_grid.as_str(), on.grid),
+                    (
+                        "view.toggle_ground_shadow",
+                        l.overlay_ground_shadow.as_str(),
+                        on.ground_shadow,
+                    ),
+                    ("view.toggle_cursor", l.overlay_cursor.as_str(), on.cursor),
+                    (
+                        "view.toggle_statistics",
+                        l.overlay_statistics.as_str(),
+                        on.statistics,
+                    ),
+                    (
+                        "view.toggle_dimensions",
+                        l.overlay_dimensions.as_str(),
+                        on.dimensions,
+                    ),
+                ],
             ),
             (
-                "view.toggle_path_trace",
-                &l.overlay_path_trace,
-                on.path_trace,
+                "overlay-section-shading",
+                &[
+                    (
+                        "view.toggle_ao",
+                        l.overlay_ao.as_str(),
+                        on.ambient_occlusion,
+                    ),
+                    ("view.toggle_bloom", l.overlay_bloom.as_str(), on.bloom),
+                    (
+                        "view.toggle_reflections",
+                        l.overlay_reflections.as_str(),
+                        on.reflections,
+                    ),
+                    (
+                        "view.toggle_contact_shadows",
+                        l.overlay_contact_shadows.as_str(),
+                        on.contact_shadows,
+                    ),
+                    (
+                        "view.toggle_path_trace",
+                        l.overlay_path_trace.as_str(),
+                        on.path_trace,
+                    ),
+                ],
             ),
-            ("view.toggle_textures", &l.overlay_textures, on.textures),
-        ] {
-            // A check box per setting, as Blender's popover: what is on is
-            // readable without toggling it to find out. The menu stays open,
-            // so several can be set in one visit.
-            let mut ticked = checked;
-            let tip = menu_tooltip(state, op, &PropertyMap::new());
-            let response = ui.checkbox(&mut ticked, label.as_str());
-            let response = if tip.is_empty() {
-                response
-            } else {
-                response.on_hover_text(kreate_ui::text::wrap_tooltip(ui, &tip))
-            };
-            if response.clicked() {
-                state.queue.dispatch(op, PropertyMap::new());
+        ];
+        for (idx, (heading_key, items)) in sections.iter().enumerate() {
+            if idx > 0 {
+                kreate_ui::context_menu::menu_separator(ui);
+            }
+            kreate_ui::context_menu::menu_section_header(ui, &state.catalog.get(heading_key));
+            for &(op, label, checked) in *items {
+                let shortcut = menu_shortcut(state, op, &empty);
+                let tip = menu_tooltip(state, op, &empty);
+                let response =
+                    kreate_ui::context_menu::menu_toggle_row(ui, label, &shortcut, checked);
+                let response = if tip.is_empty() {
+                    response
+                } else {
+                    response.on_hover_text(kreate_ui::text::wrap_tooltip(ui, &tip))
+                };
+                if response.clicked() {
+                    state.queue.dispatch(op, PropertyMap::new());
+                }
             }
         }
-        ui.separator();
-        ui.checkbox(
-            &mut state.show_print_bed,
-            state.catalog.get("print-bed-show"),
-        );
-        ui.checkbox(
-            &mut state.show_touch_bar,
-            state.catalog.get("touch-bar-toggle"),
-        );
+        kreate_ui::context_menu::menu_separator(ui);
+        if kreate_ui::context_menu::menu_toggle_row(
+            ui,
+            &state.catalog.get("print-bed-show"),
+            "",
+            state.show_print_bed,
+        )
+        .clicked()
+        {
+            state.show_print_bed = !state.show_print_bed;
+        }
+        if kreate_ui::context_menu::menu_toggle_row(
+            ui,
+            &state.catalog.get("touch-bar-toggle"),
+            "",
+            state.show_touch_bar,
+        )
+        .clicked()
+        {
+            state.show_touch_bar = !state.show_touch_bar;
+        }
     });
 }
 
@@ -13715,7 +13774,7 @@ fn mesh_menus(l: &Labels, select_mode: u32) -> Vec<TopMenu> {
 /// Fixed rather than fitted to the longest row: a menu that changes width with
 /// its contents moves its own shortcut column every time the mode changes, and
 /// the column is what the eye tracks.
-const MENU_WIDTH: f32 = 220.0;
+const MENU_WIDTH: f32 = 248.0;
 
 /// Draws the right-click menu, if one is open.
 ///
@@ -13735,6 +13794,7 @@ fn draw_context_menu(ui: &mut egui::Ui, state: &mut ShellState, viewport: egui::
         return;
     }
     let mut close = false;
+    let theme = kreate_ui::theme::from_ui(ui);
     let shown = egui::Area::new(egui::Id::new("viewport-context-menu"))
         .order(egui::Order::Foreground)
         .fixed_pos(at)
@@ -13742,22 +13802,25 @@ fn draw_context_menu(ui: &mut egui::Ui, state: &mut ShellState, viewport: egui::
         // not put half the menu off screen where it cannot be read or reached.
         .constrain_to(viewport)
         .show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                // Bounded, or the popup takes every pixel to the right of where
-                // it opened: the rows lay out right-to-left to put each shortcut
-                // at the far edge, and "the far edge" of an unconstrained area is
-                // the edge of the window. The first picture of this menu had its
-                // shortcuts six hundred pixels from their labels.
-                ui.set_max_width(MENU_WIDTH);
-                ui.set_min_width(MENU_WIDTH);
-                if kreate_ui::context_menu::menu_body(
-                    ui,
-                    &state.context_menu.groups,
-                    &mut state.queue,
-                ) {
-                    close = true;
-                }
-            });
+            egui::Frame::popup(ui.style())
+                .inner_margin(egui::Margin::symmetric(6, 6))
+                .stroke(egui::Stroke::new(1.0, theme.border_strong))
+                .show(ui, |ui| {
+                    // Bounded, or the popup takes every pixel to the right of where
+                    // it opened: the rows lay out right-to-left to put each shortcut
+                    // at the far edge, and "the far edge" of an unconstrained area is
+                    // the edge of the window. The first picture of this menu had its
+                    // shortcuts six hundred pixels from their labels.
+                    ui.set_max_width(MENU_WIDTH);
+                    ui.set_min_width(MENU_WIDTH);
+                    if kreate_ui::context_menu::menu_body(
+                        ui,
+                        &state.context_menu.groups,
+                        &mut state.queue,
+                    ) {
+                        close = true;
+                    }
+                });
         });
 
     // A press anywhere else dismisses it, which is what every menu everywhere
@@ -14000,21 +14063,61 @@ fn draw_select_band(ui: &mut Ui, state: &ShellState, viewport: egui::Rect) {
     }
 
     let painter = ui.painter().with_clip_rect(viewport);
-    // Warm for adding, cool for removing, so which one is happening is visible
-    // without reading the modifier keys off your own hand.
+    // Left-to-right = enclosed (window) selection: solid accent box.
+    // Right-to-left = crossing selection: dashed green box.
+    // Ctrl-deselect keeps the cool info tint in both directions.
+    let crossing = to.x < from.x;
     let theme = kreate_ui::theme::from_ui(ui);
     let colour = if state.select_band_deselect {
         theme.info
+    } else if crossing {
+        theme.axis_y
     } else {
         theme.accent
     };
     painter.rect_filled(band, 0.0, colour.gamma_multiply(0.12));
-    painter.rect_stroke(
-        band,
-        0.0,
-        egui::Stroke::new(1.0, colour),
-        egui::StrokeKind::Inside,
-    );
+    if crossing {
+        stroke_dashed_rect(&painter, band, egui::Stroke::new(1.25, colour), 5.0, 3.0);
+    } else {
+        painter.rect_stroke(
+            band,
+            0.0,
+            egui::Stroke::new(1.0, colour),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+fn stroke_dashed_rect(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    stroke: egui::Stroke,
+    dash: f32,
+    gap: f32,
+) {
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    let step = (dash + gap).max(1.0);
+    for i in 0..4 {
+        let a = corners[i];
+        let b = corners[(i + 1) % 4];
+        let delta = b - a;
+        let len = delta.length();
+        if len <= 1e-3 {
+            continue;
+        }
+        let dir = delta / len;
+        let mut t = 0.0f32;
+        while t < len {
+            let end = (t + dash).min(len);
+            painter.line_segment([a + dir * t, a + dir * end], stroke);
+            t += step;
+        }
+    }
 }
 
 /// Queues a discard for every offer.
@@ -14074,22 +14177,23 @@ fn draw_connect_menu(ui: &mut Ui, state: &mut ShellState) {
         t("connect-no-connector"),
     );
     ui.menu_button(&title, |ui| {
+        kreate_ui::context_menu::style_menu_popup(ui, state.touch);
         let Some(connector) = crate::claude::find_connector() else {
-            ui.add_enabled(false, egui::Button::new(&missing));
+            kreate_ui::context_menu::menu_row(ui, &missing, "", false, true);
             return;
         };
         for (index, app) in App::ALL.iter().enumerate() {
             let status = app.status(&connector);
             // i18n-exempt: an application's own name
-            let label = match status {
-                Status::Connected => format!("✓ {}  ({connected})", app.name()),
-                Status::Ready => app.name().to_string(),
-                Status::Absent => format!("{}  ({absent})", app.name()),
+            let (label, badge) = match status {
+                Status::Connected => (format!("✓ {}", app.name()), connected.as_str()),
+                Status::Ready => (app.name().to_string(), ""),
+                Status::Absent => (app.name().to_string(), absent.as_str()),
             };
-            let response = ui
-                .add_enabled(status != Status::Absent, egui::Button::new(label))
+            let enabled = status != Status::Absent;
+            let response = kreate_ui::context_menu::menu_row(ui, &label, badge, enabled, true)
                 .on_hover_text(&hint);
-            if response.clicked() {
+            if enabled && response.clicked() {
                 state.queue.push(Command::ConnectApp { index });
                 ui.close();
             }
@@ -14101,8 +14205,9 @@ fn draw_connect_menu(ui: &mut Ui, state: &mut ShellState) {
 /// is no longer there greyed out.
 fn draw_recent_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
     ui.menu_button(&l.file_open_recent, |ui| {
+        kreate_ui::context_menu::style_menu_popup(ui, state.touch);
         if state.recent_files.is_empty() {
-            ui.add_enabled(false, egui::Button::new(&l.recent_none));
+            kreate_ui::context_menu::menu_row(ui, &l.recent_none, "", false, true);
             return;
         }
         let files = state.recent_files.clone();
@@ -14111,17 +14216,18 @@ fn draw_recent_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let response = ui
-                .add_enabled(path.exists(), egui::Button::new(name))
-                .on_hover_text(path.display().to_string())
-                .on_disabled_hover_text(path.display().to_string());
-            if response.clicked() {
+            let exists = path.exists();
+            let response = kreate_ui::context_menu::menu_row(ui, &name, "", exists, true)
+                .on_hover_text(path.display().to_string());
+            if exists && response.clicked() {
                 state.queue.push(Command::OpenPath(path));
                 ui.close();
             }
         }
-        ui.separator();
-        if ui.button(state.catalog.get("recent-clear")).clicked() {
+        kreate_ui::context_menu::menu_separator(ui);
+        if kreate_ui::context_menu::menu_row(ui, &state.catalog.get("recent-clear"), "", true, true)
+            .clicked()
+        {
             state.queue.push(Command::ClearRecent);
             ui.close();
         }
@@ -14130,9 +14236,10 @@ fn draw_recent_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
 
 fn draw_recover_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
     ui.menu_button(&l.recover_menu, |ui| {
+        kreate_ui::context_menu::style_menu_popup(ui, state.touch);
         let count = state.recoverable.len();
         if count == 0 {
-            ui.add_enabled(false, egui::Button::new(&l.recover_none));
+            kreate_ui::context_menu::menu_row(ui, &l.recover_none, "", false, true);
             return;
         }
         let heading = state.catalog.format(
@@ -14140,8 +14247,8 @@ fn draw_recover_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
             TextKind::Ui,
             &[("count", &count.to_string())],
         );
-        ui.label(egui::RichText::new(heading).strong());
-        ui.separator();
+        kreate_ui::context_menu::menu_section_header(ui, &heading);
+        kreate_ui::context_menu::menu_separator(ui);
 
         let row = recovery_row_height(ui);
         // A clone, because the buttons queue commands that will mutate this

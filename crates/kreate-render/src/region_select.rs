@@ -389,6 +389,27 @@ impl RegionSelect {
         self.generation += 1;
     }
 
+    /// Overwrites the GPU preview bitset with an explicit list of element
+    /// indices (e.g. window-filtered or X-ray-augmented results) so the live
+    /// drag highlight matches the final selection rule before the next ID
+    /// reduction runs.
+    pub fn write_bits(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        count: u32,
+        elements: &[u32],
+    ) {
+        self.reserve(device, count.max(1));
+        let mut words = vec![0u32; words_for(count.max(1)) as usize];
+        for &e in elements {
+            if e < count {
+                words[(e / 32) as usize] |= 1u32 << (e % 32);
+            }
+        }
+        queue.write_buffer(&self.bits, 0, bytemuck::cast_slice(&words));
+    }
+
     /// Records the reduction, and the copy that brings the result back.
     ///
     /// `collect` says whether the drag is gathering elements of one object or

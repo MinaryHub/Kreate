@@ -578,6 +578,16 @@ const DRAFT_DIMENSIONS: [&str; 9] = [
     "ordinate_y",
 ];
 
+/// Whether a region drag requires full containment (left-to-right box) or
+/// accepts any crossing/partial overlap (right-to-left box, lasso, circle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectMatch {
+    /// Left-to-right box drag: element must lie wholly inside the box.
+    Enclosed,
+    /// Right-to-left box drag (or lasso/circle): any intersection or touch selects it.
+    Crossing,
+}
+
 impl DragSelect {
     fn shape(&self) -> kreate_render::SelectShape {
         match &self.lasso {
@@ -586,6 +596,16 @@ impl DragSelect {
                 from: self.origin,
                 to: self.current,
             },
+        }
+    }
+
+    /// Left-to-right box drags select enclosed elements; right-to-left box
+    /// drags (and freehand lassos) select anything crossed or touched.
+    fn match_mode(&self) -> SelectMatch {
+        if self.lasso.is_none() && self.current.0 >= self.origin.0 {
+            SelectMatch::Enclosed
+        } else {
+            SelectMatch::Crossing
         }
     }
 }
@@ -13508,6 +13528,14 @@ impl App {
     /// mesh is projected instead: it is in the region if a vertex is, an
     /// edge crosses the region's outline, or the region lies inside a face.
     fn xray_region_objects(&self, shape: &kreate_render::SelectShape) -> Vec<u32> {
+        self.region_objects_matching(shape, SelectMatch::Crossing)
+    }
+
+    fn region_objects_matching(
+        &self,
+        shape: &kreate_render::SelectShape,
+        mode: SelectMatch,
+    ) -> Vec<u32> {
         let Some(region) = self.xray_region(shape) else {
             return Vec::new();
         };
@@ -13516,16 +13544,7 @@ impl App {
             if !self.doc.is_shown(*id) {
                 continue;
             }
-            let px = region.project(mesh, self.doc.world_transform(*id));
-            let hit = px.iter().flatten().any(|p| region.inside(*p))
-                || mesh.edges().iter().any(|[a, b]| {
-                    matches!(
-                        (px[*a as usize], px[*b as usize]),
-                        (Some(a), Some(b)) if region.crosses(a, b)
-                    )
-                })
-                || (0..mesh.num_faces()).any(|f| region.face_holds_anchor(mesh, &px, f));
-            if hit {
+            if region.mesh_matches_object(mesh, self.doc.world_transform(*id), mode) {
                 out.push(shell::object_key(*id));
             }
         }
@@ -13542,6 +13561,14 @@ impl App {
     /// inside; an edge if an end is or it crosses the outline; a face if a
     /// corner is, a side crosses, or the region lies inside it.
     fn xray_region_elements(&self, shape: &kreate_render::SelectShape) -> Vec<u32> {
+        self.region_elements_matching(shape, SelectMatch::Crossing)
+    }
+
+    fn region_elements_matching(
+        &self,
+        shape: &kreate_render::SelectShape,
+        mode: SelectMatch,
+    ) -> Vec<u32> {
         let Some(region) = self.xray_region(shape) else {
             return Vec::new();
         };
@@ -13573,46 +13600,13 @@ impl App {
             else {
                 continue;
             };
-            let px = region.project(mesh, self.doc.world_transform(id));
-            let vert_in: Vec<bool> = px
-                .iter()
-                .map(|p| p.is_some_and(|p| region.inside(p)))
-                .collect();
-            let edge_in = |a: u32, b: u32| {
-                vert_in[a as usize]
-                    || vert_in[b as usize]
-                    || matches!(
-                        (px[a as usize], px[b as usize]),
-                        (Some(a), Some(b)) if region.crosses(a, b)
-                    )
+            let kind = match domain {
+                kreate_render::PickDomain::Vert => kreate_mesh::Domain::Point,
+                kreate_render::PickDomain::Edge => kreate_mesh::Domain::Edge,
+                _ => kreate_mesh::Domain::Face,
             };
-            let (kind, found): (kreate_mesh::Domain, Vec<u32>) = match domain {
-                kreate_render::PickDomain::Vert => (
-                    kreate_mesh::Domain::Point,
-                    (0..vert_in.len() as u32)
-                        .filter(|v| vert_in[*v as usize])
-                        .collect(),
-                ),
-                kreate_render::PickDomain::Edge => (
-                    kreate_mesh::Domain::Edge,
-                    (0..mesh.num_edges())
-                        .filter(|e| {
-                            let [a, b] = mesh.edges()[*e as usize];
-                            edge_in(a, b)
-                        })
-                        .collect(),
-                ),
-                _ => (
-                    kreate_mesh::Domain::Face,
-                    (0..mesh.num_faces())
-                        .filter(|f| {
-                            let ring = mesh.face_verts(*f);
-                            (0..ring.len()).any(|i| edge_in(ring[i], ring[(i + 1) % ring.len()]))
-                                || region.face_holds_anchor(mesh, &px, *f)
-                        })
-                        .collect(),
-                ),
-            };
+            let found =
+                region.mesh_matching_elements(mesh, self.doc.world_transform(id), domain, mode);
             let hidden = kreate_mesh::selection::hidden_flags(mesh, kind);
             out.extend(
                 found
@@ -13631,10 +13625,16 @@ impl App {
         let gfx = self.gfx.as_ref()?;
         let (w, h) = gfx.viewport.render_size();
         let (w, h) = (w.max(1) as f32, h.max(1) as f32);
-        let outline: Vec<Vec2> = match shape {
+        let rect = match shape {
             kreate_render::SelectShape::Box { from, to } => {
                 let (a, b) = (Vec2::new(from.0, from.1), Vec2::new(to.0, to.1));
-                let (lo, hi) = (a.min(b), a.max(b));
+                Some((a.min(b), a.max(b)))
+            }
+            _ => None,
+        };
+        let outline: Vec<Vec2> = match shape {
+            kreate_render::SelectShape::Box { .. } => {
+                let (lo, hi) = rect.expect("box rect");
                 vec![lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)]
             }
             kreate_render::SelectShape::Lasso(path) => {
@@ -13652,6 +13652,7 @@ impl App {
             view_projection: self.camera.view_projection(w as f64 / h as f64),
             eye: self.camera.eye(),
             size: Vec2::new(w, h),
+            rect,
             outline,
             circle,
         })
@@ -15298,18 +15299,44 @@ impl App {
             return;
         };
 
+        let shape = drag.shape();
+        let match_mode = drag.match_mode();
+
         if !self.op_ctx.mode.edits_elements() {
             // The reduction collected object ids, which are the same keys the
             // outliner round-trips — so this goes through the same command, and
             // the same resolution against the *current* document.
-            let mut objects = resolved;
-            if self.xray {
-                for key in self.xray_region_objects(&drag.shape()) {
-                    if !objects.contains(&key) {
-                        objects.push(key);
+            let mut objects = match match_mode {
+                SelectMatch::Enclosed => {
+                    let enclosed = self.region_objects_matching(&shape, SelectMatch::Enclosed);
+                    if self.xray {
+                        enclosed
+                    } else {
+                        let enclosed_set: std::collections::HashSet<u32> =
+                            enclosed.into_iter().collect();
+                        let mesh_keys: std::collections::HashSet<u32> = self
+                            .evaluated
+                            .iter()
+                            .map(|(id, _)| shell::object_key(*id))
+                            .collect();
+                        resolved
+                            .into_iter()
+                            .filter(|k| !mesh_keys.contains(k) || enclosed_set.contains(k))
+                            .collect()
                     }
                 }
-            }
+                SelectMatch::Crossing => {
+                    let mut objects = resolved;
+                    if self.xray {
+                        for key in self.region_objects_matching(&shape, SelectMatch::Crossing) {
+                            if !objects.contains(&key) {
+                                objects.push(key);
+                            }
+                        }
+                    }
+                    objects
+                }
+            };
             if drag.extend || drag.deselect {
                 let existing: Vec<u32> = self
                     .doc
@@ -15338,14 +15365,32 @@ impl App {
             return;
         }
 
-        let mut elements = resolved;
-        if self.xray {
-            for e in self.xray_region_elements(&drag.shape()) {
-                if !elements.contains(&e) {
-                    elements.push(e);
+        let mut elements = match match_mode {
+            SelectMatch::Enclosed => {
+                let enclosed = self.region_elements_matching(&shape, SelectMatch::Enclosed);
+                if self.xray {
+                    enclosed
+                } else {
+                    let enclosed_set: std::collections::HashSet<u32> =
+                        enclosed.into_iter().collect();
+                    resolved
+                        .into_iter()
+                        .filter(|e| enclosed_set.contains(e))
+                        .collect()
                 }
             }
-        }
+            SelectMatch::Crossing => {
+                let mut elements = resolved;
+                if self.xray {
+                    for e in self.region_elements_matching(&shape, SelectMatch::Crossing) {
+                        if !elements.contains(&e) {
+                            elements.push(e);
+                        }
+                    }
+                }
+                elements
+            }
+        };
         // Several meshes: each bit back to its object and its own index.
         let mut objects = Vec::new();
         let mut counts = Vec::new();
@@ -16815,6 +16860,46 @@ impl App {
                 elements: *count,
             })
         });
+        let preview_bits: Option<(u32, Vec<u32>)> =
+            if let (Some((shape, kreate_render::Collect::Elements { count, .. })), Some(drag)) = (
+                &region_request,
+                self.drag_select.as_ref().filter(|d| d.moved),
+            ) {
+                let mode = drag.match_mode();
+                if mode == SelectMatch::Enclosed || self.xray {
+                    let matched = self.region_elements_matching(shape, mode);
+                    let elems = if self.xray {
+                        if mode == SelectMatch::Enclosed {
+                            matched
+                        } else {
+                            let mut combined = self
+                                .gfx
+                                .as_ref()
+                                .and_then(|g| g.region.resolved())
+                                .map(|e| e.to_vec())
+                                .unwrap_or_default();
+                            for e in matched {
+                                if !combined.contains(&e) {
+                                    combined.push(e);
+                                }
+                            }
+                            combined
+                        }
+                    } else {
+                        let allowed: std::collections::HashSet<u32> = matched.into_iter().collect();
+                        self.gfx
+                            .as_ref()
+                            .and_then(|g| g.region.resolved())
+                            .map(|r| r.iter().copied().filter(|e| allowed.contains(e)).collect())
+                            .unwrap_or_default()
+                    };
+                    Some((*count, elems))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
         let Some(gfx) = self.gfx.as_mut() else { return };
 
@@ -17118,6 +17203,10 @@ impl App {
         // One frame of lag on a highlight that follows the pointer is not
         // perceptible, and it is the same trade the id readback ring makes.
         let preview = preview_state;
+        if let Some((count, elems)) = preview_bits {
+            gfx.region
+                .write_bits(&gfx.gpu.device, &gfx.gpu.queue, count, &elems);
+        }
         gfx.viewport.prepare_preview(
             &gfx.gpu.device,
             &gfx.gpu.queue,
@@ -21352,11 +21441,15 @@ impl Splash {
 }
 
 /// A selection region in viewport pixels, and the camera that projects
-/// geometry onto it: what X-ray tests meshes against.
+/// geometry onto it: used for X-ray selection and left-to-right enclosed
+/// vs right-to-left crossing box selection.
 struct XrayRegion {
     view_projection: kreate_math::Mat4,
     eye: kreate_math::DVec3,
     size: kreate_math::Vec2,
+    /// Closed AABB `(min, max)` when the shape is a box, for exact containment
+    /// and Liang-Barsky segment-rect crossing tests.
+    rect: Option<(kreate_math::Vec2, kreate_math::Vec2)>,
     /// A box's or lasso's outline; empty for a circle.
     outline: Vec<kreate_math::Vec2>,
     circle: Option<(kreate_math::Vec2, f32)>,
@@ -21386,14 +21479,20 @@ impl XrayRegion {
     }
 
     fn inside(&self, p: kreate_math::Vec2) -> bool {
+        if let Some((lo, hi)) = self.rect {
+            return p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y;
+        }
         match self.circle {
             Some((c, r)) => p.distance(c) <= r,
             None => in_polygon(&self.outline, p),
         }
     }
 
-    /// Whether the segment `ab` crosses the region's edge.
+    /// Whether the segment `ab` crosses or touches the region.
     fn crosses(&self, a: kreate_math::Vec2, b: kreate_math::Vec2) -> bool {
+        if let Some((lo, hi)) = self.rect {
+            return segment_intersects_rect(a, b, lo, hi);
+        }
         match self.circle {
             Some((c, r)) => {
                 let ab = b - a;
@@ -21426,6 +21525,124 @@ impl XrayRegion {
             mesh.face_verts(f).iter().map(|v| px[*v as usize]).collect();
         ring.is_some_and(|r| in_polygon(&r, anchor))
     }
+
+    /// Tests a whole mesh object under `mode`:
+    /// - [`SelectMatch::Enclosed`]: every vertex lies inside the drag region.
+    /// - [`SelectMatch::Crossing`]: any vertex, edge, or face overlaps the region.
+    fn mesh_matches_object(
+        &self,
+        mesh: &MeshData,
+        world: kreate_math::DAffine3,
+        mode: SelectMatch,
+    ) -> bool {
+        let px = self.project(mesh, world);
+        if px.is_empty() {
+            return false;
+        }
+        match mode {
+            SelectMatch::Enclosed => px.iter().all(|p| p.is_some_and(|p| self.inside(p))),
+            SelectMatch::Crossing => {
+                px.iter().flatten().any(|p| self.inside(*p))
+                    || mesh.edges().iter().any(|[a, b]| {
+                        matches!(
+                            (px[*a as usize], px[*b as usize]),
+                            (Some(a), Some(b)) if self.crosses(a, b)
+                        )
+                    })
+                    || (0..mesh.num_faces()).any(|f| self.face_holds_anchor(mesh, &px, f))
+            }
+        }
+    }
+
+    /// Returns the element indices of `mesh` matching `domain` under `mode`:
+    /// - `Vert`: vertex lies inside the drag region.
+    /// - `Edge`: both endpoints inside (`Enclosed`), or either endpoint inside
+    ///   or segment crosses/touches the region (`Crossing`).
+    /// - `Face`: all vertices inside (`Enclosed`), or any vertex/edge crosses
+    ///   the region or the region lies inside the face (`Crossing`).
+    fn mesh_matching_elements(
+        &self,
+        mesh: &MeshData,
+        world: kreate_math::DAffine3,
+        domain: kreate_render::PickDomain,
+        mode: SelectMatch,
+    ) -> Vec<u32> {
+        let px = self.project(mesh, world);
+        let vert_in: Vec<bool> = px
+            .iter()
+            .map(|p| p.is_some_and(|p| self.inside(p)))
+            .collect();
+        let edge_crosses = |a: u32, b: u32| {
+            vert_in[a as usize]
+                || vert_in[b as usize]
+                || matches!(
+                    (px[a as usize], px[b as usize]),
+                    (Some(a), Some(b)) if self.crosses(a, b)
+                )
+        };
+        match domain {
+            kreate_render::PickDomain::Vert => (0..vert_in.len() as u32)
+                .filter(|v| vert_in[*v as usize])
+                .collect(),
+            kreate_render::PickDomain::Edge => (0..mesh.num_edges())
+                .filter(|e| {
+                    let [a, b] = mesh.edges()[*e as usize];
+                    match mode {
+                        SelectMatch::Enclosed => vert_in[a as usize] && vert_in[b as usize],
+                        SelectMatch::Crossing => edge_crosses(a, b),
+                    }
+                })
+                .collect(),
+            _ => (0..mesh.num_faces())
+                .filter(|f| {
+                    let ring = mesh.face_verts(*f);
+                    match mode {
+                        SelectMatch::Enclosed => {
+                            !ring.is_empty() && ring.iter().all(|&v| vert_in[v as usize])
+                        }
+                        SelectMatch::Crossing => {
+                            (0..ring.len())
+                                .any(|i| edge_crosses(ring[i], ring[(i + 1) % ring.len()]))
+                                || self.face_holds_anchor(mesh, &px, *f)
+                        }
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Liang-Barsky slab test: whether segment `ab` intersects or touches the
+/// closed axis-aligned rectangle `[lo, hi]`.
+fn segment_intersects_rect(
+    a: kreate_math::Vec2,
+    b: kreate_math::Vec2,
+    lo: kreate_math::Vec2,
+    hi: kreate_math::Vec2,
+) -> bool {
+    let d = b - a;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for (p0, delta, min, max) in [(a.x, d.x, lo.x, hi.x), (a.y, d.y, lo.y, hi.y)] {
+        if delta.abs() <= 1e-8 {
+            if p0 < min || p0 > max {
+                return false;
+            }
+        } else {
+            let inv = 1.0 / delta;
+            let mut near = (min - p0) * inv;
+            let mut far = (max - p0) * inv;
+            if near > far {
+                std::mem::swap(&mut near, &mut far);
+            }
+            t0 = t0.max(near);
+            t1 = t1.min(far);
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Whether `p` is inside the closed outline `ring` (even-odd).
@@ -22073,6 +22290,7 @@ mod tests {
             view_projection: kreate_math::Mat4::IDENTITY,
             eye: DVec3::ZERO,
             size: Vec2::new(100.0, 100.0),
+            rect: Some((Vec2::new(10.0, 10.0), Vec2::new(90.0, 90.0))),
             outline: vec![
                 Vec2::new(10.0, 10.0),
                 Vec2::new(90.0, 10.0),
@@ -22088,6 +22306,7 @@ mod tests {
         );
         // A box inside one face, touching none of its corners, holds it.
         let small = XrayRegion {
+            rect: Some((Vec2::new(48.0, 48.0), Vec2::new(52.0, 52.0))),
             outline: vec![
                 Vec2::new(48.0, 48.0),
                 Vec2::new(52.0, 48.0),
@@ -22098,6 +22317,226 @@ mod tests {
         };
         assert!((0..cube.num_faces()).any(|f| small.face_holds_anchor(&cube, &px, f)));
         assert!(px.iter().flatten().all(|p| !small.inside(*p)));
+    }
+
+    #[test]
+    fn window_vs_crossing_box_select_rules_for_verts_edges_faces_and_objects() {
+        use super::*;
+        use kreate_math::Vec2;
+
+        // Direction rule: left->right is Enclosed, right->left is Crossing, lasso is Crossing.
+        let l2r = DragSelect {
+            origin: (10.0, 10.0),
+            current: (80.0, 80.0),
+            moved: true,
+            extend: false,
+            deselect: false,
+            lasso: None,
+        };
+        let r2l = DragSelect {
+            origin: (80.0, 10.0),
+            current: (10.0, 80.0),
+            moved: true,
+            extend: false,
+            deselect: false,
+            lasso: None,
+        };
+        let lasso = DragSelect {
+            origin: (10.0, 10.0),
+            current: (80.0, 80.0),
+            moved: true,
+            extend: false,
+            deselect: false,
+            lasso: Some(vec![(10.0, 10.0), (80.0, 10.0), (80.0, 80.0)]),
+        };
+        assert_eq!(l2r.match_mode(), SelectMatch::Enclosed);
+        assert_eq!(r2l.match_mode(), SelectMatch::Crossing);
+        assert_eq!(lasso.match_mode(), SelectMatch::Crossing);
+
+        // A 1.0x1.0 quad on XY centered at origin projects with identity VP onto
+        // [25, 75] x [25, 75] in a 100x100 viewport.
+        let quad = kreate_mesh::primitives::plane(1.0);
+        let box_region = |lo: (f32, f32), hi: (f32, f32)| {
+            let (lo, hi) = (Vec2::new(lo.0, lo.1), Vec2::new(hi.0, hi.1));
+            XrayRegion {
+                view_projection: kreate_math::Mat4::IDENTITY,
+                eye: DVec3::ZERO,
+                size: Vec2::new(100.0, 100.0),
+                rect: Some((lo, hi)),
+                outline: vec![lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)],
+                circle: None,
+            }
+        };
+
+        // 1. Box enclosing the entire quad: both Enclosed and Crossing select all 4 verts, 4 edges, 1 face, and the object.
+        let full = box_region((10.0, 10.0), (90.0, 90.0));
+        for mode in [SelectMatch::Enclosed, SelectMatch::Crossing] {
+            assert_eq!(
+                full.mesh_matching_elements(
+                    &quad,
+                    kreate_math::DAffine3::IDENTITY,
+                    kreate_render::PickDomain::Vert,
+                    mode
+                )
+                .len(),
+                4
+            );
+            assert_eq!(
+                full.mesh_matching_elements(
+                    &quad,
+                    kreate_math::DAffine3::IDENTITY,
+                    kreate_render::PickDomain::Edge,
+                    mode
+                )
+                .len(),
+                4
+            );
+            assert_eq!(
+                full.mesh_matching_elements(
+                    &quad,
+                    kreate_math::DAffine3::IDENTITY,
+                    kreate_render::PickDomain::Face,
+                    mode
+                )
+                .len(),
+                1
+            );
+            assert!(full.mesh_matches_object(&quad, kreate_math::DAffine3::IDENTITY, mode));
+        }
+
+        // 2. Box crossing only the left edge (x in [20, 35], y in [40, 60] — no vertices inside!):
+        //    - Enclosed (left->right): selects 0 verts, 0 edges, 0 faces, false for object.
+        //    - Crossing (right->left): selects 0 verts, 1 crossed edge, 1 touched face, true for object.
+        let cross_edge = box_region((20.0, 40.0), (35.0, 60.0));
+        assert!(cross_edge
+            .mesh_matching_elements(
+                &quad,
+                kreate_math::DAffine3::IDENTITY,
+                kreate_render::PickDomain::Edge,
+                SelectMatch::Enclosed
+            )
+            .is_empty());
+        assert_eq!(
+            cross_edge
+                .mesh_matching_elements(
+                    &quad,
+                    kreate_math::DAffine3::IDENTITY,
+                    kreate_render::PickDomain::Edge,
+                    SelectMatch::Crossing
+                )
+                .len(),
+            1
+        );
+        assert!(cross_edge
+            .mesh_matching_elements(
+                &quad,
+                kreate_math::DAffine3::IDENTITY,
+                kreate_render::PickDomain::Face,
+                SelectMatch::Enclosed
+            )
+            .is_empty());
+        assert_eq!(
+            cross_edge
+                .mesh_matching_elements(
+                    &quad,
+                    kreate_math::DAffine3::IDENTITY,
+                    kreate_render::PickDomain::Face,
+                    SelectMatch::Crossing
+                )
+                .len(),
+            1
+        );
+        assert!(!cross_edge.mesh_matches_object(
+            &quad,
+            kreate_math::DAffine3::IDENTITY,
+            SelectMatch::Enclosed
+        ));
+        assert!(cross_edge.mesh_matches_object(
+            &quad,
+            kreate_math::DAffine3::IDENTITY,
+            SelectMatch::Crossing
+        ));
+
+        // 3. Box covering one corner only (x in [20, 35], y in [20, 35] -> 1 vertex inside, 2 adjacent edges half-in):
+        //    - Enclosed (left->right): selects 1 vert, 0 edges (neither edge has both ends inside), 0 faces.
+        //    - Crossing (right->left): selects 1 vert, 2 edges, 1 face.
+        let corner = box_region((20.0, 20.0), (35.0, 35.0));
+        assert_eq!(
+            corner
+                .mesh_matching_elements(
+                    &quad,
+                    kreate_math::DAffine3::IDENTITY,
+                    kreate_render::PickDomain::Vert,
+                    SelectMatch::Enclosed
+                )
+                .len(),
+            1
+        );
+        assert!(corner
+            .mesh_matching_elements(
+                &quad,
+                kreate_math::DAffine3::IDENTITY,
+                kreate_render::PickDomain::Edge,
+                SelectMatch::Enclosed
+            )
+            .is_empty());
+        assert_eq!(
+            corner
+                .mesh_matching_elements(
+                    &quad,
+                    kreate_math::DAffine3::IDENTITY,
+                    kreate_render::PickDomain::Edge,
+                    SelectMatch::Crossing
+                )
+                .len(),
+            2
+        );
+        assert!(corner
+            .mesh_matching_elements(
+                &quad,
+                kreate_math::DAffine3::IDENTITY,
+                kreate_render::PickDomain::Face,
+                SelectMatch::Enclosed
+            )
+            .is_empty());
+        assert_eq!(
+            corner
+                .mesh_matching_elements(
+                    &quad,
+                    kreate_math::DAffine3::IDENTITY,
+                    kreate_render::PickDomain::Face,
+                    SelectMatch::Crossing
+                )
+                .len(),
+            1
+        );
+
+        // 4. Box covering one full edge (x in [20, 35], y in [20, 80] -> 2 verts inside, 1 full edge + 2 partial edges):
+        //    - Enclosed (left->right): selects 2 verts, 1 full edge, 0 faces.
+        //    - Crossing (right->left): selects 2 verts, 3 edges, 1 face.
+        let one_edge = box_region((20.0, 20.0), (35.0, 80.0));
+        assert_eq!(
+            one_edge
+                .mesh_matching_elements(
+                    &quad,
+                    kreate_math::DAffine3::IDENTITY,
+                    kreate_render::PickDomain::Edge,
+                    SelectMatch::Enclosed
+                )
+                .len(),
+            1
+        );
+        assert_eq!(
+            one_edge
+                .mesh_matching_elements(
+                    &quad,
+                    kreate_math::DAffine3::IDENTITY,
+                    kreate_render::PickDomain::Edge,
+                    SelectMatch::Crossing
+                )
+                .len(),
+            3
+        );
     }
 
     #[test]

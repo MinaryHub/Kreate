@@ -3310,5 +3310,8 @@ preview-shape-cad-part = CAD 파트
 preview-shape-cloth = 천 (Cloth)
 preview-shape-torus = 토러스
 preview-reset-view = 초기화
+overlay-section-geometry = 지오메트리 및 표시
+overlay-section-guides = 가이드 및 보조
+overlay-section-shading = 셰이딩 및 효과
 
 

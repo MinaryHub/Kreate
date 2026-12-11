@@ -2941,5 +2941,8 @@ preview-shape-cad-part = CAD Part
 preview-shape-cloth = Cloth
 preview-shape-torus = Torus
 preview-reset-view = Reset
+overlay-section-geometry = Geometry & Display
+overlay-section-guides = Guides & Helpers
+overlay-section-shading = Shading & Effects
 
 

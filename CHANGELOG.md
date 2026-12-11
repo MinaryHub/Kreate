@@ -10,6 +10,19 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **Directional Box Selection — Window (Left→Right) vs Crossing (Right→Left) (`main.rs`, `shell.rs`, `region_select.rs`)**:
+  - Dragging a selection box **left-to-right** selects only vertices, edges (both endpoints), faces (all vertices), or objects **wholly enclosed** within the box, displayed with a solid accent marquee.
+  - Dragging **right-to-left** selects any vertices, edges, faces, or objects **touched or crossed** by the box (even partially), displayed with a dashed green marquee, with live drag-preview highlighting synchronized for both modes and X-ray.
+
+### Changed
+
+- **Refined Menu & Popover UI Design (`theme.rs`, `context_menu.rs`, `shell.rs`)**:
+  - Upgraded all top-bar dropdowns, viewport header menus, submenus, and right-click context menus to full-width borderless rows with rounded accent-wash hover highlights, a subtle left accent indicator bar, inset horizontal dividers, and right-aligned monospace **shortcut keycap badges** visible directly inside every menu.
+  - Reorganized the viewport **Overlays** popover into categorized sections (`Geometry & Display`, `Guides & Helpers`, `Shading & Effects`) with crisp custom vector checkboxes and inline shortcut badges.
+  - Added refined dark/light popup elevation shadows, wider right-click menu layout (`248px`), and highlighted open-menu triggers for clearer visual hierarchy.
+
 ## [0.26.0] - 2026-12-11
 
 ### Added
