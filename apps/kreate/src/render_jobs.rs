@@ -326,6 +326,14 @@ impl App {
                     .copy_from_slice(&passes.normal[src_base..src_base + cw]);
                 grid.depth[dst_base..dst_base + cw]
                     .copy_from_slice(&passes.depth[src_base..src_base + cw]);
+                grid.diffuse[dst_base..dst_base + cw]
+                    .copy_from_slice(&passes.diffuse[src_base..src_base + cw]);
+                grid.specular[dst_base..dst_base + cw]
+                    .copy_from_slice(&passes.specular[src_base..src_base + cw]);
+                grid.emission[dst_base..dst_base + cw]
+                    .copy_from_slice(&passes.emission[src_base..src_base + cw]);
+                grid.material_ids[dst_base..dst_base + cw]
+                    .copy_from_slice(&passes.material_ids[src_base..src_base + cw]);
                 if let Some(ref g) = traced {
                     if g.width == passes.width && g.height == passes.height {
                         grid.albedo[dst_base..dst_base + cw]
@@ -847,59 +855,90 @@ impl App {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
         }
+        // Capture Multi-AOV passes for EXR export and for the interactive Production Render Viewer.
+        let passes = if let Some(grid) = self
+            .render_job
+            .as_ref()
+            .and_then(|j| j.tiles.as_ref())
+            .filter(|g| g.done)
+        {
+            Some(kreate_render::viewport::RenderPasses {
+                width: grid.full_w,
+                height: grid.full_h,
+                combined: grid.combined.clone(),
+                normal: grid.normal_pass.clone(),
+                depth: grid.depth.clone(),
+                albedo: grid.albedo.clone(),
+                diffuse: grid.diffuse.clone(),
+                specular: grid.specular.clone(),
+                emission: grid.emission.clone(),
+                material_ids: grid.material_ids.clone(),
+            })
+        } else if let Some(gfx) = self.gfx.as_ref() {
+            let forward = (self.camera.pivot - self.camera.eye())
+                .normalize_or_zero()
+                .as_vec3();
+            let exposure = gfx.viewport.display().exposure;
+            gfx.viewport
+                .read_passes(&gfx.gpu.device, &gfx.gpu.queue, exposure, forward)
+                .ok()
+                .map(|mut p| {
+                    if let Some(mean) = blurred.as_ref() {
+                        p.combined = mean.clone();
+                    }
+                    p
+                })
+        } else {
+            None
+        };
         let bytes = match format {
             // A still with the video format set is written as its picture.
             kreate_scene::render::OutputFormat::Png | kreate_scene::render::OutputFormat::Mp4 => {
                 png.clone()
             }
             kreate_scene::render::OutputFormat::Exr => {
-                let passes = if let Some(grid) = self
-                    .render_job
+                let passes = passes
                     .as_ref()
-                    .and_then(|j| j.tiles.as_ref())
-                    .filter(|g| g.done)
-                {
-                    kreate_render::viewport::RenderPasses {
-                        width: grid.full_w,
-                        height: grid.full_h,
-                        combined: grid.combined.clone(),
-                        normal: grid.normal_pass.clone(),
-                        depth: grid.depth.clone(),
-                    }
-                } else {
-                    let forward = (self.camera.pivot - self.camera.eye())
-                        .normalize_or_zero()
-                        .as_vec3();
-                    let gfx = self.gfx.as_ref().ok_or("the window closed")?;
-                    let exposure = gfx.viewport.display().exposure;
-                    let mut passes = gfx.viewport.read_passes(
-                        &gfx.gpu.device,
-                        &gfx.gpu.queue,
-                        exposure,
-                        forward,
-                    )?;
-                    if let Some(mean) = blurred {
-                        passes.combined = mean;
-                    }
-                    passes
-                };
-                let crypto = self
+                    .ok_or_else(|| "cannot read render passes for EXR".to_string())?;
+                let crypto_obj = self
                     .render_job
                     .as_ref()
                     .and_then(|j| j.ids.as_ref())
                     .map(|ids| {
-                        let names: Vec<Option<String>> = ids
-                            .iter()
+                        ids.iter()
                             .map(|&key| {
                                 key.checked_sub(1)
                                     .and_then(|k| kreate::shell::object_from_key(&self.doc, k))
                                     .and_then(|id| self.doc.object(id))
                                     .map(|o| o.name.clone())
                             })
-                            .collect();
-                        names
+                            .collect::<Vec<Option<String>>>()
                     });
-                exr_of(&passes, crypto.as_deref())
+                let mat_names = self
+                    .materials
+                    .as_ref()
+                    .map(|m| m.names_by_index(&self.doc))
+                    .unwrap_or_default();
+                let crypto_mat: Option<Vec<Option<String>>> = if passes.material_ids.len()
+                    == passes.combined.len()
+                    && !mat_names.is_empty()
+                {
+                    Some(
+                        passes
+                            .material_ids
+                            .iter()
+                            .map(|&mid| {
+                                mid.checked_sub(1)
+                                    .and_then(|idx| mat_names.get(idx as usize))
+                                    .filter(|n| !n.is_empty())
+                                    .cloned()
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                exr_of(passes, crypto_obj.as_deref(), crypto_mat.as_deref())
             }
         };
         std::fs::write(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -908,6 +947,8 @@ impl App {
             .to_rgba8()
             .into_raw();
         self.last_render = Some((w, h, rgba, path.display().to_string()));
+        self.last_render_passes = passes;
+        self.last_render_object_ids = self.render_job.as_ref().and_then(|j| j.ids.clone());
         Ok(())
     }
 
@@ -1001,6 +1042,16 @@ impl App {
             files: self.last_render_files.clone(),
             fps: self.doc.playback.fps,
             player: None,
+            passes: self.last_render_passes.clone(),
+            object_ids: self.last_render_object_ids.clone(),
+            aov: kreate::shell::RenderAov::Combined,
+            exposure_offset: 0.0,
+            view_transform: self.ui.view_transform,
+            display_dirty: false,
+            compare_a: None,
+            compare_split: 0.5,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
         });
         self.redraw.set(RedrawReason::UI);
     }

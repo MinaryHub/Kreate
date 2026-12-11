@@ -9308,8 +9308,67 @@ fn draw_fits(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
     state.fits = d;
 }
 
-/// A finished render, shown as Blender's Render window shows it: the
-/// picture, and where it was written.
+/// Selectable AOV buffer in the Production Render Viewer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RenderAov {
+    #[default]
+    Combined,
+    Diffuse,
+    Specular,
+    Emission,
+    Albedo,
+    Normal,
+    Depth,
+    CryptoObject,
+    CryptoMaterial,
+}
+
+impl RenderAov {
+    pub const ALL: [RenderAov; 9] = [
+        Self::Combined,
+        Self::Diffuse,
+        Self::Specular,
+        Self::Emission,
+        Self::Albedo,
+        Self::Normal,
+        Self::Depth,
+        Self::CryptoObject,
+        Self::CryptoMaterial,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Combined => "render-aov-combined",
+            Self::Diffuse => "render-aov-diffuse",
+            Self::Specular => "render-aov-specular",
+            Self::Emission => "render-aov-emission",
+            Self::Albedo => "render-aov-albedo",
+            Self::Normal => "render-aov-normal",
+            Self::Depth => "render-aov-depth",
+            Self::CryptoObject => "render-aov-crypto-object",
+            Self::CryptoMaterial => "render-aov-crypto-material",
+        }
+    }
+}
+
+/// Deterministic pastel ID preview colour for Cryptomatte AOV visualization.
+fn id_preview_rgb(id: u32) -> [u8; 3] {
+    if id == 0 {
+        return [0, 0, 0];
+    }
+    let mut h = id.wrapping_mul(0x9e37_79b1);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    let r = 80 + ((h & 0xff) as u8 / 2);
+    let g = 80 + (((h >> 8) & 0xff) as u8 / 2);
+    let b = 80 + (((h >> 16) & 0xff) as u8 / 2);
+    [r, g, b]
+}
+
+/// A finished render, shown in the Production Render Viewer with Multi-AOV
+/// inspection, post-render exposure/view-transform grading, A/B wipe compare,
+/// smooth zoom/pan, and hover linear HDR/depth/ID readout.
 pub struct RenderResultView {
     pub texture: egui::TextureHandle,
     pub size: (u32, u32),
@@ -9322,6 +9381,25 @@ pub struct RenderResultView {
     pub fps: f64,
     /// Frames being played in the window.
     pub player: Option<crate::playback::Player>,
+    /// Scene-linear Multi-AOV passes for live AOV switching & HDR grading.
+    pub passes: Option<kreate_render::viewport::RenderPasses>,
+    /// Per-pixel object IDs (+1, 0 = sky) for CryptoObject visualization & hover readout.
+    pub object_ids: Option<Vec<u32>>,
+    /// Active AOV displayed in the viewer.
+    pub aov: RenderAov,
+    /// Post-render exposure offset in stops (`-6.0..=+6.0`).
+    pub exposure_offset: f32,
+    /// Active post-render View Transform.
+    pub view_transform: kreate_math::ViewTransform,
+    /// Whether `self.texture` needs to be rebuilt from `passes`.
+    pub display_dirty: bool,
+    /// Optional pinned A-slot snapshot for split-wipe A/B comparison.
+    pub compare_a: Option<egui::TextureHandle>,
+    /// Split-wipe ratio (`0.0..=1.0`, left = A, right = live B).
+    pub compare_split: f32,
+    /// Interactive viewer zoom (`0.25..=8.0`) and pan offset in points.
+    pub zoom: f32,
+    pub pan: egui::Vec2,
 }
 
 impl RenderResultView {
@@ -9345,6 +9423,105 @@ impl RenderResultView {
                     )
                 })
             })
+    }
+
+    /// Re-rasterizes the selected AOV with live post-EV and ViewTransform into `self.texture`.
+    fn rebuild_display_texture(&mut self, ctx: &egui::Context) {
+        let Some(p) = &self.passes else {
+            self.display_dirty = false;
+            return;
+        };
+        let n = (p.width as usize) * (p.height as usize);
+        if n == 0 || p.combined.len() != n {
+            self.display_dirty = false;
+            return;
+        }
+        let vt = kreate_math::DisplayTransform {
+            view: self.view_transform,
+            exposure: self.exposure_offset,
+        };
+        let mut rgba = Vec::with_capacity(n * 4);
+        match self.aov {
+            RenderAov::Combined => {
+                for c in &p.combined {
+                    let s = vt
+                        .apply(kreate_math::SceneRgb::new(c[0], c[1], c[2]))
+                        .encode();
+                    rgba.extend([s.r, s.g, s.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                    rgba.push((c[3].clamp(0.0, 1.0) * 255.0).round() as u8);
+                }
+            }
+            RenderAov::Diffuse | RenderAov::Specular | RenderAov::Emission => {
+                let buf = match self.aov {
+                    RenderAov::Diffuse => &p.diffuse,
+                    RenderAov::Specular => &p.specular,
+                    _ => &p.emission,
+                };
+                for c in buf {
+                    let s = vt
+                        .apply(kreate_math::SceneRgb::new(c[0], c[1], c[2]))
+                        .encode();
+                    rgba.extend([s.r, s.g, s.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                    rgba.push(255);
+                }
+            }
+            RenderAov::Albedo => {
+                for c in &p.albedo {
+                    let s = kreate_math::DisplayRgb::new(c[0], c[1], c[2]).encode();
+                    rgba.extend([s.r, s.g, s.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+                    rgba.push(255);
+                }
+            }
+            RenderAov::Normal => {
+                for nrm in &p.normal {
+                    rgba.push(((nrm[0] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+                    rgba.push(((nrm[1] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+                    rgba.push(((nrm[2] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
+                    rgba.push(255);
+                }
+            }
+            RenderAov::Depth => {
+                let mut d_min = f32::INFINITY;
+                let mut d_max = 0.0f32;
+                for &d in &p.depth {
+                    if d < 1e9 && d.is_finite() {
+                        d_min = d_min.min(d);
+                        d_max = d_max.max(d);
+                    }
+                }
+                let span = (d_max - d_min).max(1e-3);
+                for &d in &p.depth {
+                    let v = if d < 1e9 && d.is_finite() {
+                        1.0 - ((d - d_min) / span).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let b = (v * 255.0).round() as u8;
+                    rgba.extend([b, b, b, 255]);
+                }
+            }
+            RenderAov::CryptoObject => {
+                for i in 0..n {
+                    let id = self
+                        .object_ids
+                        .as_ref()
+                        .and_then(|v| v.get(i).copied())
+                        .unwrap_or(0);
+                    let rgb = id_preview_rgb(id);
+                    rgba.extend([rgb[0], rgb[1], rgb[2], 255]);
+                }
+            }
+            RenderAov::CryptoMaterial => {
+                for &id in &p.material_ids {
+                    let rgb = id_preview_rgb(id);
+                    rgba.extend([rgb[0], rgb[1], rgb[2], 255]);
+                }
+            }
+        }
+        let img =
+            egui::ColorImage::from_rgba_unmultiplied([p.width as usize, p.height as usize], &rgba);
+        self.texture = ctx.load_texture("render-result", img, egui::TextureOptions::LINEAR);
+        self.display_dirty = false;
     }
 }
 
@@ -9388,46 +9565,203 @@ fn draw_render_progress(ctx: &egui::Context, state: &mut ShellState) {
 }
 
 fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
-    let play = state.catalog.get("render-play");
-    let pause = state.catalog.get("render-pause");
-    let open_file = state.catalog.get("render-open-file");
-    let open_folder = state.catalog.get("render-open-folder");
-    let loading = state.catalog.get("render-loading");
+    let catalog = &state.catalog;
+    let play = catalog.get("render-play");
+    let pause = catalog.get("render-pause");
+    let open_file = catalog.get("render-open-file");
+    let open_folder = catalog.get("render-open-folder");
+    let loading = catalog.get("render-loading");
+    let save_as = catalog.get("render-save-as");
+    let copy_img = catalog.get("render-copy-image");
+    let aov_label = catalog.get("render-viewer-aov");
+    let ev_label = catalog.get("render-viewer-ev");
+    let pin_a_label = catalog.get("render-viewer-pin-a");
+    let clear_a_label = catalog.get("render-viewer-clear-a");
+    let fit_label = catalog.get("render-viewer-fit");
     let Some(result) = &mut state.render_result else {
         return;
     };
+    if result.display_dirty {
+        result.rebuild_display_texture(ctx);
+    }
     let mut open = true;
     let screen = ctx.content_rect();
-    // As big as fits in most of the window, never bigger than the picture.
-    let fit = ((screen.width() * 0.8) / result.size.0 as f32)
-        .min((screen.height() * 0.75) / result.size.1 as f32)
+    let fit = ((screen.width() * 0.8) / result.size.0.max(1) as f32)
+        .min((screen.height() * 0.70) / result.size.1.max(1) as f32)
         .min(1.0);
     let shown = egui::vec2(result.size.0 as f32 * fit, result.size.1 as f32 * fit);
+    let mut save_clicked = false;
+    let mut copy_clicked = false;
     egui::Window::new(&l.render_result_title)
         .id(egui::Id::new("render-result"))
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(screen.center())
         .show(ctx, |ui| {
-            // The frame being played, or the picture the render finished on.
+            // Production Render Viewer top control bar (AOV, post-EV, View Transform, A/B compare, zoom).
+            if result.passes.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&aov_label);
+                    let cur_aov = catalog.get(result.aov.key());
+                    egui::ComboBox::from_id_salt("render-viewer-aov-combo")
+                        .selected_text(cur_aov)
+                        .show_ui(ui, |ui| {
+                            for aov in RenderAov::ALL {
+                                let label = catalog.get(aov.key());
+                                if ui.selectable_label(result.aov == aov, label).clicked() {
+                                    result.aov = aov;
+                                    result.display_dirty = true;
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.label(&ev_label);
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut result.exposure_offset)
+                                .speed(0.05)
+                                .range(-6.0..=6.0)
+                                .suffix(" EV"),
+                        )
+                        .changed()
+                    {
+                        result.display_dirty = true;
+                    }
+                    let cur_vt =
+                        catalog.get(&format!("view-transform-{}", result.view_transform.id()));
+                    egui::ComboBox::from_id_salt("render-viewer-vt-combo")
+                        .selected_text(cur_vt)
+                        .show_ui(ui, |ui| {
+                            for vt in kreate_math::ViewTransform::ALL {
+                                let label = catalog.get(&format!("view-transform-{}", vt.id()));
+                                if ui
+                                    .selectable_label(result.view_transform == vt, label)
+                                    .clicked()
+                                {
+                                    result.view_transform = vt;
+                                    result.display_dirty = true;
+                                }
+                            }
+                        });
+                    ui.separator();
+                    if result.compare_a.is_none() {
+                        if ui.button(&pin_a_label).clicked() {
+                            result.compare_a = Some(result.texture.clone());
+                        }
+                    } else {
+                        if ui.button(&clear_a_label).clicked() {
+                            result.compare_a = None;
+                        }
+                        ui.add(
+                            egui::Slider::new(&mut result.compare_split, 0.0..=1.0)
+                                .show_value(false),
+                        );
+                    }
+                    ui.separator();
+                    if ui.button(&fit_label).clicked() {
+                        result.zoom = 1.0;
+                        result.pan = egui::Vec2::ZERO;
+                    }
+                });
+                if result.display_dirty {
+                    result.rebuild_display_texture(ui.ctx());
+                }
+            }
+            // Interactive zoomed & panned canvas with A/B split-wipe + hover pixel inspector.
             let texture = result
                 .player
                 .as_mut()
                 .and_then(|p| p.texture(ui.ctx()))
                 .unwrap_or_else(|| result.texture.clone());
-            ui.add(egui::Image::new(&texture).fit_to_exact_size(shown));
+            let (rect, resp) = ui.allocate_exact_size(shown, egui::Sense::click_and_drag());
+            if resp.hovered() {
+                let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
+                if scroll.abs() > 0.1 {
+                    let factor = (1.0 + scroll * 0.0025).clamp(0.75, 1.33);
+                    result.zoom = (result.zoom * factor).clamp(0.25, 8.0);
+                }
+            }
+            if resp.dragged() {
+                result.pan += resp.drag_delta();
+            }
+            let draw_size = shown * result.zoom;
+            let img_rect = egui::Rect::from_center_size(rect.center() + result.pan, draw_size);
+            let painter = ui.painter_at(rect);
+            painter.image(
+                texture.id(),
+                img_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            if let Some(tex_a) = &result.compare_a {
+                let split_x = egui::lerp(rect.left()..=rect.right(), result.compare_split);
+                let clip_a = egui::Rect::from_min_max(rect.min, egui::pos2(split_x, rect.max.y));
+                ui.painter_at(clip_a).image(
+                    tex_a.id(),
+                    img_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                painter.line_segment(
+                    [
+                        egui::pos2(split_x, rect.top()),
+                        egui::pos2(split_x, rect.bottom()),
+                    ],
+                    egui::Stroke::new(1.5, egui::Color32::WHITE),
+                );
+            }
+            // Hover pixel readout: (x, y), linear HDR RGB, depth (m), and object/material IDs.
+            let mut readout = String::new();
+            if let (Some(pos), Some(p)) = (resp.hover_pos(), &result.passes) {
+                let u =
+                    ((pos.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 0.9999);
+                let v = ((pos.y - img_rect.top()) / img_rect.height().max(1.0)).clamp(0.0, 0.9999);
+                let px = (u * p.width as f32) as u32;
+                let py = (v * p.height as f32) as u32;
+                let idx = (py as usize) * (p.width as usize) + (px as usize);
+                if idx < p.combined.len() {
+                    let c = p.combined[idx];
+                    let d = p.depth.get(idx).copied().unwrap_or(1e10);
+                    let mid = p.material_ids.get(idx).copied().unwrap_or(0);
+                    let oid = result
+                        .object_ids
+                        .as_ref()
+                        .and_then(|v| v.get(idx).copied())
+                        .unwrap_or(0);
+                    if d < 1e9 {
+                        readout = format!(
+                            "({px}, {py})  HDR: {:.3}, {:.3}, {:.3}  Z: {:.2}m  Obj:{oid} Mat:{mid}  {:.0}%",
+                            c[0],
+                            c[1],
+                            c[2],
+                            d,
+                            result.zoom * 100.0
+                        );
+                    } else {
+                        readout = format!(
+                            "({px}, {py})  HDR: {:.3}, {:.3}, {:.3}  Z: inf  {:.0}%",
+                            c[0],
+                            c[1],
+                            c[2],
+                            result.zoom * 100.0
+                        );
+                    }
+                }
+            }
+            if !readout.is_empty() {
+                // i18n-exempt: numeric HDR pixel telemetry
+                ui.monospace(&readout);
+            }
             // i18n-exempt: composed by the application from translated parts and a path
             ui.label(&result.message);
-            let save_as = state.catalog.get("render-save-as");
-            let copy_img = state.catalog.get("render-copy-image");
             ui.horizontal(|ui| {
                 if ui.button(&save_as).clicked() {
-                    state.queue.push(Command::SaveRenderAs);
+                    save_clicked = true;
                 }
                 if ui.button(&copy_img).clicked() {
-                    state.queue.push(Command::CopyRenderImage);
+                    copy_clicked = true;
                 }
                 if !result.files.is_empty() {
                     ui.separator();
@@ -9483,6 +9817,12 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
                     ));
             }
         });
+    if save_clicked {
+        state.queue.push(Command::SaveRenderAs);
+    }
+    if copy_clicked {
+        state.queue.push(Command::CopyRenderImage);
+    }
     if !open {
         state.render_result = None;
     }

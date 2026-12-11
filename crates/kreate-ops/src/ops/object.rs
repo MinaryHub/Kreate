@@ -1421,6 +1421,32 @@ pub struct SetMaterialParams {
     /// The distance it has that colour after, in metres. Zero is clear.
     #[param(min = 0.0, soft_max = 1.0)]
     pub attenuation_distance: f64,
+    /// OpenPBR Energy-Preserving Oren-Nayar diffuse roughness (0..=1).
+    #[param(min = 0.0, max = 1.0)]
+    pub diffuse_roughness: f64,
+    /// Clearcoat index of refraction (default 1.5).
+    #[param(min = 1.0, max = 4.0)]
+    pub coat_ior: f64,
+    /// Clearcoat tint colour (default white).
+    #[param(color)]
+    pub coat_tint: [f64; 3],
+    /// Thin-film iridescence strength (0..=1).
+    #[param(min = 0.0, max = 1.0)]
+    pub iridescence: f64,
+    /// Thin-film iridescence film IOR (default 1.3).
+    #[param(min = 1.0, max = 4.0)]
+    pub iridescence_ior: f64,
+    /// Thin-film iridescence optical thickness in nanometres (default 400 nm).
+    #[param(min = 0.0, max = 1200.0)]
+    pub iridescence_thickness: f64,
+    /// Spectral dispersion strength for refractive glass and gemstones (0..=1).
+    #[param(min = 0.0, max = 1.0)]
+    pub dispersion: f64,
+    /// Abbe number V_d controlling dispersion spread (lower = stronger rainbow, default 55).
+    #[param(min = 10.0, max = 100.0)]
+    pub dispersion_abbe: f64,
+    /// Catch shadows onto HDRI/backdrop or transparent alpha matte.
+    pub shadow_catcher: bool,
 }
 
 impl Default for SetMaterialParams {
@@ -1451,6 +1477,15 @@ impl Default for SetMaterialParams {
             subsurface_radius: 0.01,
             attenuation_color: [1.0, 1.0, 1.0],
             attenuation_distance: 0.0,
+            diffuse_roughness: 0.0,
+            coat_ior: 1.5,
+            coat_tint: [1.0, 1.0, 1.0],
+            iridescence: 0.0,
+            iridescence_ior: 1.3,
+            iridescence_thickness: 400.0,
+            dispersion: 0.0,
+            dispersion_abbe: 55.0,
+            shadow_catcher: false,
         }
     }
 }
@@ -1526,12 +1561,12 @@ impl Operator for SetMaterial {
         let reflectance = |c: [f64; 3]| {
             kreate_math::Srgb::new(c[0] as f32, c[1] as f32, c[2] as f32).as_reflectance()
         };
-        let (sheen, sub, through) = (
+        let (sheen, sub, through, coat_tint) = (
             reflectance(params.sheen),
             reflectance(params.subsurface_color),
             reflectance(params.attenuation_color),
+            reflectance(params.coat_tint),
         );
-        let prev = material.layers;
         material.layers = kreate_scene::shader::SurfaceLayers::from_slice(&[
             params.specular as f32,
             params.coat as f32,
@@ -1551,15 +1586,17 @@ impl Operator for SetMaterial {
             through.g,
             through.b,
             params.attenuation_distance as f32,
-            prev.diffuse_roughness,
-            prev.coat_ior,
-            prev.coat_tint.r,
-            prev.coat_tint.g,
-            prev.coat_tint.b,
-            prev.iridescence,
-            prev.iridescence_ior,
-            prev.iridescence_thickness,
-            prev.shadow_catcher,
+            params.diffuse_roughness as f32,
+            params.coat_ior as f32,
+            coat_tint.r,
+            coat_tint.g,
+            coat_tint.b,
+            params.iridescence as f32,
+            params.iridescence_ior as f32,
+            params.iridescence_thickness as f32,
+            if params.shadow_catcher { 1.0 } else { 0.0 },
+            params.dispersion as f32,
+            params.dispersion_abbe as f32,
         ]);
         let layers = material.layers;
         let (glass, bend) = (material.transmission, material.ior);
@@ -1587,6 +1624,15 @@ impl Operator for SetMaterial {
                     subsurface_radius,
                     attenuation_color,
                     attenuation_distance,
+                    diffuse_roughness,
+                    coat_ior,
+                    coat_tint,
+                    iridescence,
+                    iridescence_ior,
+                    iridescence_thickness,
+                    shadow_catcher,
+                    dispersion,
+                    dispersion_abbe,
                     ..
                 } = &mut graph.nodes[o].kind
                 {
@@ -1607,6 +1653,15 @@ impl Operator for SetMaterial {
                     *subsurface_radius = layers.subsurface_radius;
                     *attenuation_color = layers.attenuation_color;
                     *attenuation_distance = layers.attenuation_distance;
+                    *diffuse_roughness = layers.diffuse_roughness;
+                    *coat_ior = layers.coat_ior;
+                    *coat_tint = layers.coat_tint;
+                    *iridescence = layers.iridescence;
+                    *iridescence_ior = layers.iridescence_ior;
+                    *iridescence_thickness = layers.iridescence_thickness;
+                    *shadow_catcher = layers.shadow_catcher;
+                    *dispersion = layers.dispersion;
+                    *dispersion_abbe = layers.dispersion_abbe;
                 }
             }
         }
@@ -2327,6 +2382,18 @@ pub fn material_params(material: &kreate_scene::Material, slot: u32) -> SetMater
             [c.r as f64, c.g as f64, c.b as f64]
         },
         attenuation_distance: layers.attenuation_distance as f64,
+        diffuse_roughness: layers.diffuse_roughness as f64,
+        coat_ior: layers.coat_ior as f64,
+        coat_tint: {
+            let c = layers.coat_tint.as_swatch();
+            [c.r as f64, c.g as f64, c.b as f64]
+        },
+        iridescence: layers.iridescence as f64,
+        iridescence_ior: layers.iridescence_ior as f64,
+        iridescence_thickness: layers.iridescence_thickness as f64,
+        dispersion: layers.dispersion as f64,
+        dispersion_abbe: layers.dispersion_abbe as f64,
+        shadow_catcher: layers.shadow_catcher > 0.5,
     }
 }
 

@@ -6655,6 +6655,7 @@ fn behind_texture(
 
 /// A finished render's passes, read back from the viewport: what an EXR
 /// carries beside the picture. Rows from the top, `width * height` each.
+#[derive(Clone)]
 pub struct RenderPasses {
     pub width: u32,
     pub height: u32,
@@ -6666,6 +6667,16 @@ pub struct RenderPasses {
     /// Distance from the camera along its view axis, in metres; 1e10 where
     /// nothing was drawn, as Blender writes it.
     pub depth: Vec<f32>,
+    /// Primary surface reflectance albedo (`0..=1`, white on background).
+    pub albedo: Vec<[f32; 3]>,
+    /// Direct + indirect diffuse lighting pass (exposure-scaled scene-linear).
+    pub diffuse: Vec<[f32; 3]>,
+    /// Direct + indirect specular / glossy lighting pass (exposure-scaled scene-linear).
+    pub specular: Vec<[f32; 3]>,
+    /// Direct self-emission + sky/background lighting pass (exposure-scaled scene-linear).
+    pub emission: Vec<[f32; 3]>,
+    /// Primary hit surface/material slot index + 1 (`0` where background).
+    pub material_ids: Vec<u32>,
 }
 
 /// Reads `region` of one texture, `bytes` per pixel, rows from the top.
@@ -6792,7 +6803,7 @@ impl Viewport {
             8,
             size,
         )?);
-        let combined = (0..n)
+        let combined: Vec<[f32; 4]> = (0..n)
             .map(|i| {
                 let a = hdr[i * 4 + 3].clamp(0.0, 1.0);
                 [
@@ -6804,13 +6815,16 @@ impl Viewport {
             })
             .collect();
         let forward = forward.normalize_or_zero();
-        let (normal, depth) = if self.path_tracing() {
+        let (normal, depth, albedo, diffuse, specular, emission, material_ids) = if self
+            .path_tracing()
+        {
             if let Some(pt) = self.pathtracer.as_ref() {
                 if let Ok(gathered) = pt.read_gathered(device, queue) {
                     if gathered.width == size.0 && gathered.height == size.1 {
+                        let stride = crate::pathtrace::PT_AUX_STRIDE;
                         let depth = (0..n)
                             .map(|i| {
-                                let at = gathered.aux[i * 3];
+                                let at = gathered.aux[i * stride];
                                 if at[3] < 0.5 {
                                     1e10
                                 } else {
@@ -6818,15 +6832,52 @@ impl Viewport {
                                 }
                             })
                             .collect();
-                        (gathered.normal, depth)
+                        let scale_rgb = |v: &[[f32; 3]]| -> Vec<[f32; 3]> {
+                            v.iter()
+                                .map(|c| [c[0] * scale, c[1] * scale, c[2] * scale])
+                                .collect()
+                        };
+                        (
+                            gathered.normal,
+                            depth,
+                            gathered.albedo,
+                            scale_rgb(&gathered.diffuse),
+                            scale_rgb(&gathered.specular),
+                            scale_rgb(&gathered.emission),
+                            gathered.material_ids,
+                        )
                     } else {
-                        (vec![[0.0; 3]; n], vec![1e10; n])
+                        (
+                            vec![[0.0; 3]; n],
+                            vec![1e10; n],
+                            vec![[1.0; 3]; n],
+                            vec![[0.0; 3]; n],
+                            vec![[0.0; 3]; n],
+                            vec![[0.0; 3]; n],
+                            vec![0u32; n],
+                        )
                     }
                 } else {
-                    (vec![[0.0; 3]; n], vec![1e10; n])
+                    (
+                        vec![[0.0; 3]; n],
+                        vec![1e10; n],
+                        vec![[1.0; 3]; n],
+                        vec![[0.0; 3]; n],
+                        vec![[0.0; 3]; n],
+                        vec![[0.0; 3]; n],
+                        vec![0u32; n],
+                    )
                 }
             } else {
-                (vec![[0.0; 3]; n], vec![1e10; n])
+                (
+                    vec![[0.0; 3]; n],
+                    vec![1e10; n],
+                    vec![[1.0; 3]; n],
+                    vec![[0.0; 3]; n],
+                    vec![[0.0; 3]; n],
+                    vec![[0.0; 3]; n],
+                    vec![0u32; n],
+                )
             }
         } else {
             let g = halves(&read_texture(
@@ -6870,7 +6921,16 @@ impl Viewport {
                     (p.truncate() / p.w).dot(forward)
                 })
                 .collect();
-            (normal, depth)
+            let diffuse: Vec<[f32; 3]> = combined.iter().map(|c| [c[0], c[1], c[2]]).collect();
+            (
+                normal,
+                depth,
+                vec![[1.0; 3]; n],
+                diffuse,
+                vec![[0.0; 3]; n],
+                vec![[0.0; 3]; n],
+                vec![0u32; n],
+            )
         };
         Ok(RenderPasses {
             width: size.0,
@@ -6878,6 +6938,11 @@ impl Viewport {
             combined,
             normal,
             depth,
+            albedo,
+            diffuse,
+            specular,
+            emission,
+            material_ids,
         })
     }
 }

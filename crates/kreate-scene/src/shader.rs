@@ -322,16 +322,20 @@ pub enum NodeKind {
         iridescence_thickness: f32,
         /// Nonzero (> 0.5) turns the surface into a product-compositing shadow catcher.
         shadow_catcher: f32,
+        /// Spectral dispersion strength for refractive dielectrics (0..=1).
+        dispersion: f32,
+        /// Abbe number V_d for Cauchy wavelength dispersion (default 55.0, crown glass; diamond ~55, flint ~30, sapphire ~72).
+        dispersion_abbe: f32,
     },
 }
 
 /// The layers a standard surface can carry over its plain self: a specular
 /// weight, a varnish, a fabric's sheen, a brushed highlight, light that
 /// scatters inside, a tint on what passes through, OpenPBR diffuse roughness,
-/// clearcoat IOR/tint, thin-film iridescence, and shadow catcher mode. What a
-/// [`Material`](crate::document::Material) keeps for them, and what
-/// [`ShaderGraph::for_material`] puts on its surface. The default is none of
-/// them — the plain surface every file before them describes.
+/// clearcoat IOR/tint, thin-film iridescence, shadow catcher mode, and spectral
+/// dispersion. What a [`Material`](crate::document::Material) keeps for them,
+/// and what [`ShaderGraph::for_material`] puts on its surface. The default is
+/// none of them — the plain surface every file before them describes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceLayers {
     pub specular: f32,
@@ -362,6 +366,10 @@ pub struct SurfaceLayers {
     pub iridescence_thickness: f32,
     /// Nonzero (> 0.5) enables shadow catcher mode for HDRI/alpha compositing.
     pub shadow_catcher: f32,
+    /// Spectral dispersion strength for refractive glass/gemstones (0..=1).
+    pub dispersion: f32,
+    /// Abbe number V_d for Cauchy dispersion (default 55.0).
+    pub dispersion_abbe: f32,
 }
 
 impl Default for SurfaceLayers {
@@ -371,7 +379,7 @@ impl Default for SurfaceLayers {
 }
 
 /// How many numbers [`SurfaceLayers::to_vec`] writes.
-pub const SURFACE_LAYER_NUMBERS: usize = 27;
+pub const SURFACE_LAYER_NUMBERS: usize = 29;
 
 impl SurfaceLayers {
     /// Whether it is the plain surface: nothing to write, nothing to say.
@@ -409,6 +417,8 @@ impl SurfaceLayers {
             self.iridescence_ior,
             self.iridescence_thickness,
             self.shadow_catcher,
+            self.dispersion,
+            self.dispersion_abbe,
         ]
     }
 
@@ -440,6 +450,8 @@ impl SurfaceLayers {
             iridescence_ior: at(24, 1.3).clamp(1.0, 4.0),
             iridescence_thickness: at(25, 400.0).clamp(0.0, 1200.0),
             shadow_catcher: unit(26, 0.0),
+            dispersion: unit(27, 0.0),
+            dispersion_abbe: at(28, 55.0).clamp(10.0, 100.0),
         }
     }
 }
@@ -921,6 +933,8 @@ impl NodeKind {
                 iridescence_ior,
                 iridescence_thickness,
                 shadow_catcher,
+                dispersion,
+                dispersion_abbe,
             } => {
                 vec![
                     base_color.r,
@@ -962,6 +976,8 @@ impl NodeKind {
                     *iridescence_ior,
                     *iridescence_thickness,
                     *shadow_catcher,
+                    *dispersion,
+                    *dispersion_abbe,
                 ]
             }
             NodeKind::Fresnel { ior } => vec![*ior],
@@ -1133,6 +1149,8 @@ impl NodeKind {
                 iridescence_ior: at(36, 1.3),
                 iridescence_thickness: at(37, 400.0),
                 shadow_catcher: at(38, 0.0),
+                dispersion: at(39, 0.0),
+                dispersion_abbe: at(40, 55.0),
             },
             _ => return None,
         })
@@ -1390,6 +1408,8 @@ impl ShaderGraph {
                     iridescence_ior: 1.3,
                     iridescence_thickness: 400.0,
                     shadow_catcher: 0.0,
+                    dispersion: 0.0,
+                    dispersion_abbe: 55.0,
                 },
             )],
             links: Vec::new(),
@@ -1447,6 +1467,8 @@ impl ShaderGraph {
             iridescence_ior,
             iridescence_thickness,
             shadow_catcher,
+            dispersion,
+            dispersion_abbe,
             ..
         } = &mut graph.nodes[0].kind
         {
@@ -1475,6 +1497,8 @@ impl ShaderGraph {
             *iridescence_ior = l.iridescence_ior;
             *iridescence_thickness = l.iridescence_thickness;
             *shadow_catcher = l.shadow_catcher;
+            *dispersion = l.dispersion;
+            *dispersion_abbe = l.dispersion_abbe;
         }
         // `standard` puts the surface at zero and adds nothing else, so every
         // link below reaches nodes that are certainly there, of the types the
@@ -2399,6 +2423,8 @@ mod tests {
                     iridescence_ior: 1.3,
                     iridescence_thickness: 400.0,
                     shadow_catcher: 0.0,
+                    dispersion: 0.0,
+                    dispersion_abbe: 55.0,
                 },
             )),
             None
@@ -2696,6 +2722,8 @@ mod tests {
                 iridescence_ior: 1.4,
                 iridescence_thickness: 520.0,
                 shadow_catcher: 1.0,
+                dispersion: 0.7,
+                dispersion_abbe: 35.0,
             },
         ];
         for kind in kinds {

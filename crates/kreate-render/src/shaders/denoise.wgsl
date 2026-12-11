@@ -38,7 +38,7 @@ struct Params {
 @group(0) @binding(1) var<uniform> params: Params;
 // The blend's second picture: the filtered one, beside the raw `source`.
 @group(1) @binding(0) var filtered: texture_2d<f32>;
-// The tracer's sums and auxiliary first-hit guides (`pt_aux`: three vec4s per pixel).
+// The tracer's sums and auxiliary first-hit guides (`pt_aux`: six vec4s per pixel).
 @group(2) @binding(0) var<storage, read> pt_sum: array<vec4<f32>>;
 @group(2) @binding(1) var<storage, read> pt_aux: array<vec4<f32>>;
 
@@ -51,7 +51,7 @@ fn slot(q: vec2<i32>) -> u32 {
 }
 
 fn aux_slot(q: vec2<i32>) -> u32 {
-    return pixel_index(q) * 3u;
+    return pixel_index(q) * 6u;
 }
 
 // The first surface's colour at `q`, averaged over its samples.

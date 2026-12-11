@@ -29,6 +29,14 @@ use; `scripts/release.sh` turns that section into the next release.
 - **Real-Time Lookdev & Camera Completeness (`shadow.rs`, `shading.wgsl`, `ssr.wgsl`, `rendered.wgsl`, `camera.rs`, `container.rs`, `shell.rs`)**:
   - Added **CSM world-space texel snapping**, **15% parallel cascade cross-fading**, and **32 desktop shadow slots**; upgraded real-time SSR to **temporally jittered rough-cone GGX reflections** (up to roughness `0.85`) and **frosted real-time glass** (`through_glass` 7-tap Vogel disc blur + exact IOR Schlick Fresnel).
   - Added architectural **Tilt-Shift Lens (`shift_x`, `shift_y`)** with `.kreate` persistence, exposed `sensor_fit`, `clip_near`, `clip_far`, and `shutter` in Camera Inspector, and added a 1-click **Viewport Focus Eyedropper** (`Pick Focus in Viewport`).
+- **Production Path Tracing — Spectral Dispersion, MNEE Caustics, Lamp RIS/ReSTIR-DI & Supervoxel Volumes (`pathtrace.rs`, `pathtrace.wgsl`, `kreate-scene`, `kreate-shader`, `kreate-ops`)**:
+  - Added unbiased **Cauchy Hero-Wavelength Spectral Dispersion** (`dispersion`, `dispersion_abbe` Abbe number) for prisms, lenses, and gemstones, plus **Manifold Next Event Estimation (MNEE) Refractive Caustics** through smooth glass occluders.
+  - Upgraded analytic lamp sampling to **4-candidate BRDF-aware Lamp RIS** with **Temporal ReSTIR-DI** reservoir reuse (`pt_aux` expanded to `PT_AUX_STRIDE = 6` with zero extra storage bindings).
+  - Upgraded volumetric rendering to `Rgba16Float` **4×4×4 dilated local supervoxel majorants** with **Henyey-Greenstein anisotropic phase scattering (`g = 0.35`)** for faster empty-space stepping and realistic light shafts.
+  - Exposed all OpenPBR extensions (`diffuse_roughness`, `coat_ior`, `coat_tint`, `iridescence`, `iridescence_ior`, `iridescence_thickness`, `dispersion`, `dispersion_abbe`, `shadow_catcher`) in Material Inspector (`material.set_properties`).
+- **Multi-AOV Float32 OpenEXR, 2-Rank Cryptomatte & Production Render Viewer (`main.rs`, `render_jobs.rs`, `materials.rs`, `shell.rs`)**:
+  - Upgraded OpenEXR export to full Float32 ZIP16 multi-AOV (`R/G/B/A`, `Z`, `N.X/Y/Z`, `Albedo`, `Diffuse`, `Specular`, `Emission`) with 5-tap edge-antialiased 2-rank **`CryptoObject00`** and **`CryptoMaterial00`** manifests, including full 4K/8K tiled stitching.
+  - Upgraded the Render Result window into a **Production Render Viewer** with live AOV pass switching, post-render Exposure EV & View Transform re-grading, **A/B Split-Wipe Compare**, smooth scroll Zoom & Drag Pan, and hover linear HDR RGB / Depth / Object & Material ID inspection.
 
 ### Changed
 

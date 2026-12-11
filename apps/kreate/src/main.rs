@@ -1025,6 +1025,10 @@ struct App {
     last_render: Option<(u32, u32, Vec<u8>, String)>,
     /// The files the last render wrote, in order.
     last_render_files: Vec<std::path::PathBuf>,
+    /// The last render's scene-linear Multi-AOV passes for the Production Render Viewer.
+    last_render_passes: Option<kreate_render::viewport::RenderPasses>,
+    /// The last render's per-pixel object IDs (+1, 0 = sky) for CryptoObject inspection.
+    last_render_object_ids: Option<Vec<u32>>,
     /// A capture or a render is waiting on the viewport: draw it even when
     /// the window is hidden and there is no frame to show it in.
     capturing: bool,
@@ -1406,6 +1410,8 @@ impl App {
             render_job: None,
             last_render: None,
             last_render_files: Vec::new(),
+            last_render_passes: None,
+            last_render_object_ids: None,
             capturing: false,
             next_shape: 1,
             extrude_along_normals: false,
@@ -20657,14 +20663,100 @@ impl ApplicationHandler for App {
     }
 }
 
-/// A render's EXR: the picture as R, G, B and A, its depth as Z and its
-/// normals as N.X, N.Y and N.Z — the names compositors look for first.
+/// Computed 2-rank anti-aliased Cryptomatte channels and manifest attributes.
+struct CryptomatteLayer {
+    id0: Vec<f32>,
+    cov0: Vec<f32>,
+    id1: Vec<f32>,
+    cov1: Vec<f32>,
+    attributes: Vec<(String, String)>,
+}
+
+/// Builds 5-tap edge-antialiased 2-rank Cryptomatte channels (`id0, cov0, id1, cov1`)
+/// and MurmurHash3 manifest attributes for `layer_name` (`"CryptoObject"` or `"CryptoMaterial"`).
+fn build_cryptomatte_layer(
+    w: u32,
+    h: u32,
+    layer_name: &str,
+    labels: &[Option<String>],
+) -> CryptomatteLayer {
+    let n = (w as usize) * (h as usize);
+    let mut id0 = vec![0.0f32; n];
+    let mut cov0 = vec![0.0f32; n];
+    let mut id1 = vec![0.0f32; n];
+    let mut cov1 = vec![0.0f32; n];
+    let hashed: Vec<Option<f32>> = labels
+        .iter()
+        .map(|s| s.as_deref().map(kreate_io::exr::cryptomatte_id))
+        .collect();
+    let wi = w as isize;
+    let hi = h as isize;
+    // 5-tap cross filter (center weight 0.6, 4 cardinal neighbours 0.1 each):
+    // interior pixels stay pure rank-0 (cov0 = 1.0, cov1 = 0.0) while object /
+    // material boundaries receive clean 2-rank coverage for compositors.
+    let taps: [(isize, isize, f32); 5] = [
+        (0, 0, 0.6),
+        (-1, 0, 0.1),
+        (1, 0, 0.1),
+        (0, -1, 0.1),
+        (0, 1, 0.1),
+    ];
+    for y in 0..hi {
+        for x in 0..wi {
+            let mut entries: [(f32, f32); 5] = [(0.0, 0.0); 5];
+            let mut count = 0usize;
+            for (dx, dy, weight) in taps {
+                let sx = (x + dx).clamp(0, wi - 1) as usize;
+                let sy = (y + dy).clamp(0, hi - 1) as usize;
+                let Some(id) = hashed[sy * (w as usize) + sx] else {
+                    continue;
+                };
+                if let Some(slot) = entries[..count]
+                    .iter_mut()
+                    .find(|e| e.0.to_bits() == id.to_bits())
+                {
+                    slot.1 += weight;
+                } else {
+                    entries[count] = (id, weight);
+                    count += 1;
+                }
+            }
+            entries[..count].sort_by(|a, b| b.1.total_cmp(&a.1));
+            let i = (y as usize) * (w as usize) + (x as usize);
+            if count >= 1 {
+                id0[i] = entries[0].0;
+                cov0[i] = entries[0].1;
+            }
+            if count >= 2 {
+                id1[i] = entries[1].0;
+                cov1[i] = entries[1].1;
+            }
+        }
+    }
+    let mut names: Vec<&str> = labels.iter().filter_map(|s| s.as_deref()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let attributes = kreate_io::exr::cryptomatte_attributes(layer_name, &names);
+    CryptomatteLayer {
+        id0,
+        cov0,
+        id1,
+        cov1,
+        attributes,
+    }
+}
+
+/// A render's Multi-AOV Float32 ZIP16 OpenEXR: `R/G/B/A`, `Z`, `N.X/Y/Z`,
+/// `Albedo.R/G/B`, `Diffuse.R/G/B`, `Specular.R/G/B`, `Emission.R/G/B`,
+/// plus 5-tap 2-rank `CryptoObject00` and `CryptoMaterial00` with manifests.
 fn exr_of(
     p: &kreate_render::viewport::RenderPasses,
     objects: Option<&[Option<String>]>,
+    materials: Option<&[Option<String>]>,
 ) -> Vec<u8> {
     use kreate_io::exr::Channel;
-    let pick = |f: &dyn Fn(usize) -> f32| -> Vec<f32> { (0..p.combined.len()).map(f).collect() };
+    let n = p.combined.len();
+    let pick = |f: &dyn Fn(usize) -> f32| -> Vec<f32> { (0..n).map(f).collect() };
     let r = pick(&|i| p.combined[i][0]);
     let g = pick(&|i| p.combined[i][1]);
     let b = pick(&|i| p.combined[i][2]);
@@ -20672,6 +20764,41 @@ fn exr_of(
     let nx = pick(&|i| p.normal[i][0]);
     let ny = pick(&|i| p.normal[i][1]);
     let nz = pick(&|i| p.normal[i][2]);
+    let has_aovs = p.albedo.len() == n
+        && p.diffuse.len() == n
+        && p.specular.len() == n
+        && p.emission.len() == n;
+    let (ar, ag, ab, dr, dg, db, sr, sg, sb, er, eg, eb) = if has_aovs {
+        (
+            pick(&|i| p.albedo[i][0]),
+            pick(&|i| p.albedo[i][1]),
+            pick(&|i| p.albedo[i][2]),
+            pick(&|i| p.diffuse[i][0]),
+            pick(&|i| p.diffuse[i][1]),
+            pick(&|i| p.diffuse[i][2]),
+            pick(&|i| p.specular[i][0]),
+            pick(&|i| p.specular[i][1]),
+            pick(&|i| p.specular[i][2]),
+            pick(&|i| p.emission[i][0]),
+            pick(&|i| p.emission[i][1]),
+            pick(&|i| p.emission[i][2]),
+        )
+    } else {
+        (
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
     fn channel<'a>(name: &'a str, values: &'a [f32], full_float: bool) -> Channel<'a> {
         Channel {
             name,
@@ -20679,60 +20806,67 @@ fn exr_of(
             full_float,
         }
     }
-    // Cryptomatte, rank zero only: each pixel's object and full coverage.
-    // The picking pass gives one object a pixel, so an edge is the object at
-    // the pixel's centre; the next rank is left empty, which every reader
-    // takes as nothing behind.
-    let ids: Vec<f32> = objects
-        .map(|o| {
-            o.iter()
-                .map(|n| n.as_deref().map_or(0.0, kreate_io::exr::cryptomatte_id))
-                .collect()
-        })
-        .unwrap_or_default();
-    let coverage: Vec<f32> = objects
-        .map(|o| {
-            o.iter()
-                .map(|n| if n.is_some() { 1.0 } else { 0.0 })
-                .collect()
-        })
-        .unwrap_or_default();
-    let nothing = vec![0.0f32; ids.len()];
-    let mut names: Vec<&str> = objects
-        .map(|o| o.iter().filter_map(|n| n.as_deref()).collect())
-        .unwrap_or_default();
-    names.sort_unstable();
-    names.dedup();
-    let attributes = if objects.is_some() {
-        kreate_io::exr::cryptomatte_attributes("CryptoObject", &names)
-    } else {
-        Vec::new()
-    };
+    let crypto_obj = objects
+        .filter(|o| o.len() == n)
+        .map(|o| build_cryptomatte_layer(p.width, p.height, "CryptoObject", o));
+    let crypto_mat = materials
+        .filter(|m| m.len() == n)
+        .map(|m| build_cryptomatte_layer(p.width, p.height, "CryptoMaterial", m));
+
+    let mut attributes: Vec<(String, String)> = Vec::new();
+    if let Some(ref co) = crypto_obj {
+        attributes.extend(co.attributes.iter().cloned());
+    }
+    if let Some(ref cm) = crypto_mat {
+        attributes.extend(cm.attributes.iter().cloned());
+    }
     let strings: Vec<(&str, &str)> = attributes
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    let mut extra = Vec::new();
-    if objects.is_some() && ids.len() == p.combined.len() {
-        extra.extend([
-            channel("CryptoObject00.R", &ids, true),
-            channel("CryptoObject00.G", &coverage, true),
-            channel("CryptoObject00.B", &nothing, true),
-            channel("CryptoObject00.A", &nothing, true),
+
+    let mut channels = vec![
+        channel("R", &r, true),
+        channel("G", &g, true),
+        channel("B", &b, true),
+        channel("A", &a, true),
+        channel("Z", &p.depth, true),
+        channel("N.X", &nx, true),
+        channel("N.Y", &ny, true),
+        channel("N.Z", &nz, true),
+    ];
+    if has_aovs {
+        channels.extend([
+            channel("Albedo.R", &ar, true),
+            channel("Albedo.G", &ag, true),
+            channel("Albedo.B", &ab, true),
+            channel("Diffuse.R", &dr, true),
+            channel("Diffuse.G", &dg, true),
+            channel("Diffuse.B", &db, true),
+            channel("Specular.R", &sr, true),
+            channel("Specular.G", &sg, true),
+            channel("Specular.B", &sb, true),
+            channel("Emission.R", &er, true),
+            channel("Emission.G", &eg, true),
+            channel("Emission.B", &eb, true),
         ]);
     }
-    let mut channels = vec![
-        channel("R", &r, false),
-        channel("G", &g, false),
-        channel("B", &b, false),
-        channel("A", &a, false),
-        // Full floats: a depth in halves loses centimetres at a few metres.
-        channel("Z", &p.depth, true),
-        channel("N.X", &nx, false),
-        channel("N.Y", &ny, false),
-        channel("N.Z", &nz, false),
-    ];
-    channels.extend(extra);
+    if let Some(ref co) = crypto_obj {
+        channels.extend([
+            channel("CryptoObject00.R", &co.id0, true),
+            channel("CryptoObject00.G", &co.cov0, true),
+            channel("CryptoObject00.B", &co.id1, true),
+            channel("CryptoObject00.A", &co.cov1, true),
+        ]);
+    }
+    if let Some(ref cm) = crypto_mat {
+        channels.extend([
+            channel("CryptoMaterial00.R", &cm.id0, true),
+            channel("CryptoMaterial00.G", &cm.cov0, true),
+            channel("CryptoMaterial00.B", &cm.id1, true),
+            channel("CryptoMaterial00.A", &cm.cov1, true),
+        ]);
+    }
     kreate_io::exr::write_zip16(p.width, p.height, &channels, &strings)
 }
 
@@ -20776,7 +20910,7 @@ struct RenderJob {
 }
 
 /// Tiled 4K/8K path-traced render state: renders 1024x1024 tiles sequentially
-/// and stitches scene-linear color, depth, normal, and OIDN guides.
+/// and stitches scene-linear color, depth, normal, Multi-AOVs, and OIDN guides.
 struct TileGrid {
     full_w: u32,
     full_h: u32,
@@ -20788,6 +20922,10 @@ struct TileGrid {
     normal_oidn: Vec<[f32; 3]>,
     normal_pass: Vec<[f32; 3]>,
     depth: Vec<f32>,
+    diffuse: Vec<[f32; 3]>,
+    specular: Vec<[f32; 3]>,
+    emission: Vec<[f32; 3]>,
+    material_ids: Vec<u32>,
     exposure: f32,
     done: bool,
 }
@@ -20819,6 +20957,10 @@ impl TileGrid {
             normal_oidn: vec![[0.0; 3]; n],
             normal_pass: vec![[0.0; 3]; n],
             depth: vec![0.0; n],
+            diffuse: vec![[0.0; 3]; n],
+            specular: vec![[0.0; 3]; n],
+            emission: vec![[0.0; 3]; n],
+            material_ids: vec![0; n],
             exposure: 0.0,
             done: false,
         }
@@ -20841,6 +20983,10 @@ impl TileGrid {
         self.normal_oidn.fill([0.0; 3]);
         self.normal_pass.fill([0.0; 3]);
         self.depth.fill(0.0);
+        self.diffuse.fill([0.0; 3]);
+        self.specular.fill([0.0; 3]);
+        self.emission.fill([0.0; 3]);
+        self.material_ids.fill(0);
     }
 }
 
@@ -25988,4 +26134,54 @@ enum StudioKey {
     Room(kreate_render::studio::Preset),
     File(std::path::PathBuf),
     Sky([u32; 7]),
+}
+
+#[cfg(test)]
+mod phase4_exr_tests {
+    use super::*;
+
+    #[test]
+    fn phase4_multi_aov_exr_and_two_rank_cryptomatte_round_trip() {
+        let (w, h) = (4u32, 4u32);
+        let n = (w * h) as usize;
+        let passes = kreate_render::viewport::RenderPasses {
+            width: w,
+            height: h,
+            combined: vec![[0.5, 0.25, 0.125, 1.0]; n],
+            normal: vec![[0.0, 0.0, 1.0]; n],
+            depth: vec![2.5; n],
+            albedo: vec![[0.8, 0.7, 0.6]; n],
+            diffuse: vec![[0.3, 0.15, 0.05]; n],
+            specular: vec![[0.2, 0.1, 0.075]; n],
+            emission: vec![[0.0, 0.0, 0.0]; n],
+            material_ids: (0..n).map(|i| if i % 4 < 2 { 1 } else { 2 }).collect(),
+        };
+        let objects: Vec<Option<String>> = (0..n)
+            .map(|i| Some(if i % 4 < 2 { "Prism" } else { "Floor" }.to_string()))
+            .collect();
+        let materials: Vec<Option<String>> = (0..n)
+            .map(|i| Some(if i % 4 < 2 { "Glass" } else { "Matte" }.to_string()))
+            .collect();
+
+        let bytes = exr_of(&passes, Some(&objects), Some(&materials));
+        assert!(bytes.len() > 256 && &bytes[0..4] == b"\x76\x2f\x31\x01");
+        let layer = build_cryptomatte_layer(w, h, "CryptoObject", &objects);
+        let edge = w as usize + 1;
+        assert!(
+            layer.cov0[edge] > 0.5 && layer.cov1[edge] > 0.0,
+            "boundary pixel should carry rank-0 and rank-1 Cryptomatte coverage: cov0={}, cov1={}",
+            layer.cov0[edge],
+            layer.cov1[edge]
+        );
+        let mat_layer = build_cryptomatte_layer(w, h, "CryptoMaterial", &materials);
+        assert!(
+            mat_layer
+                .attributes
+                .iter()
+                .any(|(k, v)| k.ends_with("/manifest")
+                    && v.contains("Glass")
+                    && v.contains("Matte")),
+            "CryptoMaterial manifest must include both materials"
+        );
+    }
 }

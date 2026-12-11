@@ -124,6 +124,8 @@ impl Materials {
                     alpha_clip: m.alpha_clip.unwrap_or(0.0),
                     translucent: graph_translucent(m),
                     shadow_catcher: m.layers.shadow_catcher > 0.5,
+                    dispersion: m.layers.dispersion,
+                    dispersion_abbe: m.layers.dispersion_abbe,
                     ..Default::default()
                 };
             }
@@ -375,6 +377,8 @@ impl Materials {
                     alpha_clip: m.alpha_clip.unwrap_or(0.0),
                     translucent: graph_translucent(m),
                     shadow_catcher: m.layers.shadow_catcher > 0.5,
+                    dispersion: m.layers.dispersion,
+                    dispersion_abbe: m.layers.dispersion_abbe,
                     ..Default::default()
                 };
             }
@@ -400,6 +404,18 @@ impl Materials {
             surfaces[index].material = Some(index as u32);
         }
         (surfaces, values)
+    }
+
+    /// Material display names indexed by compiled path-tracer surface slot
+    /// (`surface_index`), used to build the `CryptoMaterial00` EXR manifest.
+    pub fn names_by_index(&self, doc: &Document) -> Vec<String> {
+        let mut out = vec![String::new(); self.compiled.len()];
+        for (id, &idx) in &self.index {
+            if let (Some(m), Some(slot)) = (doc.material(*id), out.get_mut(idx as usize)) {
+                *slot = m.name.clone();
+            }
+        }
+        out
     }
 }
 

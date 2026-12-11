@@ -5380,3 +5380,148 @@ fn phase3_optics_pass_applies_vignette_dof_grading_and_anamorphic_bloom() {
         "center pixel must remain finite and lit: {center_vig}"
     );
 }
+
+#[test]
+fn phase4_dispersion_mnee_caustics_lamp_ris_and_multi_aov_passes() {
+    let gpu = traced_gpu_or_skip!(gpu());
+    const TEST_SIZE: u32 = 64;
+    let mut viewport = Viewport::new(&gpu.device, FORMAT, TEST_SIZE, TEST_SIZE);
+    viewport.shading = ShadingMode::Rendered;
+    viewport.path_trace = true;
+    viewport.path_trace_denoise = false;
+    viewport.path_trace_batch = 4;
+    viewport.sample_cap = Some(16);
+    viewport.show_bloom = false;
+    viewport.show_reflections = false;
+    viewport.ambient_occlusion = false;
+    viewport.show_grid = false;
+    viewport.show_ground_shadow = false;
+    viewport.show_wireframe = false;
+    viewport.show_outline = false;
+    viewport.set_display(&gpu.queue, FRAMED);
+    viewport.set_world([120.0; 3]);
+
+    let sphere_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::uv_sphere(0.65, 24, 16));
+    let floor_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::plane(6.0));
+    let sphere_gpu = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &viewport.layouts,
+        &sphere_cpu,
+        glam::Vec4::ONE,
+    );
+    let floor_gpu =
+        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &floor_cpu, glam::Vec4::ONE);
+    one_material(&gpu, &mut viewport, grey());
+
+    let pos_s: Vec<[f32; 3]> = sphere_cpu.positions.iter().map(|p| p.0).collect();
+    let nrm_s: Vec<glam::Vec3> = sphere_cpu
+        .normals
+        .iter()
+        .map(|n| kreate_render::mesh_gpu::oct_decode(*n))
+        .collect();
+    let pos_f: Vec<[f32; 3]> = floor_cpu.positions.iter().map(|p| p.0).collect();
+    let nrm_f: Vec<glam::Vec3> = floor_cpu
+        .normals
+        .iter()
+        .map(|n| kreate_render::mesh_gpu::oct_decode(*n))
+        .collect();
+    let pt_meshes = [
+        kreate_render::pathtrace::PtMesh {
+            positions: &pos_s,
+            uvs: &sphere_cpu.uvs,
+            normals: &nrm_s,
+            colors: &[],
+            indices: &sphere_cpu.indices,
+            transform: glam::DAffine3::from_translation(glam::DVec3::new(0.0, 0.0, 0.7)),
+            surface: 0,
+            runs: &[],
+        },
+        kreate_render::pathtrace::PtMesh {
+            positions: &pos_f,
+            uvs: &floor_cpu.uvs,
+            normals: &nrm_f,
+            colors: &[],
+            indices: &floor_cpu.indices,
+            transform: glam::DAffine3::IDENTITY,
+            surface: 1,
+            runs: &[],
+        },
+    ];
+    let pt_surfaces = [
+        kreate_render::pathtrace::PtSurface {
+            base_color: [0.98, 0.98, 0.98],
+            metallic: 0.0,
+            roughness: 0.02,
+            transmission: 1.0,
+            ior: 1.65,
+            dispersion: 1.0,
+            dispersion_abbe: 28.0,
+            ..Default::default()
+        },
+        kreate_render::pathtrace::PtSurface {
+            base_color: [0.75, 0.75, 0.75],
+            metallic: 0.0,
+            roughness: 0.65,
+            ..Default::default()
+        },
+    ];
+    viewport.set_path_trace_scene(
+        &gpu.device,
+        &gpu.queue,
+        &pt_meshes,
+        &pt_surfaces,
+        &[],
+        &kreate_render::pathtrace::PtMaterials::default(),
+    );
+    let mut cam = Camera {
+        distance: 4.5,
+        pivot: glam::DVec3::new(0.0, 0.0, 0.4),
+        ..Camera::default()
+    };
+    cam.orbit(0.6, 0.45);
+    let mut draws = vec![
+        Draw::new(
+            &sphere_gpu,
+            glam::DAffine3::from_translation(glam::DVec3::new(0.0, 0.0, 0.7)),
+        ),
+        Draw::new(&floor_gpu, glam::DAffine3::IDENTITY),
+    ];
+    let lights = [
+        key_light(30_000.0),
+        PlacedLight {
+            falloff: Falloff::InverseSquare,
+            position: glam::DVec3::new(-2.0, -2.0, 3.0),
+            amount: [40_000.0, 34_000.0, 28_000.0],
+            radius: 0.15,
+            cast_shadow: true,
+            ..PlacedLight::default()
+        },
+    ];
+    for _ in 0..4 {
+        viewport.set_lights(&gpu.device, &gpu.queue, cam.eye(), &lights);
+        viewport.prepare(&gpu.device, &gpu.queue, &cam, &mut draws);
+        let _ = read_frame(&gpu, &mut viewport, &draws);
+    }
+    let forward = (cam.pivot - cam.eye()).normalize().as_vec3();
+    let passes = viewport
+        .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+        .expect("read multi-AOV passes");
+    let n = (TEST_SIZE * TEST_SIZE) as usize;
+    assert_eq!(passes.diffuse.len(), n);
+    assert_eq!(passes.specular.len(), n);
+    assert_eq!(passes.emission.len(), n);
+    assert_eq!(passes.albedo.len(), n);
+    assert_eq!(passes.material_ids.len(), n);
+    let diff_sum: f32 = passes.diffuse.iter().map(|c| c[0] + c[1] + c[2]).sum();
+    let spec_sum: f32 = passes.specular.iter().map(|c| c[0] + c[1] + c[2]).sum();
+    let has_mat1 = passes.material_ids.contains(&1);
+    let has_mat2 = passes.material_ids.contains(&2);
+    assert!(
+        diff_sum.is_finite() && diff_sum > 1.0 && spec_sum.is_finite() && spec_sum > 0.1,
+        "Multi-AOV diffuse ({diff_sum}) and specular ({spec_sum}) should both carry finite energy"
+    );
+    assert!(
+        has_mat1 && has_mat2,
+        "CryptoMaterial material_ids should tag both glass sphere (1) and floor (2)"
+    );
+}

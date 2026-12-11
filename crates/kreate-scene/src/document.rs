@@ -670,6 +670,8 @@ impl Material {
                     iridescence_ior,
                     iridescence_thickness,
                     shadow_catcher,
+                    dispersion,
+                    dispersion_abbe,
                     ..
                 } => Some(SurfaceLayers {
                     specular: *specular,
@@ -691,6 +693,8 @@ impl Material {
                     iridescence_ior: *iridescence_ior,
                     iridescence_thickness: *iridescence_thickness,
                     shadow_catcher: *shadow_catcher,
+                    dispersion: *dispersion,
+                    dispersion_abbe: *dispersion_abbe,
                 }),
                 _ => None,
             }

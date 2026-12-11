@@ -89,6 +89,8 @@ fn dispatch(count: u32) -> String {
     out.occlusion = 1.0;
     out.bevel_radius = 0.0;
     out.shadow_catcher = 0.0;
+    out.dispersion = 0.0;
+    out.dispersion_abbe = 55.0;
 ",
     );
     if count > 0 {
@@ -117,6 +119,8 @@ fn dispatch(count: u32) -> String {
             out.occlusion = m.occlusion;
             out.bevel_radius = m.bevel_radius;
             out.shadow_catcher = m.shadow_catcher;
+            out.dispersion = m.dispersion;
+            out.dispersion_abbe = m.dispersion_abbe;
         }}
 "
             ));
@@ -162,6 +166,9 @@ pub struct PtMaterials<'a> {
 pub fn resolve_source() -> &'static str {
     include_str!("shaders/pathtrace_resolve.wgsl")
 }
+
+/// Number of `vec4<f32>` entries stored per pixel in `pt_aux`.
+pub const PT_AUX_STRIDE: usize = 6;
 
 /// How many samples a still view takes before it stops.
 pub const SAMPLES: u32 = 512;
@@ -229,6 +236,10 @@ pub struct PtSurface {
     /// True when this surface acts as a shadow catcher over the backdrop /
     /// transparent alpha for HDRI product compositing.
     pub shadow_catcher: bool,
+    /// Spectral dispersion strength for refractive glass/gemstones (`0.0..=1.0`).
+    pub dispersion: f32,
+    /// Cauchy Abbe number `V_d` (`10.0..=100.0`; `<= 1.0` defaults to `55.0`).
+    pub dispersion_abbe: f32,
 }
 
 /// An image a surface reads: four bytes a pixel, row by row; sRGB-encoded for
@@ -652,6 +663,16 @@ fn pack_surface_data(surfaces: &[PtSurface], layer_of: &[i32]) -> Vec<[f32; 4]> 
                     s.alpha_clip.clamp(0.0, 1.0),
                     if s.shadow_catcher { 1.0 } else { 0.0 },
                 ],
+                [
+                    s.dispersion.clamp(0.0, 1.0),
+                    if s.dispersion_abbe > 1.0 {
+                        s.dispersion_abbe.clamp(10.0, 100.0)
+                    } else {
+                        55.0
+                    },
+                    0.0,
+                    0.0,
+                ],
             ]
         })
         .collect();
@@ -661,6 +682,7 @@ fn pack_surface_data(surfaces: &[PtSurface], layer_of: &[i32]) -> Vec<[f32; 4]> 
             [0.5, -1.0, -1.0, 0.0],
             [0.0, 0.0, 0.0, 1.5],
             [0.0; 4],
+            [0.0, 55.0, 0.0, 0.0],
         ]);
     }
     surface_data
@@ -1150,7 +1172,7 @@ impl PtVolumeGpu {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
-            format: wgpu::TextureFormat::Rg8Unorm,
+            format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         })
@@ -1364,8 +1386,12 @@ impl PathTracer {
             | wgpu::BufferUsages::COPY_SRC
             | wgpu::BufferUsages::COPY_DST;
         let sum = buffer("path trace sum", 32, per_pixel);
-        let aux = buffer("path trace aux", 48, per_pixel);
-        let prev = buffer("path trace previous", 80, per_pixel);
+        let aux = buffer("path trace aux", (PT_AUX_STRIDE * 16) as u64, per_pixel);
+        let prev = buffer(
+            "path trace previous",
+            ((2 + PT_AUX_STRIDE) * 16) as u64,
+            per_pixel,
+        );
         let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("path trace images"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1469,10 +1495,56 @@ impl PathTracer {
         for (i, data) in volumes.iter().enumerate() {
             first_layer.push(layer);
             if v.keys[i] != data.key {
-                let mut bytes = Vec::with_capacity(data.smoke.len() * 2);
-                for (s, f) in data.smoke.iter().zip(data.flame) {
-                    bytes.push(*s);
-                    bytes.push(*f);
+                let (nx, ny, nz) = (
+                    data.cells[0] as usize,
+                    data.cells[1] as usize,
+                    data.cells[2] as usize,
+                );
+                let (bx, by, bz) = (nx.div_ceil(4), ny.div_ceil(4), nz.div_ceil(4));
+                let mut block_max = vec![0u8; bx * by * bz];
+                for z in 0..nz {
+                    for y in 0..ny {
+                        for x in 0..nx {
+                            let s = data.smoke[(z * ny + y) * nx + x];
+                            let bi = ((z / 4) * by + (y / 4)) * bx + (x / 4);
+                            if s > block_max[bi] {
+                                block_max[bi] = s;
+                            }
+                        }
+                    }
+                }
+                // 1-supervoxel 3D dilation so trilinear filtering and detail
+                // wisps never exceed the local majorant across block borders.
+                let mut dilated = vec![0u8; bx * by * bz];
+                for z in 0..bz {
+                    for y in 0..by {
+                        for x in 0..bx {
+                            let mut m = 0u8;
+                            for dz in z.saturating_sub(1)..=(z + 1).min(bz - 1) {
+                                for dy in y.saturating_sub(1)..=(y + 1).min(by - 1) {
+                                    for dx in x.saturating_sub(1)..=(x + 1).min(bx - 1) {
+                                        m = m.max(block_max[(dz * by + dy) * bx + dx]);
+                                    }
+                                }
+                            }
+                            dilated[(z * by + y) * bx + x] = m;
+                        }
+                    }
+                }
+                let mut bytes = Vec::with_capacity(data.smoke.len() * 8);
+                for z in 0..nz {
+                    for y in 0..ny {
+                        for x in 0..nx {
+                            let idx = (z * ny + y) * nx + x;
+                            let bi = ((z / 4) * by + (y / 4)) * bx + (x / 4);
+                            let r = f32::from(data.smoke[idx]) / 255.0;
+                            let g = f32::from(data.flame[idx]) / 255.0;
+                            let b = f32::from(dilated[bi]) / 255.0;
+                            for val in [r, g, b, 1.0f32] {
+                                bytes.extend_from_slice(&half::f16::from_f32(val).to_le_bytes());
+                            }
+                        }
+                    }
                 }
                 queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
@@ -1488,7 +1560,7 @@ impl PathTracer {
                     &bytes,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
-                        bytes_per_row: Some(data.cells[0] * 2),
+                        bytes_per_row: Some(data.cells[0] * 8),
                         rows_per_image: Some(data.cells[1]),
                     },
                     wgpu::Extent3d {
@@ -2052,8 +2124,8 @@ impl PathTracer {
             })
         };
         self.sum = buffer("path trace sum", 32);
-        self.aux = buffer("path trace aux", 48);
-        self.prev = buffer("path trace previous", 80);
+        self.aux = buffer("path trace aux", (PT_AUX_STRIDE * 16) as u64);
+        self.prev = buffer("path trace previous", ((2 + PT_AUX_STRIDE) * 16) as u64);
         self.sum_pixels = 1;
         self.fb_generation = self.fb_generation.wrapping_add(1);
         self.size = (0, 0);
@@ -2151,11 +2223,11 @@ impl PathTracer {
                         mapped_at_creation: false,
                     })
                 };
-                // Two vec4s a pixel: see `pt_sum` in the shader; three for
-                // `pt_aux`; and both again for the last frame's.
+                // Two vec4s a pixel for `pt_sum`, `PT_AUX_STRIDE` (6) for `pt_aux`,
+                // and both again (`2 + PT_AUX_STRIDE`) for the last frame's `pt_prev`.
                 self.sum = buffer("path trace sum", 2);
-                self.aux = buffer("path trace aux", 3);
-                self.prev = buffer("path trace previous", 5);
+                self.aux = buffer("path trace aux", PT_AUX_STRIDE as u64);
+                self.prev = buffer("path trace previous", (2 + PT_AUX_STRIDE) as u64);
                 self.sum_pixels = pixels;
                 self.fb_generation = self.fb_generation.wrapping_add(1);
             }
@@ -2356,15 +2428,24 @@ impl PathTracer {
         let sums: Vec<[f32; 4]> =
             bytemuck::cast_slice(&read_buffer(device, queue, &self.sum, pixels as u64 * 32)?)
                 .to_vec();
-        let aux: Vec<[f32; 4]> =
-            bytemuck::cast_slice(&read_buffer(device, queue, &self.aux, pixels as u64 * 48)?)
-                .to_vec();
+        let aux: Vec<[f32; 4]> = bytemuck::cast_slice(&read_buffer(
+            device,
+            queue,
+            &self.aux,
+            pixels as u64 * (PT_AUX_STRIDE as u64 * 16),
+        )?)
+        .to_vec();
         let mut color = Vec::with_capacity(pixels);
         let mut albedo = Vec::with_capacity(pixels);
         let mut normal = Vec::with_capacity(pixels);
+        let mut diffuse = Vec::with_capacity(pixels);
+        let mut specular = Vec::with_capacity(pixels);
+        let mut emission = Vec::with_capacity(pixels);
+        let mut material_ids = Vec::with_capacity(pixels);
         for p in 0..pixels {
             let (s, stats) = (sums[p * 2], sums[p * 2 + 1]);
-            let at = aux[p * 3 + 1];
+            let base = p * PT_AUX_STRIDE;
+            let at = aux[base + 1];
             if self.transparent_background {
                 // Match `pathtrace_resolve.wgsl`: divide radiance by primary-hit
                 // coverage so OIDN sees straight RGB without dark edge halos.
@@ -2377,7 +2458,7 @@ impl PathTracer {
             } else {
                 // The resolve pass's own arithmetic: the carried mean counts for
                 // the frames it stands for, less this pixel's own.
-                let c = aux[p * 3 + 2];
+                let c = aux[base + 2];
                 let k = (c[3] - s[3]).max(0.0);
                 let d = (s[3] + k).max(1.0);
                 color.push([0, 1, 2].map(|i| (s[i] + c[i] * k) / d));
@@ -2394,6 +2475,22 @@ impl PathTracer {
             } else {
                 [0.0; 3]
             });
+            let aov_div = if self.transparent_background {
+                at[3]
+            } else {
+                n
+            };
+            let norm3 = |v: [f32; 4]| {
+                if aov_div > 1e-4 {
+                    [v[0] / aov_div, v[1] / aov_div, v[2] / aov_div]
+                } else {
+                    [0.0; 3]
+                }
+            };
+            diffuse.push(norm3(aux[base + 3]));
+            specular.push(norm3(aux[base + 4]));
+            emission.push(norm3(aux[base + 5]));
+            material_ids.push(aux[base + 3][3].max(0.0).round() as u32);
         }
         Ok(Gathered {
             width: w,
@@ -2401,6 +2498,10 @@ impl PathTracer {
             color,
             albedo,
             normal,
+            diffuse,
+            specular,
+            emission,
+            material_ids,
             sums,
             aux,
         })
@@ -2419,14 +2520,15 @@ impl PathTracer {
         }
         let mut sums = gathered.sums.clone();
         for (p, m) in mean.iter().enumerate() {
+            let base = p * PT_AUX_STRIDE;
             if self.transparent_background {
-                let hit_sum = gathered.aux[p * 3 + 1][3];
+                let hit_sum = gathered.aux[base + 1][3];
                 for i in 0..3 {
                     sums[p * 2][i] = if hit_sum > 1e-4 { m[i] * hit_sum } else { 0.0 };
                 }
             } else {
                 let s = sums[p * 2];
-                let c = gathered.aux[p * 3 + 2];
+                let c = gathered.aux[base + 2];
                 let k = (c[3] - s[3]).max(0.0);
                 let d = (s[3] + k).max(1.0);
                 for i in 0..3 {
@@ -2480,7 +2582,13 @@ impl PathTracer {
             // The last frame's, before this sample writes over them.
             let pixels = self.size.0 as u64 * self.size.1 as u64;
             encoder.copy_buffer_to_buffer(&self.sum, 0, &self.prev, 0, pixels * 32);
-            encoder.copy_buffer_to_buffer(&self.aux, 0, &self.prev, pixels * 32, pixels * 48);
+            encoder.copy_buffer_to_buffer(
+                &self.aux,
+                0,
+                &self.prev,
+                pixels * 32,
+                pixels * (PT_AUX_STRIDE as u64 * 16),
+            );
         }
         let params_size = std::mem::size_of::<Params>() as u64;
         let groups_x = self.size.0.div_ceil(8);
@@ -2539,6 +2647,14 @@ pub struct Gathered {
     pub albedo: Vec<[f32; 3]>,
     /// Each pixel's first surface's normal, in the world; zero where nothing.
     pub normal: Vec<[f32; 3]>,
+    /// Direct + indirect diffuse AOV, scene-linear before exposure.
+    pub diffuse: Vec<[f32; 3]>,
+    /// Direct + indirect specular / glossy AOV, scene-linear before exposure.
+    pub specular: Vec<[f32; 3]>,
+    /// Self-emission + sky/background AOV, scene-linear before exposure.
+    pub emission: Vec<[f32; 3]>,
+    /// Primary surface index + 1 (`0` where background).
+    pub material_ids: Vec<u32>,
     sums: Vec<[f32; 4]>,
     pub(crate) aux: Vec<[f32; 4]>,
 }

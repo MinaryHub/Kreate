@@ -251,7 +251,7 @@ pub fn compile_with(
     }
     let _ = writeln!(
         wgsl,
-        "struct MaterialSample {{ surface: Surface, normal: vec3<f32>, gradient: vec3<f32>, emission: vec3<f32>, transmission: f32, ior: f32, alpha: f32, clip: f32, occlusion: f32, bevel_radius: f32, shadow_catcher: f32 }}"
+        "struct MaterialSample {{ surface: Surface, normal: vec3<f32>, gradient: vec3<f32>, emission: vec3<f32>, transmission: f32, ior: f32, alpha: f32, clip: f32, occlusion: f32, bevel_radius: f32, shadow_catcher: f32, dispersion: f32, dispersion_abbe: f32 }}"
     );
     let _ = writeln!(wgsl);
     wgsl.push_str(&out.functions);
@@ -394,8 +394,10 @@ pub fn compile_with(
     let _ = writeln!(wgsl, "    out.occlusion = clamp({occlusion}, 0.0, 1.0);");
     let _ = writeln!(
         wgsl,
-        "    out.shadow_catcher = clamp(material.values[{}].x, 0.0, 1.0);",
-        surface_slot + 10
+        "    out.shadow_catcher = clamp(material.values[{}].x, 0.0, 1.0);\n    out.dispersion = clamp(material.values[{}].y, 0.0, 1.0);\n    out.dispersion_abbe = clamp(material.values[{}].z, 10.0, 100.0);",
+        surface_slot + 10,
+        surface_slot + 10,
+        surface_slot + 10,
     );
     let _ = writeln!(wgsl, "    return out;\n}}");
 
@@ -940,6 +942,8 @@ impl Emitter<'_> {
                 iridescence_ior,
                 iridescence_thickness,
                 shadow_catcher,
+                dispersion,
+                dispersion_abbe,
             } => {
                 // Two slots: the colour and the metallic share one, the
                 // roughness has the next. Always both, so that the layout is
@@ -975,12 +979,13 @@ impl Emitter<'_> {
                     attenuation_color.b,
                     0.0,
                 ]);
-                // OpenPBR extensions + shadow catcher flag (slots +8..=+10).
+                // OpenPBR extensions + shadow catcher + spectral dispersion (slots +8..=+10).
                 self.constants
                     .push([diffuse_roughness, coat_ior, iridescence, iridescence_ior]);
                 self.constants
                     .push([coat_tint.r, coat_tint.g, coat_tint.b, iridescence_thickness]);
-                self.constants.push([shadow_catcher, 0.0, 0.0, 0.0]);
+                self.constants
+                    .push([shadow_catcher, dispersion, dispersion_abbe, 0.0]);
             }
         }
         self.emitted[node] = Some(slot);
@@ -1168,7 +1173,7 @@ impl Emitter<'_> {
 /// [`for_tracer`] strips them from each material.
 pub fn tracer_declarations() -> String {
     format!(
-        "struct MaterialGeometry {{ position: vec3<f32>, normal: vec3<f32>, position_dx: vec3<f32>, position_dy: vec3<f32>, facing: f32 }}\nstruct MaterialSample {{ surface: Surface, normal: vec3<f32>, gradient: vec3<f32>, emission: vec3<f32>, transmission: f32, ior: f32, alpha: f32, clip: f32, occlusion: f32, bevel_radius: f32, shadow_catcher: f32 }}\n{TEXEL}{PROCEDURAL}"
+        "struct MaterialGeometry {{ position: vec3<f32>, normal: vec3<f32>, position_dx: vec3<f32>, position_dy: vec3<f32>, facing: f32 }}\nstruct MaterialSample {{ surface: Surface, normal: vec3<f32>, gradient: vec3<f32>, emission: vec3<f32>, transmission: f32, ior: f32, alpha: f32, clip: f32, occlusion: f32, bevel_radius: f32, shadow_catcher: f32, dispersion: f32, dispersion_abbe: f32 }}\n{TEXEL}{PROCEDURAL}"
     )
 }
 
@@ -2105,8 +2110,8 @@ mod tests {
                 [0.0, 1.5, 0.0, 1.3],
                 // coat tint and thin-film thickness (nm);
                 [1.0, 1.0, 1.0, 400.0],
-                // shadow catcher flag.
-                [0.0, 0.0, 0.0, 0.0]
+                // shadow catcher flag + spectral dispersion (strength, Abbe number).
+                [0.0, 0.0, 55.0, 0.0]
             ]
         );
         assert!(compiled.images.is_empty());
