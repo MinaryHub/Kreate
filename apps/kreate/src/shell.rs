@@ -394,6 +394,26 @@ pub struct ShellState {
     /// The room the lit views and renders show a part in when the scene
     /// brings no light of its own. See `prefs::load_room`.
     pub studio_preset: kreate_render::studio::Preset,
+    /// Interactive HDRI Light Studio softbox pins placed on the equirectangular dome.
+    pub studio_pins: Vec<kreate_render::studio::StudioPin>,
+    /// Whether the interactive HDRI Light Studio dome overrides the standard room preset.
+    pub studio_pins_active: bool,
+    /// When true, HDRI Light Studio renders pins over a near-black darkroom instead of `studio_preset`.
+    pub studio_solo_dark: bool,
+    /// Selected pin index in the HDRI Light Studio editor.
+    pub studio_selected_pin: Option<usize>,
+    /// Azimuth rotation of the HDRI Light Studio dome in degrees (`-180..=180`).
+    pub hdri_rotation_deg: f32,
+    /// Number of frames rendered for a 1-click 360° turntable (`18` / `36` / `72`).
+    pub turntable_frames: u32,
+    /// Geometry primitive shown in the Material Inspector preview.
+    pub preview_shape: crate::material_preview::PreviewShape,
+    /// Studio lighting preset used in the Material Inspector preview.
+    pub preview_room: kreate_render::studio::Preset,
+    /// Interactive drag-orbit yaw of the Material Inspector preview (radians).
+    pub preview_yaw: f32,
+    /// Interactive drag-orbit pitch of the Material Inspector preview (radians).
+    pub preview_pitch: f32,
     /// HDRI files the user has added as environments, and the one in use
     /// in place of `studio_preset` when one is.
     pub environment_files: Vec<std::path::PathBuf>,
@@ -1161,6 +1181,16 @@ impl Default for ShellState {
             optics: kreate_render::optics::OpticsSettings::default(),
             picking_focus: false,
             studio_preset: Default::default(),
+            studio_pins: default_studio_pins(),
+            studio_pins_active: false,
+            studio_solo_dark: false,
+            studio_selected_pin: Some(0),
+            hdri_rotation_deg: 0.0,
+            turntable_frames: 36,
+            preview_shape: crate::material_preview::PreviewShape::Sphere,
+            preview_room: kreate_render::studio::Preset::Studio,
+            preview_yaw: 0.0,
+            preview_pitch: 0.0,
             environment_files: Vec::new(),
             environment_file: None,
             trace_when_still: true,
@@ -2369,6 +2399,7 @@ struct Labels {
     menu_render: String,
     render_image: String,
     render_animation: String,
+    render_turntable: String,
     render_stop: String,
     render_view: String,
     render_result_title: String,
@@ -2785,6 +2816,7 @@ impl Labels {
             menu_render: t("menu-render"),
             render_image: t("render-image"),
             render_animation: t("render-animation"),
+            render_turntable: t("render-turntable"),
             render_view: t("render-view"),
             render_stop: t("render-stop"),
             render_result_title: t("render-result-title"),
@@ -5378,6 +5410,11 @@ fn top_bar_menus(l: &Labels, can_undo: bool, can_redo: bool) -> Vec<TopMenu> {
                     "render.animation",
                     &l.render_animation,
                     dispatch("render.animation"),
+                ),
+                entry(
+                    "render.turntable",
+                    &l.render_turntable,
+                    dispatch("render.turntable"),
                 ),
                 entry("render.stop", &l.render_stop, dispatch("render.stop")),
                 Separator,
@@ -10428,6 +10465,20 @@ fn draw_render_tab(
             state.queue.dispatch("render.animation", PropertyMap::new());
         }
     });
+    ui.horizontal(|ui| {
+        if ui.button(&l.render_turntable).clicked() {
+            state.queue.dispatch("render.turntable", PropertyMap::new());
+        }
+        egui::ComboBox::from_id_salt("render-turntable-frames")
+            .width(64.0)
+            .selected_text(format!("{}", state.turntable_frames))
+            .show_ui(ui, |ui| {
+                for count in [18u32, 36, 72] {
+                    ui.selectable_value(&mut state.turntable_frames, count, format!("{count}"));
+                }
+            });
+        ui.weak(state.catalog.get("render-turntable-frames"));
+    });
     ui.weak(&l.render_hint);
     if kreate_render::oidn::available() {
         ui.weak(state.catalog.get("render-oidn-ready"));
@@ -10559,6 +10610,9 @@ fn draw_render_tab(
                 .changed()
             {
                 state.custom_sky = use_sky;
+                if use_sky {
+                    state.studio_pins_active = false;
+                }
             }
             ui.add_enabled_ui(state.custom_sky, |ui| {
                 let sky = &mut state.sky_params;
@@ -10594,6 +10648,101 @@ fn draw_render_tab(
                 );
                 if ui.button(state.catalog.get("render-sky-reset")).clicked() {
                     *sky = kreate_render::studio::SkyParams::default();
+                }
+            });
+        });
+    // Interactive HDRI Light Studio (KeyShot-style softbox light pins).
+    egui::CollapsingHeader::new(state.catalog.get("render-studio-heading"))
+        .id_salt("render-hdri-light-studio")
+        .default_open(state.studio_pins_active)
+        .show(ui, |ui| {
+            let mut active = state.studio_pins_active;
+            if ui
+                .checkbox(&mut active, state.catalog.get("render-studio-enable"))
+                .changed()
+            {
+                state.studio_pins_active = active;
+                if active {
+                    state.custom_sky = false;
+                }
+            }
+            ui.add_enabled_ui(state.studio_pins_active, |ui| {
+                ui.checkbox(
+                    &mut state.studio_solo_dark,
+                    state.catalog.get("render-studio-solo"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut state.hdri_rotation_deg, -180.0..=180.0)
+                        .text(state.catalog.get("render-studio-rotation"))
+                        .suffix("°"),
+                );
+                draw_hdri_pin_canvas(ui, state);
+                ui.weak(state.catalog.get("render-studio-hint"));
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(state.catalog.get("render-studio-add-pin"))
+                        .clicked()
+                        && state.studio_pins.len() < 16
+                    {
+                        let n = state.studio_pins.len();
+                        let u = (0.2 + 0.19 * n as f32).rem_euclid(1.0);
+                        state.studio_pins.push(kreate_render::studio::StudioPin {
+                            u,
+                            v: 0.28,
+                            ..Default::default()
+                        });
+                        state.studio_selected_pin = Some(n);
+                    }
+                    let has_sel = state
+                        .studio_selected_pin
+                        .is_some_and(|i| i < state.studio_pins.len());
+                    if ui
+                        .add_enabled(
+                            has_sel,
+                            egui::Button::new(state.catalog.get("render-studio-del-pin")),
+                        )
+                        .clicked()
+                    {
+                        if let Some(idx) = state.studio_selected_pin {
+                            if idx < state.studio_pins.len() {
+                                state.studio_pins.remove(idx);
+                                state.studio_selected_pin = if state.studio_pins.is_empty() {
+                                    None
+                                } else {
+                                    Some(idx.min(state.studio_pins.len() - 1))
+                                };
+                            }
+                        }
+                    }
+                    if ui
+                        .button(state.catalog.get("render-studio-reset"))
+                        .clicked()
+                    {
+                        state.studio_pins = default_studio_pins();
+                        state.studio_selected_pin = Some(0);
+                        state.hdri_rotation_deg = 0.0;
+                    }
+                });
+                if let Some(idx) = state.studio_selected_pin {
+                    if let Some(pin) = state.studio_pins.get_mut(idx) {
+                        ui.add(
+                            egui::Slider::new(&mut pin.kelvin, 1800.0..=12_000.0)
+                                .text(state.catalog.get("render-studio-kelvin"))
+                                .suffix("K"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut pin.intensity, 0.5..=60.0)
+                                .text(state.catalog.get("render-studio-intensity")),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut pin.width, 0.05..=1.2)
+                                .text(state.catalog.get("render-studio-width")),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut pin.height, 0.05..=1.2)
+                                .text(state.catalog.get("render-studio-height")),
+                        );
+                    }
                 }
             });
         });
@@ -15974,6 +16123,190 @@ fn draw_material_ball(ui: &mut Ui, picture: Option<egui::TextureId>, side: f32) 
     });
 }
 
+fn default_studio_pins() -> Vec<kreate_render::studio::StudioPin> {
+    vec![
+        kreate_render::studio::StudioPin {
+            u: 0.34,
+            v: 0.28,
+            width: 0.32,
+            height: 0.22,
+            intensity: 20.0,
+            kelvin: 5600.0,
+            falloff: 0.35,
+        },
+        kreate_render::studio::StudioPin {
+            u: 0.78,
+            v: 0.34,
+            width: 0.24,
+            height: 0.36,
+            intensity: 11.0,
+            kelvin: 7600.0,
+            falloff: 0.45,
+        },
+    ]
+}
+
+fn draw_hdri_pin_canvas(ui: &mut Ui, state: &mut ShellState) {
+    let avail_w = ui.available_width().clamp(160.0, 260.0);
+    let size = egui::vec2(avail_w, avail_w * 0.5);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+
+    // Dark equirectangular dome background + horizon/meridian reference grid.
+    let bg = if state.studio_solo_dark {
+        egui::Color32::from_rgb(14, 15, 18)
+    } else {
+        egui::Color32::from_rgb(28, 32, 39)
+    };
+    painter.rect_filled(rect, 4.0, bg);
+    let grid = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(26));
+    painter.line_segment(
+        [
+            egui::pos2(rect.left(), rect.center().y),
+            egui::pos2(rect.right(), rect.center().y),
+        ],
+        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(52)),
+    );
+    for q in [0.25f32, 0.5, 0.75] {
+        let x = rect.left() + rect.width() * q;
+        painter.line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            grid,
+        );
+    }
+
+    // Handle pointer hit-testing, pin dragging, and click-to-add.
+    if let Some(pos) = resp.interact_pointer_pos() {
+        let u = ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let v = ((pos.y - rect.top()) / rect.height()).clamp(0.03, 0.97);
+        if resp.drag_started() || resp.clicked() {
+            let hit = state
+                .studio_pins
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let da = (a.u - u).hypot(a.v - v);
+                    let db = (b.u - u).hypot(b.v - v);
+                    da.total_cmp(&db)
+                })
+                .filter(|(_, p)| (p.u - u).hypot(p.v - v) < 0.09)
+                .map(|(i, _)| i);
+            if let Some(idx) = hit {
+                state.studio_selected_pin = Some(idx);
+            } else if resp.clicked() && state.studio_pins.len() < 16 {
+                state.studio_pins.push(kreate_render::studio::StudioPin {
+                    u,
+                    v,
+                    ..Default::default()
+                });
+                state.studio_selected_pin = Some(state.studio_pins.len() - 1);
+            }
+        }
+        if resp.dragged() {
+            if let Some(idx) = state.studio_selected_pin {
+                if let Some(pin) = state.studio_pins.get_mut(idx) {
+                    pin.u = u;
+                    pin.v = v;
+                }
+            }
+        }
+    }
+
+    // Paint each light pin softbox tinted by its Kelvin blackbody colour.
+    for (i, pin) in state.studio_pins.iter().enumerate() {
+        let cx = rect.left() + pin.u.rem_euclid(1.0) * rect.width();
+        let cy = rect.top() + pin.v.clamp(0.02, 0.98) * rect.height();
+        let pw = (pin.width * rect.width() * 0.14).clamp(10.0, rect.width() * 0.45);
+        let ph = (pin.height * rect.height() * 0.24).clamp(8.0, rect.height() * 0.65);
+        let box_rect = egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(pw, ph));
+        let rgb = kreate_render::studio::kelvin_to_rgb(pin.kelvin);
+        let peak = rgb[0].max(rgb[1]).max(rgb[2]).max(1e-4);
+        let tone = |c: f32| ((c / peak).powf(1.0 / 2.2).clamp(0.0, 1.0) * 255.0) as u8;
+        let fill =
+            egui::Color32::from_rgba_unmultiplied(tone(rgb[0]), tone(rgb[1]), tone(rgb[2]), 195);
+        let selected = state.studio_selected_pin == Some(i);
+        let stroke = if selected {
+            egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 220, 96))
+        } else {
+            egui::Stroke::new(1.0, egui::Color32::from_white_alpha(170))
+        };
+        painter.rect(box_rect, 3.0, fill, stroke, egui::StrokeKind::Middle);
+    }
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn draw_material_preview_interactive(ui: &mut Ui, state: &mut ShellState, side: f32) {
+    ui.vertical_centered(|ui| {
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click_and_drag());
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            state.preview_yaw = (state.preview_yaw - d.x * 0.014).rem_euclid(std::f32::consts::TAU);
+            state.preview_pitch = (state.preview_pitch - d.y * 0.014).clamp(-1.15, 1.15);
+        }
+        if resp.double_clicked() {
+            state.preview_yaw = 0.0;
+            state.preview_pitch = 0.0;
+        }
+        match state.material_preview {
+            Some(texture) => {
+                ui.painter().image(
+                    texture,
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+            None => {
+                ui.painter()
+                    .rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        use crate::material_preview::PreviewShape;
+        use kreate_render::studio::Preset;
+        egui::ComboBox::from_id_salt("material-preview-shape")
+            .width(92.0)
+            .selected_text(state.catalog.get(state.preview_shape.key()))
+            .show_ui(ui, |ui| {
+                for shape in PreviewShape::ALL {
+                    ui.selectable_value(
+                        &mut state.preview_shape,
+                        shape,
+                        state.catalog.get(shape.key()),
+                    );
+                }
+            });
+        let room_name = |p: Preset| {
+            state
+                .catalog
+                .get(&format!("render-environment-{}", p.name()))
+        };
+        egui::ComboBox::from_id_salt("material-preview-room")
+            .width(92.0)
+            .selected_text(room_name(state.preview_room))
+            .show_ui(ui, |ui| {
+                for p in Preset::ALL {
+                    ui.selectable_value(&mut state.preview_room, p, room_name(p));
+                }
+            });
+        if (state.preview_yaw.abs() > 1e-3 || state.preview_pitch.abs() > 1e-3)
+            && ui
+                .small_button(state.catalog.get("preview-reset-view"))
+                .clicked()
+        {
+            state.preview_yaw = 0.0;
+            state.preview_pitch = 0.0;
+        }
+    });
+}
+
 // i18n-exempt: a symbol, not a word. An en dash rather than the minus sign
 // U+2212 this wants: the bundled subset has no glyph for that one, and the
 // test below caught it before it reached a screen.
@@ -16165,7 +16498,7 @@ fn draw_material_tab(
             .material_preview_wanted
             .get_or_insert(crate::material_preview::PreviewOf::Material(id));
     }
-    draw_material_ball(ui, state.material_preview, 128.0);
+    draw_material_preview_interactive(ui, state, 140.0);
 
     // Blender's "Use Nodes". On, the graph is the material and the Shader
     // Editor is where it is edited; the flat controls below would be editing
@@ -24949,6 +25282,7 @@ mod ribbon {
 pub fn choose_environment(state: &mut ShellState, room: kreate_render::studio::Preset) {
     state.studio_preset = room;
     state.custom_sky = false;
+    state.studio_pins_active = false;
     // A room chosen is in place of a file.
     if state.environment_file.is_some() {
         choose_environment_file(state, None);

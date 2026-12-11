@@ -37,6 +37,11 @@ use; `scripts/release.sh` turns that section into the next release.
 - **Multi-AOV Float32 OpenEXR, 2-Rank Cryptomatte & Production Render Viewer (`main.rs`, `render_jobs.rs`, `materials.rs`, `shell.rs`)**:
   - Upgraded OpenEXR export to full Float32 ZIP16 multi-AOV (`R/G/B/A`, `Z`, `N.X/Y/Z`, `Albedo`, `Diffuse`, `Specular`, `Emission`) with 5-tap edge-antialiased 2-rank **`CryptoObject00`** and **`CryptoMaterial00`** manifests, including full 4K/8K tiled stitching.
   - Upgraded the Render Result window into a **Production Render Viewer** with live AOV pass switching, post-render Exposure EV & View Transform re-grading, **A/B Split-Wipe Compare**, smooth scroll Zoom & Drag Pan, and hover linear HDR RGB / Depth / Object & Material ID inspection.
+- **GPU Capability Tiering, Interactive HDRI Light Studio, 1-Click 360° Turntable & Customizable Material Preview (`capability.rs`, `material.rs`, `studio.rs`, `material_preview.rs`, `render_jobs.rs`, `shell.rs`)**:
+  - Added automatic **4-tier GPU `QualityProfile`** (`Ultra` / `High` / `Medium` / `Mobile`) derived from adapter hardware ray-query support, device type, and storage/texture limits, paired with linear-light texture downscaling (`Material::new_with_max_texture`) to protect VRAM budgets on integrated and mobile GPUs.
+  - Added an interactive **HDRI Light Studio** in the Render tab with a 2:1 equirectangular pin canvas (click to add, drag to reposition), blackbody **Kelvin (`1800K–12000K`)**, intensity, softbox width/height, **Solo Dark Studio**, **HDRI Rotation (`±180°`)**, and synchronized shadow-casting key light.
+  - Added **1-Click 360° Product Turntable** rendering (`Render 360° Turntable` in Render menu and Render tab with `18` / `36` / `72` frame presets) orbiting evenly around the selected object or camera pivot while keeping scene timelines frozen.
+  - Upgraded the Material Inspector preview into an **interactive drag-to-orbit preview** with selectable **Preview Shapes** (`Sphere`, `Shaderball`, `CAD Part`, `Cloth`, `Torus`) and **Studio Lighting Rooms**.
 
 ### Changed
 

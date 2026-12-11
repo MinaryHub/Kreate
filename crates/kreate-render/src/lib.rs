@@ -44,7 +44,7 @@ pub mod viewport;
 pub mod volume;
 
 pub use camera::{Camera, OrbitStyle, Projection, ViewAxis};
-pub use capability::{Capabilities, Tier};
+pub use capability::{Capabilities, QualityProfile, QualityTier, Tier};
 pub use cluster::{is_occluded, survives, Cluster, ClusterMesh, Frustum, PyramidData, WorldSphere};
 pub use cluster_cull::{ClusterCull, CullSlot, VERTICES_PER_CLUSTER};
 pub use deform::{Deform, Deformer, Gesture, Placement};

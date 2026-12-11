@@ -198,13 +198,44 @@ impl Material {
         data: MaterialData<'_>,
         images: &[SourceImage<'_>],
     ) -> Self {
-        let (colours, colour_placed) = pack(device, queue, images, TextureKind::Color);
-        let (numbers, data_placed) = pack(device, queue, images, TextureKind::Data);
+        Self::new_with_max_texture(device, queue, layout, data, images, 4096)
+    }
+
+    /// Uploads a compiled material, linear-light downscaling any image whose
+    /// width or height exceeds `max_texture_size` to fit the active GPU tier.
+    pub fn new_with_max_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        data: MaterialData<'_>,
+        images: &[SourceImage<'_>],
+        max_texture_size: u32,
+    ) -> Self {
+        let cap = max_texture_size.max(64);
+        let scaled_storage: Vec<(u32, u32, TextureKind, Vec<u8>)> = images
+            .iter()
+            .map(|img| {
+                let (w, h, px) =
+                    downscale_to_max_dim(img.width, img.height, img.pixels, img.kind, cap);
+                (w, h, img.kind, px)
+            })
+            .collect();
+        let scaled: Vec<SourceImage<'_>> = scaled_storage
+            .iter()
+            .map(|(w, h, kind, px)| SourceImage {
+                width: *w,
+                height: *h,
+                kind: *kind,
+                pixels: px,
+            })
+            .collect();
+        let (colours, colour_placed) = pack(device, queue, &scaled, TextureKind::Color);
+        let (numbers, data_placed) = pack(device, queue, &scaled, TextureKind::Data);
         // Back into the order of `images`, which is the order the compiler
         // reserved rectangle slots in.
         let (mut colour_placed, mut data_placed) =
             (colour_placed.into_iter(), data_placed.into_iter());
-        let placed: Vec<Placed> = images
+        let placed: Vec<Placed> = scaled
             .iter()
             .filter_map(|image| match image.kind {
                 TextureKind::Color => colour_placed.next(),
@@ -557,6 +588,28 @@ impl PipelineCache {
     }
 }
 
+/// Linear-light downscales an RGBA8 image by halving until `width.max(height) <= max_dim`.
+/// Returns the original bytes unchanged when already within `max_dim`.
+pub fn downscale_to_max_dim(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    kind: TextureKind,
+    max_dim: u32,
+) -> (u32, u32, Vec<u8>) {
+    let cap = max_dim.max(1);
+    if width <= cap && height <= cap {
+        return (width, height, pixels.to_vec());
+    }
+    let chain = mip_chain(pixels, width, height, kind);
+    for (data, w, h) in chain {
+        if w <= cap && h <= cap {
+            return (w, h, data);
+        }
+    }
+    (width, height, pixels.to_vec())
+}
+
 #[cfg(test)]
 mod mip_tests {
     use super::*;
@@ -626,5 +679,22 @@ mod mip_tests {
             "the bottom margin is not the edge"
         );
         assert_eq!(at(3, 1), &[40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn phase5_downscale_preserves_linear_light_and_caps_dimensions() {
+        let mut px = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            for x in 0..4 {
+                let v = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                px.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let (w, h, out) = downscale_to_max_dim(4, 4, &px, TextureKind::Color, 2);
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(out[0], 188, "sRGB downscale must average in linear light");
+        let (dw, dh, dout) = downscale_to_max_dim(4, 4, &px, TextureKind::Data, 2);
+        assert_eq!((dw, dh), (2, 2));
+        assert_eq!(dout[0], 128, "data downscale must average numerically");
     }
 }

@@ -85,6 +85,7 @@ impl App {
             written: Vec::new(),
             video: None,
             denoised: false,
+            turntable: None,
         });
         // Motion blur: the shutter, as a fraction of a frame, from the
         // camera; a closed one has nothing to smear.
@@ -112,12 +113,127 @@ impl App {
         self.redraw.set(RedrawReason::SCENE_CHANGED);
     }
 
+    /// 1-click 360° product turntable: orbits the camera evenly around the
+    /// selected subject (or current camera pivot) across `frames` shots while
+    /// keeping the scene timeline frozen.
+    pub(super) fn start_turntable_job(&mut self, frames: u32) {
+        if self.render_job.is_some() || self.rendering_still || self.gfx.is_none() {
+            return;
+        }
+        let Some(camera) = self
+            .scene_camera(None)
+            .or_else(|| self.align_or_create_camera_to_view())
+        else {
+            self.status("there is no camera to render through: add one with Add > Camera");
+            return;
+        };
+        let total_frames = frames.clamp(4, 360);
+        let center = self.selection_pivot().unwrap_or(self.camera.pivot);
+        let eye = self.camera.eye();
+        let offset = eye - center;
+        let radius = offset.truncate().length().max(0.25);
+        let height = offset.z;
+        let start_angle = if offset.truncate().length_squared() > 1e-8 {
+            offset.y.atan2(offset.x)
+        } else {
+            -std::f64::consts::FRAC_PI_2
+        };
+        let settings = self.doc.render.clone();
+        let folder = self.render_folder();
+        let gfx = self.gfx.as_mut().expect("checked");
+        let v = &gfx.viewport;
+        let saved = SavedView {
+            camera: self.camera,
+            motion: self.motion,
+            camera_view: self.camera_view,
+            camera_view_object: self.camera_view_object,
+            wanted_viewport: self.wanted_viewport,
+            look: (
+                v.shading,
+                v.path_trace,
+                v.show_grid,
+                v.show_wireframe,
+                v.show_outline,
+                v.xray,
+                v.face_orientation,
+                v.sample_cap,
+                v.path_trace_denoise,
+            ),
+            frame: self.doc.playback.frame,
+        };
+        let _ = gfx;
+        self.ui.render_progress = Some((self.ui.catalog.get("render-preparing"), f32::NAN));
+        self.rendering_still = true;
+        self.capturing = true;
+        self.ui.render_result = None;
+        let tiles = if settings.width > TileGrid::TILE_SIZE || settings.height > TileGrid::TILE_SIZE
+        {
+            Some(TileGrid::new(settings.width, settings.height))
+        } else {
+            None
+        };
+        self.wanted_viewport = tiles
+            .as_ref()
+            .and_then(|t| t.current_rect().map(|[_, _, tw, th]| (tw, th)))
+            .unwrap_or((settings.width, settings.height));
+        self.render_job = Some(RenderJob {
+            camera,
+            settings,
+            frames: Some((1, total_frames as i32)),
+            folder,
+            saved,
+            started: Instant::now(),
+            sampling: None,
+            look: false,
+            drawn: 0,
+            ids: None,
+            blur: None,
+            tiles,
+            written: Vec::new(),
+            video: None,
+            denoised: false,
+            turntable: Some(TurntableOrbit {
+                center,
+                radius,
+                height,
+                start_angle,
+                total_frames,
+            }),
+        });
+        self.aim_render_camera();
+        self.redraw.set(RedrawReason::SCENE_CHANGED);
+    }
+
     /// Looks through the render's camera, at the shot's aspect.
     pub(super) fn aim_render_camera(&mut self) {
         let Some(job) = &self.render_job else { return };
-        let (object, before) = (job.camera, job.saved.camera);
+        let (object, before, turntable, frames) =
+            (job.camera, job.saved.camera, job.turntable, job.frames);
         self.motion.interrupt(&self.camera);
-        self.camera = self.view_through(object);
+        let mut cam = self.view_through(object);
+        if let (Some(orbit), Some((f, _))) = (turntable, frames) {
+            let step = (f - 1).max(0) as f64 / orbit.total_frames.max(1) as f64;
+            let angle = orbit.start_angle + step * std::f64::consts::TAU;
+            let eye = orbit.center
+                + DVec3::new(
+                    orbit.radius * angle.cos(),
+                    orbit.radius * angle.sin(),
+                    orbit.height,
+                );
+            let forward = (orbit.center - eye).normalize_or_zero();
+            let up_ref = if forward.z.abs() > 0.99 {
+                DVec3::Y
+            } else {
+                DVec3::Z
+            };
+            let right = forward.cross(up_ref).normalize_or_zero();
+            let up = right.cross(forward).normalize_or_zero();
+            cam.pivot = orbit.center;
+            cam.distance = eye.distance(orbit.center).max(1e-3);
+            cam.rotation =
+                glam::DQuat::from_mat3(&glam::DMat3::from_cols(right, up, -forward)).normalize();
+        }
+        self.camera = cam;
         self.motion.target = self.camera;
         if self.camera_view.is_none() {
             self.camera_view = Some(before);
@@ -174,7 +290,7 @@ impl App {
         v.transparent_background = settings.transparent_background;
         v.path_trace_tile = tile_uniform;
         v.path_trace_noise_threshold = quiet_enough(settings.samples);
-        v.path_trace_batch = 4;
+        v.path_trace_batch = gfx.gpu.caps.quality_profile().path_trace_batch;
         self.redraw.set(RedrawReason::SCENE_CHANGED);
     }
 
@@ -201,6 +317,7 @@ impl App {
             job.started,
         );
         let frames = job.frames;
+        let is_turntable = job.turntable.is_some();
         let total = job.settings.samples;
         // A motion-blurred picture is drawn moment by moment across the
         // shutter, each with its share of the samples.
@@ -247,7 +364,11 @@ impl App {
             };
             let fraction = match frames {
                 Some((f, end)) => {
-                    let start = self.doc.playback.start;
+                    let start = if is_turntable {
+                        1
+                    } else {
+                        self.doc.playback.start
+                    };
                     let count = (end - start + 1).max(1) as f32;
                     ((f - start) as f32 + share) / count
                 }
@@ -665,14 +786,23 @@ impl App {
     }
 
     fn next_render_frame(&mut self, f: i32, end: i32) {
-        self.set_frame((f + 1) as f64);
+        let is_turntable = self
+            .render_job
+            .as_ref()
+            .is_some_and(|j| j.turntable.is_some());
+        if !is_turntable {
+            self.set_frame((f + 1) as f64);
+        }
         // A marker cuts to another camera on this frame: the render cuts
         // with it. Chosen by the whole frame, not the moments a blurred one
         // is drawn at, which reach back into the frame before the cut.
-        let cut = self
-            .doc
-            .marker_camera((f + 1) as f64)
-            .map(|c| (c, self.shutter_of(c)));
+        let cut = if is_turntable {
+            None
+        } else {
+            self.doc
+                .marker_camera((f + 1) as f64)
+                .map(|c| (c, self.shutter_of(c)))
+        };
         if let Some(job) = self.render_job.as_mut() {
             if let Some((camera, shutter)) = cut {
                 job.camera = camera;
@@ -699,6 +829,9 @@ impl App {
             if let Some(gfx) = self.gfx.as_mut() {
                 gfx.viewport.path_trace_denoise = denoise;
                 gfx.viewport.path_trace_tile = tile_uniform;
+                if is_turntable {
+                    gfx.viewport.restart_accumulation();
+                }
             }
             if let Some(blur) = job.blur.as_mut() {
                 blur.step = 0;
@@ -710,6 +843,10 @@ impl App {
                 let t = Blur::time(blur.base, blur.shutter, 0, blur.steps);
                 self.set_frame(t);
             }
+        }
+        if is_turntable {
+            self.aim_render_camera();
+            self.redraw.set(RedrawReason::CAMERA_MOVED);
         }
     }
 

@@ -13820,6 +13820,7 @@ impl App {
                     target.size.0,
                     target.size.1,
                 );
+                viewport.apply_quality_profile(gfx.gpu.caps.quality_profile());
                 viewport.path_trace_allowed = gfx.gpu.info.can_path_trace();
                 ExtraView {
                     viewport,
@@ -17176,9 +17177,18 @@ impl App {
                 s.sun_disc_intensity.to_bits(),
             ]
         };
-        // The room in use: custom physical sky, one of the program's rooms, or a picture of the user's.
+        // The room in use: custom physical sky, interactive HDRI Light Studio pins,
+        // one of the program's rooms, or a picture of the user's.
+        let pin_base = (!self.ui.studio_solo_dark).then_some(room);
+        let pin_yaw_rad = self.ui.hdri_rotation_deg.to_radians();
         let studio = if self.ui.custom_sky {
             StudioKey::Sky(sky_key(&self.ui.sky_params))
+        } else if self.ui.studio_pins_active {
+            StudioKey::Pinned(kreate_render::studio::pins_fingerprint(
+                pin_base,
+                &self.ui.studio_pins,
+                pin_yaw_rad,
+            ))
         } else {
             match &self.ui.environment_file {
                 Some(file) => StudioKey::File(file.clone()),
@@ -17187,10 +17197,14 @@ impl App {
         };
         let custom = matches!(studio, StudioKey::File(_));
         let is_sky = matches!(studio, StudioKey::Sky(_));
+        let is_pinned = matches!(studio, StudioKey::Pinned(_));
         let preview = match gfx.viewport.shading {
             kreate_render::ShadingMode::Material if is_sky => {
                 Some(scenelights::physical_sky_preview(&self.ui.sky_params))
             }
+            kreate_render::ShadingMode::Material if is_pinned => Some(
+                scenelights::pinned_studio_preview(pin_base, &self.ui.studio_pins, pin_yaw_rad),
+            ),
             kreate_render::ShadingMode::Material if custom => Some(scenelights::file_environment()),
             kreate_render::ShadingMode::Material => {
                 Some(scenelights::material_preview_in(self.camera.rotation, room))
@@ -17198,6 +17212,8 @@ impl App {
             kreate_render::ShadingMode::Rendered if scenelights::uses_studio(&self.doc) => {
                 Some(if is_sky {
                     scenelights::physical_sky_preview(&self.ui.sky_params)
+                } else if is_pinned {
+                    scenelights::pinned_studio_preview(pin_base, &self.ui.studio_pins, pin_yaw_rad)
                 } else if custom {
                     scenelights::file_environment()
                 } else {
@@ -17236,6 +17252,15 @@ impl App {
                             kreate_render::studio::WIDTH,
                             kreate_render::studio::HEIGHT,
                             kreate_render::studio::equirect_sky(&self.ui.sky_params),
+                        )),
+                        StudioKey::Pinned(_) => Some((
+                            kreate_render::studio::WIDTH,
+                            kreate_render::studio::HEIGHT,
+                            kreate_render::studio::equirect_with_pins(
+                                pin_base,
+                                &self.ui.studio_pins,
+                                pin_yaw_rad,
+                            ),
                         )),
                         StudioKey::Room(room) => Some((
                             kreate_render::studio::WIDTH,
@@ -17863,6 +17888,14 @@ impl App {
                     &mut gfx.egui_renderer,
                 )
             });
+            preview.configure(
+                &gfx.gpu.device,
+                &gfx.gpu.queue,
+                self.ui.preview_shape,
+                self.ui.preview_room,
+                self.ui.preview_yaw,
+                self.ui.preview_pitch,
+            );
             let drew = preview.draw(
                 &gfx.gpu.device,
                 &gfx.gpu.queue,
@@ -19254,6 +19287,7 @@ impl App {
             "view.toggle_edit_mode" => self.toggle_edit_mode(),
             "render.image" => self.start_render_job(false),
             "render.animation" => self.start_render_job(true),
+            "render.turntable" => self.start_turntable_job(self.ui.turntable_frames),
             "render.view" => self.show_last_render(),
             // The render window's Stop, and the menu's: what Escape does.
             "render.stop" => {
@@ -19910,6 +19944,14 @@ impl ApplicationHandler for App {
                 ViewportTarget::FORMAT,
                 target.size.0,
                 target.size.1,
+            );
+            let profile = gpu.caps.quality_profile();
+            viewport.apply_quality_profile(profile);
+            tracing::info!(
+                "GPU quality tier: {} (max_tex={}, pt_batch={})",
+                profile.tier.name(),
+                profile.max_texture_size,
+                profile.path_trace_batch
             );
             viewport.path_trace_allowed = gpu.info.can_path_trace();
             // A moving view smoothed as a still one is: see
@@ -20907,6 +20949,18 @@ struct RenderJob {
     /// Whether this picture has been through Open Image Denoise: once its
     /// samples are in, and before it is written. See `advance_render_job`.
     denoised: bool,
+    /// Optional 1-click 360° turntable camera orbit around the subject.
+    turntable: Option<TurntableOrbit>,
+}
+
+/// Camera orbit parameters for a 1-click 360° product turntable render.
+#[derive(Clone, Copy, Debug)]
+struct TurntableOrbit {
+    center: glam::DVec3,
+    radius: f64,
+    height: f64,
+    start_angle: f64,
+    total_frames: u32,
 }
 
 /// Tiled 4K/8K path-traced render state: renders 1024x1024 tiles sequentially
@@ -26134,6 +26188,7 @@ enum StudioKey {
     Room(kreate_render::studio::Preset),
     File(std::path::PathBuf),
     Sky([u32; 7]),
+    Pinned(u64),
 }
 
 #[cfg(test)]

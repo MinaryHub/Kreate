@@ -65,6 +65,46 @@ impl Tier {
     }
 }
 
+/// Rendering quality tier selected from adapter capabilities and limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum QualityTier {
+    /// Mobile / constrained GPU or software rasterizer (low VRAM & texture cap).
+    Mobile,
+    /// Integrated / baseline compute GPU.
+    Medium,
+    /// Dedicated desktop GPU without hardware ray queries.
+    High,
+    /// Dedicated desktop GPU with hardware ray queries (Vulkan/DX12/Metal RT).
+    Ultra,
+}
+
+impl QualityTier {
+    pub fn name(self) -> &'static str {
+        match self {
+            QualityTier::Mobile => "mobile",
+            QualityTier::Medium => "medium",
+            QualityTier::High => "high",
+            QualityTier::Ultra => "ultra",
+        }
+    }
+}
+
+/// Concrete GPU budget and feature profile derived from [`Capabilities`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QualityProfile {
+    pub tier: QualityTier,
+    /// Maximum texture dimension uploaded to material atlases (linear-light downscaled above this).
+    pub max_texture_size: u32,
+    /// Recommended interactive resolution scale (`0.5..=1.0`).
+    pub resolution_scale: f32,
+    /// Recommended offline path-tracer GPU batch size (`1..=8`).
+    pub path_trace_batch: u32,
+    /// Whether screen-space reflections should default to enabled.
+    pub ssr_enabled: bool,
+    /// Whether screen-space GTAO should default to enabled.
+    pub ao_enabled: bool,
+}
+
 /// What one adapter actually offers, and the tier that adds up to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Capabilities {
@@ -82,6 +122,18 @@ pub struct Capabilities {
     /// An on-disk pipeline cache, so shader compilation is paid once per install
     /// rather than once per launch.
     pub pipeline_cache: bool,
+    /// Hardware ray-query acceleration (`EXPERIMENTAL_RAY_QUERY`).
+    pub ray_query: bool,
+    /// Non-uniform / bindless texture binding arrays.
+    pub texture_binding_array: bool,
+    /// Maximum 2D texture dimension supported by the device.
+    pub max_texture_dimension_2d: u32,
+    /// Maximum single storage buffer binding size in bytes.
+    pub max_storage_buffer_binding_size: u64,
+    /// True when the adapter reports a discrete GPU.
+    pub discrete_gpu: bool,
+    /// True when the adapter reports a CPU/software fallback.
+    pub software_gpu: bool,
 }
 
 impl Capabilities {
@@ -89,6 +141,7 @@ impl Capabilities {
     pub fn of(adapter: &wgpu::Adapter) -> Self {
         let features = adapter.features();
         let limits = adapter.limits();
+        let info = adapter.get_info();
 
         // Zero storage buffers in the vertex stage is the one core limit that can
         // legitimately be zero — WebGPU's own default minimum is zero — and it is
@@ -98,10 +151,14 @@ impl Capabilities {
 
         let timestamps = features.contains(wgpu::Features::TIMESTAMP_QUERY);
         let pipeline_cache = features.contains(wgpu::Features::PIPELINE_CACHE);
+        let ray_query = features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+        let texture_binding_array = features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY);
+        let discrete_gpu = info.device_type == wgpu::DeviceType::DiscreteGpu;
+        let software_gpu = info.device_type == wgpu::DeviceType::Cpu;
 
         let tier = if !storage_in_vertex_stage || !indirect_draw {
             Tier::Portable
-        } else if timestamps || pipeline_cache {
+        } else if timestamps || pipeline_cache || ray_query {
             Tier::Native
         } else {
             Tier::ComputeDriven
@@ -113,6 +170,64 @@ impl Capabilities {
             indirect_draw,
             timestamps,
             pipeline_cache,
+            ray_query,
+            texture_binding_array,
+            max_texture_dimension_2d: limits.max_texture_dimension_2d,
+            max_storage_buffer_binding_size: limits.max_storage_buffer_binding_size,
+            discrete_gpu,
+            software_gpu,
+        }
+    }
+
+    /// Selects a dynamic [`QualityProfile`] matching this adapter's hardware tier.
+    pub fn quality_profile(&self) -> QualityProfile {
+        let tier = if self.software_gpu
+            || !self.meets_target()
+            || self.max_texture_dimension_2d < 4096
+            || self.max_storage_buffer_binding_size < (128 << 20)
+        {
+            QualityTier::Mobile
+        } else if self.discrete_gpu && self.ray_query {
+            QualityTier::Ultra
+        } else if self.discrete_gpu {
+            QualityTier::High
+        } else {
+            QualityTier::Medium
+        };
+        let cap = self.max_texture_dimension_2d.max(512);
+        match tier {
+            QualityTier::Ultra => QualityProfile {
+                tier,
+                max_texture_size: 4096.min(cap),
+                resolution_scale: 1.0,
+                path_trace_batch: 4,
+                ssr_enabled: true,
+                ao_enabled: true,
+            },
+            QualityTier::High => QualityProfile {
+                tier,
+                max_texture_size: 4096.min(cap),
+                resolution_scale: 1.0,
+                path_trace_batch: 4,
+                ssr_enabled: true,
+                ao_enabled: true,
+            },
+            QualityTier::Medium => QualityProfile {
+                tier,
+                max_texture_size: 2048.min(cap),
+                resolution_scale: 1.0,
+                path_trace_batch: 2,
+                ssr_enabled: true,
+                ao_enabled: true,
+            },
+            QualityTier::Mobile => QualityProfile {
+                tier,
+                max_texture_size: 1024.min(cap),
+                resolution_scale: 0.75,
+                path_trace_batch: 1,
+                ssr_enabled: false,
+                ao_enabled: false,
+            },
         }
     }
 
@@ -132,6 +247,9 @@ impl Capabilities {
         }
         if self.pipeline_cache {
             extras.push("pipeline-cache");
+        }
+        if self.ray_query {
+            extras.push("ray-query");
         }
         if extras.is_empty() {
             return format!("tier {}", self.tier.name());
@@ -175,6 +293,12 @@ mod tests {
             indirect_draw: true,
             timestamps: false,
             pipeline_cache: false,
+            ray_query: false,
+            texture_binding_array: false,
+            max_texture_dimension_2d: 4096,
+            max_storage_buffer_binding_size: 128 << 20,
+            discrete_gpu: false,
+            software_gpu: false,
         }
     }
 
@@ -194,6 +318,12 @@ mod tests {
             indirect_draw: true,
             timestamps: true,
             pipeline_cache: true,
+            ray_query: false,
+            texture_binding_array: false,
+            max_texture_dimension_2d: 8192,
+            max_storage_buffer_binding_size: 256 << 20,
+            discrete_gpu: true,
+            software_gpu: false,
         };
         assert!(native.meets_target());
 
@@ -203,6 +333,12 @@ mod tests {
             indirect_draw: true,
             timestamps: false,
             pipeline_cache: false,
+            ray_query: false,
+            texture_binding_array: false,
+            max_texture_dimension_2d: 4096,
+            max_storage_buffer_binding_size: 128 << 20,
+            discrete_gpu: false,
+            software_gpu: false,
         };
         assert!(
             plain.meets_target(),
@@ -220,7 +356,50 @@ mod tests {
             indirect_draw: true,
             timestamps: true,
             pipeline_cache: false,
+            ray_query: false,
+            texture_binding_array: false,
+            max_texture_dimension_2d: 8192,
+            max_storage_buffer_binding_size: 256 << 20,
+            discrete_gpu: true,
+            software_gpu: false,
         };
         assert_eq!(native.summary(), "tier native (+timestamps)");
+    }
+
+    #[test]
+    fn phase5_quality_profile_tiers_discrete_rt_integrated_and_mobile() {
+        let ultra = Capabilities {
+            tier: Tier::Native,
+            storage_in_vertex_stage: true,
+            indirect_draw: true,
+            timestamps: true,
+            pipeline_cache: true,
+            ray_query: true,
+            texture_binding_array: true,
+            max_texture_dimension_2d: 16384,
+            max_storage_buffer_binding_size: 512 << 20,
+            discrete_gpu: true,
+            software_gpu: false,
+        };
+        let high = Capabilities {
+            ray_query: false,
+            ..ultra
+        };
+        let medium = Capabilities {
+            discrete_gpu: false,
+            ..high
+        };
+        let mobile = Capabilities {
+            software_gpu: true,
+            ..medium
+        };
+        assert_eq!(ultra.quality_profile().tier, QualityTier::Ultra);
+        assert_eq!(ultra.quality_profile().max_texture_size, 4096);
+        assert_eq!(high.quality_profile().tier, QualityTier::High);
+        assert_eq!(medium.quality_profile().tier, QualityTier::Medium);
+        assert_eq!(medium.quality_profile().max_texture_size, 2048);
+        assert_eq!(mobile.quality_profile().tier, QualityTier::Mobile);
+        assert_eq!(mobile.quality_profile().max_texture_size, 1024);
+        assert!(!mobile.quality_profile().ssr_enabled);
     }
 }

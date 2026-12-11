@@ -607,6 +607,170 @@ pub fn equirect_of(preset: Preset) -> Vec<u8> {
     out
 }
 
+/// Interactive HDRI Light Studio light pin (KeyShot-style softbox placed on
+/// the equirectangular `(u, v)` dome).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StudioPin {
+    /// Horizontal equirectangular coordinate (`0.0..=1.0`, wraps 360°).
+    pub u: f32,
+    /// Vertical equirectangular coordinate (`0.0` = zenith, `0.5` = horizon, `1.0` = nadir).
+    pub v: f32,
+    /// Softbox angular half-width (`0.04..=1.2`).
+    pub width: f32,
+    /// Softbox angular half-height (`0.04..=1.2`).
+    pub height: f32,
+    /// Peak radiance multiplier (`0.5..=60.0`).
+    pub intensity: f32,
+    /// Correlated colour temperature in Kelvin (`1800..=12000`).
+    pub kelvin: f32,
+    /// Edge softness (`0.05..=1.0`).
+    pub falloff: f32,
+}
+
+impl Default for StudioPin {
+    fn default() -> Self {
+        Self {
+            u: 0.35,
+            v: 0.30,
+            width: 0.32,
+            height: 0.22,
+            intensity: 18.0,
+            kelvin: 5600.0,
+            falloff: 0.35,
+        }
+    }
+}
+
+/// Converts correlated colour temperature in Kelvin (`1800..=12000`) to linear
+/// Rec.709 RGB normalized to unit luminance.
+pub fn kelvin_to_rgb(kelvin: f32) -> [f32; 3] {
+    let t = kelvin.clamp(1800.0, 12_000.0) / 100.0;
+    let r = if t <= 66.0 {
+        1.0
+    } else {
+        (329.698_73 * (t - 60.0).powf(-0.133_204_76) / 255.0).clamp(0.0, 1.0)
+    };
+    let g = if t <= 66.0 {
+        ((99.470_8 * t.ln() - 161.119_57) / 255.0).clamp(0.0, 1.0)
+    } else {
+        (288.122_16 * (t - 60.0).powf(-0.075_514_85) / 255.0).clamp(0.0, 1.0)
+    };
+    let b = if t >= 66.0 {
+        1.0
+    } else if t <= 19.0 {
+        0.0
+    } else {
+        ((138.517_73 * (t - 10.0).ln() - 305.044_8) / 255.0).clamp(0.0, 1.0)
+    };
+    // Decode sRGB approximation to linear light and normalize luminance.
+    let lin = |c: f32| c.powf(2.2);
+    let (lr, lg, lb) = (lin(r), lin(g), lin(b));
+    let lum = (0.2126 * lr + 0.7152 * lg + 0.0722 * lb).max(1e-5);
+    [lr / lum, lg / lum, lb / lum]
+}
+
+fn rotate_z(d: Vec3, yaw: f32) -> Vec3 {
+    let (s, c) = yaw.sin_cos();
+    Vec3::new(d.x * c - d.y * s, d.x * s + d.y * c, d.z)
+}
+
+/// Evaluates an interactive HDRI Light Studio dome at world direction `dir`,
+/// combining an optional base room (`None` = Solo Dark Studio) with user
+/// [`StudioPin`] softboxes rotated by `yaw_rad` around `+Z`.
+pub fn radiance_with_pins(
+    base: Option<Preset>,
+    pins: &[StudioPin],
+    yaw_rad: f32,
+    dir: Vec3,
+) -> [f32; 3] {
+    let d = rotate_z(dir.normalize_or_zero(), -yaw_rad);
+    let mut c = match base {
+        Some(p) => Vec3::from(radiance_of(p, d)),
+        None => Vec3::splat(0.04),
+    };
+    for pin in pins {
+        let towards = direction_of(pin.u.rem_euclid(1.0), pin.v.clamp(0.02, 0.98));
+        let ahead = d.dot(towards);
+        if ahead <= 0.05 {
+            continue;
+        }
+        let up_ref = if towards.z.abs() > 0.98 {
+            Vec3::Y
+        } else {
+            Vec3::Z
+        };
+        let right = towards.cross(up_ref).normalize_or_zero();
+        let up = right.cross(towards);
+        let x = d.dot(right) / ahead;
+        let y = d.dot(up) / ahead;
+        let hw = pin.width.clamp(0.04, 1.4);
+        let hh = pin.height.clamp(0.04, 1.4);
+        let soft = pin.falloff.clamp(0.05, 1.0);
+        let edge_x = 1.0 - smooth(hw * (1.0 - 0.5 * soft), hw * (1.0 + 0.5 * soft), x.abs());
+        let edge_y = 1.0 - smooth(hh * (1.0 - 0.5 * soft), hh * (1.0 + 0.5 * soft), y.abs());
+        let m = edge_x * edge_y;
+        if m > 0.0 {
+            let col = Vec3::from(kelvin_to_rgb(pin.kelvin));
+            c += col * (pin.intensity.max(0.0) * m);
+        }
+    }
+    c.to_array()
+}
+
+/// Renders an interactive HDRI Light Studio dome as a `1024×512` `Rgba16Float` equirect HDRI.
+pub fn equirect_with_pins(base: Option<Preset>, pins: &[StudioPin], yaw_rad: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((WIDTH * HEIGHT * 8) as usize);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let dir = direction_of(
+                (x as f32 + 0.5) / WIDTH as f32,
+                (y as f32 + 0.5) / HEIGHT as f32,
+            );
+            let [r, g, b] = radiance_with_pins(base, pins, yaw_rad, dir);
+            for v in [r, g, b, 1.0] {
+                out.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Returns `(direction_from_light, linear_rgb, lux)` for the dominant pin so
+/// real-time raster shadow maps stay synchronized with the Light Studio canvas.
+pub fn pins_key_light(pins: &[StudioPin], yaw_rad: f32) -> Option<(Vec3, [f32; 3], f32)> {
+    let best = pins.iter().max_by(|a, b| {
+        let sa = a.intensity * a.width * a.height;
+        let sb = b.intensity * b.width * b.height;
+        sa.total_cmp(&sb)
+    })?;
+    let from = rotate_z(
+        direction_of(best.u.rem_euclid(1.0), best.v.clamp(0.02, 0.98)),
+        yaw_rad,
+    )
+    .normalize_or_zero();
+    let lux = (best.intensity * 1.4).clamp(1.0, 120.0);
+    Some((from, kelvin_to_rgb(best.kelvin), lux))
+}
+
+/// Content fingerprint for caching pinned studio HDRIs on the GPU.
+pub fn pins_fingerprint(base: Option<Preset>, pins: &[StudioPin], yaw_rad: f32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    base.map(|p| p.name()).hash(&mut h);
+    yaw_rad.to_bits().hash(&mut h);
+    pins.len().hash(&mut h);
+    for p in pins {
+        p.u.to_bits().hash(&mut h);
+        p.v.to_bits().hash(&mut h);
+        p.width.to_bits().hash(&mut h);
+        p.height.to_bits().hash(&mut h);
+        p.intensity.to_bits().hash(&mut h);
+        p.kelvin.to_bits().hash(&mut h);
+        p.falloff.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,5 +874,27 @@ mod tests {
         );
         let sun_rad = radiance_sky(&sea, sea.sun_direction());
         assert!(sun_rad[0] > 50.0, "sun disc should be bright: {sun_rad:?}");
+    }
+
+    #[test]
+    fn phase5_studio_pins_and_kelvin_blackbody() {
+        let warm = kelvin_to_rgb(2800.0);
+        let cool = kelvin_to_rgb(10_000.0);
+        assert!(warm[0] > warm[2] * 1.4, "2800K should be warm: {warm:?}");
+        assert!(cool[2] > cool[0] * 1.15, "10000K should be cool: {cool:?}");
+
+        let pin = StudioPin::default();
+        let dir = direction_of(pin.u, pin.v);
+        let on_pin = radiance_with_pins(None, &[pin], 0.0, dir);
+        let off_pin = radiance_with_pins(None, &[pin], 0.0, -dir);
+        assert!(
+            on_pin[0] > off_pin[0] + 5.0,
+            "pinned softbox should dominate at its direction: on={on_pin:?} off={off_pin:?}"
+        );
+        let key = pins_key_light(&[pin], 0.0).expect("key light from pin");
+        assert!(key.2 > 1.0);
+        let h1 = pins_fingerprint(Some(Preset::Studio), &[pin], 0.0);
+        let h2 = pins_fingerprint(Some(Preset::Studio), &[pin], 0.5);
+        assert_ne!(h1, h2);
     }
 }

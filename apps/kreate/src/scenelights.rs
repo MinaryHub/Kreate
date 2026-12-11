@@ -118,6 +118,38 @@ pub fn physical_sky_preview(params: &kreate_render::studio::SkyParams) -> Previe
     }
 }
 
+/// A KeyShot-style interactive HDRI Light Studio preview: pairs the user's
+/// pinned softbox lights (and optional base room / dark studio) with a
+/// synchronized shadow-casting key light for the dominant pin.
+pub fn pinned_studio_preview(
+    base: Option<Room>,
+    pins: &[kreate_render::studio::StudioPin],
+    yaw_rad: f32,
+) -> Preview {
+    let mut lights = Vec::new();
+    if let Some((from, color, lux)) = kreate_render::studio::pins_key_light(pins, yaw_rad) {
+        lights.push(PlacedLight {
+            falloff: Falloff::Parallel,
+            direction: -from.normalize_or_zero(),
+            amount: color.map(|c| c * lux),
+            angular_radius: 0.08,
+            cast_shadow: true,
+            ..Default::default()
+        });
+    }
+    Preview {
+        world: if base.is_some() {
+            [0.5, 0.5, 0.52]
+        } else {
+            [0.12, 0.12, 0.12]
+        },
+        lights,
+        exposure: STUDIO_EXPOSURE,
+        yaw: 0.0,
+        backdrop: None,
+    }
+}
+
 /// The preview light for a view turned by `view`: the studio turns with it
 /// about up, as Blender's preview light does, so the key is always over the
 /// viewer's left shoulder and the side being looked at is lit.

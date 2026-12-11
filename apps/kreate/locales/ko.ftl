@@ -3290,5 +3290,25 @@ param-iridescence-thickness = 박막 두께 (nm)
 param-dispersion = 빛 분산 (Dispersion)
 param-dispersion-abbe = 아베 수 (Abbe)
 param-shadow-catcher = 그림자 받기 (Shadow Catcher)
+render-turntable = 360° 턴테이블 렌더
+render-turntable-frames = 프레임
+render-studio-heading = HDRI 라이트 스튜디오
+render-studio-enable = 라이트 스튜디오 사용
+render-studio-solo = 다크 스튜디오 단독 모드
+render-studio-rotation = HDRI 회전
+render-studio-hint = 캔버스를 클릭해 소프트박스 핀을 추가하고 드래그해 반사 위치를 조절하세요.
+render-studio-add-pin = 핀 추가
+render-studio-del-pin = 핀 삭제
+render-studio-reset = 스튜디오 초기화
+render-studio-kelvin = 색온도
+render-studio-intensity = 강도
+render-studio-width = 너비
+render-studio-height = 높이
+preview-shape-sphere = 구체
+preview-shape-shaderball = 셰이더볼
+preview-shape-cad-part = CAD 파트
+preview-shape-cloth = 천 (Cloth)
+preview-shape-torus = 토러스
+preview-reset-view = 초기화
 
 

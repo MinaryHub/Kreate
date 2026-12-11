@@ -2921,5 +2921,25 @@ param-iridescence-thickness = Iridescence Thickness (nm)
 param-dispersion = Dispersion
 param-dispersion-abbe = Abbe Number
 param-shadow-catcher = Shadow Catcher
+render-turntable = Render 360° Turntable
+render-turntable-frames = frames
+render-studio-heading = HDRI Light Studio
+render-studio-enable = Enable Light Studio
+render-studio-solo = Solo Dark Studio
+render-studio-rotation = HDRI Rotation
+render-studio-hint = Click canvas to add a softbox pin; drag pins to reposition reflections.
+render-studio-add-pin = Add Pin
+render-studio-del-pin = Delete Pin
+render-studio-reset = Reset Studio
+render-studio-kelvin = Temperature
+render-studio-intensity = Intensity
+render-studio-width = Width
+render-studio-height = Height
+preview-shape-sphere = Sphere
+preview-shape-shaderball = Shaderball
+preview-shape-cad-part = CAD Part
+preview-shape-cloth = Cloth
+preview-shape-torus = Torus
+preview-reset-view = Reset
 
 

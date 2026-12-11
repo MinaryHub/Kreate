@@ -1919,6 +1919,8 @@ pub struct Viewport {
     /// third as forgiving as it was designed to be — which reads as the
     /// application being fussy about where you click.
     pub pick_scale: f32,
+    /// Maximum 2D texture dimension uploaded to material atlases (set by [`QualityProfile`]).
+    pub max_texture_size: u32,
 }
 
 impl Viewport {
@@ -3073,7 +3075,15 @@ impl Viewport {
             wireframe_width: 1.5,
             point_size: 6.0,
             pick_scale: 1.0,
+            max_texture_size: 4096,
         }
+    }
+
+    /// Applies hardware-tier budget defaults derived from [`crate::capability::Capabilities::quality_profile`].
+    pub fn apply_quality_profile(&mut self, profile: crate::capability::QualityProfile) {
+        self.max_texture_size = profile.max_texture_size;
+        self.show_reflections = profile.ssr_enabled;
+        self.ambient_occlusion = profile.ao_enabled;
     }
 
     /// Sets the allocated size of the depth target.
@@ -4411,16 +4421,18 @@ impl Viewport {
             self.material_pipelines
                 .get(source.wgsl, |wgsl| rendered_pipeline(device, layout, wgsl));
             self.material_pipeline_of.push(source.wgsl.to_string());
-            self.materials.push(crate::material::Material::new(
-                device,
-                queue,
-                &self.material_layout,
-                crate::material::MaterialData {
-                    constants: source.constants,
-                    image_slots: source.image_slots,
-                },
-                source.images,
-            ));
+            self.materials
+                .push(crate::material::Material::new_with_max_texture(
+                    device,
+                    queue,
+                    &self.material_layout,
+                    crate::material::MaterialData {
+                        constants: source.constants,
+                        image_slots: source.image_slots,
+                    },
+                    source.images,
+                    self.max_texture_size,
+                ));
         }
     }
 
