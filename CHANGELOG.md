@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.26.3] - 2026-12-12
+
 ### Changed
 
 - **UX Convenience & Visual Consistency Refinements (`command_palette.rs`, `pie_menu.rs`, `context_menu.rs`, `shell.rs`, `ko.ftl`)**:
@@ -1812,7 +1814,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.2...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.3...HEAD
+[0.26.3]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.3
 [0.26.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.2
 [0.26.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.1
 [0.26.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.0
