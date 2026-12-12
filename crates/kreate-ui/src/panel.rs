@@ -82,15 +82,38 @@ fn section_inner<R>(
     }
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        let fill = if response.hovered() {
+        let fill = if response.hovered() && !over_close {
             theme.border
         } else {
             theme.raised
         };
-        painter.rect_filled(rect, theme.radius as f32, fill);
+        let radius = if open {
+            egui::CornerRadius {
+                nw: theme.radius,
+                ne: theme.radius,
+                sw: 0,
+                se: 0,
+            }
+        } else {
+            egui::CornerRadius::same(theme.radius)
+        };
+        painter.rect(
+            rect,
+            radius,
+            fill,
+            Stroke::new(1.0, theme.border),
+            egui::StrokeKind::Inside,
+        );
+        if open {
+            let bar = egui::Rect::from_min_max(
+                Pos2::new(rect.min.x + 1.0, rect.min.y + 4.0),
+                Pos2::new(rect.min.x + 3.0, rect.max.y - 4.0),
+            );
+            painter.rect_filled(bar, 1.0, theme.accent.gamma_multiply(0.75));
+        }
         // The chevron: right when folded, down when open. Painted so it takes
         // the theme and needs no glyph.
-        let c = Pos2::new(rect.min.x + 12.0, rect.center().y);
+        let c = Pos2::new(rect.min.x + 13.0, rect.center().y);
         let s = 3.5;
         let points = if open {
             vec![
@@ -107,7 +130,7 @@ fn section_inner<R>(
         };
         painter.add(egui::Shape::convex_polygon(
             points,
-            theme.text_dim,
+            if open { theme.text } else { theme.text_dim },
             Stroke::NONE,
         ));
         let font = egui::TextStyle::Body.resolve(ui.style());
@@ -116,7 +139,7 @@ fn section_inner<R>(
         painter.galley(text_pos, galley, theme.text);
         if let Some((close, hovered)) = close_button {
             if hovered {
-                painter.rect_filled(close, theme.radius as f32, theme.border);
+                painter.rect_filled(close, theme.radius as f32, theme.border_strong);
             }
             // An ×, painted, so it takes the theme and needs no glyph.
             let c = close.center();
@@ -128,20 +151,30 @@ fn section_inner<R>(
     }
 
     if !open {
-        ui.add_space(2.0);
+        ui.add_space(3.0);
         return (None, closed);
     }
-    // The body, inset from the header's edge the way a panel's contents are.
-    let out = ui
-        .scope(|ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.vertical(body).inner
-            })
-            .inner
+    // The body, visually grouped beneath the header as a subtle inset card.
+    let out = egui::Frame::new()
+        .fill(theme.sunken.gamma_multiply(0.55))
+        .stroke(Stroke::new(1.0, theme.border.gamma_multiply(0.85)))
+        .corner_radius(egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: theme.radius,
+            se: theme.radius,
+        })
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 8,
+            top: 6,
+            bottom: 7,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width((ui.available_width()).max(40.0));
+            ui.vertical(body).inner
         })
         .inner;
-    ui.add_space(6.0);
+    ui.add_space(5.0);
     (Some(out), closed)
 }

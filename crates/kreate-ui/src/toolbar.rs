@@ -126,11 +126,7 @@ pub fn tool_button(ui: &mut Ui, tool: Tool, active: bool) -> Response {
         return response;
     }
     let theme = crate::theme::from_ui(ui);
-    let visuals = ui.style().interact_selectable(&response, active);
-    if active || response.hovered() {
-        ui.painter()
-            .rect_filled(rect, theme.radius as f32, visuals.weak_bg_fill);
-    }
+    paint_tool_bg(ui, rect, active, response.hovered(), &theme);
     let ink = if active { theme.accent } else { theme.text };
     let area = Rect::from_center_size(rect.center(), Vec2::splat(GLYPH));
     paint(ui, tool, area, ink);
@@ -146,15 +142,45 @@ pub fn select_button(ui: &mut Ui, shape: u32, active: bool) -> Response {
         return response;
     }
     let theme = crate::theme::from_ui(ui);
-    let visuals = ui.style().interact_selectable(&response, active);
-    if active || response.hovered() {
-        ui.painter()
-            .rect_filled(rect, theme.radius as f32, visuals.weak_bg_fill);
-    }
+    paint_tool_bg(ui, rect, active, response.hovered(), &theme);
     let ink = if active { theme.accent } else { theme.text };
     let area = Rect::from_center_size(rect.center(), Vec2::splat(GLYPH));
     paint_select_shape(ui, shape, area, ink);
+    // Corner flyout triangle indicating Box / Lasso / Circle tool variants.
+    let p = ui.painter();
+    let br = rect.right_bottom() - Vec2::new(2.5, 2.5);
+    p.add(egui::Shape::convex_polygon(
+        vec![br, br - Vec2::new(4.5, 0.0), br - Vec2::new(0.0, 4.5)],
+        ink.gamma_multiply(0.65),
+        Stroke::NONE,
+    ));
     response
+}
+
+fn paint_tool_bg(ui: &Ui, rect: Rect, active: bool, hovered: bool, theme: &crate::theme::Theme) {
+    let p = ui.painter();
+    if active {
+        p.rect(
+            rect,
+            theme.radius as f32,
+            theme.accent_wash,
+            Stroke::new(1.0, theme.accent.gamma_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+        let bar = Rect::from_min_max(
+            Pos2::new(rect.min.x + 1.0, rect.min.y + 5.0),
+            Pos2::new(rect.min.x + 3.2, rect.max.y - 5.0),
+        );
+        p.rect_filled(bar, 1.2, theme.accent);
+    } else if hovered {
+        p.rect(
+            rect,
+            theme.radius as f32,
+            theme.raised,
+            Stroke::new(1.0, theme.border),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
 fn paint_select_shape(ui: &Ui, shape: u32, area: Rect, ink: Color32) {

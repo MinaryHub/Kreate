@@ -3080,17 +3080,26 @@ pub fn draw(
                 // mode is the resting state and says it quietly.
                 let theme = kreate_ui::theme::from_ui(ui);
                 let name = state.catalog.format(mode.label_key(), TextKind::Ui, &[]);
-                // The mode in its own tint, as the viewport header names it;
-                // object mode, the resting state, plainly. Not the accent: that
-                // means "selected", and a mode is not a selection.
-                match theme.mode_tint(mode.tag()) {
-                    Some((_, text)) => {
-                        ui.colored_label(text, name);
-                    }
-                    None => {
-                        ui.label(name);
-                    }
-                }
+                // Mode indicator pill: tinted badge for active editing modes, quiet raised pill for Object mode.
+                let (pill_bg, pill_stroke, pill_dot, pill_text) = match theme.mode_tint(mode.tag())
+                {
+                    Some((wash, text)) => (wash, text.gamma_multiply(0.55), text, text),
+                    None => (theme.raised, theme.border, theme.text_dim, theme.text),
+                };
+                egui::Frame::new()
+                    .fill(pill_bg)
+                    .stroke(egui::Stroke::new(1.0, pill_stroke))
+                    .corner_radius(5)
+                    .inner_margin(egui::Margin::symmetric(7, 1))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let (dot, _) =
+                                ui.allocate_exact_size(egui::vec2(6.0, 12.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 2.8, pill_dot);
+                            ui.label(egui::RichText::new(name).small().strong().color(pill_text));
+                        });
+                    });
                 // The mode's everyday keys, as Blender's status bar keeps them in
                 // view: what the hand does next, without opening a menu to learn
                 // it. Read from the keymap, so a rebinding shows here too.
@@ -3144,7 +3153,7 @@ pub fn draw(
                     kreate_ops::mode::ActsOn::Sketch => &[],
                 };
                 for key in mouse {
-                    ui.add_space(6.0);
+                    ui.add_space(5.0);
                     ui.weak(egui::RichText::new(state.catalog.get(key)).small());
                 }
                 for id in hints {
@@ -3152,24 +3161,69 @@ pub fn draw(
                         .command_info
                         .get(*id)
                         .filter(|i| !i.shortcut.is_empty())
+                        .cloned()
                     {
-                        ui.add_space(6.0);
-                        // A key cap: the shortcut on a raised chip, in the
-                        // monospaced face, and what it does beside it.
-                        egui::Frame::new()
-                            .fill(theme.raised)
-                            .stroke(egui::Stroke::new(1.0, theme.border))
-                            .corner_radius(4)
-                            .inner_margin(egui::Margin::symmetric(5, 0))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(&info.shortcut)
-                                        .monospace()
-                                        .small()
-                                        .color(theme.text),
-                                );
-                            });
-                        ui.weak(egui::RichText::new(&info.name).small());
+                        ui.add_space(4.0);
+                        // Actionable shortcut chip: shows keycap + label and triggers the command on click.
+                        let key_galley = ui.painter().layout_no_wrap(
+                            info.shortcut.clone(),
+                            egui::FontId::monospace(10.5),
+                            theme.text,
+                        );
+                        let name_galley = ui.painter().layout_no_wrap(
+                            info.name.clone(),
+                            egui::FontId::proportional(11.0),
+                            theme.text_dim,
+                        );
+                        let key_w = key_galley.size().x + 8.0;
+                        let chip_w = key_w + 5.0 + name_galley.size().x + 8.0;
+                        let chip_h = 18.0;
+                        let (rect, resp) = ui
+                            .allocate_exact_size(egui::vec2(chip_w, chip_h), egui::Sense::click());
+                        if ui.is_rect_visible(rect) {
+                            let p = ui.painter();
+                            let hov = resp.hovered();
+                            if hov {
+                                p.rect_filled(rect, 4.0, theme.accent_wash);
+                            }
+                            let krect = egui::Rect::from_min_size(
+                                egui::pos2(rect.left() + 2.0, rect.center().y - 7.5),
+                                egui::vec2(key_w, 15.0),
+                            );
+                            p.rect(
+                                krect,
+                                3.5,
+                                if hov { theme.raised } else { theme.sunken },
+                                egui::Stroke::new(
+                                    1.0,
+                                    if hov {
+                                        theme.accent.gamma_multiply(0.6)
+                                    } else {
+                                        theme.border
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            p.galley(
+                                egui::pos2(
+                                    krect.left() + 4.0,
+                                    krect.center().y - key_galley.size().y * 0.5,
+                                ),
+                                key_galley,
+                                theme.text,
+                            );
+                            p.galley(
+                                egui::pos2(
+                                    krect.right() + 5.0,
+                                    rect.center().y - name_galley.size().y * 0.5,
+                                ),
+                                name_galley,
+                                if hov { theme.text } else { theme.text_dim },
+                            );
+                        }
+                        if resp.clicked() {
+                            state.queue.dispatch(*id, PropertyMap::new());
+                        }
                     }
                 }
                 // Recovered work waiting under File ▸ Recover. Said here, quietly
@@ -14647,37 +14701,64 @@ fn draw_adjust_float(
     .constrain_to(viewport)
     .show(ui.ctx(), |ui| {
         let theme = kreate_ui::theme::from_ui(ui);
-        let panel_w = 260.0f32.min((viewport.width() - right_inset - 16.0).max(160.0));
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
-            ui.set_width(panel_w);
-            // The title strip: the operation's name in capitals, as a
-            // dialog's heading.
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(label.to_uppercase())
-                        .strong()
-                        .small()
-                        .color(theme.text),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let open = state.adjust_open;
-                    let toggle = state
-                        .catalog
-                        .get(if open { "adjust-done" } else { "adjust-edit" });
-                    if ui.small_button(toggle).clicked() {
-                        state.adjust_open = !open;
-                        // Done on something added puts its panel away.
-                        if open && adding {
-                            state.adjust_dismissed = Some(which.clone());
+        let panel_w = 272.0f32.min((viewport.width() - right_inset - 16.0).max(168.0));
+        egui::Frame::popup(ui.style())
+            .corner_radius(egui::CornerRadius::same(8))
+            .stroke(egui::Stroke::new(1.0, theme.border_strong))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(panel_w);
+                // The title strip: accent pill bar, operation heading, F9 hint badge, and toggle button.
+                ui.horizontal(|ui| {
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(3.0, 14.0), egui::Sense::hover());
+                    ui.painter().rect_filled(bar_rect, 1.5, theme.accent);
+                    ui.label(
+                        egui::RichText::new(label.to_uppercase())
+                            .strong()
+                            .small()
+                            .color(theme.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let open = state.adjust_open;
+                        let toggle = state
+                            .catalog
+                            .get(if open { "adjust-done" } else { "adjust-edit" });
+                        let btn = if open && adding {
+                            egui::Button::new(
+                                egui::RichText::new(toggle).strong().color(theme.accent),
+                            )
+                            .stroke(egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.65)))
+                        } else {
+                            egui::Button::new(toggle)
+                        };
+                        if ui.add(btn).clicked() {
+                            state.adjust_open = !open;
+                            // Done on something added puts its panel away.
+                            if open && adding {
+                                state.adjust_dismissed = Some(which.clone());
+                            }
                         }
-                    }
+                        egui::Frame::new()
+                            .fill(theme.sunken)
+                            .stroke(egui::Stroke::new(1.0, theme.border))
+                            .corner_radius(3)
+                            .inner_margin(egui::Margin::symmetric(4, 0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("F9")
+                                        .monospace()
+                                        .small()
+                                        .color(theme.text_dim),
+                                );
+                            });
+                    });
                 });
+                if state.adjust_open {
+                    kreate_ui::context_menu::menu_separator(ui);
+                    draw_adjust_fields(ui, state, registry, history);
+                }
             });
-            if state.adjust_open {
-                ui.separator();
-                draw_adjust_fields(ui, state, registry, history);
-            }
-        });
     });
     // Over the picture: a click on the panel must not select what is behind.
     let rect = shown.response.rect;

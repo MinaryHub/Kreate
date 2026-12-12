@@ -212,88 +212,246 @@ pub fn command_palette(
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(screen.center().x - width / 2.0, top_y))
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                let theme = crate::theme::from_ui(ui);
-                ui.set_width(width);
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut state.query)
-                        .hint_text(&text.placeholder)
-                        .desired_width(f32::INFINITY),
-                );
-                if state.focus {
-                    field.request_focus();
-                    state.focus = false;
-                }
-                if field.changed() {
-                    if !kreate_i18n::is_normalized(&state.query) {
-                        state.query = kreate_i18n::normalize(&state.query);
-                    }
-                    state.selected = 0;
-                }
-                ui.separator();
-                if order.is_empty() {
-                    ui.weak(&text.nothing);
-                    return;
-                }
-                let row_height = ui.text_style_height(&egui::TextStyle::Button)
-                    + ui.spacing().button_padding.y * 2.0;
-                let mut scroll = egui::ScrollArea::vertical()
-                    .max_height(list_max_height)
-                    .auto_shrink([false, true]);
-                if up || down {
-                    let target_y =
-                        state.selected as f32 * (row_height + ui.spacing().item_spacing.y);
-                    scroll = scroll.vertical_scroll_offset((target_y - 160.0).max(0.0));
-                }
-                scroll.show_rows(ui, row_height, order.len(), |ui, row_range| {
-                    for row in row_range {
-                        let index = order[row];
-                        let item = &items[index];
-                        let highlighted = row == state.selected;
-                        let response = ui
-                            .add_enabled_ui(item.enabled, |ui| {
-                                ui.horizontal(|ui| {
-                                    let label = if item.path.is_empty() {
-                                        item.title.clone()
-                                    } else {
-                                        // A slash rather than `›`: the bundled
-                                        // font has no glyph for the arrow, and a
-                                        // box where a separator belongs reads as
-                                        // a broken string.
-                                        format!("{}  /  {}", item.path, item.title)
-                                    };
-                                    let r = ui.selectable_label(highlighted, label);
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                egui::RichText::new(&item.shortcut)
-                                                    .color(theme.text_faint),
-                                            );
-                                        },
+            let theme = crate::theme::from_ui(ui);
+            egui::Frame::popup(ui.style())
+                .corner_radius(egui::CornerRadius::same(10))
+                .stroke(egui::Stroke::new(1.0, theme.border_strong))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    // Search bar row: vector magnifier icon, input field, clear button, result count pill.
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(18.0, 24.0), egui::Sense::hover());
+                        let c = icon_rect.center() + egui::vec2(-1.5, -1.5);
+                        let stroke = egui::Stroke::new(1.6, theme.text_dim);
+                        ui.painter().circle_stroke(c, 5.2, stroke);
+                        ui.painter().line_segment(
+                            [c + egui::vec2(3.7, 3.7), c + egui::vec2(7.0, 7.0)],
+                            stroke,
+                        );
+
+                        let count_w = 34.0;
+                        let clear_w = if state.query.is_empty() { 0.0 } else { 22.0 };
+                        let input_w = (ui.available_width() - count_w - clear_w - 10.0).max(80.0);
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut state.query)
+                                .hint_text(&text.placeholder)
+                                .desired_width(input_w),
+                        );
+                        if state.focus {
+                            field.request_focus();
+                            state.focus = false;
+                        }
+                        if field.changed() {
+                            if !kreate_i18n::is_normalized(&state.query) {
+                                state.query = kreate_i18n::normalize(&state.query);
+                            }
+                            state.selected = 0;
+                        }
+                        if !state.query.is_empty() {
+                            let (x_rect, x_resp) = ui
+                                .allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                            if x_resp.hovered() {
+                                ui.painter().rect_filled(x_rect, 4.0, theme.border);
+                            }
+                            let xc = x_rect.center();
+                            let r = 3.6;
+                            let xs = egui::Stroke::new(
+                                1.5,
+                                if x_resp.hovered() {
+                                    theme.text
+                                } else {
+                                    theme.text_dim
+                                },
+                            );
+                            ui.painter()
+                                .line_segment([xc + egui::vec2(-r, -r), xc + egui::vec2(r, r)], xs);
+                            ui.painter()
+                                .line_segment([xc + egui::vec2(-r, r), xc + egui::vec2(r, -r)], xs);
+                            if x_resp.clicked() {
+                                state.query.clear();
+                                state.selected = 0;
+                                state.focus = true;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::Frame::new()
+                                .fill(theme.sunken)
+                                .stroke(egui::Stroke::new(1.0, theme.border))
+                                .corner_radius(4)
+                                .inner_margin(egui::Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(order.len().to_string())
+                                            .monospace()
+                                            .small()
+                                            .color(theme.text_dim),
                                     );
-                                    r
-                                })
-                                .inner
-                            })
-                            .inner;
-                        if response.clicked() && item.enabled {
-                            chosen = Some(index);
+                                });
+                        });
+                    });
+
+                    crate::context_menu::menu_separator(ui);
+                    if order.is_empty() {
+                        ui.add_space(6.0);
+                        ui.vertical_centered(|ui| {
+                            ui.weak(&text.nothing);
+                        });
+                        ui.add_space(6.0);
+                        return;
+                    }
+                    let row_height = 30.0;
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .max_height(list_max_height)
+                        .auto_shrink([false, true]);
+                    if up || down {
+                        let target_y =
+                            state.selected as f32 * (row_height + ui.spacing().item_spacing.y);
+                        scroll = scroll.vertical_scroll_offset((target_y - 160.0).max(0.0));
+                    }
+                    scroll.show_rows(ui, row_height, order.len(), |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        for row in row_range {
+                            let index = order[row];
+                            let item = &items[index];
+                            let highlighted = row == state.selected;
+                            let sense = if item.enabled {
+                                egui::Sense::click()
+                            } else {
+                                egui::Sense::hover()
+                            };
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), row_height),
+                                sense,
+                            );
+                            if response.hovered() && !up && !down {
+                                state.selected = row;
+                            }
+                            if ui.is_rect_visible(rect) {
+                                let p = ui.painter();
+                                let active = highlighted || (item.enabled && response.hovered());
+                                if active {
+                                    p.rect_filled(rect, 5.0, theme.accent_wash);
+                                    let bar = egui::Rect::from_min_max(
+                                        egui::pos2(rect.left() + 1.5, rect.top() + 5.0),
+                                        egui::pos2(rect.left() + 4.0, rect.bottom() - 5.0),
+                                    );
+                                    p.rect_filled(bar, 1.5, theme.accent);
+                                }
+
+                                // Right-aligned monospace shortcut keycap badge.
+                                let mut right_edge = rect.right() - 8.0;
+                                if !item.shortcut.is_empty() {
+                                    let s_col = if !item.enabled {
+                                        theme.text_dim.gamma_multiply(0.45)
+                                    } else if active {
+                                        theme.text
+                                    } else {
+                                        theme.text_dim
+                                    };
+                                    let sg = p.layout_no_wrap(
+                                        item.shortcut.clone(),
+                                        egui::FontId::monospace(10.5),
+                                        s_col,
+                                    );
+                                    let bw = sg.size().x + 10.0;
+                                    let bh = (sg.size().y + 4.0).clamp(16.0, 22.0);
+                                    let brect = egui::Rect::from_min_size(
+                                        egui::pos2(right_edge - bw, rect.center().y - bh * 0.5),
+                                        egui::vec2(bw, bh),
+                                    );
+                                    p.rect(
+                                        brect,
+                                        4.0,
+                                        if active { theme.raised } else { theme.sunken },
+                                        egui::Stroke::new(
+                                            1.0,
+                                            if active {
+                                                theme.accent.gamma_multiply(0.45)
+                                            } else {
+                                                theme.border
+                                            },
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    p.galley(
+                                        egui::pos2(
+                                            brect.left() + 5.0,
+                                            brect.center().y - sg.size().y * 0.5,
+                                        ),
+                                        sg,
+                                        s_col,
+                                    );
+                                    right_edge = brect.left() - 8.0;
+                                }
+
+                                // Left: command title (bright) + optional category path pill (dim).
+                                let left = rect.left() + 10.0;
+                                let clip = egui::Rect::from_min_max(
+                                    egui::pos2(left, rect.top()),
+                                    egui::pos2(right_edge.max(left + 20.0), rect.bottom()),
+                                );
+                                let cp = p.with_clip_rect(clip);
+                                let title_col = if item.enabled {
+                                    theme.text
+                                } else {
+                                    theme.text_dim.gamma_multiply(0.55)
+                                };
+                                let tg = cp.layout_no_wrap(
+                                    item.title.clone(),
+                                    egui::FontId::proportional(13.0),
+                                    title_col,
+                                );
+                                let tx = left;
+                                cp.galley(
+                                    egui::pos2(tx, rect.center().y - tg.size().y * 0.5),
+                                    tg.clone(),
+                                    title_col,
+                                );
+                                if !item.path.is_empty() {
+                                    let px = tx + tg.size().x + 8.0;
+                                    if px + 24.0 < right_edge {
+                                        let pg = cp.layout_no_wrap(
+                                            item.path.clone(),
+                                            egui::FontId::proportional(11.0),
+                                            theme.text_dim,
+                                        );
+                                        let pill = egui::Rect::from_min_size(
+                                            egui::pos2(px, rect.center().y - 9.0),
+                                            egui::vec2(pg.size().x + 10.0, 18.0),
+                                        );
+                                        cp.rect_filled(pill, 4.0, theme.sunken.gamma_multiply(0.9));
+                                        cp.galley(
+                                            egui::pos2(
+                                                pill.left() + 5.0,
+                                                pill.center().y - pg.size().y * 0.5,
+                                            ),
+                                            pg,
+                                            theme.text_dim,
+                                        );
+                                    }
+                                }
+                            }
+                            if response.clicked() && item.enabled {
+                                chosen = Some(index);
+                            }
+                        }
+                    });
+                    if let Some(item) = order.get(state.selected).map(|i| &items[*i]) {
+                        if !item.detail.is_empty() {
+                            crate::context_menu::menu_separator(ui);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&item.detail)
+                                        .small()
+                                        .color(theme.text_dim),
+                                )
+                                .wrap(),
+                            );
                         }
                     }
                 });
-                if let Some(item) = order.get(state.selected).map(|i| &items[*i]) {
-                    if !item.detail.is_empty() {
-                        ui.separator();
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&item.detail).color(theme.text_dim),
-                            )
-                            .wrap(),
-                        );
-                    }
-                }
-            });
         });
 
     if enter {

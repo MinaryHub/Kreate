@@ -127,37 +127,52 @@ pub fn pie_menu(
         egui::Id::new("pie"),
     ));
     let theme = crate::theme::of(ctx);
-    let radius = 110.0;
-    // The centre: a ring, and a line toward where the pointer points, so the
-    // direction being read is visible before anything is chosen.
+    let radius = 112.0;
+    // The centre: a frosted dial ring and a pointer ray toward the hovered slot
+    // so the selected direction reads immediately over any viewport background.
+    painter.circle_filled(open.center, DEAD_ZONE, theme.base.gamma_multiply(0.92));
     painter.circle_stroke(
         open.center,
         DEAD_ZONE,
-        Stroke::new(2.0, theme.border_strong),
+        Stroke::new(1.5, theme.border_strong),
     );
-    if hovered.is_some() {
+    if let Some(slot) = hovered {
         let toward = (pointer - open.center).normalized();
+        let slot_dir = slot_direction(slot);
         painter.line_segment(
             [
-                open.center + toward * (DEAD_ZONE - 4.0),
-                open.center + toward * (DEAD_ZONE + 6.0),
+                open.center + slot_dir * (DEAD_ZONE + 2.0),
+                open.center + slot_dir * (radius - 28.0),
+            ],
+            Stroke::new(1.5, theme.accent.gamma_multiply(0.55)),
+        );
+        painter.line_segment(
+            [
+                open.center + toward * (DEAD_ZONE - 5.0),
+                open.center + toward * (DEAD_ZONE + 7.0),
             ],
             Stroke::new(3.0, theme.accent),
         );
+        painter.circle_filled(open.center + toward * (DEAD_ZONE + 7.0), 2.5, theme.accent);
     }
     let font = egui::FontId::proportional(13.0);
-    // The title on a backing of its own: a pie opens wherever the pointer
-    // is, often over a white model, and faint text on white is no text.
+    // The title on a backing capsule of its own for legibility over bright models.
     let heading = painter.layout_no_wrap(
         title.to_string(),
         egui::FontId::proportional(11.0),
         theme.text_dim,
     );
     let backing = Rect::from_center_size(
-        open.center + Vec2::new(0.0, -DEAD_ZONE - 14.0),
-        heading.size() + Vec2::new(12.0, 4.0),
+        open.center + Vec2::new(0.0, -DEAD_ZONE - 16.0),
+        heading.size() + Vec2::new(14.0, 6.0),
     );
-    painter.rect_filled(backing, theme.radius, theme.base);
+    painter.rect(
+        backing,
+        6.0,
+        theme.base.gamma_multiply(0.95),
+        Stroke::new(1.0, theme.border),
+        egui::StrokeKind::Inside,
+    );
     painter.galley(
         backing.center() - heading.size() / 2.0,
         heading,
@@ -166,7 +181,8 @@ pub fn pie_menu(
     for (slot, item) in items.iter().enumerate().take(MAX_SLOTS) {
         let at = open.center + slot_direction(slot) * radius;
         let galley = painter.layout_no_wrap(item.label.clone(), font.clone(), theme.text);
-        let size = galley.size() + Vec2::new(20.0, 10.0);
+        let dot_extra = if item.current { 12.0 } else { 0.0 };
+        let size = galley.size() + Vec2::new(24.0 + dot_extra, 12.0);
         // Anchored on the side facing the centre, so a long label grows
         // outward instead of across its neighbour.
         let d = slot_direction(slot);
@@ -177,28 +193,48 @@ pub fn pie_menu(
         };
         let rect = Rect::from_center_size(at + Vec2::new(outward, 0.0), size);
         let lit = hovered == Some(slot) && item.enabled;
+        let shadow_alpha = if theme.dark() { 85 } else { 32 };
+        painter.rect_filled(
+            rect.translate(Vec2::new(0.0, 2.5)),
+            8.0,
+            Color32::from_black_alpha(shadow_alpha),
+        );
         let fill = if lit {
             theme.accent
         } else if item.current {
-            theme.accent_wash
-        } else {
             theme.raised
+        } else {
+            theme.raised.gamma_multiply(0.96)
         };
-        painter.rect_filled(rect, theme.radius, fill);
-        painter.rect_stroke(
-            rect,
-            theme.radius,
-            Stroke::new(1.0, theme.border),
-            egui::StrokeKind::Inside,
-        );
+        let stroke = if lit {
+            Stroke::new(1.5, theme.accent)
+        } else if item.current {
+            Stroke::new(1.2, theme.accent.gamma_multiply(0.7))
+        } else {
+            Stroke::new(1.0, theme.border_strong)
+        };
+        painter.rect(rect, 8.0, fill, stroke, egui::StrokeKind::Inside);
         let colour = if !item.enabled {
             theme.text_faint
         } else if lit {
-            Color32::BLACK
+            Color32::from_rgb(16, 18, 22)
         } else {
             theme.text
         };
-        painter.galley(rect.center() - galley.size() / 2.0, galley, colour);
+        if item.current {
+            let dot_col = if lit {
+                Color32::from_rgb(16, 18, 22)
+            } else {
+                theme.accent
+            };
+            painter.circle_filled(Pos2::new(rect.left() + 12.0, rect.center().y), 3.2, dot_col);
+        }
+        let text_x = rect.center().x + dot_extra * 0.35 - galley.size().x * 0.5;
+        painter.galley(
+            Pos2::new(text_x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            colour,
+        );
     }
     // Only schedule a timer wakeup until `HOLD` elapses; once open in tap-mode,
     // pointer movement and clicks drive repaints without spinning the GPU idle.

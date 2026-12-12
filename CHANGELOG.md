@@ -10,6 +10,13 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Usability & Visual Polish Across Core Workspace UI (`command_palette.rs`, `pie_menu.rs`, `panel.rs`, `toolbar.rs`, `shell.rs`)**:
+  - Upgraded the **F3 Command Palette** with a vector search icon, 1-click clear button, live result count pill, hover-synced description preview, full-width accented rows separating command title from category path pills, and right-aligned monospace shortcut keycaps.
+  - Upgraded the **Bottom Status Bar** with a color-coded **Mode Indicator Pill**, **clickable shortcut action chips** (click `G Move` / `R Rotate` / `S Scale` / `E Extrude` directly to invoke tools), and clearer directional box-select hints (`L->R enclose, R->L cross`).
+  - Upgraded **Collapsible Inspector Sections** (`panel.rs`) into cohesive bordered cards with open-state accent bars, upgraded **Pie Menus** (`pie_menu.rs`) with a frosted center dial, directional ray, shadowed pill slots, and active state dots, added active accent bars + flyout corner indicators on **Toolbar** buttons (`toolbar.rs`), and refined the floating **Adjust Last Operation (`F9`)** card dialog.
+
 ## [0.26.1] - 2026-12-11
 
 ### Added
