@@ -3157,6 +3157,9 @@ pub fn draw(
                     ui.weak(egui::RichText::new(state.catalog.get(key)).small());
                 }
                 for id in hints {
+                    if ui.available_width() < 260.0 {
+                        break;
+                    }
                     if let Some(info) = state
                         .command_info
                         .get(*id)
@@ -3221,6 +3224,12 @@ pub fn draw(
                                 if hov { theme.text } else { theme.text_dim },
                             );
                         }
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let resp = if info.has_tooltip() {
+                            resp.on_hover_text(info.tooltip())
+                        } else {
+                            resp
+                        };
                         if resp.clicked() {
                             state.queue.dispatch(*id, PropertyMap::new());
                         }
@@ -5958,18 +5967,28 @@ fn draw_undo_history(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
         egui::ScrollArea::vertical()
             .max_height(480.0)
             .show(ui, |ui| {
-                if first == 0 && ui.selectable_label(at == 0, &l.undo_original).clicked() {
+                if first == 0
+                    && kreate_ui::context_menu::menu_choice_row(
+                        ui,
+                        &l.undo_original,
+                        at == 0,
+                        false,
+                    )
+                    .clicked()
+                {
                     state.queue.push(Command::UndoTo(0));
                     ui.close();
                 }
                 for (i, label) in state.history_steps.iter().enumerate().skip(first) {
                     let applied = i + 1;
-                    let text = if applied > at {
-                        egui::RichText::new(label).weak()
-                    } else {
-                        egui::RichText::new(label)
-                    };
-                    if ui.selectable_label(applied == at, text).clicked() {
+                    if kreate_ui::context_menu::menu_choice_row(
+                        ui,
+                        label,
+                        applied == at,
+                        applied > at,
+                    )
+                    .clicked()
+                    {
                         state.queue.push(Command::UndoTo(applied));
                         ui.close();
                     }
@@ -7571,16 +7590,26 @@ fn ribbon_tool(
     let size = egui::vec2(ribbon_button_width(ui, name, 48.0), 40.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if active {
-        ui.painter()
-            .rect_filled(rect, 5.0, theme.accent.gamma_multiply(0.25));
-        ui.painter().rect_stroke(
-            rect.shrink(0.5),
+        ui.painter().rect(
+            rect,
             5.0,
-            egui::Stroke::new(1.0, theme.accent),
+            theme.accent_wash,
+            egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.55)),
             egui::StrokeKind::Inside,
         );
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, rect.bottom() - 2.5),
+            egui::pos2(rect.right() - 8.0, rect.bottom() - 0.5),
+        );
+        ui.painter().rect_filled(bar, 1.0, theme.accent);
     } else if response.hovered() {
-        ui.painter().rect_filled(rect, 5.0, theme.border);
+        ui.painter().rect(
+            rect,
+            5.0,
+            theme.raised,
+            egui::Stroke::new(1.0, theme.border),
+            egui::StrokeKind::Inside,
+        );
     }
     let picture = egui::Rect::from_center_size(
         egui::pos2(rect.center().x, rect.top() + 13.0),
@@ -7601,7 +7630,7 @@ fn ribbon_tool(
         text.pop();
     }
     ui.painter().text(
-        egui::pos2(rect.center().x, rect.bottom() - 2.0),
+        egui::pos2(rect.center().x, rect.bottom() - 3.0),
         egui::Align2::CENTER_BOTTOM,
         text,
         font,
@@ -7703,15 +7732,37 @@ fn draw_tool_buttons(ui: &mut Ui, state: &mut ShellState, mode: kreate_ops::oper
                 let shape = state.tools.select_tool.min(2);
                 let names = ["select-tool-box", "select-tool-lasso", "select-tool-circle"];
                 // i18n-exempt: translated names joined
-                let tip = format!(
-                    "{}\n{}",
-                    state.catalog.get(names[shape as usize]),
-                    state.catalog.get("select-tool-hint")
-                );
-                ribbon_tool(ui, &name, *tool == active, |ui, area, ink| {
+                let tip = if shape == 0 {
+                    format!(
+                        "{}\n{}\n{}",
+                        state.catalog.get(names[0]),
+                        state.catalog.get("status-drag-box"),
+                        state.catalog.get("select-tool-hint"),
+                    )
+                } else {
+                    format!(
+                        "{}\n{}",
+                        state.catalog.get(names[shape as usize]),
+                        state.catalog.get("select-tool-hint"),
+                    )
+                };
+                let resp = ribbon_tool(ui, &name, *tool == active, |ui, area, ink| {
                     kreate_ui::toolbar::paint_select(ui, shape, area, ink)
-                })
-                .on_hover_text(tip)
+                });
+                // Subtle corner flyout triangle showing Box / Lasso / Circle variants.
+                let theme = kreate_ui::theme::from_ui(ui);
+                let br = resp.rect.right_bottom() - egui::vec2(3.0, 3.0);
+                let tri_col = if *tool == active {
+                    theme.accent.gamma_multiply(0.75)
+                } else {
+                    theme.text_dim.gamma_multiply(0.75)
+                };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![br, br - egui::vec2(4.5, 0.0), br - egui::vec2(0.0, 4.5)],
+                    tri_col,
+                    egui::Stroke::NONE,
+                ));
+                resp.on_hover_text(tip)
             } else {
                 ribbon_tool(ui, &name, *tool == active, |ui, area, ink| {
                     kreate_ui::toolbar::paint_tool(ui, *tool, area, ink)
@@ -7829,8 +7880,10 @@ fn draw_sculpt_menus(ui: &mut Ui, state: &mut ShellState) {
     let mut run: Vec<(&'static str, PropertyMap)> = Vec::new();
     // Symmetry rides in the stroke's menu rather than one of its own, so
     // the header still has room for the mode's menus.
+    let touch = state.touch;
     ui.menu_button(stroke, |ui| {
-        ui.strong(&symmetry);
+        kreate_ui::context_menu::style_menu_popup(ui, touch);
+        kreate_ui::context_menu::menu_section_header(ui, &symmetry);
         ui.horizontal(|ui| {
             ui.checkbox(&mut s.mirror_x, "X");
             ui.checkbox(&mut s.mirror_y, "Y");
@@ -7842,7 +7895,7 @@ fn draw_sculpt_menus(ui: &mut Ui, state: &mut ShellState) {
             ui.label(&labels[3]);
             ui.add(egui::DragValue::new(&mut s.radial).range(1..=64));
         });
-        ui.separator();
+        kreate_ui::context_menu::menu_separator(ui);
         egui::Grid::new("sculpt-stroke")
             .num_columns(2)
             .show(ui, |ui| {
@@ -7892,33 +7945,48 @@ fn draw_sculpt_menus(ui: &mut Ui, state: &mut ShellState) {
                     });
                 ui.end_row();
             });
-        ui.checkbox(&mut s.front_only, &labels[7]);
-        ui.checkbox(&mut s.pressure_strength, &labels[10]);
-        ui.checkbox(&mut s.pressure_size, &labels[11]);
+        kreate_ui::context_menu::menu_separator(ui);
+        if kreate_ui::context_menu::menu_toggle_row(ui, &labels[7], "", s.front_only).clicked() {
+            s.front_only = !s.front_only;
+        }
+        if kreate_ui::context_menu::menu_toggle_row(ui, &labels[10], "", s.pressure_strength)
+            .clicked()
+        {
+            s.pressure_strength = !s.pressure_strength;
+        }
+        if kreate_ui::context_menu::menu_toggle_row(ui, &labels[11], "", s.pressure_size).clicked()
+        {
+            s.pressure_size = !s.pressure_size;
+        }
     });
     ui.menu_button(mask, |ui| {
+        kreate_ui::context_menu::style_menu_popup(ui, touch);
         for (k, label) in [(0u32, &labels[12]), (1, &labels[13]), (2, &labels[14])] {
-            if ui.button(label).clicked() {
+            if kreate_ui::context_menu::menu_row(ui, label, "", true, true).clicked() {
                 let mut p = PropertyMap::new();
                 p.set("action", V::Enum(k));
                 run.push(("sculpt.mask", p));
                 ui.close();
             }
         }
-        ui.separator();
-        if ui.button(&labels[15]).clicked() {
+        kreate_ui::context_menu::menu_separator(ui);
+        if kreate_ui::context_menu::menu_row(ui, &labels[15], "", true, true).clicked() {
             run.push(("sculpt.face_set_from_mask", PropertyMap::new()));
             ui.close();
         }
-        if ui.button(&labels[16]).clicked() {
+        if kreate_ui::context_menu::menu_row(ui, &labels[16], "", true, true).clicked() {
             let mut p = PropertyMap::new();
             p.set("action", V::Enum(2));
             run.push(("sculpt.face_set_visibility", p));
             ui.close();
         }
-        ui.checkbox(&mut s.show_overlay, &labels[17]);
+        kreate_ui::context_menu::menu_separator(ui);
+        if kreate_ui::context_menu::menu_toggle_row(ui, &labels[17], "", s.show_overlay).clicked() {
+            s.show_overlay = !s.show_overlay;
+        }
     });
     ui.menu_button(topology, |ui| {
+        kreate_ui::context_menu::style_menu_popup(ui, touch);
         ui.horizontal(|ui| {
             ui.label(&labels[18]);
             for (value, label) in [
@@ -7939,7 +8007,7 @@ fn draw_sculpt_menus(ui: &mut Ui, state: &mut ShellState) {
                     .speed(0.005),
             );
         });
-        ui.separator();
+        kreate_ui::context_menu::menu_separator(ui);
         ui.horizontal(|ui| {
             ui.label(&labels[20]);
             ui.add(
@@ -7948,13 +8016,13 @@ fn draw_sculpt_menus(ui: &mut Ui, state: &mut ShellState) {
                     .speed(0.001),
             );
         });
-        if ui.button(&labels[21]).clicked() {
+        if kreate_ui::context_menu::menu_row(ui, &labels[21], "", true, true).clicked() {
             let mut p = PropertyMap::new();
             p.set("voxel_size", V::Float(s.voxel_size as f64));
             run.push(("sculpt.voxel_remesh", p));
             ui.close();
         }
-        ui.separator();
+        kreate_ui::context_menu::menu_separator(ui);
         ui.horizontal(|ui| {
             ui.label(&labels[22]);
             ui.add(
@@ -7963,7 +8031,7 @@ fn draw_sculpt_menus(ui: &mut Ui, state: &mut ShellState) {
                     .speed(10.0),
             );
         });
-        if ui.button(&labels[23]).clicked() {
+        if kreate_ui::context_menu::menu_row(ui, &labels[23], "", true, true).clicked() {
             let mut p = PropertyMap::new();
             p.set("faces", V::Int(s.quad_faces as i64));
             run.push(("sculpt.quad_remesh", p));
@@ -10713,190 +10781,184 @@ fn draw_render_tab(
         }
     });
     // Physical Sky (Nishita-style altitude/ozone + Preetham dome).
-    egui::CollapsingHeader::new(state.catalog.get("render-sky-heading"))
-        .id_salt("render-physical-sky")
-        .default_open(state.custom_sky)
-        .show(ui, |ui| {
-            let mut use_sky = state.custom_sky;
-            if ui
-                .checkbox(&mut use_sky, state.catalog.get("render-sky-custom"))
-                .changed()
-            {
-                state.custom_sky = use_sky;
-                if use_sky {
-                    state.studio_pins_active = false;
-                }
+    let sky_heading = state.catalog.get("render-sky-heading");
+    kreate_ui::panel::section(ui, &sky_heading, state.custom_sky, |ui| {
+        let mut use_sky = state.custom_sky;
+        if ui
+            .checkbox(&mut use_sky, state.catalog.get("render-sky-custom"))
+            .changed()
+        {
+            state.custom_sky = use_sky;
+            if use_sky {
+                state.studio_pins_active = false;
             }
-            ui.add_enabled_ui(state.custom_sky, |ui| {
-                let sky = &mut state.sky_params;
-                ui.add(
-                    egui::Slider::new(&mut sky.elevation_deg, -2.0..=89.0)
-                        .text(state.catalog.get("render-sky-elevation"))
-                        .suffix("°"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut sky.azimuth_deg, 0.0..=360.0)
-                        .text(state.catalog.get("render-sky-azimuth"))
-                        .suffix("°"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut sky.turbidity, 1.5..=10.0)
-                        .text(state.catalog.get("render-sky-turbidity")),
-                );
-                ui.add(
-                    egui::Slider::new(&mut sky.altitude_m, 0.0..=15_000.0)
-                        .text(state.catalog.get("render-sky-altitude")),
-                );
-                ui.add(
-                    egui::Slider::new(&mut sky.ozone, 0.0..=3.0)
-                        .text(state.catalog.get("render-sky-ozone")),
-                );
-                ui.add(
-                    egui::Slider::new(&mut sky.dust, 0.0..=4.0)
-                        .text(state.catalog.get("render-sky-dust")),
-                );
-                ui.add(
-                    egui::Slider::new(&mut sky.sun_disc_intensity, 0.0..=2.0)
-                        .text(state.catalog.get("render-sky-sun-disc")),
-                );
-                if ui.button(state.catalog.get("render-sky-reset")).clicked() {
-                    *sky = kreate_render::studio::SkyParams::default();
-                }
-            });
+        }
+        ui.add_enabled_ui(state.custom_sky, |ui| {
+            let sky = &mut state.sky_params;
+            ui.add(
+                egui::Slider::new(&mut sky.elevation_deg, -2.0..=89.0)
+                    .text(state.catalog.get("render-sky-elevation"))
+                    .suffix("°"),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.azimuth_deg, 0.0..=360.0)
+                    .text(state.catalog.get("render-sky-azimuth"))
+                    .suffix("°"),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.turbidity, 1.5..=10.0)
+                    .text(state.catalog.get("render-sky-turbidity")),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.altitude_m, 0.0..=15_000.0)
+                    .text(state.catalog.get("render-sky-altitude")),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.ozone, 0.0..=3.0)
+                    .text(state.catalog.get("render-sky-ozone")),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.dust, 0.0..=4.0)
+                    .text(state.catalog.get("render-sky-dust")),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.sun_disc_intensity, 0.0..=2.0)
+                    .text(state.catalog.get("render-sky-sun-disc")),
+            );
+            if ui.button(state.catalog.get("render-sky-reset")).clicked() {
+                *sky = kreate_render::studio::SkyParams::default();
+            }
         });
+    });
     // Interactive HDRI Light Studio (KeyShot-style softbox light pins).
-    egui::CollapsingHeader::new(state.catalog.get("render-studio-heading"))
-        .id_salt("render-hdri-light-studio")
-        .default_open(state.studio_pins_active)
-        .show(ui, |ui| {
-            let mut active = state.studio_pins_active;
-            if ui
-                .checkbox(&mut active, state.catalog.get("render-studio-enable"))
-                .changed()
-            {
-                state.studio_pins_active = active;
-                if active {
-                    state.custom_sky = false;
-                }
+    let studio_heading = state.catalog.get("render-studio-heading");
+    kreate_ui::panel::section(ui, &studio_heading, state.studio_pins_active, |ui| {
+        let mut active = state.studio_pins_active;
+        if ui
+            .checkbox(&mut active, state.catalog.get("render-studio-enable"))
+            .changed()
+        {
+            state.studio_pins_active = active;
+            if active {
+                state.custom_sky = false;
             }
-            ui.add_enabled_ui(state.studio_pins_active, |ui| {
-                ui.checkbox(
-                    &mut state.studio_solo_dark,
-                    state.catalog.get("render-studio-solo"),
-                );
-                ui.add(
-                    egui::Slider::new(&mut state.hdri_rotation_deg, -180.0..=180.0)
-                        .text(state.catalog.get("render-studio-rotation"))
-                        .suffix("°"),
-                );
-                draw_hdri_pin_canvas(ui, state);
-                ui.weak(state.catalog.get("render-studio-hint"));
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(state.catalog.get("render-studio-add-pin"))
-                        .clicked()
-                        && state.studio_pins.len() < 16
-                    {
-                        let n = state.studio_pins.len();
-                        let u = (0.2 + 0.19 * n as f32).rem_euclid(1.0);
-                        state.studio_pins.push(kreate_render::studio::StudioPin {
-                            u,
-                            v: 0.28,
-                            ..Default::default()
-                        });
-                        state.studio_selected_pin = Some(n);
-                    }
-                    let has_sel = state
-                        .studio_selected_pin
-                        .is_some_and(|i| i < state.studio_pins.len());
-                    if ui
-                        .add_enabled(
-                            has_sel,
-                            egui::Button::new(state.catalog.get("render-studio-del-pin")),
-                        )
-                        .clicked()
-                    {
-                        if let Some(idx) = state.studio_selected_pin {
-                            if idx < state.studio_pins.len() {
-                                state.studio_pins.remove(idx);
-                                state.studio_selected_pin = if state.studio_pins.is_empty() {
-                                    None
-                                } else {
-                                    Some(idx.min(state.studio_pins.len() - 1))
-                                };
-                            }
+        }
+        ui.add_enabled_ui(state.studio_pins_active, |ui| {
+            ui.checkbox(
+                &mut state.studio_solo_dark,
+                state.catalog.get("render-studio-solo"),
+            );
+            ui.add(
+                egui::Slider::new(&mut state.hdri_rotation_deg, -180.0..=180.0)
+                    .text(state.catalog.get("render-studio-rotation"))
+                    .suffix("°"),
+            );
+            draw_hdri_pin_canvas(ui, state);
+            ui.weak(state.catalog.get("render-studio-hint"));
+            ui.horizontal(|ui| {
+                if ui
+                    .button(state.catalog.get("render-studio-add-pin"))
+                    .clicked()
+                    && state.studio_pins.len() < 16
+                {
+                    let n = state.studio_pins.len();
+                    let u = (0.2 + 0.19 * n as f32).rem_euclid(1.0);
+                    state.studio_pins.push(kreate_render::studio::StudioPin {
+                        u,
+                        v: 0.28,
+                        ..Default::default()
+                    });
+                    state.studio_selected_pin = Some(n);
+                }
+                let has_sel = state
+                    .studio_selected_pin
+                    .is_some_and(|i| i < state.studio_pins.len());
+                if ui
+                    .add_enabled(
+                        has_sel,
+                        egui::Button::new(state.catalog.get("render-studio-del-pin")),
+                    )
+                    .clicked()
+                {
+                    if let Some(idx) = state.studio_selected_pin {
+                        if idx < state.studio_pins.len() {
+                            state.studio_pins.remove(idx);
+                            state.studio_selected_pin = if state.studio_pins.is_empty() {
+                                None
+                            } else {
+                                Some(idx.min(state.studio_pins.len() - 1))
+                            };
                         }
                     }
-                    if ui
-                        .button(state.catalog.get("render-studio-reset"))
-                        .clicked()
-                    {
-                        state.studio_pins = default_studio_pins();
-                        state.studio_selected_pin = Some(0);
-                        state.hdri_rotation_deg = 0.0;
-                    }
-                });
-                if let Some(idx) = state.studio_selected_pin {
-                    if let Some(pin) = state.studio_pins.get_mut(idx) {
-                        ui.add(
-                            egui::Slider::new(&mut pin.kelvin, 1800.0..=12_000.0)
-                                .text(state.catalog.get("render-studio-kelvin"))
-                                .suffix("K"),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut pin.intensity, 0.5..=60.0)
-                                .text(state.catalog.get("render-studio-intensity")),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut pin.width, 0.05..=1.2)
-                                .text(state.catalog.get("render-studio-width")),
-                        );
-                        ui.add(
-                            egui::Slider::new(&mut pin.height, 0.05..=1.2)
-                                .text(state.catalog.get("render-studio-height")),
-                        );
-                    }
+                }
+                if ui
+                    .button(state.catalog.get("render-studio-reset"))
+                    .clicked()
+                {
+                    state.studio_pins = default_studio_pins();
+                    state.studio_selected_pin = Some(0);
+                    state.hdri_rotation_deg = 0.0;
                 }
             });
-        });
-    // Optical Post-Processing & Colour Grading (zero GPU cost when neutral).
-    egui::CollapsingHeader::new(state.catalog.get("render-optics-heading"))
-        .id_salt("render-optics")
-        .default_open(false)
-        .show(ui, |ui| {
-            let opt = &mut state.optics;
-            ui.checkbox(&mut opt.dof_enabled, state.catalog.get("render-optics-dof"));
-            ui.add(
-                egui::Slider::new(&mut opt.bloom_anamorphic, 0.0..=1.0)
-                    .text(state.catalog.get("render-optics-anamorphic")),
-            );
-            ui.add(
-                egui::Slider::new(&mut opt.chromatic_aberration, 0.0..=6.0)
-                    .text(state.catalog.get("render-optics-ca")),
-            );
-            ui.add(
-                egui::Slider::new(&mut opt.vignette, 0.0..=1.0)
-                    .text(state.catalog.get("render-optics-vignette")),
-            );
-            ui.add(
-                egui::Slider::new(&mut opt.film_grain, 0.0..=1.0)
-                    .text(state.catalog.get("render-optics-grain")),
-            );
-            ui.add(
-                egui::Slider::new(&mut opt.contrast, 0.5..=2.0)
-                    .text(state.catalog.get("render-optics-contrast")),
-            );
-            ui.add(
-                egui::Slider::new(&mut opt.saturation, 0.0..=2.0)
-                    .text(state.catalog.get("render-optics-saturation")),
-            );
-            if ui
-                .button(state.catalog.get("render-optics-reset"))
-                .clicked()
-            {
-                *opt = kreate_render::optics::OpticsSettings::default();
+            if let Some(idx) = state.studio_selected_pin {
+                if let Some(pin) = state.studio_pins.get_mut(idx) {
+                    ui.add(
+                        egui::Slider::new(&mut pin.kelvin, 1800.0..=12_000.0)
+                            .text(state.catalog.get("render-studio-kelvin"))
+                            .suffix("K"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut pin.intensity, 0.5..=60.0)
+                            .text(state.catalog.get("render-studio-intensity")),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut pin.width, 0.05..=1.2)
+                            .text(state.catalog.get("render-studio-width")),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut pin.height, 0.05..=1.2)
+                            .text(state.catalog.get("render-studio-height")),
+                    );
+                }
             }
         });
+    });
+    // Optical Post-Processing & Colour Grading (zero GPU cost when neutral).
+    let optics_heading = state.catalog.get("render-optics-heading");
+    kreate_ui::panel::section(ui, &optics_heading, false, |ui| {
+        let opt = &mut state.optics;
+        ui.checkbox(&mut opt.dof_enabled, state.catalog.get("render-optics-dof"));
+        ui.add(
+            egui::Slider::new(&mut opt.bloom_anamorphic, 0.0..=1.0)
+                .text(state.catalog.get("render-optics-anamorphic")),
+        );
+        ui.add(
+            egui::Slider::new(&mut opt.chromatic_aberration, 0.0..=6.0)
+                .text(state.catalog.get("render-optics-ca")),
+        );
+        ui.add(
+            egui::Slider::new(&mut opt.vignette, 0.0..=1.0)
+                .text(state.catalog.get("render-optics-vignette")),
+        );
+        ui.add(
+            egui::Slider::new(&mut opt.film_grain, 0.0..=1.0)
+                .text(state.catalog.get("render-optics-grain")),
+        );
+        ui.add(
+            egui::Slider::new(&mut opt.contrast, 0.5..=2.0)
+                .text(state.catalog.get("render-optics-contrast")),
+        );
+        ui.add(
+            egui::Slider::new(&mut opt.saturation, 0.0..=2.0)
+                .text(state.catalog.get("render-optics-saturation")),
+        );
+        if ui
+            .button(state.catalog.get("render-optics-reset"))
+            .clicked()
+        {
+            *opt = kreate_render::optics::OpticsSettings::default();
+        }
+    });
     // The quality in one choice: samples, bounces and the denoiser together.
     ui.horizontal(|ui| {
         ui.label(state.catalog.get("render-quality"));
@@ -14708,19 +14770,52 @@ fn draw_adjust_float(
             .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(panel_w);
-                // The title strip: accent pill bar, operation heading, F9 hint badge, and toggle button.
+                // The title strip: accent pill bar, fold chevron, clickable operation heading, F9 hint badge, and toggle button.
                 ui.horizontal(|ui| {
+                    let open = state.adjust_open;
                     let (bar_rect, _) =
                         ui.allocate_exact_size(egui::vec2(3.0, 14.0), egui::Sense::hover());
                     ui.painter().rect_filled(bar_rect, 1.5, theme.accent);
-                    ui.label(
-                        egui::RichText::new(label.to_uppercase())
-                            .strong()
-                            .small()
-                            .color(theme.text),
-                    );
+                    // Painted chevron matching `kreate_ui::panel::section`.
+                    let (chev_rect, chev_resp) =
+                        ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::click());
+                    let c = chev_rect.center();
+                    let s = 3.2;
+                    let pts = if open {
+                        vec![
+                            egui::pos2(c.x - s, c.y - s * 0.5),
+                            egui::pos2(c.x + s, c.y - s * 0.5),
+                            egui::pos2(c.x, c.y + s * 0.6),
+                        ]
+                    } else {
+                        vec![
+                            egui::pos2(c.x - s * 0.5, c.y - s),
+                            egui::pos2(c.x - s * 0.5, c.y + s),
+                            egui::pos2(c.x + s * 0.6, c.y),
+                        ]
+                    };
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        pts,
+                        if open { theme.text } else { theme.text_dim },
+                        egui::Stroke::NONE,
+                    ));
+                    let title_resp = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(label.to_uppercase())
+                                    .strong()
+                                    .small()
+                                    .color(theme.text),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if chev_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                        || title_resp.clicked()
+                    {
+                        state.adjust_open = !open;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let open = state.adjust_open;
                         let toggle = state
                             .catalog
                             .get(if open { "adjust-done" } else { "adjust-edit" });
@@ -14750,7 +14845,8 @@ fn draw_adjust_float(
                                         .monospace()
                                         .small()
                                         .color(theme.text_dim),
-                                );
+                                )
+                                .on_hover_text(state.catalog.get("adjust-edit"));
                             });
                     });
                 });
@@ -16181,8 +16277,10 @@ fn draw_physical_library(ui: &mut Ui, state: &mut ShellState, doc: &Document, sl
     let mut chosen = None;
     ui.horizontal(|ui| {
         ui.menu_button(format!("{title} \u{25BC}"), |ui| {
+            kreate_ui::context_menu::style_menu_popup(ui, state.touch);
             for category in Category::ALL {
                 ui.menu_button(state.catalog.get(category.name_key()), |ui| {
+                    kreate_ui::context_menu::style_menu_popup(ui, state.touch);
                     for entry in LIBRARY.iter().filter(|m| m.category == category) {
                         let name = state.catalog.get(&entry.name_key());
                         let response = ui
@@ -16237,6 +16335,7 @@ fn draw_physical_library(ui: &mut Ui, state: &mut ShellState, doc: &Document, sl
         ui.menu_button(
             format!("{} \u{25BC}", state.catalog.get("material-quick-preset")),
             |ui| {
+                kreate_ui::context_menu::style_menu_popup(ui, state.touch);
                 use kreate_reflect::PropertyValue as V;
                 let apply_simple =
                     |state: &mut ShellState, color: [f64; 3], rough: f64, emission: f64| {
@@ -16253,24 +16352,18 @@ fn draw_physical_library(ui: &mut Ui, state: &mut ShellState, doc: &Document, sl
                         m.set("emission_strength", V::Float(emission));
                         state.queue.run("material.set", m);
                     };
-                if ui
-                    .button(state.catalog.get("material-preset-clay"))
-                    .clicked()
-                {
+                let clay_label = state.catalog.get("material-preset-clay");
+                if kreate_ui::context_menu::menu_row(ui, &clay_label, "", true, true).clicked() {
                     apply_simple(state, [0.82, 0.80, 0.77], 0.85, 0.0);
                     ui.close();
                 }
-                if ui
-                    .button(state.catalog.get("material-preset-led"))
-                    .clicked()
-                {
+                let led_label = state.catalog.get("material-preset-led");
+                if kreate_ui::context_menu::menu_row(ui, &led_label, "", true, true).clicked() {
                     apply_simple(state, [1.0, 0.98, 0.92], 0.25, 8.0);
                     ui.close();
                 }
-                if ui
-                    .button(state.catalog.get("material-preset-neon"))
-                    .clicked()
-                {
+                let neon_label = state.catalog.get("material-preset-neon");
+                if kreate_ui::context_menu::menu_row(ui, &neon_label, "", true, true).clicked() {
                     apply_simple(state, [0.15, 0.92, 1.0], 0.20, 12.0);
                     ui.close();
                 }
@@ -17721,8 +17814,10 @@ fn draw_constraint_fields(
         "constraint-limit-location",
     ];
     ui.menu_button(state.catalog.get("op-pose-constraint-add"), |ui| {
+        kreate_ui::context_menu::style_menu_popup(ui, state.touch);
         for (i, key) in kinds.iter().enumerate() {
-            if ui.button(state.catalog.get(key)).clicked() {
+            let label = state.catalog.get(key);
+            if kreate_ui::context_menu::menu_row(ui, &label, "", true, true).clicked() {
                 let mut p = PropertyMap::new();
                 p.set("kind", V::Int(i as i64));
                 p.set("bone", V::Text(bone.to_string()));
@@ -19372,18 +19467,20 @@ fn draw_phone(
                             let current_shading = state.view_status.shading;
                             ui.menu_button(shading_label(current_shading, l), |ui| {
                                 finger_sized(ui);
+                                kreate_ui::context_menu::style_menu_popup(ui, true);
                                 for shading in [
                                     kreate_render::ShadingMode::Wireframe,
                                     kreate_render::ShadingMode::Studio,
                                     kreate_render::ShadingMode::Material,
                                     kreate_render::ShadingMode::Rendered,
                                 ] {
-                                    if ui
-                                        .selectable_label(
-                                            current_shading == shading,
-                                            shading_label(shading, l),
-                                        )
-                                        .clicked()
+                                    if kreate_ui::context_menu::menu_choice_row(
+                                        ui,
+                                        shading_label(shading, l),
+                                        current_shading == shading,
+                                        false,
+                                    )
+                                    .clicked()
                                     {
                                         state.queue.push(Command::SetShading(shading));
                                         ui.close();

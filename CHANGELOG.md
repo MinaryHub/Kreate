@@ -10,6 +10,14 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Changed
+
+- **UX Convenience & Visual Consistency Refinements (`command_palette.rs`, `pie_menu.rs`, `context_menu.rs`, `shell.rs`, `ko.ftl`)**:
+  - Fixed a keyboard-vs-mouse conflict in the **F3 Command Palette** where a stationary cursor could hijack `ArrowUp`/`ArrowDown` selection, and added wrap-around navigation, `PgUp`/`PgDn` fast jumping, and a bottom keyboard-hint legend bar.
+  - Fixed **Pie Menu** hovered-slice text and active-dot contrast in Light mode so labels stay crisp against the darkened light-mode accent.
+  - Converted Render tab sections (**Physical Sky**, **HDRI Light Studio**, **Optical Post-Processing**) to unified collapsible inspector cards (`panel::section`) and standardized all remaining dropdown menus (**Undo History**, **Sculpt Stroke/Mask/Topology**, **Material Library & Quick Presets**, **Pose Constraints**, and mobile **Shading**) onto `style_menu_popup` + `menu_row`/`menu_choice_row`/`menu_toggle_row`.
+  - Refined **Ribbon Tool** active/hover styling, added a corner flyout indicator and directional box-select hint to the **Select** tool button, unified Korean box-select terminology (`박스 선택`), added hover tooltips + narrow-window overflow guards to clickable **Status Bar** shortcut chips, and made the **Adjust Last Operation (`F9`)** title strip clickable with a fold chevron.
+
 ## [0.26.2] - 2026-12-12
 
 ### Changed

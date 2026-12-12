@@ -353,6 +353,69 @@ pub fn menu_toggle_row(
     response
 }
 
+/// Full-width styled menu row representing one selectable state in a list
+/// (Undo History step, shading mode, etc.), with an accent dot on the current
+/// item and optional muted styling for future/inactive entries.
+pub fn menu_choice_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    muted: bool,
+) -> egui::Response {
+    let theme = crate::theme::from_ui(ui);
+    let row_h = ui.spacing().interact_size.y.clamp(24.0, 40.0);
+    let label_font = egui::TextStyle::Button.resolve(ui.style());
+    let label_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), label_font.clone(), theme.text)
+        .size()
+        .x;
+    let row_w = ui.available_width().max(label_w + 34.0);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(row_w, row_h), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let hovered = response.hovered() || response.has_focus();
+        if response.is_pointer_button_down_on() {
+            painter.rect_filled(rect, 5.0, theme.accent.gamma_multiply(0.28));
+        } else if hovered || selected {
+            painter.rect_filled(rect, 5.0, theme.accent_wash);
+        }
+        if hovered || selected {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 1.5, rect.top() + 4.5),
+                egui::pos2(rect.left() + 4.0, rect.bottom() - 4.5),
+            );
+            painter.rect_filled(bar, 1.5, theme.accent);
+        }
+        let dot_center = egui::pos2(rect.left() + 14.0, rect.center().y);
+        if selected {
+            painter.circle_filled(dot_center, 3.2, theme.accent);
+        } else {
+            painter.circle_stroke(dot_center, 2.8, egui::Stroke::new(1.0, theme.border_strong));
+        }
+        let text_color = if selected {
+            theme.text
+        } else if muted {
+            theme.text_dim
+        } else {
+            theme.text
+        };
+        let label_left = rect.left() + 24.0;
+        let max_label_w = (rect.right() - 8.0 - label_left).max(20.0);
+        let clip = egui::Rect::from_min_max(
+            egui::pos2(label_left, rect.top()),
+            egui::pos2(label_left + max_label_w, rect.bottom()),
+        );
+        let galley = painter.layout_no_wrap(label.to_string(), label_font, text_color);
+        painter.with_clip_rect(clip).galley(
+            egui::pos2(label_left, rect.center().y - galley.size().y * 0.5),
+            galley,
+            text_color,
+        );
+    }
+    response
+}
+
 /// Draws a command as a full-width styled menu row with its shortcut keycap
 /// and tooltip.
 ///

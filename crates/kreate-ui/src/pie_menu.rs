@@ -214,19 +214,20 @@ pub fn pie_menu(
             Stroke::new(1.0, theme.border_strong)
         };
         painter.rect(rect, 8.0, fill, stroke, egui::StrokeKind::Inside);
+        let on_accent = if theme.dark() {
+            Color32::from_rgb(16, 18, 22)
+        } else {
+            Color32::WHITE
+        };
         let colour = if !item.enabled {
             theme.text_faint
         } else if lit {
-            Color32::from_rgb(16, 18, 22)
+            on_accent
         } else {
             theme.text
         };
         if item.current {
-            let dot_col = if lit {
-                Color32::from_rgb(16, 18, 22)
-            } else {
-                theme.accent
-            };
+            let dot_col = if lit { on_accent } else { theme.accent };
             painter.circle_filled(Pos2::new(rect.left() + 12.0, rect.center().y), 3.2, dot_col);
         }
         let text_x = rect.center().x + dot_extra * 0.35 - galley.size().x * 0.5;

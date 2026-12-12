@@ -188,26 +188,42 @@ pub fn command_palette(
     if state.selected >= order.len() {
         state.selected = order.len().saturating_sub(1);
     }
-    let (up, down, enter, escape) = ctx.input(|i| {
+    let (up, down, page_up, page_down, enter, escape, pointer_moved) = ctx.input(|i| {
         (
             i.key_pressed(Key::ArrowUp),
             i.key_pressed(Key::ArrowDown),
+            i.key_pressed(Key::PageUp),
+            i.key_pressed(Key::PageDown),
             i.key_pressed(Key::Enter),
             i.key_pressed(Key::Escape),
+            i.pointer.delta().length_sq() > 0.0,
         )
     });
-    if up {
-        state.selected = state.selected.saturating_sub(1);
-    }
-    if down && state.selected + 1 < order.len() {
-        state.selected += 1;
+    let nav_moved = up || down || page_up || page_down;
+    if !order.is_empty() {
+        if up {
+            state.selected = if state.selected == 0 {
+                order.len() - 1
+            } else {
+                state.selected - 1
+            };
+        }
+        if down {
+            state.selected = (state.selected + 1) % order.len();
+        }
+        if page_up {
+            state.selected = state.selected.saturating_sub(8);
+        }
+        if page_down {
+            state.selected = (state.selected + 8).min(order.len() - 1);
+        }
     }
 
     let mut chosen = None;
     let screen = ctx.content_rect();
     let width = (screen.width() - 32.0).clamp(240.0, 560.0);
     let top_y = (screen.min.y + 60.0).min(screen.min.y + (screen.height() * 0.12).max(16.0));
-    let list_max_height = (screen.max.y - top_y - 96.0).clamp(120.0, 360.0);
+    let list_max_height = (screen.max.y - top_y - 118.0).clamp(120.0, 360.0);
     let area = egui::Area::new(egui::Id::new("command-palette"))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(screen.center().x - width / 2.0, top_y))
@@ -305,7 +321,7 @@ pub fn command_palette(
                     let mut scroll = egui::ScrollArea::vertical()
                         .max_height(list_max_height)
                         .auto_shrink([false, true]);
-                    if up || down {
+                    if nav_moved {
                         let target_y =
                             state.selected as f32 * (row_height + ui.spacing().item_spacing.y);
                         scroll = scroll.vertical_scroll_offset((target_y - 160.0).max(0.0));
@@ -325,12 +341,15 @@ pub fn command_palette(
                                 egui::vec2(ui.available_width(), row_height),
                                 sense,
                             );
-                            if response.hovered() && !up && !down {
+                            // Only move keyboard highlight via hover when the pointer actually
+                            // moved, so a stationary cursor never hijacks ArrowUp/ArrowDown.
+                            if response.hovered() && pointer_moved && !nav_moved {
                                 state.selected = row;
                             }
                             if ui.is_rect_visible(rect) {
                                 let p = ui.painter();
-                                let active = highlighted || (item.enabled && response.hovered());
+                                let active = highlighted
+                                    || (item.enabled && pointer_moved && response.hovered());
                                 if active {
                                     p.rect_filled(rect, 5.0, theme.accent_wash);
                                     let bar = egui::Rect::from_min_max(
@@ -451,6 +470,30 @@ pub fn command_palette(
                             );
                         }
                     }
+                    // Subtle keyboard navigation footer bar.
+                    crate::context_menu::menu_separator(ui);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let draw_key = |ui: &mut egui::Ui, key: &str| {
+                            egui::Frame::new()
+                                .fill(theme.sunken)
+                                .stroke(egui::Stroke::new(1.0, theme.border))
+                                .corner_radius(3)
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(key)
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(theme.text_dim),
+                                    );
+                                });
+                        };
+                        draw_key(ui, "Up/Down");
+                        draw_key(ui, "PgUp/PgDn");
+                        draw_key(ui, "Enter");
+                        draw_key(ui, "Esc");
+                    });
                 });
         });
 
