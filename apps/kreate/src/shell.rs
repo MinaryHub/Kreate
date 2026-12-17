@@ -3964,19 +3964,45 @@ fn draw_area(
     } else {
         theme.row_height + 6.0
     };
+    let tile_r: u8 = if state.phone || state.viewport_only || state.is_floating(area.id) {
+        0
+    } else {
+        4
+    };
     let header = egui::Rect::from_min_size(
         area.rect.min,
         egui::vec2(area.rect.width(), header_height.min(area.rect.height())),
     );
     let body = egui::Rect::from_min_max(egui::pos2(area.rect.min.x, header.max.y), area.rect.max);
-    ui.painter().rect_filled(header, 0.0, theme.raised);
-    ui.painter().rect_filled(body, 0.0, theme.base);
-    ui.painter().rect_stroke(
-        area.rect,
-        0.0,
-        egui::Stroke::new(1.0, theme.border),
-        egui::StrokeKind::Inside,
+    ui.painter().rect_filled(
+        header,
+        egui::CornerRadius {
+            nw: tile_r,
+            ne: tile_r,
+            sw: 0,
+            se: 0,
+        },
+        theme.raised,
     );
+    ui.painter().rect_filled(
+        body,
+        egui::CornerRadius {
+            nw: 0,
+            ne: 0,
+            sw: tile_r,
+            se: tile_r,
+        },
+        theme.base,
+    );
+    if header_height > 0.0 {
+        ui.painter().line_segment(
+            [
+                egui::pos2(header.min.x, header.max.y),
+                egui::pos2(header.max.x, header.max.y),
+            ],
+            egui::Stroke::new(1.0, theme.border),
+        );
+    }
 
     // The header's empty part is a grip: dragged far enough, the area tears
     // off into a window that follows the pointer and docks where it is let
@@ -4461,23 +4487,73 @@ fn draw_area(
                     // leaves and the row never grows past the panel — a
                     // wider row widens the tree under it and cuts off its
                     // eyes.
-                    let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-                    ui.allocate_ui_with_layout(
-                        row,
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let hint = state.catalog.get("outliner-search");
-                            // i18n-exempt: a close mark
-                            if !state.outliner_search.is_empty() && ui.small_button("x").clicked() {
-                                state.outliner_search.clear();
-                            }
-                            ui.add(
-                                egui::TextEdit::singleline(&mut state.outliner_search)
-                                    .hint_text(hint)
-                                    .desired_width(ui.available_width()),
-                            );
-                        },
-                    );
+                    let avail_w = ui.available_width();
+                    let theme = kreate_ui::theme::from_ui(ui);
+                    egui::Frame::new()
+                        .fill(theme.raised)
+                        .stroke(egui::Stroke::new(1.0, theme.control_edge))
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.set_width((avail_w - 14.0).max(16.0));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let (icon_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 16.0),
+                                    egui::Sense::hover(),
+                                );
+                                let c = icon_rect.center() + egui::vec2(-1.0, -1.0);
+                                let st = egui::Stroke::new(1.4, theme.text_dim);
+                                ui.painter().circle_stroke(c, 4.2, st);
+                                ui.painter().line_segment(
+                                    [c + egui::vec2(3.0, 3.0), c + egui::vec2(5.5, 5.5)],
+                                    st,
+                                );
+                                let clear_w = if state.outliner_search.is_empty() {
+                                    0.0
+                                } else {
+                                    20.0
+                                };
+                                let input_w = (ui.available_width() - clear_w).max(12.0);
+                                let hint = state.catalog.get("outliner-search");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.outliner_search)
+                                        .frame(egui::Frame::new())
+                                        .hint_text(hint)
+                                        .desired_width(input_w),
+                                );
+                                if !state.outliner_search.is_empty() {
+                                    let (xr, xresp) = ui.allocate_exact_size(
+                                        egui::vec2(16.0, 16.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if xresp.hovered() {
+                                        ui.painter().rect_filled(xr, 3.5, theme.border);
+                                    }
+                                    let xc = xr.center();
+                                    let r = 3.0;
+                                    let xs = egui::Stroke::new(
+                                        1.4,
+                                        if xresp.hovered() {
+                                            theme.text
+                                        } else {
+                                            theme.text_dim
+                                        },
+                                    );
+                                    ui.painter().line_segment(
+                                        [xc + egui::vec2(-r, -r), xc + egui::vec2(r, r)],
+                                        xs,
+                                    );
+                                    ui.painter().line_segment(
+                                        [xc + egui::vec2(-r, r), xc + egui::vec2(r, -r)],
+                                        xs,
+                                    );
+                                    if xresp.clicked() {
+                                        state.outliner_search.clear();
+                                    }
+                                }
+                            });
+                        });
                     let query = state.outliner_search.trim().to_lowercase();
                     if query.is_empty() {
                         kreate_ui::outliner(
@@ -4610,6 +4686,12 @@ fn draw_area(
                 }
             }
         },
+    );
+    ui.painter().rect_stroke(
+        area.rect,
+        egui::CornerRadius::same(tile_r),
+        egui::Stroke::new(1.0, theme.border),
+        egui::StrokeKind::Inside,
     );
     inner
 }
@@ -7072,7 +7154,7 @@ fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
     if !state.welcome_open || !state.importing.is_empty() {
         return;
     }
-    let width = 460.0f32.min(viewport.width() - 16.0).max(200.0);
+    let width = 520.0f32.min(viewport.width() - 16.0).max(200.0);
     let top_offset = if viewport.height() < 460.0 {
         12.0
     } else {
@@ -7093,39 +7175,228 @@ fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
             viewport.min.y + top_offset,
         ))
         .show(ui.ctx(), |ui| {
+            let theme = kreate_ui::theme::from_ui(ui);
             egui::Frame::popup(ui.style())
-                .inner_margin(egui::Margin::same(14))
+                .fill(theme.raised)
+                .stroke(egui::Stroke::new(1.0, theme.border_strong))
+                .corner_radius(12)
+                .inner_margin(egui::Margin::same(16))
                 .show(ui, |ui| {
                     ui.set_width(width);
+                    ui.horizontal(|ui| {
+                        let (bar_r, _) =
+                            ui.allocate_exact_size(egui::vec2(3.5, 22.0), egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(bar_r, egui::CornerRadius::same(2), theme.accent);
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(t("welcome-title"))
+                                .size(17.0)
+                                .strong()
+                                .color(theme.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (xr, xresp) = ui
+                                .allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                            if xresp.hovered() {
+                                ui.painter().rect_filled(xr, 6.0, theme.border);
+                            }
+                            let xc = xr.center();
+                            let d = 4.2;
+                            let xs = egui::Stroke::new(
+                                1.5,
+                                if xresp.hovered() {
+                                    theme.text
+                                } else {
+                                    theme.text_dim
+                                },
+                            );
+                            ui.painter()
+                                .line_segment([xc + egui::vec2(-d, -d), xc + egui::vec2(d, d)], xs);
+                            ui.painter()
+                                .line_segment([xc + egui::vec2(-d, d), xc + egui::vec2(d, -d)], xs);
+                            if xresp.clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(t("welcome-intro")).color(theme.text_dim));
+                    ui.add_space(10.0);
+
                     egui::ScrollArea::vertical()
                         .id_salt("welcome-scroll")
-                        .max_height(max_body_height)
+                        .max_height((max_body_height - 56.0).max(120.0))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new(t("welcome-title")).heading());
-                            ui.add_space(4.0);
-                            ui.weak(t("welcome-intro"));
-                            ui.add_space(10.0);
-                            for (head, how) in [
-                                ("welcome-model", "welcome-model-how"),
-                                ("welcome-design", "welcome-design-how"),
-                                ("welcome-render", "welcome-render-how"),
-                                ("welcome-ai", "welcome-ai-how"),
-                            ] {
-                                ui.label(egui::RichText::new(t(head)).strong());
-                                ui.label(t(how));
-                                ui.add_space(6.0);
+                            let items = [
+                                (0usize, "welcome-model", "welcome-model-how"),
+                                (1usize, "welcome-design", "welcome-design-how"),
+                                (2usize, "welcome-render", "welcome-render-how"),
+                                (3usize, "welcome-ai", "welcome-ai-how"),
+                            ];
+                            let avail_w = ui.available_width();
+                            let cols = if avail_w >= 400.0 { 2 } else { 1 };
+                            let gap = 8.0;
+                            let card_outer_w = if cols == 2 {
+                                ((avail_w - gap) * 0.5).floor().max(160.0)
+                            } else {
+                                avail_w.max(160.0)
+                            };
+                            let draw_card = |ui: &mut Ui, idx: usize, head: &str, how: &str| {
+                                egui::Frame::new()
+                                    .fill(theme.base)
+                                    .stroke(egui::Stroke::new(1.0, theme.border))
+                                    .corner_radius(8)
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        let inner_w = (card_outer_w - 22.0).max(120.0);
+                                        ui.set_width(inner_w);
+                                        ui.set_min_height(52.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 7.0;
+                                            let (ir, _) = ui.allocate_exact_size(
+                                                egui::vec2(20.0, 20.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(ir, 5.0, theme.accent_wash);
+                                            let c = ir.center();
+                                            let st = egui::Stroke::new(1.35, theme.accent);
+                                            match idx {
+                                                0 => {
+                                                    let pts = [
+                                                        c + egui::vec2(0.0, -5.6),
+                                                        c + egui::vec2(5.0, -2.8),
+                                                        c + egui::vec2(5.0, 2.8),
+                                                        c + egui::vec2(0.0, 5.6),
+                                                        c + egui::vec2(-5.0, 2.8),
+                                                        c + egui::vec2(-5.0, -2.8),
+                                                        c + egui::vec2(0.0, -5.6),
+                                                    ];
+                                                    ui.painter().line(pts.to_vec(), st);
+                                                    ui.painter().line_segment(
+                                                        [c, c + egui::vec2(5.0, -2.8)],
+                                                        st,
+                                                    );
+                                                    ui.painter().line_segment(
+                                                        [c, c + egui::vec2(-5.0, -2.8)],
+                                                        st,
+                                                    );
+                                                    ui.painter().line_segment(
+                                                        [c, c + egui::vec2(0.0, 5.6)],
+                                                        st,
+                                                    );
+                                                }
+                                                1 => {
+                                                    let r = egui::Rect::from_center_size(
+                                                        c + egui::vec2(-0.5, -0.5),
+                                                        egui::vec2(9.0, 9.0),
+                                                    );
+                                                    ui.painter().rect_stroke(
+                                                        r,
+                                                        1.5,
+                                                        st,
+                                                        egui::StrokeKind::Middle,
+                                                    );
+                                                    ui.painter().circle_stroke(r.center(), 2.1, st);
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            c + egui::vec2(-5.0, 5.8),
+                                                            c + egui::vec2(5.0, 5.8),
+                                                        ],
+                                                        egui::Stroke::new(1.1, theme.accent),
+                                                    );
+                                                }
+                                                2 => {
+                                                    ui.painter().circle_stroke(c, 4.8, st);
+                                                    ui.painter().circle_filled(
+                                                        c + egui::vec2(-1.6, -1.6),
+                                                        1.4,
+                                                        theme.accent,
+                                                    );
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            c + egui::vec2(4.0, -4.0),
+                                                            c + egui::vec2(5.8, -5.8),
+                                                        ],
+                                                        st,
+                                                    );
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            c + egui::vec2(5.4, 0.0),
+                                                            c + egui::vec2(7.0, 0.0),
+                                                        ],
+                                                        st,
+                                                    );
+                                                }
+                                                _ => {
+                                                    ui.painter().add(egui::Shape::convex_polygon(
+                                                        vec![
+                                                            c + egui::vec2(0.0, -5.8),
+                                                            c + egui::vec2(1.7, 0.0),
+                                                            c + egui::vec2(0.0, 5.8),
+                                                            c + egui::vec2(-1.7, 0.0),
+                                                        ],
+                                                        theme.accent,
+                                                        egui::Stroke::NONE,
+                                                    ));
+                                                    ui.painter().add(egui::Shape::convex_polygon(
+                                                        vec![
+                                                            c + egui::vec2(-5.8, 0.0),
+                                                            c + egui::vec2(0.0, -1.7),
+                                                            c + egui::vec2(5.8, 0.0),
+                                                            c + egui::vec2(0.0, 1.7),
+                                                        ],
+                                                        theme.accent,
+                                                        egui::Stroke::NONE,
+                                                    ));
+                                                }
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(t(head))
+                                                    .strong()
+                                                    .color(theme.text),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(t(how))
+                                                    .small()
+                                                    .color(theme.text_dim),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            };
+
+                            if cols == 2 {
+                                for pair in items.chunks(2) {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        for &(idx, head, how) in pair {
+                                            draw_card(ui, idx, head, how);
+                                        }
+                                    });
+                                    ui.add_space(gap);
+                                }
+                            } else {
+                                for (idx, head, how) in items {
+                                    draw_card(ui, idx, head, how);
+                                    ui.add_space(gap);
+                                }
                             }
+
                             if !recent.is_empty() {
-                                ui.separator();
-                                ui.label(egui::RichText::new(t("welcome-recent")).strong());
+                                kreate_ui::context_menu::menu_separator(ui);
+                                let recent_head = t("welcome-recent");
+                                kreate_ui::context_menu::menu_section_header(ui, &recent_head);
                                 ui.add_space(2.0);
                                 for path in &recent {
                                     let name =
                                         path.file_name().and_then(|n| n.to_str()).unwrap_or("...");
                                     // i18n-exempt: user's file name and full path tooltip
-                                    if ui
-                                        .add(egui::Button::new(name).frame(false))
+                                    if kreate_ui::context_menu::menu_row(ui, name, "", true, false)
                                         .on_hover_text(path.display().to_string())
                                         .clicked()
                                     {
@@ -7135,13 +7406,28 @@ fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
                                 ui.add_space(4.0);
                             }
                         });
-                    ui.separator();
+                    kreate_ui::context_menu::menu_separator(ui);
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let on_accent = if theme.dark() {
+                            egui::Color32::from_rgb(16, 18, 22)
+                        } else {
+                            egui::Color32::WHITE
+                        };
+                        let sample_btn = egui::Button::new(
+                            egui::RichText::new(t("welcome-sample"))
+                                .strong()
+                                .color(on_accent),
+                        )
+                        .fill(theme.accent)
+                        .stroke(egui::Stroke::new(1.0, theme.accent))
+                        .corner_radius(6);
+                        if ui.add(sample_btn).clicked() {
+                            sample = true;
+                        }
                         if ui.button(t("welcome-open-file")).clicked() {
                             open_file = true;
-                        }
-                        if ui.button(t("welcome-sample")).clicked() {
-                            sample = true;
                         }
                         if ui.button(t("welcome-open-ai")).clicked() {
                             open_ai = true;
@@ -7201,29 +7487,97 @@ fn draw_toasts(ui: &mut Ui, state: &mut ShellState) {
                     let bg = if toast.is_error {
                         theme.raised.linear_multiply(alpha)
                     } else {
-                        theme.raised.gamma_multiply(0.95 * alpha)
+                        theme.raised.gamma_multiply(0.96 * alpha)
                     };
-                    let border = if toast.is_error {
+                    let status_color = if toast.is_error {
                         theme.axis_x.gamma_multiply(alpha)
                     } else {
-                        theme.accent.gamma_multiply(0.75 * alpha)
+                        theme.accent.gamma_multiply(alpha)
+                    };
+                    let border = if toast.is_error {
+                        theme.axis_x.gamma_multiply(0.85 * alpha)
+                    } else {
+                        theme.accent.gamma_multiply(0.70 * alpha)
                     };
                     let ink = theme.text.gamma_multiply(alpha);
                     let resp = egui::Frame::new()
                         .fill(bg)
                         .stroke(egui::Stroke::new(1.2, border))
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin {
+                            left: 14,
+                            right: 11,
+                            top: 7,
+                            bottom: 7,
+                        })
                         .show(ui, |ui| {
                             ui.set_max_width(360.0);
-                            // i18n-exempt: already translated via translate_status_message
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(&toast.text).color(ink))
-                                    .wrap()
-                                    .sense(egui::Sense::click()),
-                            )
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (badge_rect, badge_resp) = ui.allocate_exact_size(
+                                    egui::vec2(14.0, 14.0),
+                                    egui::Sense::click(),
+                                );
+                                let c = badge_rect.center();
+                                ui.painter().circle_filled(
+                                    c,
+                                    7.0,
+                                    status_color.gamma_multiply(0.18),
+                                );
+                                ui.painter().circle_stroke(
+                                    c,
+                                    6.5,
+                                    egui::Stroke::new(1.2, status_color),
+                                );
+                                if toast.is_error {
+                                    ui.painter().line_segment(
+                                        [c + egui::vec2(0.0, -3.3), c + egui::vec2(0.0, 0.8)],
+                                        egui::Stroke::new(1.5, status_color),
+                                    );
+                                    ui.painter().circle_filled(
+                                        c + egui::vec2(0.0, 3.0),
+                                        0.95,
+                                        status_color,
+                                    );
+                                } else {
+                                    ui.painter().line(
+                                        vec![
+                                            c + egui::vec2(-3.2, 0.2),
+                                            c + egui::vec2(-0.8, 2.6),
+                                            c + egui::vec2(3.5, -2.5),
+                                        ],
+                                        egui::Stroke::new(1.5, status_color),
+                                    );
+                                }
+                                // i18n-exempt: already translated via translate_status_message
+                                let text_resp = ui.add(
+                                    egui::Label::new(egui::RichText::new(&toast.text).color(ink))
+                                        .wrap()
+                                        .sense(egui::Sense::click()),
+                                );
+                                badge_resp.clicked() || text_resp.clicked()
+                            })
+                            .inner
                         });
-                    if resp.response.clicked() || resp.inner.clicked() {
+                    let card_rect = resp.response.rect;
+                    let bar_rect = egui::Rect::from_min_max(
+                        card_rect.min,
+                        egui::pos2(
+                            (card_rect.min.x + 3.5).min(card_rect.max.x),
+                            card_rect.max.y,
+                        ),
+                    );
+                    ui.painter().rect_filled(
+                        bar_rect,
+                        egui::CornerRadius {
+                            nw: 8,
+                            sw: 8,
+                            ne: 0,
+                            se: 0,
+                        },
+                        status_color,
+                    );
+                    if resp.response.clicked() || resp.inner {
                         dismiss = Some(idx);
                     }
                 }
@@ -13172,12 +13526,33 @@ fn drag_handles(ui: &mut Ui, state: &mut ShellState, layout: &kreate_ui::Layout)
             egui::Sense::drag(),
         );
         let horizontal = handle.axis == kreate_ui::Axis::Vertical;
-        if response.hovered() || state.dragging == Some(handle.id) {
+        let dragging = state.dragging == Some(handle.id);
+        if response.hovered() || dragging {
             ui.ctx().set_cursor_icon(if horizontal {
                 egui::CursorIcon::ResizeHorizontal
             } else {
                 egui::CursorIcon::ResizeVertical
             });
+            let theme = kreate_ui::theme::from_ui(ui);
+            let color = if dragging {
+                theme.accent
+            } else {
+                theme.text_dim.gamma_multiply(0.65)
+            };
+            let rect = handle.rect;
+            let seg = if rect.height() >= rect.width() {
+                let cx = rect.center().x;
+                let y0 = (rect.min.y + 6.0).min(rect.center().y);
+                let y1 = (rect.max.y - 6.0).max(rect.center().y);
+                [egui::pos2(cx, y0), egui::pos2(cx, y1)]
+            } else {
+                let cy = rect.center().y;
+                let x0 = (rect.min.x + 6.0).min(rect.center().x);
+                let x1 = (rect.max.x - 6.0).max(rect.center().x);
+                [egui::pos2(x0, cy), egui::pos2(x1, cy)]
+            };
+            ui.painter()
+                .line_segment(seg, egui::Stroke::new(2.0, color));
         }
         if response.drag_started() {
             state.dragging = Some(handle.id);
@@ -13578,15 +13953,18 @@ fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .selected_text(egui::RichText::new(&current).strong())
         .show_ui(ui, |ui| {
+            kreate_ui::context_menu::style_menu_popup(ui, state.touch);
             for (index, name) in names.iter().enumerate() {
-                if ui.selectable_label(index == active, name).clicked() {
+                if kreate_ui::context_menu::menu_choice_row(ui, name, index == active, false)
+                    .clicked()
+                {
                     state.workspace_delete_confirm = None;
                     state.switch_workspace(index);
                     ui.close();
                 }
             }
-            ui.separator();
-            if ui.button(&dup_label).clicked() {
+            kreate_ui::context_menu::menu_separator(ui);
+            if kreate_ui::context_menu::menu_row(ui, &dup_label, "", true, state.touch).clicked() {
                 state.workspace_delete_confirm = None;
                 let copy_name = format!("{current} +");
                 state.workspaces.duplicate_active(copy_name);
@@ -13616,17 +13994,28 @@ fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
             }
             ui.data_mut(|d| d.insert_temp(rename_id, typed));
             let armed = state.workspace_delete_confirm == Some(active);
-            let del_btn_text = if armed {
-                egui::RichText::new(&del_confirm_label)
-                    .color(kreate_ui::theme::from_ui(ui).axis_x)
-                    .strong()
-            } else {
-                egui::RichText::new(&del_label)
-            };
-            if ui
-                .add_enabled(names.len() > 1, egui::Button::new(del_btn_text))
+            let can_delete = names.len() > 1;
+            let del_clicked = if armed {
+                let theme = kreate_ui::theme::from_ui(ui);
+                let row_h = if state.touch { 34.0 } else { 24.0 };
+                ui.add_enabled(
+                    can_delete,
+                    egui::Button::new(
+                        egui::RichText::new(&del_confirm_label)
+                            .color(theme.axis_x)
+                            .strong(),
+                    )
+                    .fill(theme.axis_x.gamma_multiply(0.16))
+                    .stroke(egui::Stroke::new(1.0, theme.axis_x.gamma_multiply(0.55)))
+                    .corner_radius(4)
+                    .min_size(egui::vec2(ui.available_width(), row_h)),
+                )
                 .clicked()
-            {
+            } else {
+                kreate_ui::context_menu::menu_row(ui, &del_label, "", can_delete, state.touch)
+                    .clicked()
+            };
+            if del_clicked {
                 if armed {
                     if state.workspaces.remove(active) {
                         if let Some(path) = crate::prefs::workspace_path() {
@@ -13639,8 +14028,9 @@ fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
                     state.workspace_delete_confirm = Some(active);
                 }
             }
-            ui.separator();
-            if ui.button(&reset_label).clicked() {
+            kreate_ui::context_menu::menu_separator(ui);
+            if kreate_ui::context_menu::menu_row(ui, &reset_label, "", true, state.touch).clicked()
+            {
                 state.workspace_delete_confirm = None;
                 state.workspaces = kreate_ui::Workspaces::default();
                 if let Some(path) = crate::prefs::workspace_path() {
@@ -14442,28 +14832,170 @@ fn draw_modal_header(ui: &mut Ui, state: &ShellState, viewport: egui::Rect) {
     let edge = header.axis.map_or(theme.accent, |a| theme.axis(a));
 
     let painter = ui.painter().with_clip_rect(viewport);
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let galley = painter.layout_no_wrap(header.text.clone(), font, theme.text);
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    let title_font = egui::FontId::proportional((body_font.size).max(12.5));
+    let mono_font = egui::FontId::monospace((body_font.size - 1.0).max(11.0));
+    let hint_font = egui::FontId::proportional((body_font.size - 1.5).max(10.5));
 
-    let pad = egui::vec2(10.0, 5.0);
-    let size = galley.size() + pad * 2.0;
-    let centre = egui::pos2(viewport.center().x, viewport.top() + 12.0 + size.y * 0.5);
-    let rect = egui::Rect::from_center_size(centre, size);
+    let raw_parts: Vec<&str> = header
+        .text
+        .split("  ")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let parts: Vec<&str> = if raw_parts.is_empty() {
+        vec![header.text.as_str()]
+    } else {
+        raw_parts
+    };
+
+    enum HudSegment {
+        Text {
+            galley: std::sync::Arc<egui::Galley>,
+            color: egui::Color32,
+        },
+        Capsule {
+            galley: std::sync::Arc<egui::Galley>,
+            color: egui::Color32,
+            pad_x: f32,
+            height: f32,
+        },
+    }
+
+    let mut segments = Vec::with_capacity(parts.len());
+    let mut content_w = 0.0f32;
+    let mut max_h = 0.0f32;
+    let gap = 6.0f32;
+
+    for (idx, part) in parts.iter().enumerate() {
+        if idx > 0 {
+            content_w += gap;
+        }
+        let is_hint = part.starts_with('(');
+        let is_numeric = idx > 0 && !is_hint && part.chars().any(|c| c.is_ascii_digit());
+        if is_numeric {
+            let galley = painter.layout_no_wrap((*part).to_string(), mono_font.clone(), theme.text);
+            let pad_x = 6.0;
+            let cap_h = (galley.size().y + 4.0).min(20.0);
+            content_w += galley.size().x + pad_x * 2.0;
+            max_h = max_h.max(cap_h);
+            segments.push(HudSegment::Capsule {
+                galley,
+                color: theme.text,
+                pad_x,
+                height: cap_h,
+            });
+        } else if is_hint {
+            let galley =
+                painter.layout_no_wrap((*part).to_string(), hint_font.clone(), theme.text_dim);
+            content_w += galley.size().x;
+            max_h = max_h.max(galley.size().y);
+            segments.push(HudSegment::Text {
+                galley,
+                color: theme.text_dim,
+            });
+        } else if idx == 0 {
+            let galley =
+                painter.layout_no_wrap((*part).to_string(), title_font.clone(), theme.text);
+            content_w += galley.size().x;
+            max_h = max_h.max(galley.size().y);
+            segments.push(HudSegment::Text {
+                galley,
+                color: theme.text,
+            });
+        } else {
+            let galley =
+                painter.layout_no_wrap((*part).to_string(), body_font.clone(), theme.text_dim);
+            content_w += galley.size().x;
+            max_h = max_h.max(galley.size().y);
+            segments.push(HudSegment::Text {
+                galley,
+                color: theme.text_dim,
+            });
+        }
+    }
+
+    let left_bar_w = 3.5f32;
+    let pad_left = 10.0 + left_bar_w;
+    let pad_right = 11.0;
+    let size = egui::vec2(
+        content_w + pad_left + pad_right,
+        (max_h + 7.0).clamp(24.0, 28.0),
+    );
+    let top = viewport.top() + 10.0;
+    let rect = egui::Rect::from_min_size(egui::pos2(viewport.center().x - size.x * 0.5, top), size);
     if !viewport.contains_rect(rect) {
         return;
     }
 
-    let radius = egui::CornerRadius::same(theme.radius);
+    let radius = egui::CornerRadius::same(theme.radius.max(6));
+    let shadow_color = egui::Color32::from_black_alpha(if theme.dark() { 72 } else { 28 });
+    painter.rect_filled(
+        rect.translate(egui::vec2(0.0, 2.0)).expand(1.0),
+        radius,
+        shadow_color,
+    );
+
     // Opaque enough to read over a light model, not so opaque it hides what is
     // being dragged.
-    painter.rect_filled(rect, radius, theme.raised.gamma_multiply(0.94));
+    painter.rect_filled(rect, radius, theme.raised.gamma_multiply(0.95));
+
+    let bar_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2((rect.min.x + left_bar_w + 0.5).min(rect.max.x), rect.max.y),
+    );
+    let bar_radius = egui::CornerRadius {
+        nw: radius.nw,
+        sw: radius.sw,
+        ne: 0,
+        se: 0,
+    };
+    painter.rect_filled(bar_rect, bar_radius, edge);
+
     painter.rect_stroke(
         rect,
         radius,
-        egui::Stroke::new(1.0, edge),
+        egui::Stroke::new(1.5, edge),
         egui::StrokeKind::Inside,
     );
-    painter.galley(rect.min + pad, galley, theme.text);
+
+    let mut x = rect.min.x + pad_left;
+    let cy = rect.center().y;
+    for (idx, seg) in segments.into_iter().enumerate() {
+        if idx > 0 {
+            x += gap;
+        }
+        match seg {
+            HudSegment::Text { galley, color } => {
+                let gsize = galley.size();
+                painter.galley(egui::pos2(x, cy - gsize.y * 0.5), galley, color);
+                x += gsize.x;
+            }
+            HudSegment::Capsule {
+                galley,
+                color,
+                pad_x,
+                height,
+            } => {
+                let gsize = galley.size();
+                let cap_w = gsize.x + pad_x * 2.0;
+                let cap_rect = egui::Rect::from_min_size(
+                    egui::pos2(x, cy - height * 0.5),
+                    egui::vec2(cap_w, height),
+                );
+                let cap_r = egui::CornerRadius::same(4);
+                painter.rect_filled(cap_rect, cap_r, theme.sunken);
+                painter.rect_stroke(
+                    cap_rect,
+                    cap_r,
+                    egui::Stroke::new(1.0, theme.border),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(egui::pos2(x + pad_x, cy - gsize.y * 0.5), galley, color);
+                x += cap_w;
+            }
+        }
+    }
 }
 
 /// The navigation gizmo, over the top-right of the viewport.
@@ -14525,6 +15057,32 @@ fn draw_nav_gizmo(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
             };
             state.queue.push(Command::SnapToAxis(target));
         }
+    }
+
+    let disc_hover = hovered.is_some()
+        || ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| p.distance(centre) <= radius + 6.0);
+    let disc_drag = disc_hover && ui.input(|i| i.pointer.primary_down());
+    if disc_hover || disc_drag {
+        let theme = kreate_ui::theme::from_ui(ui);
+        let fill = if disc_drag {
+            theme.raised.gamma_multiply(0.55)
+        } else {
+            theme.raised.gamma_multiply(0.35)
+        };
+        let stroke_color = if disc_drag {
+            theme.accent.gamma_multiply(0.65)
+        } else {
+            theme.border_strong.gamma_multiply(0.7)
+        };
+        ui.painter().circle(
+            centre,
+            radius + 6.0,
+            fill,
+            egui::Stroke::new(1.0, stroke_color),
+        );
     }
 
     nav_gizmo::draw(ui.painter(), centre, radius, &balls, hovered);
@@ -15017,54 +15575,83 @@ fn draw_properties(
     let mut current = chosen_tab(state.properties_tab(area), &tabs);
 
     ui.horizontal_top(|ui| {
+        let theme = kreate_ui::theme::from_ui(ui);
+        egui::Frame::new()
+            .fill(theme.sunken)
+            .stroke(egui::Stroke::new(1.0, theme.border))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for tab in &tabs {
+                        let name = state.catalog.get(tab.label_key());
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(28.0, 25.0), egui::Sense::click());
+                        let selected = *tab == current;
+                        if selected {
+                            ui.painter().rect(
+                                rect,
+                                theme.radius as f32,
+                                theme.accent_wash,
+                                egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.55)),
+                                egui::StrokeKind::Inside,
+                            );
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(rect.min.x + 1.0, rect.min.y + 4.5),
+                                egui::pos2(rect.min.x + 3.2, rect.max.y - 4.5),
+                            );
+                            ui.painter().rect_filled(bar, 1.2, theme.accent);
+                        } else if response.hovered() {
+                            ui.painter().rect(
+                                rect,
+                                theme.radius as f32,
+                                theme.raised,
+                                egui::Stroke::new(1.0, theme.border),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let ink = if selected {
+                            theme.accent
+                        } else if response.hovered() {
+                            theme.text
+                        } else {
+                            theme.text_dim
+                        };
+                        let data = doc.selection.active.and_then(|id| doc.object(id)).map_or(
+                            RowKind::Empty,
+                            |o| match o.data {
+                                ObjectData::Light(_) => RowKind::Light,
+                                ObjectData::Camera(_) => RowKind::Camera,
+                                ObjectData::Armature(_) => RowKind::Armature,
+                                ObjectData::Mesh(_) => RowKind::Mesh { verts: 0, faces: 0 },
+                                ObjectData::Empty => RowKind::Empty,
+                            },
+                        );
+                        kreate_ui::icons::paint_icon(ui, rect.shrink(4.0), tab.icon(data), ink);
+                        if response.on_hover_text(&name).clicked() {
+                            current = *tab;
+                            state.set_properties_tab(area, *tab);
+                        }
+                    }
+                });
+            });
+        ui.add_space(4.0);
         ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for tab in &tabs {
-                let name = state.catalog.get(tab.label_key());
-                // The glyph is the button and the name is the tooltip, which is
-                // what keeps the column narrow enough to be a column.
-                // Painted, and lit like any selected button.
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(26.0, 24.0), egui::Sense::click());
-                let theme = kreate_ui::theme::from_ui(ui);
-                let visuals = ui.style().interact_selectable(&response, *tab == current);
-                if *tab == current || response.hovered() {
-                    ui.painter()
-                        .rect_filled(rect, theme.radius as f32, visuals.weak_bg_fill);
-                }
-                let ink = if *tab == current {
-                    theme.accent
-                } else {
-                    theme.text_dim
-                };
-                let data = doc.selection.active.and_then(|id| doc.object(id)).map_or(
-                    RowKind::Empty,
-                    |o| match o.data {
-                        ObjectData::Light(_) => RowKind::Light,
-                        ObjectData::Camera(_) => RowKind::Camera,
-                        ObjectData::Armature(_) => RowKind::Armature,
-                        ObjectData::Mesh(_) => RowKind::Mesh { verts: 0, faces: 0 },
-                        ObjectData::Empty => RowKind::Empty,
-                    },
-                );
-                kreate_ui::icons::paint_icon(ui, rect.shrink(3.0), tab.icon(data), ink);
-                if response.on_hover_text(&name).clicked() {
-                    current = *tab;
-                    state.set_properties_tab(area, *tab);
-                }
-            }
-        });
-        ui.separator();
-        ui.vertical(|ui| {
-            let theme = kreate_ui::theme::from_ui(ui);
             // The tab's name over it: the column beside is pictures alone.
             // The modifier stack heads itself.
             if current != PropertiesTab::Modifiers {
-                ui.label(
-                    egui::RichText::new(state.catalog.get(current.label_key()))
-                        .strong()
-                        .color(theme.text_dim),
-                );
+                ui.horizontal(|ui| {
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(3.0, 14.0), egui::Sense::hover());
+                    ui.painter().rect_filled(bar_rect, 1.5, theme.accent);
+                    ui.label(
+                        egui::RichText::new(state.catalog.get(current.label_key()))
+                            .strong()
+                            .color(theme.text),
+                    );
+                });
+                ui.add_space(2.0);
             }
             // A solid scroll bar, shown whenever there is more, rather than
             // one that appears only under the pointer: a panel cut off at
@@ -19629,9 +20216,11 @@ fn draw_phone(
     viewport_rect
 }
 
+const SEARCH_PILL_WIDTH: f32 = 164.0;
+
 /// Exact horizontal room needed by the right-aligned app bar cluster (Search
 /// plus any active recovery, autosave-error, or collaboration badges).
-fn app_bar_right_width(ui: &Ui, state: &ShellState) -> f32 {
+fn app_bar_right_width(ui: &Ui, state: &ShellState, show_search_pill: bool) -> f32 {
     let spacing = ui.spacing();
     let font = egui::TextStyle::Button.resolve(ui.style());
     let text_w = |text: &str| {
@@ -19643,7 +20232,12 @@ fn app_bar_right_width(ui: &Ui, state: &ShellState) -> f32 {
     let button_w = |text: &str| text_w(text) + spacing.button_padding.x * 2.0 + 4.0;
     let gap = spacing.item_spacing.x;
 
-    let mut width = bar_button_size(ui).x + 4.0;
+    let search_w = if show_search_pill {
+        SEARCH_PILL_WIDTH
+    } else {
+        bar_button_size(ui).x
+    };
+    let mut width = search_w + 4.0;
     if !state.recoverable.is_empty() && !state.recovery_banner_dismissed {
         width += gap + button_w(&state.catalog.get("recover-banner-dismiss"));
         width += gap + button_w(&state.catalog.get("recover-banner-restore"));
@@ -19686,7 +20280,8 @@ fn draw_top_menu_bar(
     }
 
     let total_w = ui.available_width();
-    let right_w = app_bar_right_width(ui, state);
+    let show_search_pill = !state.touch && total_w >= 960.0;
+    let right_w = app_bar_right_width(ui, state, show_search_pill);
     let left_w = (total_w - right_w - 6.0).max(48.0);
     let row_h = ui.spacing().interact_size.y.max(bar_button_size(ui).y);
     let collapse_menus = total_w < if state.touch { 920.0 } else { 780.0 };
@@ -19745,7 +20340,7 @@ fn draw_top_menu_bar(
             },
         );
         let right_resp = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            draw_app_bar_right(ui, state)
+            draw_app_bar_right(ui, state, show_search_pill)
         });
         #[cfg(test)]
         {
@@ -19891,15 +20486,93 @@ fn draw_app_bar_left(
     }
 }
 
-fn draw_app_bar_right(ui: &mut Ui, state: &mut ShellState) -> egui::Rect {
+fn draw_app_bar_right(ui: &mut Ui, state: &mut ShellState, show_search_pill: bool) -> egui::Rect {
     let theme = kreate_ui::theme::from_ui(ui);
-    let search_name = state
-        .command_info
-        .get("app.search")
+    let search_info = state.command_info.get("app.search");
+    let search_name = search_info
         .map(|i| i.name.clone())
         .unwrap_or_else(|| state.catalog.get("search-commands"));
+    let search_shortcut = search_info
+        .map(|i| i.shortcut.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("F3");
     let search_tip = app_bar_tip(state, "app.search", &search_name);
-    let search_resp = bar_button(ui, RibbonIcon::Search, true, &search_tip);
+    let search_resp = if show_search_pill {
+        let h = bar_button_size(ui).y.max(22.0);
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(SEARCH_PILL_WIDTH, h), egui::Sense::click());
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            let hov = resp.hovered();
+            p.rect(
+                rect,
+                5.0,
+                if hov { theme.raised } else { theme.sunken },
+                egui::Stroke::new(
+                    1.0,
+                    if hov {
+                        theme.accent.gamma_multiply(0.55)
+                    } else {
+                        theme.control_edge
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            // Left painted magnifier icon.
+            let c = egui::pos2(rect.left() + 10.5, rect.center().y - 1.0);
+            let st = egui::Stroke::new(1.3, if hov { theme.text } else { theme.text_dim });
+            p.circle_stroke(c, 3.8, st);
+            p.line_segment([c + egui::vec2(2.7, 2.7), c + egui::vec2(5.2, 5.2)], st);
+
+            // Right shortcut keycap badge.
+            let k_col = if hov { theme.text } else { theme.text_dim };
+            let kg = p.layout_no_wrap(
+                search_shortcut.to_string(),
+                egui::FontId::monospace(10.0),
+                k_col,
+            );
+            let kw = kg.size().x + 8.0;
+            let kh = (kg.size().y + 2.0).clamp(14.0, (h - 4.0).max(14.0));
+            let krect = egui::Rect::from_min_size(
+                egui::pos2(rect.right() - 4.0 - kw, rect.center().y - kh * 0.5),
+                egui::vec2(kw, kh),
+            );
+            p.rect(
+                krect,
+                3.5,
+                if hov { theme.sunken } else { theme.base },
+                egui::Stroke::new(1.0, theme.border),
+                egui::StrokeKind::Inside,
+            );
+            p.galley(
+                egui::pos2(krect.left() + 4.0, krect.center().y - kg.size().y * 0.5),
+                kg,
+                k_col,
+            );
+
+            // Center-left command search label.
+            let text_left = rect.left() + 22.0;
+            let text_right = (krect.left() - 6.0).max(text_left + 8.0);
+            let clip = egui::Rect::from_min_max(
+                egui::pos2(text_left, rect.top()),
+                egui::pos2(text_right, rect.bottom()),
+            );
+            let tg = p.layout_no_wrap(
+                search_name,
+                egui::FontId::proportional(11.5),
+                if hov { theme.text } else { theme.text_dim },
+            );
+            p.with_clip_rect(clip).galley(
+                egui::pos2(text_left, rect.center().y - tg.size().y * 0.5),
+                tg,
+                if hov { theme.text } else { theme.text_dim },
+            );
+        }
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(&search_tip)
+    } else {
+        bar_button(ui, RibbonIcon::Search, true, &search_tip)
+    };
     let mut bounds = search_resp.rect;
     if search_resp.clicked() {
         state.palette.open();
@@ -20116,7 +20789,9 @@ fn draw_ribbon(
                         }
                         if shown < menus.len() {
                             ui.separator();
+                            let touch = state.touch;
                             ui.menu_button(egui::RichText::new("»").size(18.0), |ui| {
+                                kreate_ui::context_menu::style_menu_popup(ui, touch);
                                 for menu in &menus[shown..] {
                                     ui.menu_button(&menu.label, |ui| {
                                         draw_nodes(ui, state, l, &menu.nodes)
@@ -20218,16 +20893,26 @@ fn draw_tool_group(
                 };
                 let (rect, response) = ui.allocate_exact_size(size, sense);
                 if held(entry) {
-                    ui.painter()
-                        .rect_filled(rect, 5.0, theme.accent.gamma_multiply(0.25));
-                    ui.painter().rect_stroke(
-                        rect.shrink(0.5),
+                    ui.painter().rect(
+                        rect,
                         5.0,
-                        egui::Stroke::new(1.0, theme.accent),
+                        theme.accent_wash,
+                        egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.55)),
                         egui::StrokeKind::Inside,
                     );
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + 8.0, rect.bottom() - 2.5),
+                        egui::pos2(rect.right() - 8.0, rect.bottom() - 0.5),
+                    );
+                    ui.painter().rect_filled(bar, 1.0, theme.accent);
                 } else if response.hovered() && entry.enabled {
-                    ui.painter().rect_filled(rect, 5.0, theme.border);
+                    ui.painter().rect(
+                        rect,
+                        5.0,
+                        theme.raised,
+                        egui::Stroke::new(1.0, theme.border),
+                        egui::StrokeKind::Inside,
+                    );
                 }
                 let picture = egui::Rect::from_center_size(
                     egui::pos2(rect.center().x, rect.top() + 13.0),
@@ -20253,7 +20938,7 @@ fn draw_tool_group(
                     text.pop();
                 }
                 ui.painter().text(
-                    egui::pos2(rect.center().x, rect.bottom() - 2.0),
+                    egui::pos2(rect.center().x, rect.bottom() - 3.0),
                     egui::Align2::CENTER_BOTTOM,
                     text,
                     font,
@@ -20279,13 +20964,30 @@ fn draw_tool_group(
                 }
             }
         });
-        ui.menu_button(
-            egui::RichText::new(menu.label.to_uppercase())
+        let menu_btn = ui.menu_button(
+            egui::RichText::new(format!("{}  ", menu.label.to_uppercase()))
                 .small()
                 .strong()
                 .color(theme.text_dim),
             |ui| draw_nodes(ui, state, l, &menu.nodes),
         );
+        let mr = menu_btn.response.rect;
+        let mc = egui::pos2(mr.right() - 7.0, mr.center().y + 0.5);
+        let ms = 2.5;
+        let chev_col = if menu_btn.response.hovered() {
+            theme.text
+        } else {
+            theme.text_dim
+        };
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(mc.x - ms, mc.y - ms * 0.5),
+                egui::pos2(mc.x + ms, mc.y - ms * 0.5),
+                egui::pos2(mc.x, mc.y + ms * 0.65),
+            ],
+            chev_col,
+            egui::Stroke::NONE,
+        ));
     });
 }
 
@@ -23409,8 +24111,19 @@ fn draw_export_dialog(ctx: &egui::Context, state: &mut ShellState, doc: &Documen
             } else {
                 ui.add_space(6.0);
             }
+            let theme = kreate_ui::theme::from_ui(ui);
+            let on_accent = if theme.dark() {
+                egui::Color32::from_rgb(16, 18, 22)
+            } else {
+                egui::Color32::WHITE
+            };
+            kreate_ui::context_menu::menu_separator(ui);
             ui.horizontal(|ui| {
-                if ui.button(&continue_lbl).clicked() {
+                let primary_btn =
+                    egui::Button::new(egui::RichText::new(&continue_lbl).strong().color(on_accent))
+                        .fill(theme.accent)
+                        .stroke(egui::Stroke::new(1.0, theme.accent));
+                if ui.add(primary_btn).clicked() {
                     let metres = if supports_unit {
                         match dialog.unit_choice {
                             1 => 0.001,

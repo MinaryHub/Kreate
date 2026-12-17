@@ -954,51 +954,112 @@ pub fn node_editor(
             .order(egui::Order::Foreground)
             .fixed_pos(anchor)
             .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(egui::RichText::new(&text.add).strong());
-                    let search = ui.add(
-                        egui::TextEdit::singleline(&mut state.add_filter).desired_width(180.0),
-                    );
-                    if state.add_just_opened {
-                        search.request_focus();
-                        state.add_just_opened = false;
-                    }
-                    let needle = state.add_filter.trim().to_lowercase();
-                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let mut first_match: Option<u32> = None;
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .id_salt("node-add-scroll")
-                        .max_height(280.0)
-                        .show(ui, |ui| {
-                            for (kind, label) in view.addable.iter().enumerate() {
-                                if !needle.is_empty() && !label.to_lowercase().contains(&needle) {
-                                    continue;
+                let theme = crate::theme::from_ui(ui);
+                egui::Frame::popup(ui.style())
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .stroke(Stroke::new(1.0, theme.border_strong))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(216.0);
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(16.0, 22.0), Sense::hover());
+                            let c = icon_rect.center() + egui::vec2(-1.0, -1.0);
+                            let st = Stroke::new(1.4, theme.text_dim);
+                            ui.painter().circle_stroke(c, 4.5, st);
+                            ui.painter().line_segment(
+                                [c + egui::vec2(3.2, 3.2), c + egui::vec2(6.0, 6.0)],
+                                st,
+                            );
+                            let clear_w: f32 = if state.add_filter.is_empty() {
+                                0.0
+                            } else {
+                                20.0
+                            };
+                            let search = ui.add(
+                                egui::TextEdit::singleline(&mut state.add_filter)
+                                    .hint_text(&text.add)
+                                    .desired_width((190.0f32 - clear_w).max(120.0)),
+                            );
+                            if state.add_just_opened {
+                                search.request_focus();
+                                state.add_just_opened = false;
+                            }
+                            if !state.add_filter.is_empty() {
+                                let (xr, xresp) =
+                                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), Sense::click());
+                                if xresp.hovered() {
+                                    ui.painter().rect_filled(xr, 4.0, theme.border);
                                 }
-                                if first_match.is_none() {
-                                    first_match = Some(kind as u32);
-                                }
-                                if ui.button(label).clicked() {
-                                    out.push(NodeEdit::Add {
-                                        kind: kind as u32,
-                                        x: at.x,
-                                        y: at.y,
-                                    });
-                                    close = true;
+                                let xc = xr.center();
+                                let r = 3.2;
+                                let xs = Stroke::new(
+                                    1.4,
+                                    if xresp.hovered() {
+                                        theme.text
+                                    } else {
+                                        theme.text_dim
+                                    },
+                                );
+                                ui.painter().line_segment(
+                                    [xc + Vec2::new(-r, -r), xc + Vec2::new(r, r)],
+                                    xs,
+                                );
+                                ui.painter().line_segment(
+                                    [xc + Vec2::new(-r, r), xc + Vec2::new(r, -r)],
+                                    xs,
+                                );
+                                if xresp.clicked() {
+                                    state.add_filter.clear();
+                                    state.add_just_opened = true;
                                 }
                             }
                         });
-                    if enter {
-                        if let Some(kind) = first_match {
-                            out.push(NodeEdit::Add {
-                                kind,
-                                x: at.x,
-                                y: at.y,
+                        let needle = state.add_filter.trim().to_lowercase();
+                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let mut first_match: Option<u32> = None;
+                        crate::context_menu::menu_separator(ui);
+                        crate::context_menu::style_menu_popup(ui, false);
+                        egui::ScrollArea::vertical()
+                            .id_salt("node-add-scroll")
+                            .max_height(280.0)
+                            .show(ui, |ui| {
+                                for (kind, label) in view.addable.iter().enumerate() {
+                                    if !needle.is_empty() && !label.to_lowercase().contains(&needle)
+                                    {
+                                        continue;
+                                    }
+                                    let is_first = first_match.is_none();
+                                    if is_first {
+                                        first_match = Some(kind as u32);
+                                    }
+                                    let highlight = !needle.is_empty() && is_first;
+                                    let resp = if highlight {
+                                        crate::context_menu::menu_choice_row(ui, label, true, false)
+                                    } else {
+                                        crate::context_menu::menu_row(ui, label, "", true, true)
+                                    };
+                                    if resp.clicked() {
+                                        out.push(NodeEdit::Add {
+                                            kind: kind as u32,
+                                            x: at.x,
+                                            y: at.y,
+                                        });
+                                        close = true;
+                                    }
+                                }
                             });
-                            close = true;
+                        if enter {
+                            if let Some(kind) = first_match {
+                                out.push(NodeEdit::Add {
+                                    kind,
+                                    x: at.x,
+                                    y: at.y,
+                                });
+                                close = true;
+                            }
                         }
-                    }
-                });
+                    });
             });
         let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let clicked_away =

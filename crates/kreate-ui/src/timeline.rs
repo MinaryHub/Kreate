@@ -254,17 +254,23 @@ pub fn timeline(
                     .selected_text(fps_label)
                     .width(72.0)
                     .show_ui(ui, |ui| {
+                        crate::context_menu::style_menu_popup(ui, false);
                         for preset_fps in [24.0, 25.0, 30.0, 60.0] {
                             // i18n-exempt: numeric frame rate
                             let lbl = format!("{preset_fps:.0} FPS");
-                            if ui
-                                .selectable_label((fps - preset_fps).abs() < 0.05, lbl)
-                                .clicked()
+                            if crate::context_menu::menu_choice_row(
+                                ui,
+                                &lbl,
+                                (fps - preset_fps).abs() < 0.05,
+                                false,
+                            )
+                            .clicked()
                             {
                                 out.push(TimelineEdit::SetFps(preset_fps));
+                                ui.close();
                             }
                         }
-                        ui.separator();
+                        crate::context_menu::menu_separator(ui);
                         if ui
                             .add(egui::DragValue::new(&mut fps).range(1.0..=240.0).speed(0.5))
                             .changed()
@@ -284,22 +290,41 @@ pub fn timeline(
     let range = visible(view.start, view.end);
     let points_per_frame = track.width() / (range.1 - range.0) as f32;
 
-    // Outside the range, dimmed: frames the scene does not play.
-    let dim = Color32::from_black_alpha(60);
+    // Active playback range highlighted with `theme.base` and crisp start/end ticks.
+    let label_band = 16.0;
     let a = frame_to_x(view.start as f64, range, track);
     let b = frame_to_x(view.end as f64, range, track);
-    painter.rect_filled(
-        Rect::from_min_max(track.min, Pos2::new(a, track.max.y)),
-        0.0,
-        dim,
+    let active_rect = Rect::from_min_max(
+        Pos2::new(a.max(track.min.x), track.min.y),
+        Pos2::new(b.min(track.max.x), track.max.y),
     );
+    if active_rect.width() > 0.0 {
+        painter.rect_filled(active_rect, 0.0, theme.base);
+    }
     painter.rect_filled(
-        Rect::from_min_max(Pos2::new(b, track.min.y), track.max),
+        Rect::from_min_max(track.min, Pos2::new(track.max.x, track.min.y + label_band)),
         0.0,
-        dim,
+        theme.raised.gamma_multiply(0.65),
     );
+    painter.line_segment(
+        [
+            Pos2::new(track.min.x, track.min.y + label_band),
+            Pos2::new(track.max.x, track.min.y + label_band),
+        ],
+        Stroke::new(1.0, theme.border),
+    );
+    for edge_x in [a, b] {
+        if edge_x >= track.min.x && edge_x <= track.max.x {
+            painter.line_segment(
+                [
+                    Pos2::new(edge_x, track.min.y),
+                    Pos2::new(edge_x, track.max.y),
+                ],
+                Stroke::new(1.0, theme.border_strong),
+            );
+        }
+    }
 
-    let label_band = 16.0;
     let step = tick_step(points_per_frame, 44.0);
     let first = ((range.0 / step as f64).ceil() as i64) * step as i64;
     let mut f = first;
@@ -324,6 +349,14 @@ pub fn timeline(
 
     // Keys, as diamonds on the middle of the track.
     let mid = (track.min.y + label_band + track.max.y) / 2.0;
+    let key_stroke = Stroke::new(
+        1.0,
+        if theme.dark() {
+            theme.sunken
+        } else {
+            theme.border_strong
+        },
+    );
     for key in &view.keys {
         let x = frame_to_x(*key, range, track);
         let r = 4.5;
@@ -336,7 +369,7 @@ pub fn timeline(
                 Pos2::new(x - r, mid),
             ],
             if on { theme.accent } else { theme.text_dim },
-            Stroke::new(1.0, Color32::BLACK),
+            key_stroke,
         ));
     }
 
@@ -380,20 +413,34 @@ pub fn timeline(
         );
     }
 
-    // The clock: a line through the track and its frame in a box on the ruler.
+    // The clock: a line through the track and its frame in a badge with pointer on the ruler.
     let x = frame_to_x(view.frame, range, track);
     painter.line_segment(
         [Pos2::new(x, track.min.y), Pos2::new(x, track.max.y)],
         Stroke::new(2.0, theme.accent),
     );
+    let on_accent = if theme.dark() {
+        Color32::from_rgb(16, 18, 22)
+    } else {
+        Color32::WHITE
+    };
     let label = format!("{}", view.frame.round() as i64);
-    let galley = painter.layout_no_wrap(label, egui::FontId::proportional(11.0), Color32::BLACK);
+    let galley = painter.layout_no_wrap(label, egui::FontId::monospace(10.5), on_accent);
     let tag = Rect::from_center_size(
         Pos2::new(x, track.min.y + 8.0),
-        galley.size() + Vec2::new(8.0, 2.0),
+        galley.size() + Vec2::new(10.0, 3.0),
     );
-    painter.rect_filled(tag, 3.0, theme.accent);
-    painter.galley(tag.center() - galley.size() / 2.0, galley, Color32::BLACK);
+    painter.rect_filled(tag, 4.0, theme.accent);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(x - 3.0, tag.max.y),
+            Pos2::new(x + 3.0, tag.max.y),
+            Pos2::new(x, tag.max.y + 3.5),
+        ],
+        theme.accent,
+        Stroke::NONE,
+    ));
+    painter.galley(tag.center() - galley.size() / 2.0, galley, on_accent);
 
     // Right-click: markers — the one under the pointer, or the one on the
     // clock's frame.
@@ -406,19 +453,18 @@ pub fn timeline(
         .menu_marker
         .or_else(|| view.markers.iter().any(|m| m.frame == here).then_some(here));
     response.context_menu(|ui| {
-        if ui.button(&text.add_marker).clicked() {
+        crate::context_menu::style_menu_popup(ui, false);
+        if crate::context_menu::menu_row(ui, &text.add_marker, "", true, true).clicked() {
             out.push(TimelineEdit::AddMarker);
             ui.close();
         }
-        if ui
-            .add_enabled(view.active_camera, egui::Button::new(&text.bind_camera))
+        if crate::context_menu::menu_row(ui, &text.bind_camera, "", view.active_camera, true)
             .clicked()
         {
             out.push(TimelineEdit::BindCamera { frame: target });
             ui.close();
         }
-        if ui
-            .add_enabled(target.is_some(), egui::Button::new(&text.rename_marker))
+        if crate::context_menu::menu_row(ui, &text.rename_marker, "", target.is_some(), true)
             .clicked()
         {
             if let Some(frame) = target {
@@ -433,8 +479,7 @@ pub fn timeline(
             }
             ui.close();
         }
-        if ui
-            .add_enabled(target.is_some(), egui::Button::new(&text.remove_marker))
+        if crate::context_menu::menu_row(ui, &text.remove_marker, "", target.is_some(), true)
             .clicked()
         {
             out.push(TimelineEdit::RemoveMarker { frame: target });

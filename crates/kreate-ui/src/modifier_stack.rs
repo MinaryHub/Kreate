@@ -98,6 +98,7 @@ pub fn modifier_stack(
         ui.weak(crate::text::wrap(ui, &text.empty, ui.available_width()));
     }
 
+    let theme = crate::theme::from_ui(ui);
     let last = rows.len().saturating_sub(1);
     for (position, row) in rows.iter_mut().enumerate() {
         let open_id = ui.id().with(("modifier-open", row.index));
@@ -105,14 +106,62 @@ pub fn modifier_stack(
         header(ui, text, row, position, last, &mut open, queue);
         ui.data_mut(|d| d.insert_temp(open_id, open));
         if open {
-            ui.indent(("modifier", row.index), |ui| {
-                parameters(ui, catalog, row, queue);
-            });
+            egui::Frame::new()
+                .fill(theme.sunken.gamma_multiply(0.55))
+                .stroke(egui::Stroke::new(1.0, theme.border.gamma_multiply(0.85)))
+                .corner_radius(egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: theme.radius,
+                    se: theme.radius,
+                })
+                .inner_margin(egui::Margin {
+                    left: 10,
+                    right: 8,
+                    top: 6,
+                    bottom: 7,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().max(40.0));
+                    parameters(ui, catalog, row, queue);
+                });
+            ui.add_space(5.0);
+        } else {
+            ui.add_space(3.0);
         }
-        ui.separator();
     }
 
     add_menu(ui, text, queue);
+}
+
+fn modifier_icon_button(
+    ui: &mut Ui,
+    enabled: bool,
+    tip: &str,
+    paint: impl FnOnce(&egui::Painter, egui::Pos2, egui::Color32),
+) -> egui::Response {
+    let theme = crate::theme::from_ui(ui);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(18.0), sense);
+    if ui.is_rect_visible(rect) {
+        if enabled && response.hovered() {
+            ui.painter()
+                .rect_filled(rect, theme.radius as f32, theme.border_strong);
+        }
+        let ink = if !enabled {
+            theme.text_faint.gamma_multiply(0.5)
+        } else if response.hovered() {
+            theme.text
+        } else {
+            theme.text_dim
+        };
+        paint(ui.painter(), rect.center(), ink);
+    }
+    response.on_hover_text(tip)
 }
 
 fn header(
@@ -124,71 +173,124 @@ fn header(
     open: &mut bool,
     queue: &mut CommandQueue,
 ) {
-    ui.horizontal(|ui| {
-        // i18n-exempt: geometric disclosure glyph independent of enabled checkbox
-        let arrow = if *open { "\u{25BC}" } else { "\u{25B6}" };
-        if ui
-            .add(egui::Button::new(egui::RichText::new(arrow).small()).frame(false))
-            .clicked()
-        {
-            *open = !*open;
+    let theme = crate::theme::from_ui(ui);
+    let radius = if *open {
+        egui::CornerRadius {
+            nw: theme.radius,
+            ne: theme.radius,
+            sw: 0,
+            se: 0,
         }
-        let mut enabled = row.enabled;
-        if ui
-            .checkbox(&mut enabled, "")
-            .on_hover_text(crate::text::wrap_tooltip(ui, &text.enabled))
-            .changed()
-        {
-            queue.run("object.modifier_toggle", index_params(row.index));
-        }
+    } else {
+        egui::CornerRadius::same(theme.radius)
+    };
+    let header_frame = egui::Frame::new()
+        .fill(theme.raised)
+        .stroke(egui::Stroke::new(1.0, theme.border))
+        .corner_radius(radius)
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // Painted disclosure chevron matching `panel::section`.
+                let (chev_rect, chev_resp) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 18.0), egui::Sense::click());
+                let c = chev_resp.rect.center();
+                let s = 3.3;
+                let pts = if *open {
+                    vec![
+                        egui::pos2(c.x - s, c.y - s * 0.5),
+                        egui::pos2(c.x + s, c.y - s * 0.5),
+                        egui::pos2(c.x, c.y + s * 0.6),
+                    ]
+                } else {
+                    vec![
+                        egui::pos2(c.x - s * 0.5, c.y - s),
+                        egui::pos2(c.x - s * 0.5, c.y + s),
+                        egui::pos2(c.x + s * 0.6, c.y),
+                    ]
+                };
+                ui.painter().add(egui::Shape::convex_polygon(
+                    pts,
+                    if *open { theme.text } else { theme.text_dim },
+                    egui::Stroke::NONE,
+                ));
+                if chev_resp.clicked() {
+                    *open = !*open;
+                }
 
-        let mut label = egui::RichText::new(&row.name);
-        if !row.enabled {
-            label = label.weak();
-        }
-        if ui
-            .add(egui::Label::new(label).sense(egui::Sense::click()))
-            .clicked()
-        {
-            *open = !*open;
-        }
+                let mut enabled = row.enabled;
+                if ui
+                    .checkbox(&mut enabled, "")
+                    .on_hover_text(crate::text::wrap_tooltip(ui, &text.enabled))
+                    .changed()
+                {
+                    queue.run("object.modifier_toggle", index_params(row.index));
+                }
 
-        // Right-aligned, so the buttons line up down the panel however long the
-        // names are.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button(&text.remove_label)
-                .on_hover_text(&text.remove)
-                .clicked()
-            {
-                queue.run("object.modifier_remove", index_params(row.index));
-            }
-            // Apply: baked into the mesh, off the stack.
-            if ui
-                .small_button(&text.apply_label)
-                .on_hover_text(&text.apply)
-                .clicked()
-            {
-                queue.run("object.modifier_apply", index_params(row.index));
-            }
-            // i18n-exempt: geometric glyphs standing in for icons
-            if ui
-                .add_enabled(position > 0, egui::Button::new("\u{25B2}").small())
-                .on_hover_text(&text.move_up)
-                .clicked()
-            {
-                queue.run("object.modifier_move", move_params(row.index, -1));
-            }
-            // i18n-exempt: geometric glyphs standing in for icons
-            if ui
-                .add_enabled(position < last, egui::Button::new("\u{25BC}").small())
-                .on_hover_text(&text.move_down)
-                .clicked()
-            {
-                queue.run("object.modifier_move", move_params(row.index, 1));
-            }
+                let mut label = egui::RichText::new(&row.name).strong();
+                if !row.enabled {
+                    label = label.weak();
+                }
+                if ui
+                    .add(egui::Label::new(label).sense(egui::Sense::click()))
+                    .clicked()
+                {
+                    *open = !*open;
+                }
+
+                // Right-aligned, so the buttons line up down the panel however long the
+                // names are.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if modifier_icon_button(ui, true, &text.remove, |p, c, ink| {
+                        let r = 3.6;
+                        let st = egui::Stroke::new(1.4, ink);
+                        p.line_segment([c + egui::vec2(-r, -r), c + egui::vec2(r, r)], st);
+                        p.line_segment([c + egui::vec2(-r, r), c + egui::vec2(r, -r)], st);
+                    })
+                    .clicked()
+                    {
+                        queue.run("object.modifier_remove", index_params(row.index));
+                    }
+                    // Apply: baked into the mesh, off the stack.
+                    if ui
+                        .small_button(&text.apply_label)
+                        .on_hover_text(&text.apply)
+                        .clicked()
+                    {
+                        queue.run("object.modifier_apply", index_params(row.index));
+                    }
+                    if modifier_icon_button(ui, position < last, &text.move_down, |p, c, ink| {
+                        let st = egui::Stroke::new(1.4, ink);
+                        p.line_segment([c + egui::vec2(-3.5, -1.5), c + egui::vec2(0.0, 2.0)], st);
+                        p.line_segment([c + egui::vec2(0.0, 2.0), c + egui::vec2(3.5, -1.5)], st);
+                    })
+                    .clicked()
+                    {
+                        queue.run("object.modifier_move", move_params(row.index, 1));
+                    }
+                    if modifier_icon_button(ui, position > 0, &text.move_up, |p, c, ink| {
+                        let st = egui::Stroke::new(1.4, ink);
+                        p.line_segment([c + egui::vec2(-3.5, 1.5), c + egui::vec2(0.0, -2.0)], st);
+                        p.line_segment([c + egui::vec2(0.0, -2.0), c + egui::vec2(3.5, 1.5)], st);
+                    })
+                    .clicked()
+                    {
+                        queue.run("object.modifier_move", move_params(row.index, -1));
+                    }
+                });
+                let _ = chev_rect;
+            });
         });
-    });
+    if *open && row.enabled {
+        let r = header_frame.response.rect;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(r.min.x + 1.0, r.min.y + 4.0),
+            egui::pos2(r.min.x + 3.0, r.max.y - 4.0),
+        );
+        ui.painter()
+            .rect_filled(bar, 1.0, theme.accent.gamma_multiply(0.75));
+    }
 }
 
 fn parameters(ui: &mut Ui, catalog: &Catalog, row: &mut ModifierRow, queue: &mut CommandQueue) {
@@ -221,8 +323,14 @@ fn parameters(ui: &mut Ui, catalog: &Catalog, row: &mut ModifierRow, queue: &mut
                     current.clone()
                 })
                 .show_ui(ui, |ui| {
+                    crate::context_menu::style_menu_popup(ui, false);
                     for name in &row.choices {
-                        ui.selectable_value(&mut chosen, name.clone(), name.as_str());
+                        if crate::context_menu::menu_choice_row(ui, name, chosen == *name, false)
+                            .clicked()
+                        {
+                            chosen = name.clone();
+                            ui.close();
+                        }
                     }
                 });
             // Or click it in the viewport, as Fusion picks a body.
@@ -285,8 +393,9 @@ fn parameters(ui: &mut Ui, catalog: &Catalog, row: &mut ModifierRow, queue: &mut
 
 fn add_menu(ui: &mut Ui, text: &ModifierText, queue: &mut CommandQueue) {
     ui.menu_button(&text.add, |ui| {
+        crate::context_menu::style_menu_popup(ui, false);
         for (kind, name) in text.kinds.iter().enumerate() {
-            if ui.button(name).clicked() {
+            if crate::context_menu::menu_row(ui, name, "", true, true).clicked() {
                 let mut params = PropertyMap::new();
                 params.set("kind", PropertyValue::Enum(kind as u32));
                 queue.run("object.modifier_add", params);

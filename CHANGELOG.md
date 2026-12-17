@@ -10,6 +10,20 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Workspace-Wide UI Design Overhaul (`outliner.rs`, `property_editor.rs`, `modifier_stack.rs`, `timeline.rs`, `node_editor.rs`, `assets.rs`, `shell.rs`)**:
+  - Upgraded the **Outliner** with hierarchy tree guide lines, full-row active/selected/hover highlights, vector root header icons, shared-mesh pill badges, Dark/Light-aware semantic object icon tints, unified context menus, and a framed search capsule with magnifier and 1-click `×` clear button.
+  - Upgraded the **Property Editor**, **Modifier Stack**, and **Inspector Tab Rail** with colored XYZ axis pill badges, collapsible bordered modifier cards (`panel::section` style) with vector action icons, unified field/dropdown popups, and a sunken vertical inspector tab rail with left active accent bars.
+  - Added a compact clickable **Search (`F3`)** pill to the top app bar on wide desktop windows (`>= 960px`), unified **Ribbon** tool group cards + dropdown micro-chevrons + overflow popup styling, and standardized the **Workspace Switcher** popup with red armed-delete confirmation.
+  - Added subtle `4px` rounded **Editor Tiles** with outer borders, centered `2px` hover/drag grip highlights on **Splitters**, a structured multi-part **Modal Transform HUD** pill (left axis bar, bold title, sunken monospace readout capsules, dimmed hints), and a translucent hover/drag trackball disc behind the **Navigation Gizmo**.
+  - Redesigned the **Welcome Onboarding Modal** into a `520px` card with a 2×2 workflow grid and custom vector icons, unified recent-file rows, and a primary accent **Open Sample** CTA; upgraded **Toast** notifications with left status bars and vector status badges, and highlighted the **Export Options** primary CTA.
+  - Upgraded **Timeline**, **Node Editor**, and **Asset Browser** sub-editors with active playback range shading, Dark/Light keyframe & playhead pointer tags, a searchable `Shift+A` node add palette, segmented asset kind pills, and framed search capsules.
+
+### Fixed
+
+- Added missing English and Korean hover tooltip descriptions (`op-render-turntable`, `op-render-turntable-desc`) for **Render 360° Turntable** (`en.ftl`, `ko.ftl`).
+
 ## [0.26.3] - 2026-12-12
 
 ### Changed

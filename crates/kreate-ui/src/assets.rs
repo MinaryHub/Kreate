@@ -126,27 +126,64 @@ pub fn asset_browser(
         egui::ComboBox::from_id_salt("asset-source")
             .selected_text(text.sources.get(view.source).cloned().unwrap_or_default())
             .show_ui(ui, |ui| {
+                crate::context_menu::style_menu_popup(ui, false);
                 for (index, name) in text.sources.iter().enumerate() {
-                    if ui.selectable_label(index == view.source, name).clicked()
-                        && index != view.source
+                    if crate::context_menu::menu_choice_row(ui, name, index == view.source, false)
+                        .clicked()
                     {
-                        queue.push(Command::AssetSource { index });
+                        if index != view.source {
+                            queue.push(Command::AssetSource { index });
+                        }
+                        ui.close();
                     }
                 }
             });
-        for (index, name) in text.kinds.iter().enumerate() {
-            if ui.selectable_label(index == view.kind, name).clicked() && index != view.kind {
-                queue.push(Command::AssetKind { index });
-            }
-        }
+        egui::Frame::new()
+            .fill(theme.sunken)
+            .stroke(egui::Stroke::new(1.0, theme.border))
+            .corner_radius(5)
+            .inner_margin(egui::Margin::same(2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (index, name) in text.kinds.iter().enumerate() {
+                        let active = index == view.kind;
+                        let mut rt = egui::RichText::new(name).small();
+                        rt = if active {
+                            rt.strong().color(theme.text)
+                        } else {
+                            rt.color(theme.text_dim)
+                        };
+                        let btn = egui::Button::new(rt)
+                            .fill(if active {
+                                theme.accent_wash
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .stroke(if active {
+                                egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.55))
+                            } else {
+                                egui::Stroke::NONE
+                            })
+                            .corner_radius(4);
+                        if ui.add(btn).clicked() && !active {
+                            queue.push(Command::AssetKind { index });
+                        }
+                    }
+                });
+            });
         if let Some((sizes, current)) = view.resolutions {
             egui::ComboBox::from_id_salt("asset-resolution")
                 .selected_text(sizes.get(current).copied().unwrap_or(""))
                 .show_ui(ui, |ui| {
+                    crate::context_menu::style_menu_popup(ui, false);
                     for (index, size) in sizes.iter().enumerate() {
                         // i18n-exempt: an image size, "1k"
-                        if ui.selectable_label(index == current, *size).clicked() {
+                        if crate::context_menu::menu_choice_row(ui, size, index == current, false)
+                            .clicked()
+                        {
                             queue.push(Command::AssetResolution { index });
+                            ui.close();
                         }
                     }
                 })
@@ -157,11 +194,59 @@ pub fn asset_browser(
             queue.push(Command::AssetRefresh);
         }
     });
-    let searched = ui.add(
-        egui::TextEdit::singleline(search)
-            .hint_text(&text.search)
-            .desired_width(f32::INFINITY),
-    );
+    let searched = egui::Frame::new()
+        .fill(theme.raised)
+        .stroke(egui::Stroke::new(1.0, theme.control_edge))
+        .corner_radius(5)
+        .inner_margin(egui::Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            let mut inner_resp = None;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 16.0), egui::Sense::hover());
+                let c = icon_rect.center() + egui::vec2(-1.0, -1.0);
+                let st = egui::Stroke::new(1.4, theme.text_dim);
+                ui.painter().circle_stroke(c, 4.2, st);
+                ui.painter()
+                    .line_segment([c + egui::vec2(3.0, 3.0), c + egui::vec2(5.5, 5.5)], st);
+                let clear_w = if search.is_empty() { 0.0 } else { 18.0 };
+                let input_w = (ui.available_width() - clear_w - 6.0).max(40.0);
+                let field = ui.add(
+                    egui::TextEdit::singleline(search)
+                        .frame(egui::Frame::new())
+                        .hint_text(&text.search)
+                        .desired_width(input_w),
+                );
+                if !search.is_empty() {
+                    let (xr, xresp) =
+                        ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
+                    if xresp.hovered() {
+                        ui.painter().rect_filled(xr, 3.5, theme.border);
+                    }
+                    let xc = xr.center();
+                    let r = 3.0;
+                    let xs = egui::Stroke::new(
+                        1.4,
+                        if xresp.hovered() {
+                            theme.text
+                        } else {
+                            theme.text_dim
+                        },
+                    );
+                    ui.painter()
+                        .line_segment([xc + egui::vec2(-r, -r), xc + egui::vec2(r, r)], xs);
+                    ui.painter()
+                        .line_segment([xc + egui::vec2(-r, r), xc + egui::vec2(r, -r)], xs);
+                    if xresp.clicked() {
+                        search.clear();
+                    }
+                }
+                inner_resp = Some(field);
+            });
+            inner_resp.expect("horizontal block ran")
+        })
+        .inner;
     if view.searched {
         if searched.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             queue.push(Command::AssetSearch {
@@ -206,12 +291,26 @@ pub fn asset_browser(
                             // i18n-exempt: a folder's own name
                             ui.label(egui::RichText::new(short(folder)).small())
                                 .on_hover_text(folder);
-                            // i18n-exempt: a close mark
-                            if ui
-                                .small_button("x")
-                                .on_hover_text(&text.remove_folder)
-                                .clicked()
-                            {
+                            let (xr, xresp) = ui
+                                .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::click());
+                            if xresp.hovered() {
+                                ui.painter().rect_filled(xr, 3.0, theme.border);
+                            }
+                            let xc = xr.center();
+                            let r = 2.8;
+                            let xs = egui::Stroke::new(
+                                1.3,
+                                if xresp.hovered() {
+                                    theme.text
+                                } else {
+                                    theme.text_dim
+                                },
+                            );
+                            ui.painter()
+                                .line_segment([xc + egui::vec2(-r, -r), xc + egui::vec2(r, r)], xs);
+                            ui.painter()
+                                .line_segment([xc + egui::vec2(-r, r), xc + egui::vec2(r, -r)], xs);
+                            if xresp.on_hover_text(&text.remove_folder).clicked() {
                                 queue.push(Command::AssetRemoveFolder { index });
                             }
                         });

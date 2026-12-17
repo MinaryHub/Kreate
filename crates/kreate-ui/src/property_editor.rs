@@ -385,7 +385,7 @@ pub fn property_editor_full(
     out
 }
 
-/// One component of a vector parameter, with its axis letter and colour.
+/// One component of a vector parameter, with its axis letter badge and colour.
 fn vector_component(
     ui: &mut Ui,
     catalog: Option<&Catalog>,
@@ -400,8 +400,8 @@ fn vector_component(
     let mut changed = false;
     let mut action = None;
     ui.horizontal(|ui| {
-        // i18n-exempt: axis letters are conventionally untranslated
-        ui.label(["X", "Y", "Z"][i]);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        paint_axis_badge(ui, i);
         // Adding zero turns a negative zero positive, which would otherwise
         // show as "-0°" — a sign on nothing.
         let mut component = v[i] + 0.0;
@@ -423,6 +423,42 @@ fn vector_component(
     (changed, action)
 }
 
+/// Paints a compact CAD-style colored axis badge ("X", "Y", "Z") beside a vector component.
+fn paint_axis_badge(ui: &mut Ui, axis: usize) {
+    let theme = crate::theme::from_ui(ui);
+    let col = theme.axis(axis);
+    let h = ui.spacing().interact_size.y;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, h), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let bg = col.gamma_multiply(if theme.dark() { 0.22 } else { 0.16 });
+        p.rect(
+            rect,
+            4.0,
+            bg,
+            egui::Stroke::new(1.0, col.gamma_multiply(0.55)),
+            egui::StrokeKind::Inside,
+        );
+        let text_col = if theme.dark() {
+            col
+        } else {
+            egui::Color32::from_rgb(
+                (f32::from(col.r()) * 0.72) as u8,
+                (f32::from(col.g()) * 0.72) as u8,
+                (f32::from(col.b()) * 0.72) as u8,
+            )
+        };
+        // i18n-exempt: axis letters are conventionally untranslated
+        p.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            ["X", "Y", "Z"][axis.min(2)],
+            egui::FontId::proportional(11.0),
+            text_col,
+        );
+    }
+}
+
 /// The right-click menu of one field.
 fn field_context_menu(
     response: &egui::Response,
@@ -441,22 +477,20 @@ fn field_context_menu_items(
     m: &FieldMenu,
     text: &FieldMenuText,
 ) -> Option<FieldAction> {
+    crate::context_menu::style_menu_popup(ui, false);
     let mut chosen = None;
     if m.animatable {
-        if ui.button(&text.insert_key).clicked() {
+        if crate::context_menu::menu_row(ui, &text.insert_key, "", true, true).clicked() {
             chosen = Some(FieldAction::InsertKey);
             ui.close();
         }
-        if ui
-            .add_enabled(m.keyed_here, egui::Button::new(&text.delete_key))
-            .clicked()
-        {
+        if crate::context_menu::menu_row(ui, &text.delete_key, "", m.keyed_here, true).clicked() {
             chosen = Some(FieldAction::DeleteKey);
             ui.close();
         }
     }
     if !m.driven.is_empty() {
-        ui.separator();
+        crate::context_menu::menu_separator(ui);
         let one = m.driven.len() == 1;
         let name = |i: usize, base: &str| {
             // i18n-exempt: a translated verb and a component's letter
@@ -475,15 +509,15 @@ fn field_context_menu_items(
             } else {
                 (name(i, &text.add_driver), FieldAction::AddDriver(i as u8))
             };
-            if ui.button(label).clicked() {
+            if crate::context_menu::menu_row(ui, &label, "", true, true).clicked() {
                 chosen = Some(action);
                 ui.close();
             }
         }
     }
     if m.resettable {
-        ui.separator();
-        if ui.button(&text.reset).clicked() {
+        crate::context_menu::menu_separator(ui);
+        if crate::context_menu::menu_row(ui, &text.reset, "", true, true).clicked() {
             chosen = Some(FieldAction::Reset);
             ui.close();
         }
@@ -580,11 +614,11 @@ fn property_widget_with_menu(
             // fast as a row did.
             let mut out = v;
             ui.vertical(|ui| {
-                for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                for (i, slot) in out.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        // i18n-exempt: axis letters are conventionally untranslated
-                        ui.label(*axis);
-                        let mut component = out[i] + 0.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        paint_axis_badge(ui, i);
+                        let mut component = *slot + 0.0;
                         let default_i = natural_default_float(desc);
                         let field = ui.scope(|ui| {
                             drag_float_inner(
@@ -598,7 +632,7 @@ fn property_widget_with_menu(
                         });
                         axis_marker(ui, field.response.rect, i);
                         if field.inner.0 {
-                            out[i] = component;
+                            *slot = component;
                             changed = true;
                         }
                         if field.inner.1.is_some() {
@@ -699,15 +733,20 @@ fn property_widget_with_menu(
                 .width(ui.available_width().clamp(120.0, 260.0))
                 .height(320.0)
                 .show_ui(ui, |ui| {
+                    crate::context_menu::style_menu_popup(ui, false);
                     ui.text_edit_singleline(&mut filter);
+                    crate::context_menu::menu_separator(ui);
                     let needle = filter.to_lowercase();
                     for name in kreate_fonts::font_names() {
                         if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
                             continue;
                         }
-                        if ui.selectable_label(name == shown, &name).clicked() {
+                        if crate::context_menu::menu_choice_row(ui, &name, name == shown, false)
+                            .clicked()
+                        {
                             values.set(desc.name, PropertyValue::Text(name));
                             changed = true;
+                            ui.close();
                         }
                     }
                 });
@@ -733,16 +772,15 @@ fn property_widget_with_menu(
             egui::ComboBox::from_id_salt((desc.name, "enum"))
                 .selected_text(enum_variant_label(catalog, op_id, desc.name, selected))
                 .show_ui(ui, |ui| {
+                    crate::context_menu::style_menu_popup(ui, false);
                     for (i, variant) in variants.iter().enumerate() {
-                        if ui
-                            .selectable_value(
-                                &mut choice,
-                                i as u32,
-                                enum_variant_label(catalog, op_id, desc.name, variant),
-                            )
+                        let lbl = enum_variant_label(catalog, op_id, desc.name, variant);
+                        if crate::context_menu::menu_choice_row(ui, &lbl, choice == i as u32, false)
                             .clicked()
                         {
+                            choice = i as u32;
                             changed = true;
+                            ui.close();
                         }
                     }
                 });

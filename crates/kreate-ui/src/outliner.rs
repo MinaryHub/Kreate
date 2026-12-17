@@ -646,33 +646,66 @@ fn draw_root(ui: &mut Ui, catalog: &Catalog, queue: &mut CommandQueue) -> Option
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // i18n-exempt: universal '+' glyph with translated tooltip
-                if ui
-                    .small_button("+")
-                    .on_hover_text(catalog.format(
-                        "outliner-new-collection",
-                        TextKind::Tooltip,
-                        &[],
-                    ))
-                    .clicked()
+                if root_icon_button(
+                    ui,
+                    catalog.format("outliner-new-collection", TextKind::Tooltip, &[]),
+                    |p, c, ink| {
+                        let s = 4.2;
+                        let stroke = egui::Stroke::new(1.5, ink);
+                        p.line_segment(
+                            [egui::pos2(c.x - s, c.y), egui::pos2(c.x + s, c.y)],
+                            stroke,
+                        );
+                        p.line_segment(
+                            [egui::pos2(c.x, c.y - s), egui::pos2(c.x, c.y + s)],
+                            stroke,
+                        );
+                    },
+                )
+                .clicked()
                 {
                     queue.push(Command::RunOperator {
                         op_id: "collection.add".into(),
                         params: kreate_reflect::PropertyMap::new(),
                     });
                 }
-                // i18n-exempt: geometric arrows with translated tooltips
-                if ui
-                    .small_button("\u{25B6}")
-                    .on_hover_text(catalog.format("outliner-collapse-all", TextKind::Tooltip, &[]))
-                    .clicked()
+                if root_icon_button(
+                    ui,
+                    catalog.format("outliner-collapse-all", TextKind::Tooltip, &[]),
+                    |p, c, ink| {
+                        let s = 3.2;
+                        p.add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::Pos2::new(c.x - s * 0.5, c.y - s),
+                                egui::Pos2::new(c.x - s * 0.5, c.y + s),
+                                egui::Pos2::new(c.x + s * 0.65, c.y),
+                            ],
+                            ink,
+                            egui::Stroke::NONE,
+                        ));
+                    },
+                )
+                .clicked()
                 {
                     expand_all = Some(false);
                 }
-                if ui
-                    .small_button("\u{25BC}")
-                    .on_hover_text(catalog.format("outliner-expand-all", TextKind::Tooltip, &[]))
-                    .clicked()
+                if root_icon_button(
+                    ui,
+                    catalog.format("outliner-expand-all", TextKind::Tooltip, &[]),
+                    |p, c, ink| {
+                        let s = 3.2;
+                        p.add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::Pos2::new(c.x - s, c.y - s * 0.5),
+                                egui::Pos2::new(c.x + s, c.y - s * 0.5),
+                                egui::Pos2::new(c.x, c.y + s * 0.65),
+                            ],
+                            ink,
+                            egui::Stroke::NONE,
+                        ));
+                    },
+                )
+                .clicked()
                 {
                     expand_all = Some(true);
                 }
@@ -761,18 +794,16 @@ fn draw_collection_row(
                 // Blender's right-click on a collection: rename it, or take it
                 // away and leave what was in it in the scene.
                 response.context_menu(|ui| {
-                    if ui
-                        .button(catalog.format("outliner-rename", TextKind::Ui, &[]))
-                        .clicked()
-                    {
+                    crate::context_menu::style_menu_popup(ui, false);
+                    let rename_lbl = catalog.format("outliner-rename", TextKind::Ui, &[]);
+                    if crate::context_menu::menu_row(ui, &rename_lbl, "", true, true).clicked() {
                         *renaming =
                             Some(Renaming::Collection(group.name.clone(), group.name.clone()));
                         ui.close();
                     }
-                    if ui
-                        .button(catalog.format("outliner-remove-collection", TextKind::Ui, &[]))
-                        .clicked()
-                    {
+                    let remove_lbl =
+                        catalog.format("outliner-remove-collection", TextKind::Ui, &[]);
+                    if crate::context_menu::menu_row(ui, &remove_lbl, "", true, true).clicked() {
                         let mut params = kreate_reflect::PropertyMap::new();
                         params.set(
                             "name",
@@ -846,10 +877,10 @@ fn draw_object_row(
     renaming: &mut Option<Renaming>,
 ) -> bool {
     let mut toggled = false;
-    // The active object's row: the selection wash across the whole row and
-    // the accent along its edge — the one in the viewport, found at a glance.
-    // Painted behind, in a slot taken before the row is drawn.
+    // The active or selected row: full-width selection wash painted behind the
+    // row in a slot reserved before the widgets are laid out.
     let behind = ui.painter().add(egui::Shape::Noop);
+    let mut name_hovered = false;
     let drawn = ui.horizontal(|ui| {
         ui.add_space(indent(ui) * (row.depth as f32 + 1.0));
 
@@ -904,8 +935,11 @@ fn draw_object_row(
             }
         } else {
             let response = ui.add(
-                egui::Button::selectable(row.selected, label).sense(egui::Sense::click_and_drag()),
+                egui::Button::new(label)
+                    .frame(false)
+                    .sense(egui::Sense::click_and_drag()),
             );
+            name_hovered = response.hovered();
             // Drag the name onto another to parent it there, or onto a
             // collection's heading to move it in — Blender's outliner.
             // Dragging any selected item carries the whole multi-selection.
@@ -947,6 +981,7 @@ fn draw_object_row(
                 *renaming = Some(Renaming::Object(row.id, row.name.clone()));
             }
             response.context_menu(|ui| {
+                crate::context_menu::style_menu_popup(ui, false);
                 let select_target = |queue: &mut CommandQueue| {
                     if !row.selected {
                         queue.push(Command::SetSelection {
@@ -955,10 +990,8 @@ fn draw_object_row(
                         });
                     }
                 };
-                if ui
-                    .button(catalog.format("outliner-rename", TextKind::Ui, &[]))
-                    .clicked()
-                {
+                let rename_lbl = catalog.format("outliner-rename", TextKind::Ui, &[]);
+                if crate::context_menu::menu_row(ui, &rename_lbl, "", true, true).clicked() {
                     queue.push(Command::SetSelection {
                         objects: vec![row.id],
                         active: Some(row.id),
@@ -966,54 +999,48 @@ fn draw_object_row(
                     *renaming = Some(Renaming::Object(row.id, row.name.clone()));
                     ui.close();
                 }
-                if ui
-                    .button(catalog.format("outliner-frame", TextKind::Ui, &[]))
-                    .clicked()
-                {
+                let frame_lbl = catalog.format("outliner-frame", TextKind::Ui, &[]);
+                if crate::context_menu::menu_row(ui, &frame_lbl, "", true, true).clicked() {
                     select_target(queue);
                     queue.push(Command::FrameSelection);
                     ui.close();
                 }
-                if row.has_children
-                    && ui
-                        .button(catalog.format("outliner-select-hierarchy", TextKind::Ui, &[]))
-                        .clicked()
-                {
-                    let base = depths.get(index).copied().unwrap_or(0);
-                    let mut subtree = vec![row.id];
-                    for (j, d) in depths.iter().enumerate().skip(index + 1) {
-                        if *d <= base {
-                            break;
+                if row.has_children {
+                    let hier_lbl = catalog.format("outliner-select-hierarchy", TextKind::Ui, &[]);
+                    if crate::context_menu::menu_row(ui, &hier_lbl, "", true, true).clicked() {
+                        let base = depths.get(index).copied().unwrap_or(0);
+                        let mut subtree = vec![row.id];
+                        for (j, d) in depths.iter().enumerate().skip(index + 1) {
+                            if *d <= base {
+                                break;
+                            }
+                            if let Some(id) = order.get(j) {
+                                subtree.push(*id);
+                            }
                         }
-                        if let Some(id) = order.get(j) {
-                            subtree.push(*id);
-                        }
+                        queue.push(Command::SetSelection {
+                            objects: subtree,
+                            active: Some(row.id),
+                        });
+                        ui.close();
                     }
-                    queue.push(Command::SetSelection {
-                        objects: subtree,
-                        active: Some(row.id),
-                    });
-                    ui.close();
                 }
-                if (row.has_parent || row.depth > 0)
-                    && ui
-                        .button(catalog.format("outliner-clear-parent", TextKind::Ui, &[]))
-                        .clicked()
-                {
-                    select_target(queue);
-                    let mut params = kreate_reflect::PropertyMap::new();
-                    params.set("clear", kreate_reflect::PropertyValue::Bool(true));
-                    queue.push(Command::RunOperator {
-                        op_id: "object.parent".into(),
-                        params,
-                    });
-                    ui.close();
+                if row.has_parent || row.depth > 0 {
+                    let clear_lbl = catalog.format("outliner-clear-parent", TextKind::Ui, &[]);
+                    if crate::context_menu::menu_row(ui, &clear_lbl, "", true, true).clicked() {
+                        select_target(queue);
+                        let mut params = kreate_reflect::PropertyMap::new();
+                        params.set("clear", kreate_reflect::PropertyValue::Bool(true));
+                        queue.push(Command::RunOperator {
+                            op_id: "object.parent".into(),
+                            params,
+                        });
+                        ui.close();
+                    }
                 }
-                ui.separator();
-                if ui
-                    .button(catalog.format("outliner-duplicate", TextKind::Ui, &[]))
-                    .clicked()
-                {
+                crate::context_menu::menu_separator(ui);
+                let dup_lbl = catalog.format("outliner-duplicate", TextKind::Ui, &[]);
+                if crate::context_menu::menu_row(ui, &dup_lbl, "", true, true).clicked() {
                     select_target(queue);
                     queue.push(Command::RunOperator {
                         op_id: "object.duplicate".into(),
@@ -1021,10 +1048,8 @@ fn draw_object_row(
                     });
                     ui.close();
                 }
-                if ui
-                    .button(catalog.format("outliner-delete", TextKind::Ui, &[]))
-                    .clicked()
-                {
+                let del_lbl = catalog.format("outliner-delete", TextKind::Ui, &[]);
+                if crate::context_menu::menu_row(ui, &del_lbl, "", true, true).clicked() {
                     select_target(queue);
                     queue.push(Command::RunOperator {
                         op_id: "object.delete".into(),
@@ -1038,12 +1063,25 @@ fn draw_object_row(
         // A shared mesh is worth flagging in place: editing it changes every
         // user, and a user who does not know that reads the result as a bug.
         if row.mesh_users > 1 {
-            ui.weak(format!("\u{00D7}{}", row.mesh_users))
-                .on_hover_text(catalog.format(
-                    "outliner-shared-mesh",
-                    TextKind::Tooltip,
-                    &[("count", &row.mesh_users.to_string())],
-                ));
+            let theme = crate::theme::from_ui(ui);
+            egui::Frame::new()
+                .fill(theme.sunken)
+                .stroke(egui::Stroke::new(1.0, theme.border))
+                .corner_radius(3)
+                .inner_margin(egui::Margin::symmetric(4, 0))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("\u{00D7}{}", row.mesh_users))
+                            .monospace()
+                            .size(10.5)
+                            .color(theme.text_dim),
+                    )
+                    .on_hover_text(catalog.format(
+                        "outliner-shared-mesh",
+                        TextKind::Tooltip,
+                        &[("count", &row.mesh_users.to_string())],
+                    ));
+                });
         }
 
         // The eye, against the right edge where Blender keeps it. On the row
@@ -1080,18 +1118,41 @@ fn draw_object_row(
             }
         }
     }
+    let full_rect =
+        egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), drawn.response.rect.y_range());
+    let theme = crate::theme::from_ui(ui);
     if row.active {
-        let theme = crate::theme::from_ui(ui);
-        let rect =
-            egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), drawn.response.rect.y_range());
-        let edge = egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height()));
+        let edge = egui::Rect::from_min_max(
+            egui::pos2(full_rect.min.x, full_rect.min.y + 2.5),
+            egui::pos2(full_rect.min.x + 2.5, full_rect.max.y - 2.5),
+        );
         ui.painter().set(
             behind,
             egui::Shape::Vec(vec![
-                egui::Shape::rect_filled(rect, 3.0, theme.accent_wash),
-                egui::Shape::rect_filled(edge, 0.0, theme.accent),
+                egui::Shape::rect_filled(full_rect, 4.0, theme.accent_wash),
+                egui::Shape::rect_filled(edge, 1.2, theme.accent),
             ]),
         );
+    } else if row.selected {
+        let edge = egui::Rect::from_min_max(
+            egui::pos2(full_rect.min.x, full_rect.min.y + 3.0),
+            egui::pos2(full_rect.min.x + 2.0, full_rect.max.y - 3.0),
+        );
+        ui.painter().set(
+            behind,
+            egui::Shape::Vec(vec![
+                egui::Shape::rect_filled(full_rect, 4.0, theme.accent_wash.gamma_multiply(0.6)),
+                egui::Shape::rect_filled(edge, 1.0, theme.accent.gamma_multiply(0.55)),
+            ]),
+        );
+    } else if drawn.response.hovered() || name_hovered {
+        ui.painter().set(
+            behind,
+            egui::Shape::rect_filled(full_rect, 4.0, theme.raised.gamma_multiply(0.65)),
+        );
+    }
+    if row.depth > 0 {
+        paint_tree_guides(ui, full_rect, row.depth);
     }
     toggled
 }
@@ -1099,19 +1160,27 @@ fn draw_object_row(
 /// The datablock under an expanded object: what it is made of.
 fn draw_data_row(ui: &mut Ui, catalog: &Catalog, row: &OutlinerRow) {
     let Some(name) = &row.data_name else { return };
-    ui.horizontal(|ui| {
-        ui.add_space(indent(ui) * (row.depth as f32 + 2.0) + 12.0);
-        let (icon_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-        object_icon(ui, row.kind, icon_rect, true);
-        // Dim: this is a fact about the object, not a thing to select. The
-        // summary carries the counts a modeller wants to glance at.
-        let text = match row.kind {
-            RowKind::Mesh { verts, faces } => format!("{name}  {verts}v {faces}f"),
-            _ => name.clone(),
-        };
-        ui.weak(text)
-            .on_hover_text(catalog.format(row.kind.i18n_key(), TextKind::Tooltip, &[]));
-    });
+    let resp = ui
+        .horizontal(|ui| {
+            ui.add_space(indent(ui) * (row.depth as f32 + 2.0) + 12.0);
+            let (icon_rect, _) =
+                ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+            object_icon(ui, row.kind, icon_rect, true);
+            // Dim: this is a fact about the object, not a thing to select. The
+            // summary carries the counts a modeller wants to glance at.
+            let text = match row.kind {
+                RowKind::Mesh { verts, faces } => format!("{name}  {verts}v {faces}f"),
+                _ => name.clone(),
+            };
+            ui.weak(text).on_hover_text(catalog.format(
+                row.kind.i18n_key(),
+                TextKind::Tooltip,
+                &[],
+            ));
+        })
+        .response;
+    let full_rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), resp.rect.y_range());
+    paint_tree_guides(ui, full_rect, row.depth + 1);
 }
 
 /// One material slot under an expanded object.
@@ -1119,15 +1188,19 @@ fn draw_material_row(ui: &mut Ui, row: &OutlinerRow, slot: usize) {
     let Some(name) = row.materials.get(slot) else {
         return;
     };
-    ui.horizontal(|ui| {
-        ui.add_space(indent(ui) * (row.depth as f32 + 3.0) + 12.0);
-        let theme = crate::theme::from_ui(ui);
-        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-        // The material's sphere, the same mark the properties tab wears.
-        ui.painter()
-            .circle_filled(rect.center(), 4.0, theme.text_dim);
-        ui.weak(name);
-    });
+    let resp = ui
+        .horizontal(|ui| {
+            ui.add_space(indent(ui) * (row.depth as f32 + 3.0) + 12.0);
+            let theme = crate::theme::from_ui(ui);
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+            // The material's sphere, the same mark the properties tab wears.
+            ui.painter()
+                .circle_filled(rect.center(), 4.0, theme.text_dim);
+            ui.weak(name);
+        })
+        .response;
+    let full_rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), resp.rect.y_range());
+    paint_tree_guides(ui, full_rect, row.depth + 2);
 }
 
 /// One bone under an expanded armature. A click selects it, as a click on
@@ -1136,19 +1209,73 @@ fn draw_bone_row(ui: &mut Ui, row: &OutlinerRow, bone: usize, queue: &mut Comman
     let Some((name, depth, selected)) = row.bones.get(bone) else {
         return;
     };
-    ui.horizontal(|ui| {
-        ui.add_space(indent(ui) * (row.depth as f32 + 3.0 + *depth as f32) + 12.0);
-        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
-        object_icon(ui, RowKind::Armature, rect, true);
-        if ui.selectable_label(*selected, name).clicked() {
-            let extend = ui.input(|i| i.modifiers.shift);
-            queue.push(crate::Command::SelectBone {
-                object: row.id,
-                bone: name.clone(),
-                extend,
-            });
+    let behind = ui.painter().add(egui::Shape::Noop);
+    let resp = ui
+        .horizontal(|ui| {
+            ui.add_space(indent(ui) * (row.depth as f32 + 3.0 + *depth as f32) + 12.0);
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+            object_icon(ui, RowKind::Armature, rect, true);
+            if ui.add(egui::Button::new(name).frame(false)).clicked() {
+                let extend = ui.input(|i| i.modifiers.shift);
+                queue.push(crate::Command::SelectBone {
+                    object: row.id,
+                    bone: name.clone(),
+                    extend,
+                });
+            }
+        })
+        .response;
+    let full_rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), resp.rect.y_range());
+    if *selected {
+        let theme = crate::theme::from_ui(ui);
+        ui.painter().set(
+            behind,
+            egui::Shape::rect_filled(full_rect, 4.0, theme.accent_wash),
+        );
+    }
+    paint_tree_guides(ui, full_rect, row.depth + 2 + *depth);
+}
+
+/// Compact vector icon button used in the outliner Scene Collection root row.
+fn root_icon_button(
+    ui: &mut Ui,
+    tip: String,
+    paint: impl FnOnce(&egui::Painter, egui::Pos2, egui::Color32),
+) -> egui::Response {
+    let theme = crate::theme::from_ui(ui);
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        if response.hovered() {
+            ui.painter().rect_filled(rect, 4.0, theme.raised);
         }
-    });
+        let ink = if response.hovered() {
+            theme.text
+        } else {
+            theme.text_dim
+        };
+        paint(ui.painter(), rect.center(), ink);
+    }
+    response.on_hover_text(tip)
+}
+
+/// Subtle vertical hierarchy guide lines aligned under each ancestor indent level.
+fn paint_tree_guides(ui: &Ui, row_rect: egui::Rect, levels: usize) {
+    let theme = crate::theme::from_ui(ui);
+    let step = indent(ui);
+    let stroke = egui::Stroke::new(1.0, theme.border.gamma_multiply(0.85));
+    let painter = ui.painter();
+    for d in 1..=levels {
+        let x = (row_rect.min.x + step * (d as f32) + 6.0).round();
+        if x < row_rect.max.x - 16.0 {
+            painter.line_segment(
+                [
+                    egui::pos2(x, row_rect.top()),
+                    egui::pos2(x, row_rect.bottom()),
+                ],
+                stroke,
+            );
+        }
+    }
 }
 
 /// The expander: right when folded, down when open.
@@ -1196,10 +1323,34 @@ fn collection_icon(ui: &Ui, rect: egui::Rect) {
 /// The icon for what an object is.
 pub(crate) fn object_icon(ui: &Ui, kind: RowKind, rect: egui::Rect, visible: bool) {
     let theme = crate::theme::from_ui(ui);
-    let ink = if visible {
-        theme.text_dim
-    } else {
+    let ink = if !visible {
         theme.text_faint
+    } else {
+        match kind {
+            RowKind::Mesh { .. } => {
+                if theme.dark() {
+                    egui::Color32::from_rgb(138, 196, 212)
+                } else {
+                    egui::Color32::from_rgb(38, 114, 136)
+                }
+            }
+            RowKind::Light => {
+                if theme.dark() {
+                    egui::Color32::from_rgb(232, 192, 92)
+                } else {
+                    egui::Color32::from_rgb(168, 116, 16)
+                }
+            }
+            RowKind::Camera => theme.info,
+            RowKind::Armature => {
+                if theme.dark() {
+                    egui::Color32::from_rgb(112, 204, 168)
+                } else {
+                    egui::Color32::from_rgb(30, 128, 92)
+                }
+            }
+            RowKind::Empty => theme.text_dim,
+        }
     };
     let p = ui.painter();
     let c = rect.center();
