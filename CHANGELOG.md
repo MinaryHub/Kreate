@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.26.4] - 2026-12-17
+
 ### Changed
 
 - **Workspace-Wide UI Design Overhaul (`outliner.rs`, `property_editor.rs`, `modifier_stack.rs`, `timeline.rs`, `node_editor.rs`, `assets.rs`, `shell.rs`)**:
@@ -1828,7 +1830,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.3...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.4...HEAD
+[0.26.4]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.4
 [0.26.3]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.3
 [0.26.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.2
 [0.26.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.1
