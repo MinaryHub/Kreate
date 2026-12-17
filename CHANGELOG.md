@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.26.5] - 2026-12-17
+
 ### Fixed
 
 - **Windows Release Packaging (`release.yml`)**: Extracted the Windows Open Image Denoise `.zip` archive via Python's `zipfile` module (with `bsdtar` / `Expand-Archive` fallbacks) instead of `unzip`, fixing `unzip: command not found` on updated `windows-2025` GitHub Actions runners so Windows portable `.zip`/`.tar.gz` archives, the Inno Setup `.exe` installer, and the GitHub Release publish cleanly.
@@ -1834,7 +1836,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.4...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.5...HEAD
+[0.26.5]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.5
 [0.26.4]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.4
 [0.26.3]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.3
 [0.26.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.2
