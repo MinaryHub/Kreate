@@ -177,7 +177,29 @@ jobs:
           fi
           cd oidn
           case "$archive" in
-            *.zip) unzip -q "$archive" ;;
+            *.zip)
+              extracted=false
+              for py in python3 python; do
+                if "$py" -c "" 2>/dev/null && "$py" -m zipfile -e "$archive" .; then
+                  extracted=true
+                  break
+                fi
+              done
+              if [ "$extracted" != "true" ]; then
+                if command -v unzip >/dev/null 2>&1 && unzip -q "$archive"; then
+                  extracted=true
+                elif tar -xf "$archive" 2>/dev/null; then
+                  extracted=true
+                elif command -v powershell.exe >/dev/null 2>&1 && \
+                     powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$archive' -DestinationPath '.' -Force" 2>/dev/null; then
+                  extracted=true
+                fi
+              fi
+              if [ "$extracted" != "true" ]; then
+                echo "::warning::could not extract $archive; released without Open Image Denoise"
+                exit 0
+              fi
+              ;;
             *) tar xzf "$archive" ;;
           esac
           for f in $files; do
@@ -197,8 +219,16 @@ jobs:
             esac
           done
           top="${dir%/*}"
-          [ -f "$top/LICENSE.txt" ] && cp "$top/LICENSE.txt" ../dist/OpenImageDenoise-LICENSE.txt
-          [ -f "$top/third-party-programs.txt" ] && cp "$top/third-party-programs.txt" ../dist/OpenImageDenoise-third-party.txt
+          if [ -f "$top/LICENSE.txt" ]; then
+            cp "$top/LICENSE.txt" ../dist/OpenImageDenoise-LICENSE.txt
+          elif [ -f "$top/doc/LICENSE.txt" ]; then
+            cp "$top/doc/LICENSE.txt" ../dist/OpenImageDenoise-LICENSE.txt
+          fi
+          if [ -f "$top/third-party-programs.txt" ]; then
+            cp "$top/third-party-programs.txt" ../dist/OpenImageDenoise-third-party.txt
+          elif [ -f "$top/doc/third-party-programs.txt" ]; then
+            cp "$top/doc/third-party-programs.txt" ../dist/OpenImageDenoise-third-party.txt
+          fi
           true
 
       - name: Package
@@ -208,7 +238,7 @@ jobs:
           cp target/${{ matrix.target }}/release/${{ matrix.exe }} dist/
           cp target/${{ matrix.target }}/release/${{ matrix.mcp }} dist/
           # Third-party licence notices (OIDN Apache-2.0, OCCT LGPL-2.1).
-          [ -f THIRD_PARTY.md ] && cp THIRD_PARTY.md dist/
+          if [ -f THIRD_PARTY.md ]; then cp THIRD_PARTY.md dist/; fi
           # Bundle dynamically-linked OpenCASCADE libraries and their transitive
           # non-system dependencies beside the executable (LGPL-2.1 compliance +
           # self-contained runtime lookup via $ORIGIN / @loader_path).
@@ -282,7 +312,7 @@ jobs:
           # old compiler it falls back on takes most of a minute over the
           # renderer's shaders on the first frame.
           if [ "$RUNNER_OS" = "Windows" ]; then
-            sdk=$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin/"10.*/x64 2>/dev/null | sort -V | tail -1)
+            sdk=$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin/"10.*/x64 2>/dev/null | sort -V | tail -1 || true)
             if [ -f "$sdk/dxcompiler.dll" ] && [ -f "$sdk/dxil.dll" ]; then
               cp "$sdk/dxcompiler.dll" "$sdk/dxil.dll" dist/
             else
@@ -317,14 +347,28 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then
             version=$(awk '/^\[workspace.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $3); print $3; exit}' Cargo.toml)
             iscc=""
-            for cand in "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/c/Program Files/Inno Setup 6/ISCC.exe"; do
-              [ -x "$cand" ] && { iscc="$cand"; break; }
-            done
-            if [ -z "$iscc" ]; then
-              choco install innosetup -y --no-progress
-              for cand in "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/c/Program Files/Inno Setup 6/ISCC.exe"; do
-                [ -x "$cand" ] && { iscc="$cand"; break; }
+            find_iscc() {
+              for cand in \
+                "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" \
+                "/c/Program Files/Inno Setup 6/ISCC.exe" \
+                "/c/Program Files (x86)/Inno Setup 7/ISCC.exe" \
+                "/c/Program Files/Inno Setup 7/ISCC.exe"; do
+                if [ -x "$cand" ]; then
+                  iscc="$cand"
+                  return 0
+                fi
               done
+              local on_path=""
+              on_path=$(command -v ISCC.exe || command -v iscc || true)
+              if [ -n "$on_path" ] && [ -x "$on_path" ]; then
+                iscc="$on_path"
+                return 0
+              fi
+              return 1
+            }
+            if ! find_iscc; then
+              choco install innosetup -y --no-progress
+              find_iscc || true
             fi
             [ -n "$iscc" ] || { echo "::error::ISCC.exe not found"; exit 1; }
             iscc_dir=$(dirname "$iscc")

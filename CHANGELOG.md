@@ -10,6 +10,10 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows Release Packaging (`release.yml`)**: Extracted the Windows Open Image Denoise `.zip` archive via Python's `zipfile` module (with `bsdtar` / `Expand-Archive` fallbacks) instead of `unzip`, fixing `unzip: command not found` on updated `windows-2025` GitHub Actions runners so Windows portable `.zip`/`.tar.gz` archives, the Inno Setup `.exe` installer, and the GitHub Release publish cleanly.
+
 ## [0.26.4] - 2026-12-17
 
 ### Changed
