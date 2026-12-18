@@ -7176,6 +7176,7 @@ fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
         ))
         .show(ui.ctx(), |ui| {
             let theme = kreate_ui::theme::from_ui(ui);
+            ui.set_max_height((viewport.height() - top_offset - 8.0).max(200.0));
             egui::Frame::popup(ui.style())
                 .fill(theme.raised)
                 .stroke(egui::Stroke::new(1.0, theme.border_strong))
@@ -7224,9 +7225,11 @@ fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
                     ui.label(egui::RichText::new(t("welcome-intro")).color(theme.text_dim));
                     ui.add_space(10.0);
 
+                    let scroll_max_h = (max_body_height - 56.0).max(120.0);
+                    ui.set_max_height(scroll_max_h);
                     egui::ScrollArea::vertical()
                         .id_salt("welcome-scroll")
-                        .max_height((max_body_height - 56.0).max(120.0))
+                        .max_height(scroll_max_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             let items = [
@@ -14290,7 +14293,9 @@ const MENU_WIDTH: f32 = 248.0;
 /// transform must not also open a menu, and only the application knows a
 /// transform is running.
 fn draw_context_menu(ui: &mut egui::Ui, state: &mut ShellState, viewport: egui::Rect) {
+    let sig_id = egui::Id::new("viewport-context-menu-sig");
     let Some(at) = state.context_menu.at else {
+        ui.ctx().data_mut(|d| d.remove::<(u32, u32, usize)>(sig_id));
         return;
     };
     // In the viewport it was opened in, and no other: every 3D viewport
@@ -14299,16 +14304,50 @@ fn draw_context_menu(ui: &mut egui::Ui, state: &mut ShellState, viewport: egui::
     if !viewport.contains(at) {
         return;
     }
+    let total_entries: usize = state
+        .context_menu
+        .groups
+        .iter()
+        .map(|g| g.entries.len())
+        .sum();
+    let sig = (at.x.to_bits(), at.y.to_bits(), total_entries);
+    let prev_sig = ui.ctx().data(|d| d.get_temp::<(u32, u32, usize)>(sig_id));
+    let reset_scroll = prev_sig != Some(sig);
+    ui.ctx().data_mut(|d| d.insert_temp(sig_id, sig));
+
+    let menu_w = if state.touch { 272.0 } else { MENU_WIDTH };
+    let row_h = if state.touch { 36.0 } else { 26.0 };
+    let margin_v = 14.0;
+    let margin_h = 14.0;
+    let max_outer_h = (viewport.height() - 16.0).max(120.0);
+    let max_inner_h = (max_outer_h - margin_v).max(96.0);
+    let est_inner_h =
+        kreate_ui::context_menu::natural_height_for_row(&state.context_menu.groups, row_h);
+    let est_outer_h = (est_inner_h + margin_v).min(max_outer_h);
+    let est_outer_w = menu_w + margin_h;
+    let open_pos = egui::pos2(
+        at.x.clamp(
+            viewport.left() + 4.0,
+            (viewport.right() - est_outer_w - 4.0).max(viewport.left() + 4.0),
+        ),
+        at.y.clamp(
+            viewport.top() + 4.0,
+            (viewport.bottom() - est_outer_h - 4.0).max(viewport.top() + 4.0),
+        ),
+    );
+
     let mut close = false;
     let theme = kreate_ui::theme::from_ui(ui);
     let shown = egui::Area::new(egui::Id::new("viewport-context-menu"))
         .order(egui::Order::Foreground)
-        .fixed_pos(at)
+        .fixed_pos(open_pos)
         // Kept inside the viewport, so a right-click near the bottom edge does
         // not put half the menu off screen where it cannot be read or reached.
         .constrain_to(viewport)
         .show(ui.ctx(), |ui| {
+            ui.set_max_height(max_outer_h);
             egui::Frame::popup(ui.style())
+                .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(6, 6))
                 .stroke(egui::Stroke::new(1.0, theme.border_strong))
                 .show(ui, |ui| {
@@ -14317,12 +14356,15 @@ fn draw_context_menu(ui: &mut egui::Ui, state: &mut ShellState, viewport: egui::
                     // at the far edge, and "the far edge" of an unconstrained area is
                     // the edge of the window. The first picture of this menu had its
                     // shortcuts six hundred pixels from their labels.
-                    ui.set_max_width(MENU_WIDTH);
-                    ui.set_min_width(MENU_WIDTH);
-                    if kreate_ui::context_menu::menu_body(
+                    kreate_ui::context_menu::style_menu_popup(ui, state.touch);
+                    ui.set_max_width(menu_w);
+                    ui.set_min_width(menu_w);
+                    if kreate_ui::context_menu::menu_body_with_max_height(
                         ui,
                         &state.context_menu.groups,
                         &mut state.queue,
+                        max_inner_h,
+                        reset_scroll,
                     ) {
                         close = true;
                     }
@@ -14353,6 +14395,7 @@ fn draw_context_menu(ui: &mut egui::Ui, state: &mut ShellState, viewport: egui::
     if close {
         state.context_menu.at = None;
         state.context_menu.groups.clear();
+        ui.ctx().data_mut(|d| d.remove::<(u32, u32, usize)>(sig_id));
     }
 }
 
@@ -14764,8 +14807,10 @@ fn draw_recover_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
             .iter()
             .map(|o| (o.path.clone(), o.name.clone(), o.age.clone()))
             .collect();
+        let recover_max_h = row * RECOVERY_VISIBLE_ROWS * 1.6;
+        ui.set_max_height(recover_max_h);
         egui::ScrollArea::vertical()
-            .max_height(row * RECOVERY_VISIBLE_ROWS * 1.6)
+            .max_height(recover_max_h)
             .show(ui, |ui| {
                 ui.set_min_width(320.0);
                 for (path, name, age) in offers {

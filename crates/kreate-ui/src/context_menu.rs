@@ -473,41 +473,104 @@ pub fn choose(entry: &Entry, queue: &mut CommandQueue) {
     }
 }
 
+/// Computes the natural (unscrolled) vertical height of `groups` for a given
+/// row height `row_h` (clamped to `24.0..=40.0` matching `menu_row`).
+pub fn natural_height_for_row(groups: &[Group], row_h: f32) -> f32 {
+    let row_h = row_h.clamp(24.0, 40.0);
+    let gap = 2.0_f32;
+    let mut items = 0usize;
+    let mut total = 0.0_f32;
+    let mut drew_group = false;
+    for group in groups {
+        if group.entries.is_empty() {
+            continue;
+        }
+        if drew_group {
+            total += 9.0;
+            items += 1;
+        }
+        drew_group = true;
+        if !group.title.is_empty() {
+            total += 18.0;
+            items += 1;
+        }
+        total += group.entries.len() as f32 * row_h;
+        items += group.entries.len();
+    }
+    if items > 1 {
+        total += (items - 1) as f32 * gap;
+    }
+    total
+}
+
+/// Computes the natural (unscrolled) vertical height of `groups` using `ui`'s
+/// current row height.
+pub fn natural_height(ui: &egui::Ui, groups: &[Group]) -> f32 {
+    natural_height_for_row(groups, ui.spacing().interact_size.y)
+}
+
+fn draw_groups(ui: &mut egui::Ui, groups: &[Group], queue: &mut CommandQueue) -> bool {
+    let mut chosen = false;
+    let mut drew_any = false;
+    for group in groups {
+        if group.entries.is_empty() {
+            continue;
+        }
+        if drew_any {
+            menu_separator(ui);
+        }
+        drew_any = true;
+        if !group.title.is_empty() {
+            menu_section_header(ui, &group.title);
+        }
+        for entry in &group.entries {
+            let (_, clicked) = command_button(ui, &entry.info, true);
+            if clicked {
+                choose(entry, queue);
+                chosen = true;
+            }
+        }
+    }
+    chosen
+}
+
+/// Draws the grouped entries into an open menu up to `max_h` vertical pixels,
+/// expanding the parent `Ui`'s max height so stale `AreaState` bounds from an
+/// earlier shorter menu never crush a taller menu down to `ScrollArea`'s 64px
+/// minimum. When `reset_scroll` is `true`, a scrollable menu resets to top.
+pub fn menu_body_with_max_height(
+    ui: &mut egui::Ui,
+    groups: &[Group],
+    queue: &mut CommandQueue,
+    max_h: f32,
+    reset_scroll: bool,
+) -> bool {
+    let max_h = max_h.max(96.0);
+    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+    let content_h = natural_height(ui, groups);
+    ui.set_max_height(max_h);
+    if content_h <= max_h {
+        draw_groups(ui, groups, queue)
+    } else {
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("context-menu-scroll")
+            .max_height(max_h)
+            .auto_shrink([false, true]);
+        if reset_scroll {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| draw_groups(ui, groups, queue)).inner
+    }
+}
+
 /// Draws the grouped entries into an open menu, queuing whatever is chosen.
 ///
 /// Returns whether something was chosen, so the caller can close the menu. A
 /// menu that stayed open after running a command would put its own popup between
 /// the user and the result they asked to see.
 pub fn menu_body(ui: &mut egui::Ui, groups: &[Group], queue: &mut CommandQueue) -> bool {
-    let mut chosen = false;
     let max_h = (ui.ctx().content_rect().height() - 48.0).max(200.0);
-    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-    egui::ScrollArea::vertical()
-        .id_salt("context-menu-scroll")
-        .max_height(max_h)
-        .show(ui, |ui| {
-            let mut drew_any = false;
-            for group in groups {
-                if group.entries.is_empty() {
-                    continue;
-                }
-                if drew_any {
-                    menu_separator(ui);
-                }
-                drew_any = true;
-                if !group.title.is_empty() {
-                    menu_section_header(ui, &group.title);
-                }
-                for entry in &group.entries {
-                    let (_, clicked) = command_button(ui, &entry.info, true);
-                    if clicked {
-                        choose(entry, queue);
-                        chosen = true;
-                    }
-                }
-            }
-        });
-    chosen
+    menu_body_with_max_height(ui, groups, queue, max_h, false)
 }
 
 #[cfg(test)]
@@ -613,5 +676,80 @@ mod tests {
         let chosen = frame(vec![button(false)], &mut queue, &mut rects);
         assert!(chosen, "the click chose nothing");
         assert_eq!(queue.drain().len(), 1);
+    }
+
+    #[test]
+    fn a_large_menu_after_a_one_row_menu_expands_to_its_full_height() {
+        let ctx = egui::Context::default();
+        let short_groups = vec![Group {
+            title: "Object".into(),
+            entries: vec![Entry::new("app.menu", info("Add...", "Shift+A"))],
+        }];
+        let large_groups = vec![
+            Group {
+                title: "Transform".into(),
+                entries: vec![
+                    Entry::new("object.translate", info("Move", "G")),
+                    Entry::new("object.rotate", info("Rotate", "R")),
+                    Entry::new("object.scale", info("Scale", "S")),
+                ],
+            },
+            Group {
+                title: "Object".into(),
+                entries: vec![
+                    Entry::new("app.menu", info("Add...", "Shift+A")),
+                    Entry::new("object.duplicate", info("Duplicate", "Shift+D")),
+                    Entry::new("object.join", info("Join", "Ctrl+J")),
+                    Entry::new("object.boolean", info("Union", "")),
+                    Entry::new("object.boolean", info("Difference", "")),
+                    Entry::new("object.delete", info("Delete", "X")),
+                ],
+            },
+        ];
+
+        let run_menu = |groups: &[Group]| -> egui::Rect {
+            let mut queue = CommandQueue::default();
+            let mut menu_rect = egui::Rect::ZERO;
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(raw, |ui| {
+                    let area = egui::Area::new(egui::Id::new("viewport-context-menu"))
+                        .fixed_pos(egui::pos2(300.0, 200.0))
+                        .show(ui.ctx(), |ui| {
+                            ui.set_max_height(704.0);
+                            egui::Frame::popup(ui.style())
+                                .inner_margin(egui::Margin::symmetric(6, 6))
+                                .show(ui, |ui| {
+                                    style_menu_popup(ui, false);
+                                    ui.set_max_width(248.0);
+                                    ui.set_min_width(248.0);
+                                    let _ = menu_body_with_max_height(
+                                        ui, groups, &mut queue, 690.0, true,
+                                    );
+                                });
+                        });
+                    menu_rect = area.response.rect;
+                });
+            }
+            menu_rect
+        };
+
+        let short_rect = run_menu(&short_groups);
+        assert!(
+            short_rect.height() < 90.0,
+            "1-row menu unexpectedly tall: {short_rect:?}"
+        );
+
+        let large_rect = run_menu(&large_groups);
+        assert!(
+            large_rect.height() > 240.0,
+            "9-row menu after 1-row menu stayed crushed at {large_rect:?}"
+        );
     }
 }

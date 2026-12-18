@@ -1738,7 +1738,7 @@ fn a_menu_row_shows_its_shortcut() {
 
     let mut differing = 0;
     for y in 300..340 {
-        for x in 420..640 {
+        for x in 420..690 {
             if with.at(x, y) != without.at(x, y) {
                 differing += 1;
             }

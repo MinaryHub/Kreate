@@ -10,6 +10,12 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Right-Click Context Menu & Dynamic Popup Height (`context_menu.rs`, `command_palette.rs`, `node_editor.rs`, `shell.rs`)**:
+  - Fixed a regression where opening a short 1-row right-click menu (such as right-clicking empty viewport space) cached a compact `egui::Area` height that clamped subsequent multi-row right-click menus down to a tiny `64px` scroll box.
+  - Rendered right-click menus directly without a scroll container whenever all rows fit inside the viewport, reset scroll offset and clamped popup placement when opening a tall menu, and prevented stale `Area` height clamping across the **F3 Command Palette**, **Node Editor (`Shift+A`)** add palette, **Welcome** modal, and **Recover Autosave** menu.
+
 ## [0.26.5] - 2026-12-17
 
 ### Fixed

@@ -229,6 +229,7 @@ pub fn command_palette(
         .fixed_pos(egui::pos2(screen.center().x - width / 2.0, top_y))
         .show(ctx, |ui| {
             let theme = crate::theme::from_ui(ui);
+            ui.set_max_height((screen.max.y - top_y - 12.0).max(220.0));
             egui::Frame::popup(ui.style())
                 .corner_radius(egui::CornerRadius::same(10))
                 .stroke(egui::Stroke::new(1.0, theme.border_strong))
@@ -326,6 +327,7 @@ pub fn command_palette(
                             state.selected as f32 * (row_height + ui.spacing().item_spacing.y);
                         scroll = scroll.vertical_scroll_offset((target_y - 160.0).max(0.0));
                     }
+                    ui.set_max_height(list_max_height);
                     scroll.show_rows(ui, row_height, order.len(), |ui, row_range| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for row in row_range {
@@ -619,5 +621,45 @@ mod tests {
         // English mode left on while typing "돌출" (ehfcnf)
         let order = ranked(&list, "ehfcnf", &[]);
         assert_eq!(list[order[0]].key, "extrude");
+    }
+
+    #[test]
+    fn palette_expands_again_after_empty_search() {
+        let ctx = egui::Context::default();
+        let list: Vec<PaletteItem> = (0..10)
+            .map(|i| item(&format!("op{i}"), &format!("Command {i}"), "Object", ""))
+            .collect();
+        let text = PaletteText {
+            placeholder: "Search".into(),
+            nothing: "Nothing matches".into(),
+        };
+        let mut state = PaletteState::default();
+        state.open_with("zzzz");
+        let run_pass = |state: &mut PaletteState| {
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1024.0, 720.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(raw, |ui| {
+                    let _ = command_palette(ui.ctx(), state, &list, &text);
+                });
+            }
+            ctx.memory(|m| m.area_rect(egui::Id::new("command-palette")))
+                .expect("palette area rect")
+        };
+
+        let empty_rect = run_pass(&mut state);
+        assert!(empty_rect.height() < 160.0, "empty rect was {empty_rect:?}");
+
+        state.open();
+        let full_rect = run_pass(&mut state);
+        assert!(
+            full_rect.height() > 180.0,
+            "restored palette stayed crushed at {full_rect:?}"
+        );
     }
 }

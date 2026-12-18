@@ -955,6 +955,7 @@ pub fn node_editor(
             .fixed_pos(anchor)
             .show(ui.ctx(), |ui| {
                 let theme = crate::theme::from_ui(ui);
+                ui.set_max_height(348.0);
                 egui::Frame::popup(ui.style())
                     .corner_radius(egui::CornerRadius::same(8))
                     .stroke(Stroke::new(1.0, theme.border_strong))
@@ -1020,9 +1021,11 @@ pub fn node_editor(
                         let mut first_match: Option<u32> = None;
                         crate::context_menu::menu_separator(ui);
                         crate::context_menu::style_menu_popup(ui, false);
+                        ui.set_max_height(280.0);
                         egui::ScrollArea::vertical()
                             .id_salt("node-add-scroll")
                             .max_height(280.0)
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 for (kind, label) in view.addable.iter().enumerate() {
                                     if !needle.is_empty() && !label.to_lowercase().contains(&needle)
