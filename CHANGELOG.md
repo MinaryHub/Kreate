@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.26.6] - 2026-12-18
+
 ### Fixed
 
 - **Right-Click Context Menu & Dynamic Popup Height (`context_menu.rs`, `command_palette.rs`, `node_editor.rs`, `shell.rs`)**:
@@ -1842,7 +1844,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.5...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.6...HEAD
+[0.26.6]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.6
 [0.26.5]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.5
 [0.26.4]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.4
 [0.26.3]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.3
