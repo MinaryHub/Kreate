@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.26.7] - 2026-12-19
+
 ### Changed
 
 - **Dynamic Shortcuts, F1 Cheat Sheet & F3 Command Palette (`presets.rs`, `main.rs`, `shell.rs`, `command_palette.rs`)**:
@@ -1868,7 +1870,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.6...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.7...HEAD
+[0.26.7]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.7
 [0.26.6]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.6
 [0.26.5]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.5
 [0.26.4]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.4
