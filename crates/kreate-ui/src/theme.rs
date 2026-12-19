@@ -172,6 +172,33 @@ impl Theme {
         self.appearance == Appearance::Dark
     }
 
+    /// Semantic error text/icon color meeting WCAG AA (>= 4.5:1) on both themes.
+    pub fn error_color(&self) -> Color32 {
+        if self.dark() {
+            hex(0x00F0_7178)
+        } else {
+            hex(0x00B8_1D2C)
+        }
+    }
+
+    /// Semantic warning text/icon color meeting WCAG AA (>= 4.5:1) on both themes.
+    pub fn warn_color(&self) -> Color32 {
+        if self.dark() {
+            hex(0x00F5_9E0B)
+        } else {
+            hex(0x0094_4300)
+        }
+    }
+
+    /// Semantic success text/icon color meeting WCAG AA (>= 4.5:1) on both themes.
+    pub fn success_color(&self) -> Color32 {
+        if self.dark() {
+            hex(0x004C_D964)
+        } else {
+            hex(0x0015_7A34)
+        }
+    }
+
     /// Light grey chrome, as Fusion 360 draws its panels: white fields on a
     /// pale panel on a slightly darker window, dark text.
     ///
@@ -180,7 +207,7 @@ impl Theme {
     /// it sits on. The accent is the same hue, darkened: the graphite
     /// orange on white is under 2:1, which is a selection nobody can find.
     pub fn light(density: Density) -> Self {
-        let accent = hex(0x00C4_6A00);
+        let accent = hex(0x00AD_5800);
         Self {
             sunken: hex(0x00D9_DCE1),
             base: hex(0x00EE_EFF2),
@@ -195,7 +222,7 @@ impl Theme {
 
             accent,
             accent_wash: hex(palette::ACCENT).gamma_multiply(0.22),
-            info: hex(0x0026_6FC9),
+            info: hex(0x001D_5FB5),
 
             axis_x: hex(palette::AXIS_X),
             axis_y: hex(palette::AXIS_Y),
@@ -377,8 +404,8 @@ impl Theme {
             stroke: Stroke::new(1.0, self.accent),
         };
         visuals.hyperlink_color = self.accent;
-        visuals.warn_fg_color = self.accent;
-        visuals.error_fg_color = hex(0xE6_73_7F);
+        visuals.warn_fg_color = self.warn_color();
+        visuals.error_fg_color = self.error_color();
         visuals.text_cursor.stroke = Stroke::new(2.0, self.accent);
 
         visuals
@@ -681,5 +708,35 @@ mod tests {
         // Out of range clamps to Z rather than panicking: the callers are
         // loops over three, and a panic in a paint function takes the window.
         assert_eq!(t.axis(9), t.axis_z);
+    }
+
+    #[test]
+    fn semantic_status_colors_meet_wcag_aa() {
+        for t in [
+            Theme::studio(Density::Compact),
+            Theme::light(Density::Compact),
+        ] {
+            for bg in [t.base, t.raised] {
+                for (name, fg) in [
+                    ("error", t.error_color()),
+                    ("warn", t.warn_color()),
+                    ("success", t.success_color()),
+                    ("info", t.info),
+                ] {
+                    let c = contrast(fg, bg);
+                    assert!(
+                        c >= 4.5,
+                        "{:?} {name} {fg:?} on {bg:?} contrast={c:.2} < 4.5",
+                        t.appearance
+                    );
+                }
+            }
+        }
+        let light = Theme::light(Density::Compact);
+        assert!(
+            contrast(Color32::WHITE, light.accent) >= 4.5,
+            "white on light accent contrast={:.2}",
+            contrast(Color32::WHITE, light.accent)
+        );
     }
 }

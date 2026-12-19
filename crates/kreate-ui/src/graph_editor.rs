@@ -741,21 +741,27 @@ fn graph_plot(
         let area = egui::Area::new(ui.id().with("graph-menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(at)
+            .constrain_to(ui.ctx().content_rect())
             .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(egui::RichText::new(title).strong());
-                    ui.separator();
-                    for (i, label) in entries.iter().enumerate() {
-                        if ui.button(*label).clicked() {
-                            out.push(match menu {
-                                Menu::Interpolation(_) => GraphEdit::Interpolation(i as u32),
-                                Menu::Handles(_) => GraphEdit::HandleType(i as u32),
-                                Menu::Extrapolation(_) => GraphEdit::Extrapolation(i as u32),
-                            });
-                            close = true;
+                egui::Frame::popup(ui.style())
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .stroke(Stroke::new(1.0, theme.border_strong))
+                    .inner_margin(egui::Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        crate::context_menu::style_menu_popup(ui, false);
+                        crate::context_menu::menu_section_header(ui, title);
+                        crate::context_menu::menu_separator(ui);
+                        for (i, label) in entries.iter().enumerate() {
+                            if crate::context_menu::menu_row(ui, label, "", true, true).clicked() {
+                                out.push(match menu {
+                                    Menu::Interpolation(_) => GraphEdit::Interpolation(i as u32),
+                                    Menu::Handles(_) => GraphEdit::HandleType(i as u32),
+                                    Menu::Extrapolation(_) => GraphEdit::Extrapolation(i as u32),
+                                });
+                                close = true;
+                            }
                         }
-                    }
-                });
+                    });
             });
         let away = ui.input(|i| i.pointer.any_pressed())
             && pointer.is_some_and(|p| !area.response.rect.contains(p));

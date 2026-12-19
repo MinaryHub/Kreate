@@ -10,6 +10,30 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Dynamic Shortcuts, F1 Cheat Sheet & F3 Command Palette (`presets.rs`, `main.rs`, `shell.rs`, `command_palette.rs`)**:
+  - Bound `Shift+D` to unlinked Duplicate alongside `D` linked Duplicate in Object Mode, separated **Duplicate** and **Duplicate Linked** in the Object menu, and supplemented `command_info` dynamically from live keymap bindings.
+  - Grouped the **F1 Shortcut Cheat Sheet** by operator category with Korean choseong/2-beolsik search, empty-state messaging, and `Escape` clearing/unfocusing search before closing.
+  - Demoted disabled rows below enabled ones in the **F3 Command Palette**, corrected scroll-offset tracking, and added core viewport actions (mode switches, shading modes, X-Ray, Grid, Face Orientation, `edit.adjust_last`).
+- **Onboarding, Korean Localization & Accessibility (`outliner.rs`, `theme.rs`, `prefs.rs`, `panel.rs`, `shell.rs`, `en.ftl`, `ko.ftl`)**:
+  - Added an **Outliner** empty-scene guidance card (`+ Add Cube` / `Open Sample`), a translucent viewport **file drop overlay**, and safe CLI loading for non-`.kreate` files (hiding the Welcome card when opening from CLI).
+  - Standardized core Korean terms (`새 파일`, `오브젝트`, `되돌리기`), switched inline particles to `PARTICLE(...)`, updated `welcome-design-how` to point to the top ribbon Sketch tab, and added translations for everyday status bar messages.
+  - Added WCAG AA-verified semantic status colors (`error_color`/`warn_color`/`success_color`) and darkened Light-mode `accent`/`info`, persisted **Density** (`Compact`/`Comfortable`) in Preferences with wrapped tooltips and responsive narrow-screen top tabs, added keyboard/touch support to `panel::section`, allowed `Tab` traversal inside modal dialogs, added phone rename & recovery banner support, and made toasts pause on hover while clearing safe insets, IME, and the phone bar.
+- **Unified Popups & Controls (`property_editor.rs`, `modifier_stack.rs`, `timeline.rs`, `dope_sheet.rs`, `graph_editor.rs`, `drivers.rs`, `chat.rs`, `shell.rs`)**:
+  - Added 1-click **Snap** and **Proportional** toggle buttons beside styled tool-setting dropdowns, matched `header_right_width` to the 3 shading pills, unified popup styling across sub-editors and property menus, and removed duplicate `chat-keys-scroll`.
+  - Upgraded Property Editor numeric copy/paste to unit-safe `(f64, Unit)` values, added `FieldMenu` items to color swatch right-click menus, stabilized modifier collapse IDs across reorders, added `Enter` confirm / disabled tooltip / viewport clamping to Export, and disarmed workspace delete confirmation on popup close.
+
+### Fixed
+
+- **Input Leaks, Gizmo & Modal Precision (`transform_gizmo.rs`, `modal.rs`, `pie_menu.rs`, `main.rs`, `shell.rs`)**:
+  - Blocked viewport click/key leaks behind context menus, the outer halves of the **Navigation Gizmo** axis balls, **Render Result**, and **Feature Edit** windows.
+  - Fixed 3D **Transform Gizmo** depth-sorted hit-testing, convex-quad planar handles, theme-aware axis colors, and zero-delta clicks creating empty undo entries; allowed `Space` to confirm modal gestures.
+  - Used exact camera view axis (`right.cross(up)`) for unconstrained Rotate gestures, matched Rotate/Scale HUD readouts to snapped values, clamped the **Modal HUD** and **Pie Menu** inside the viewport, and anchored **Render Result** wheel zoom to the cursor.
+- **Outliner, Editors & Drag Behavior (`outliner.rs`, `dope_sheet.rs`, `assets.rs`, `timeline.rs`, `shell.rs`)**:
+  - Fixed **Outliner** full-row hit target, duplicate DnD drop targets, scoped `indent_px`, NFC-normalized non-empty rename validation, and symmetric collection Collapse-All.
+  - Fixed **Dope Sheet** label clipping and Light-mode alternating row tint, **Asset Browser** search clear refresh, **Geometry Nodes** `editor.plain = true`, **Node Material** quick-control undo folding, `timeline` and CAD sketch/drawing `DragValue` scrub/edit behavior, and `Escape` cancellation on the Fillet/Chamfer floating dialog.
+
 ## [0.26.6] - 2026-12-18
 
 ### Fixed

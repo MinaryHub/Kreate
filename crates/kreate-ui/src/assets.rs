@@ -240,6 +240,11 @@ pub fn asset_browser(
                         .line_segment([xc + egui::vec2(-r, r), xc + egui::vec2(r, -r)], xs);
                     if xresp.clicked() {
                         search.clear();
+                        if view.searched {
+                            queue.push(Command::AssetSearch {
+                                text: String::new(),
+                            });
+                        }
                     }
                 }
                 inner_resp = Some(field);

@@ -75,15 +75,37 @@ const PLANE_OFFSET_FRAC: f64 = 0.34;
 const PLANE_HALF_FRAC: f64 = 0.085;
 const RING_SEGMENTS: usize = 48;
 
-fn axis_color(axis: usize, active: bool) -> Color32 {
-    match (axis, active) {
-        (0, false) => Color32::from_rgb(230, 74, 89),
-        (0, true) => Color32::from_rgb(255, 165, 174),
-        (1, false) => Color32::from_rgb(107, 207, 99),
-        (1, true) => Color32::from_rgb(184, 245, 178),
-        (_, false) => Color32::from_rgb(77, 148, 240),
-        (_, true) => Color32::from_rgb(170, 210, 255),
+fn brighten(c: Color32) -> Color32 {
+    let mix = |v: u8| (v as f32 + (255.0 - v as f32) * 0.45).round() as u8;
+    Color32::from_rgb(mix(c.r()), mix(c.g()), mix(c.b()))
+}
+
+fn axis_color_for(theme: &crate::theme::Theme, axis: usize, active: bool) -> Color32 {
+    let base = theme.axis(axis);
+    if active {
+        brighten(base)
+    } else {
+        base
     }
+}
+
+fn point_in_convex_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
+    let mut pos = false;
+    let mut neg = false;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        let cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+        if cross > 0.0 {
+            pos = true;
+        } else if cross < 0.0 {
+            neg = true;
+        }
+        if pos && neg {
+            return false;
+        }
+    }
+    true
 }
 
 fn handle_for_axis(axis: usize) -> GizmoHandle {
@@ -169,11 +191,26 @@ pub fn hit_test(
     }
     let arm = world_arm_length(projector, pivot, ARM_SCREEN_PT)?;
     let axes = normalized_basis(basis);
+    let to_eye = (projector.eye - pivot).normalize_or(DVec3::Z);
 
-    let mut best: Option<(f32, GizmoHandle)> = None;
-    let mut consider = |d: f32, h: GizmoHandle| {
-        if d <= HIT_RADIUS_PT && best.is_none_or(|(bd, _)| d < bd) {
-            best = Some((d, h));
+    // `(distance, depth_score, handle)` — higher depth_score is nearer camera.
+    let mut best: Option<(f32, f64, GizmoHandle)> = None;
+    let mut consider = |d: f32, depth: f64, h: GizmoHandle| {
+        if d > HIT_RADIUS_PT {
+            return;
+        }
+        let replace = match best {
+            None => true,
+            Some((bd, bdepth, _)) => {
+                if (d - bd).abs() <= 2.5 {
+                    depth > bdepth || ((depth - bdepth).abs() <= 1e-4 && d < bd)
+                } else {
+                    d < bd
+                }
+            }
+        };
+        if replace {
+            best = Some((d, depth, h));
         }
     };
 
@@ -181,18 +218,32 @@ pub fn hit_test(
         GizmoKind::Move | GizmoKind::Scale => {
             for excluded in 0..3 {
                 if let Some(q) = plane_quad(projector, pivot, &axes, arm, excluded) {
-                    let mid = Pos2::new(
-                        (q[0].x + q[1].x + q[2].x + q[3].x) * 0.25,
-                        (q[0].y + q[1].y + q[2].y + q[3].y) * 0.25,
-                    );
-                    let d = cursor.distance(mid);
-                    if d <= 8.0 {
-                        consider(d * 0.9, handle_for_plane(excluded));
+                    let plane_center = (axes[(excluded + 1) % 3] + axes[(excluded + 2) % 3])
+                        .normalize_or(DVec3::Z)
+                        * PLANE_OFFSET_FRAC;
+                    let depth = plane_center.dot(to_eye);
+                    if point_in_convex_quad(cursor, &q) {
+                        consider(0.0, depth, handle_for_plane(excluded));
+                    } else {
+                        let edge_d = (0..4)
+                            .map(|k| dist_to_segment(cursor, q[k], q[(k + 1) % 4]))
+                            .fold(f32::INFINITY, f32::min);
+                        if edge_d <= 3.0 {
+                            consider(edge_d + 1.0, depth, handle_for_plane(excluded));
+                        }
                     }
                 }
             }
-            for (i, dir) in axes.iter().enumerate() {
-                let Some(tip) = projector.project(pivot + *dir * arm) else {
+            // Test front-most axes first so nearer handles win overlapping ties.
+            let mut order = [0usize, 1, 2];
+            order.sort_by(|&a, &b| {
+                let da = axes[a].dot(to_eye);
+                let db = axes[b].dot(to_eye);
+                db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for i in order {
+                let dir = axes[i];
+                let Some(tip) = projector.project(pivot + dir * arm) else {
                     continue;
                 };
                 let delta = tip - center;
@@ -203,40 +254,44 @@ pub fn hit_test(
                 let start = center + delta * (INNER_GAP_PT / len);
                 let d_shaft = dist_to_segment(cursor, start, tip);
                 let d_tip = cursor.distance(tip) * 0.85;
-                consider(d_shaft.min(d_tip), handle_for_axis(i));
+                consider(d_shaft.min(d_tip), dir.dot(to_eye), handle_for_axis(i));
             }
             let d_center = cursor.distance(center);
             if d_center <= CENTER_RADIUS_PT + 2.5 {
-                consider(d_center, GizmoHandle::Center);
+                consider(d_center * 0.8, 2.0, GizmoHandle::Center);
             }
         }
         GizmoKind::Rotate => {
-            let to_eye = (projector.eye - pivot).normalize_or(DVec3::Z);
             for i in 0..3 {
                 let u = axes[(i + 1) % 3];
                 let v = axes[(i + 2) % 3];
-                let mut prev: Option<(Pos2, bool)> = None;
+                let mut prev: Option<(Pos2, bool, f64)> = None;
                 for s in 0..=RING_SEGMENTS {
                     let angle = (s as f64 / RING_SEGMENTS as f64) * std::f64::consts::TAU;
                     let offset = u * angle.cos() + v * angle.sin();
-                    let front = offset.dot(to_eye) >= -0.15;
+                    let depth = offset.dot(to_eye);
+                    let front = depth >= -0.15;
                     let pt = projector.project(pivot + offset * arm);
-                    if let (Some((pa, fa)), Some(pb)) = (prev, pt) {
+                    if let (Some((pa, fa, da)), Some(pb)) = (prev, pt) {
                         if fa || front {
-                            consider(dist_to_segment(cursor, pa, pb), handle_for_axis(i));
+                            consider(
+                                dist_to_segment(cursor, pa, pb),
+                                0.5 * (da + depth),
+                                handle_for_axis(i),
+                            );
                         }
                     }
-                    prev = pt.map(|p| (p, front));
+                    prev = pt.map(|p| (p, front, depth));
                 }
             }
             let d_outer = (cursor.distance(center) - (ARM_SCREEN_PT + 10.0)).abs();
             if d_outer <= 6.5 {
-                consider(d_outer + 1.0, GizmoHandle::Center);
+                consider(d_outer + 1.0, -0.5, GizmoHandle::Center);
             }
         }
     }
 
-    best.map(|(_, h)| h)
+    best.map(|(_, _, h)| h)
 }
 
 /// Draws the 3D transform gizmo at `pivot`.
@@ -259,13 +314,14 @@ pub fn draw(
     };
     let axes = normalized_basis(basis);
     let cam_forward = projector.rotation * DVec3::NEG_Z;
+    let theme = crate::theme::of(painter.ctx());
 
     match kind {
         GizmoKind::Move | GizmoKind::Scale => {
             for excluded in 0..3 {
                 if let Some(q) = plane_quad(projector, pivot, &axes, arm, excluded) {
                     let is_hot = active == Some(handle_for_plane(excluded));
-                    let stroke_col = axis_color(excluded, is_hot);
+                    let stroke_col = axis_color_for(&theme, excluded, is_hot);
                     let fill_col = Color32::from_rgba_unmultiplied(
                         stroke_col.r(),
                         stroke_col.g(),
@@ -302,7 +358,7 @@ pub fn draw(
                 let perp = egui::vec2(-unit.y, unit.x);
                 let start = center + unit * INNER_GAP_PT;
                 let is_hot = active == Some(handle_for_axis(i));
-                let col = axis_color(i, is_hot);
+                let col = axis_color_for(&theme, i, is_hot);
                 let width = if is_hot { 3.2 } else { 2.2 };
 
                 if kind == GizmoKind::Move {
@@ -366,7 +422,7 @@ pub fn draw(
             let to_eye = (projector.eye - pivot).normalize_or(DVec3::Z);
             for i in 0..3 {
                 let is_hot = active == Some(handle_for_axis(i));
-                let front_col = axis_color(i, is_hot);
+                let front_col = axis_color_for(&theme, i, is_hot);
                 let back_col = front_col.gamma_multiply(0.32);
                 let width = if is_hot { 3.2 } else { 2.1 };
                 let u = axes[(i + 1) % 3];

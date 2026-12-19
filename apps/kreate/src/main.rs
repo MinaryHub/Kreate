@@ -29,7 +29,7 @@ use kreate_input::{
     keymap::{Action, EventKind, Keymap, Modifiers as KeyMods, MouseButton as KeyMouse},
     presets, Context as KeyContext, Input as KeyInput, Preset,
 };
-use kreate_io::obj::{parse_obj, ObjOptions};
+use kreate_io::obj::ObjOptions;
 use kreate_mesh::MeshData;
 use kreate_ops::{
     Context as OpContext, History, Mode as OpMode, OperatorRegistry, PropertyMap, PropertyValue,
@@ -1256,6 +1256,8 @@ struct App {
     curve_drag: Option<CurveDrag>,
     /// Handle of the 3D transform gizmo currently being dragged, confirmed on release.
     gizmo_drag: Option<kreate_ui::transform_gizmo::GizmoHandle>,
+    gizmo_drag_moved: bool,
+    gizmo_drag_start: Option<(f32, f32)>,
     /// The object Auto dynamic topology last said it would not cut.
     dyntopo_told: Option<ObjectId>,
     /// File ▸ Shared Session, while in one.
@@ -1339,6 +1341,7 @@ impl App {
         app.ui.trace_when_still = viewport_prefs.trace_when_still;
         if let Some(iface) = kreate::prefs::interface_path() {
             app.ui.appearance = kreate::prefs::load_appearance(&iface);
+            app.ui.density = kreate::prefs::load_density(&iface);
             app.ui.ui_scale = kreate::prefs::load_ui_scale(&iface);
             app.ui.language_pref = kreate::prefs::load_language(&iface);
             app.ui.catalog.options = kreate::prefs::load_translation_options(&iface);
@@ -1456,6 +1459,8 @@ impl App {
             arrivals_waiting: false,
             curve_drag: None,
             gizmo_drag: None,
+            gizmo_drag_moved: false,
+            gizmo_drag_start: None,
             solid_auto: None,
             dyntopo_told: None,
             session: None,
@@ -2784,6 +2789,35 @@ impl App {
                 )
             })
             .collect();
+        let active_ctx = mode_key_context(self.op_ctx.mode);
+        let scopes = active_ctx.chain();
+        let extra: Vec<(String, kreate_ui::command_info::CommandInfo)> = self
+            .keymap
+            .bindings()
+            .filter(|b| {
+                !b.disabled
+                    && matches!(b.input, kreate_input::Input::Key(_))
+                    && scopes.contains(&b.context)
+            })
+            .filter_map(|b| {
+                let label = b.describe();
+                if label.is_empty() {
+                    return None;
+                }
+                let key = kreate_ui::command_info::variant_id(&b.action.op_id, &b.action.params);
+                if self.ui.command_info.contains_key(&key) {
+                    return None;
+                }
+                let mut info = self.command_info(&b.action.op_id, &b.action.params);
+                if info.shortcut.is_empty() {
+                    info.shortcut = label;
+                }
+                Some((key, info))
+            })
+            .collect();
+        for (key, info) in extra {
+            self.ui.command_info.entry(key).or_insert(info);
+        }
     }
 
     /// Hands the recovery list to the interface.
@@ -3582,6 +3616,16 @@ impl App {
                 gesture.set_view(&camera, (w, h));
             }
             gesture.track(cursor);
+            if self.gizmo_drag.is_some() {
+                let travelled = self.gizmo_drag_start.is_some_and(|(sx, sy)| {
+                    let dx = cursor.0 - sx;
+                    let dy = cursor.1 - sy;
+                    dx * dx + dy * dy >= 4.0
+                });
+                if travelled || gesture.typed().is_some() {
+                    self.gizmo_drag_moved = true;
+                }
+            }
             (gesture.params(), gesture.status())
         };
         self.ui.snap_target = self.gesture.as_ref().and_then(|(g, _)| g.snap_point());
@@ -3628,6 +3672,8 @@ impl App {
     /// Confirms the gesture: one history entry, carrying the final parameters.
     fn confirm_gesture(&mut self) {
         self.gizmo_drag = None;
+        self.gizmo_drag_moved = false;
+        self.gizmo_drag_start = None;
         let fill = self.app_params();
         let Some((gesture, mut session)) = self.gesture.take() else {
             return;
@@ -3671,6 +3717,8 @@ impl App {
     /// Abandons the gesture. The document goes back and nothing is recorded.
     fn cancel_gesture(&mut self) {
         self.gizmo_drag = None;
+        self.gizmo_drag_moved = false;
+        self.gizmo_drag_start = None;
         let Some((gesture, session)) = self.gesture.take() else {
             return;
         };
@@ -3750,7 +3798,11 @@ impl App {
     fn gizmo_mouse(&mut self, button: MouseButton, pressed: bool) -> bool {
         use kreate_ui::transform_gizmo::{hit_test, GizmoKind};
         if !pressed && button == MouseButton::Left && self.gizmo_drag.is_some() {
-            self.confirm_gesture();
+            if self.gizmo_drag_moved {
+                self.confirm_gesture();
+            } else {
+                self.cancel_gesture();
+            }
             return true;
         }
         if pressed && button == MouseButton::Right && self.gizmo_drag.is_some() {
@@ -3808,6 +3860,8 @@ impl App {
                 gesture.exclude_axis(axes[excluded_idx]);
             }
             self.gizmo_drag = Some(handle);
+            self.gizmo_drag_moved = false;
+            self.gizmo_drag_start = self.cursor_viewport_unclamped();
             self.drive_gesture();
             return true;
         }
@@ -10082,7 +10136,7 @@ impl App {
                 self.begin_gesture(kreate::modal::Kind::EdgeSlide);
                 true
             }
-            KeyCode::Enter | KeyCode::NumpadEnter => {
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
                 if self.gesture.as_ref().is_some_and(|(g, _)| g.picking_base()) {
                     self.finish_base_pick();
                 } else {
@@ -16554,7 +16608,13 @@ impl App {
 
         // --- run the interface, which tells us how big the viewport is -------
         let mut raw_input = state.take_egui_input(&window);
-        shell::keep_tab_for_the_keymap(&self.egui_ctx, &mut raw_input);
+        let dialog_wants_tab = self.ui.preferences_open
+            || self.ui.shortcuts_open
+            || self.ui.welcome_open
+            || self.ui.export_dialog.is_some();
+        if !dialog_wants_tab {
+            shell::keep_tab_for_the_keymap(&self.egui_ctx, &mut raw_input);
+        }
         let image = self.gfx.as_ref().map(|g| shell::ViewportImage {
             texture: g.target.id,
             uv: g.viewport.uv_extent(),
@@ -19953,8 +20013,7 @@ impl ApplicationHandler for App {
         // After the fonts, because the theme is built on whatever style the
         // context already carries and installing it the other way round would
         // be a silent ordering trap for the next person.
-        kreate_ui::Theme::new(self.ui.appearance, kreate_ui::Density::default())
-            .install(&self.egui_ctx);
+        kreate_ui::Theme::new(self.ui.appearance, self.ui.density).install(&self.egui_ctx);
         self.egui_ctx.set_zoom_factor(self.ui.ui_scale);
         self.egui_state = Some(egui_winit::State::new(
             self.egui_ctx.clone(),
@@ -20167,7 +20226,16 @@ impl ApplicationHandler for App {
 
         match event {
             WindowEvent::CloseRequested => self.quit(event_loop),
+            WindowEvent::HoveredFile(path) => {
+                self.ui.hovered_file = Some(path);
+                self.redraw.set(RedrawReason::UI);
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.ui.hovered_file = None;
+                self.redraw.set(RedrawReason::UI);
+            }
             WindowEvent::DroppedFile(path) => {
+                self.ui.hovered_file = None;
                 self.open_dropped(&path);
                 self.redraw.set(RedrawReason::SCENE_CHANGED);
             }
@@ -21718,21 +21786,8 @@ fn load_document_and_file(path: Option<&str>) -> (Document, DocumentFile) {
 
 fn load_document(path: Option<&str>) -> Document {
     let mut doc = Document::new();
-    match path {
-        Some(path) => {
-            let text =
-                std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
-            let scene = parse_obj(&text, ObjOptions::default())
-                .unwrap_or_else(|e| panic!("cannot parse {path}: {e}"));
-            let (meshes, source) = scene.into_mesh_data();
-            for note in &source.notes {
-                tracing::info!(?note, "import note");
-            }
-            for (name, mesh) in meshes {
-                doc.add_mesh_object(name, mesh);
-            }
-        }
-        None => kreate::startup::starting_scene(&mut doc),
+    if path.is_none() {
+        kreate::startup::starting_scene(&mut doc);
     }
     doc
 }
@@ -21939,6 +21994,9 @@ pub fn run(event_loop: EventLoop<()>, args: Vec<String>) {
     }
     let mut app = App::new(doc, &locale);
     app.file = file;
+    if path.is_some() {
+        app.ui.welcome_open = false;
+    }
     // The connector's way in. A failure costs the connector and nothing else.
     let chat_proxy = std::sync::Mutex::new(event_loop.create_proxy());
     let mut chat = kreate::claude::Chat::new(move || {
@@ -21968,6 +22026,15 @@ pub fn run(event_loop: EventLoop<()>, args: Vec<String>) {
             let _ = proxy.send_event(());
         }
     }));
+    if let Some(ref cli_path) = path {
+        let p = std::path::Path::new(cli_path);
+        if !p
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("kreate"))
+        {
+            app.open_dropped(p);
+        }
+    }
     let assets_proxy = std::sync::Mutex::new(event_loop.create_proxy());
     app.assets = Some(kreate::assets::Library::new(move || {
         if let Ok(proxy) = assets_proxy.lock() {

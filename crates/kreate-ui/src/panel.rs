@@ -54,7 +54,7 @@ fn section_inner<R>(
     let mut open = ui.data_mut(|d| *d.get_persisted_mut_or(id, default_open));
 
     // The header bar: full width, raised, a chevron and the title.
-    let height = theme.row_height;
+    let height = ui.spacing().interact_size.y.max(theme.row_height);
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let response: Response = response;
@@ -64,7 +64,7 @@ fn section_inner<R>(
     let mut over_close = false;
     let mut close_button = None;
     if let Some(hint) = close_hint {
-        let size = height - 6.0;
+        let size = (height - 6.0).max(12.0);
         let close = egui::Rect::from_center_size(
             Pos2::new(rect.max.x - size * 0.5 - 4.0, rect.center().y),
             Vec2::splat(size),
@@ -76,7 +76,9 @@ fn section_inner<R>(
         closed = button.clicked();
         close_button = Some((close, button.hovered()));
     }
-    if response.clicked() && !over_close {
+    let key_toggle = response.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Space) || i.key_pressed(egui::Key::Enter));
+    if (response.clicked() || key_toggle) && !over_close {
         open = !open;
         ui.data_mut(|d| d.insert_persisted(id, open));
     }

@@ -1039,7 +1039,7 @@ impl Gesture {
     /// Through the expression parser, so `2*3.5`, `1/8`, `2cm` and `30deg` are
     /// all accepted where a number is. A buffer that does not evaluate yet — or
     /// at all — hands control back to the pointer rather than reading as zero.
-    fn typed(&self) -> Option<f64> {
+    pub fn typed(&self) -> Option<f64> {
         crate::expr::eval(&self.numeric, self.unit()).ok()
     }
 
@@ -1633,11 +1633,21 @@ impl Gesture {
                 )
             }
             Kind::Rotate => {
-                let radians = self.typed().unwrap_or(self.swept);
+                let raw = self.typed().unwrap_or(self.swept);
+                let radians = if self.snapping() && self.typed().is_none() {
+                    Snap::round(raw, self.snap.angle)
+                } else {
+                    raw
+                };
                 format!("{:.1} deg", radians.to_degrees())
             }
             Kind::Scale => {
-                let f = self.typed().unwrap_or_else(|| self.distance_ratio() as f64);
+                let raw = self.typed().unwrap_or_else(|| self.distance_ratio() as f64);
+                let f = if self.snapping() && self.typed().is_none() {
+                    Snap::round(raw, self.snap.factor)
+                } else {
+                    raw
+                };
                 format!("{f:.3}")
             }
         };

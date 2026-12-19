@@ -678,22 +678,32 @@ fn property_widget_with_menu(
                 changed = true;
             }
             // Right-clicking the colour bar lets a user copy or type an exact
-            // `#RRGGBB` hex code (`egui`'s RGB picker omits a hex box).
+            // `#RRGGBB` hex code (`egui`'s RGB picker omits a hex box), plus any
+            // animation/driver/reset actions from the field menu.
             let hex_id = ui.make_persistent_id((desc.name, "hex-edit"));
+            let hex_last_id = ui.make_persistent_id((desc.name, "hex-last"));
+            let cur_hex = format!(
+                "#{:02X}{:02X}{:02X}",
+                (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            );
+            let prev_hex: Option<String> = ui.data(|d| d.get_temp(hex_last_id));
+            if prev_hex.as_deref() != Some(cur_hex.as_str()) {
+                ui.data_mut(|d| {
+                    d.remove::<String>(hex_id);
+                    d.insert_temp(hex_last_id, cur_hex.clone());
+                });
+            }
             response.context_menu(|ui| {
-                let cur_hex = format!(
-                    "#{:02X}{:02X}{:02X}",
-                    (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                );
+                crate::context_menu::style_menu_popup(ui, false);
                 let mut buf: String = ui
                     .data_mut(|d| d.get_temp(hex_id))
                     .unwrap_or_else(|| cur_hex.clone());
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut buf)
                         .font(egui::TextStyle::Monospace)
-                        .desired_width(96.0)
+                        .desired_width(116.0)
                         // i18n-exempt: universal #RRGGBB hex notation
                         .hint_text("#RRGGBB"),
                 );
@@ -706,6 +716,14 @@ fn property_widget_with_menu(
                         changed = true;
                         ui.data_mut(|d| d.remove::<String>(hex_id));
                         ui.close();
+                    }
+                }
+                if let Some((fm, ft)) = field_ctx {
+                    if fm.animatable || !fm.driven.is_empty() || fm.resettable {
+                        crate::context_menu::menu_separator(ui);
+                        if let Some(a) = field_context_menu_items(ui, fm, ft) {
+                            action = Some(a);
+                        }
                     }
                 }
             });
@@ -1034,44 +1052,51 @@ fn drag_float_inner(
     let mut field_action = None;
     if let Some(c) = catalog {
         let clip_id = egui::Id::new("kreate-num-clip");
+        let initial_stored = *value;
         response.context_menu(|ui| {
-            if ui
-                .button(c.format("num-menu-copy", TextKind::Ui, &[]))
-                .clicked()
-            {
-                ui.data_mut(|d| d.insert_temp(clip_id, initial_shown));
+            crate::context_menu::style_menu_popup(ui, false);
+            let copy_lbl = c.format("num-menu-copy", TextKind::Ui, &[]);
+            if crate::context_menu::menu_row(ui, &copy_lbl, "", true, true).clicked() {
+                ui.data_mut(|d| d.insert_temp(clip_id, (initial_stored, desc.unit)));
                 ui.ctx().copy_text(format!("{initial_shown}"));
                 ui.close();
             }
-            let clipped: Option<f64> = ui.data(|d| d.get_temp(clip_id));
-            if ui
-                .add_enabled(
-                    clipped.is_some(),
-                    egui::Button::new(c.format("num-menu-paste", TextKind::Ui, &[])),
-                )
-                .clicked()
+            let clipped: Option<(f64, Unit)> = ui.data(|d| d.get_temp(clip_id));
+            let paste_lbl = c.format("num-menu-paste", TextKind::Ui, &[]);
+            if crate::context_menu::menu_row(ui, &paste_lbl, "", clipped.is_some(), true).clicked()
             {
-                if let Some(v) = clipped {
-                    *value = display.from_display(v);
+                if let Some((v, cu)) = clipped {
+                    let next = if cu == desc.unit {
+                        v
+                    } else {
+                        display.from_display(v * UnitDisplay::of(cu).to_display)
+                    };
+                    *value = next.clamp(
+                        desc.min.unwrap_or(f64::NEG_INFINITY),
+                        desc.max.unwrap_or(f64::INFINITY),
+                    );
                     menu_changed = true;
                 }
                 ui.close();
             }
             if let Some((fm, ft)) = field_ctx {
                 if fm.animatable || !fm.driven.is_empty() || fm.resettable {
-                    ui.separator();
+                    crate::context_menu::menu_separator(ui);
                     if let Some(a) = field_context_menu_items(ui, fm, ft) {
                         field_action = Some(a);
                     }
                 }
             } else if let Some(def) = default_stored {
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        (*value - def).abs() > 1e-12,
-                        egui::Button::new(c.format("field-reset", TextKind::Ui, &[])),
-                    )
-                    .clicked()
+                crate::context_menu::menu_separator(ui);
+                let reset_lbl = c.format("field-reset", TextKind::Ui, &[]);
+                if crate::context_menu::menu_row(
+                    ui,
+                    &reset_lbl,
+                    "",
+                    (*value - def).abs() > 1e-12,
+                    true,
+                )
+                .clicked()
                 {
                     *value = def;
                     menu_changed = true;
@@ -1132,31 +1157,31 @@ fn drag_int_with_catalog(
     if let Some(c) = catalog {
         let clip_id = egui::Id::new("kreate-num-clip");
         response.context_menu(|ui| {
-            if ui
-                .button(c.format("num-menu-copy", TextKind::Ui, &[]))
-                .clicked()
-            {
-                ui.data_mut(|d| d.insert_temp(clip_id, initial as f64));
+            crate::context_menu::style_menu_popup(ui, false);
+            let copy_lbl = c.format("num-menu-copy", TextKind::Ui, &[]);
+            if crate::context_menu::menu_row(ui, &copy_lbl, "", true, true).clicked() {
+                ui.data_mut(|d| d.insert_temp(clip_id, (initial as f64, Unit::Count)));
                 ui.ctx().copy_text(initial.to_string());
                 ui.close();
             }
-            let clipped: Option<f64> = ui.data(|d| d.get_temp(clip_id));
-            if ui
-                .add_enabled(
-                    clipped.is_some(),
-                    egui::Button::new(c.format("num-menu-paste", TextKind::Ui, &[])),
-                )
-                .clicked()
+            let clipped: Option<(f64, Unit)> = ui.data(|d| d.get_temp(clip_id));
+            let paste_lbl = c.format("num-menu-paste", TextKind::Ui, &[]);
+            if crate::context_menu::menu_row(ui, &paste_lbl, "", clipped.is_some(), true).clicked()
             {
-                if let Some(v) = clipped {
-                    *value = (v.round() as i64).clamp(hard_lo, hard_hi);
+                if let Some((v, cu)) = clipped {
+                    let raw = if cu == Unit::Count || cu == Unit::None {
+                        v
+                    } else {
+                        v * UnitDisplay::of(cu).to_display
+                    };
+                    *value = (raw.round() as i64).clamp(hard_lo, hard_hi);
                     menu_changed = true;
                 }
                 ui.close();
             }
             if let Some((fm, ft)) = field_ctx {
                 if fm.animatable || !fm.driven.is_empty() || fm.resettable {
-                    ui.separator();
+                    crate::context_menu::menu_separator(ui);
                     if let Some(a) = field_context_menu_items(ui, fm, ft) {
                         field_action = Some(a);
                     }

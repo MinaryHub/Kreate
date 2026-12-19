@@ -2493,7 +2493,7 @@ welcome-intro = A 3D modeller for parts, characters and scenes, with an assistan
 welcome-model = Model
 welcome-model-how = Shift+A adds a shape; Tab edits its points, edges and faces; G, R and S move, turn and scale. F3 finds any command by name.
 welcome-design = Design a part
-welcome-design-how = Choose Sketch from the viewport bar to draw a dimensioned sketch, then extrude, revolve, fillet or shell it. Parameters hold it to numbers you can change later.
+welcome-design-how = Choose the Sketch tab in the top ribbon to draw a dimensioned sketch, then extrude, revolve, fillet or shell it. Parameters hold it to numbers you can change later.
 welcome-render = Shade and render
 welcome-render-how = The Material tab makes a part of oak, steel or glass; the viewport's Rendered mode lights it, and Render Image, in the Render menu, takes the picture.
 welcome-ai = Work with an assistant
@@ -2948,3 +2948,24 @@ overlay-section-guides = Guides & Helpers
 overlay-section-shading = Shading & Effects
 
 
+
+# --- Usability & Accessibility Additions ---
+outliner-empty-hint = No objects in this scene yet.
+outliner-empty-add-cube = + Add Cube
+drop-file-overlay = Drop to open { $name }
+prefs-density = Density
+prefs-density-compact = Compact
+prefs-density-comfortable = Comfortable
+shortcuts-empty = No matching shortcuts.
+export-selected-disabled-hint = Select an object first to export only the selection.
+menu-duplicate-linked = Duplicate Linked
+status-msg-select-faces-extrude = Select faces first to extrude.
+status-msg-new-document = Started a new document.
+status-msg-move-done = Move applied.
+status-msg-move-cancelled = Move cancelled.
+status-msg-rotate-done = Rotation applied.
+status-msg-rotate-cancelled = Rotation cancelled.
+status-msg-scale-done = Scale applied.
+status-msg-scale-cancelled = Scale cancelled.
+status-msg-local-view = Local view toggled.
+status-msg-circle-select = Circle select active. Click/drag to select, scroll to resize, Esc to finish.

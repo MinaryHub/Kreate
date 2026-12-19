@@ -1167,6 +1167,13 @@ fn common() -> Vec<Binding> {
             Context::ObjectMode,
             Action::new("object.duplicate").with("linked", PropertyValue::Bool(true)),
         ),
+        key(
+            "object.duplicate_unlinked",
+            "D",
+            Context::ObjectMode,
+            Action::new("object.duplicate").with("linked", PropertyValue::Bool(false)),
+        )
+        .with_modifiers(Modifiers::shift()),
         // `Ctrl+J` to join and `P` to separate, where every modeller's hand
         // expects them. `P` is free in edit mode; in the UV editor it packs,
         // which is a different context and therefore not a conflict.

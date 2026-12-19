@@ -246,11 +246,16 @@ pub fn chat(
                     // i18n-exempt: an assistant's name
                     .selected_text(current)
                     .show_ui(ui, |ui| {
+                        crate::context_menu::style_menu_popup(ui, false);
                         for (index, name) in providers.names.iter().enumerate() {
                             // i18n-exempt: an assistant's name
-                            if ui
-                                .selectable_label(index == providers.current, *name)
-                                .clicked()
+                            if crate::context_menu::menu_choice_row(
+                                ui,
+                                name,
+                                index == providers.current,
+                                true,
+                            )
+                            .clicked()
                                 && index != providers.current
                             {
                                 queue.push(Command::ChatProvider { index });
@@ -281,11 +286,16 @@ pub fn chat(
                         // i18n-exempt: a model's name
                         .selected_text(current)
                         .show_ui(ui, |ui| {
+                            crate::context_menu::style_menu_popup(ui, false);
                             for (index, name) in providers.models.iter().enumerate() {
                                 // i18n-exempt: a model's name
-                                if ui
-                                    .selectable_label(index == providers.model, shown(name))
-                                    .clicked()
+                                if crate::context_menu::menu_choice_row(
+                                    ui,
+                                    &shown(name),
+                                    index == providers.model,
+                                    true,
+                                )
+                                .clicked()
                                 {
                                     if index != providers.model {
                                         queue.push(Command::ChatModel { index });
@@ -294,7 +304,7 @@ pub fn chat(
                                 }
                             }
                             if providers.other {
-                                ui.separator();
+                                crate::context_menu::menu_separator(ui);
                                 let mut typed: String =
                                     ui.data_mut(|d| d.get_temp(other_id)).unwrap_or_default();
                                 let field = ui.add(
@@ -329,10 +339,15 @@ pub fn chat(
                         .width(124.0)
                         .selected_text(format!("{}: {current}", text.effort))
                         .show_ui(ui, |ui| {
+                            crate::context_menu::style_menu_popup(ui, false);
                             for (index, name) in providers.efforts.iter().enumerate() {
-                                if ui
-                                    .selectable_label(index == providers.effort, name.as_str())
-                                    .clicked()
+                                if crate::context_menu::menu_choice_row(
+                                    ui,
+                                    name.as_str(),
+                                    index == providers.effort,
+                                    true,
+                                )
+                                .clicked()
                                     && index != providers.effort
                                 {
                                     queue.push(Command::ChatEffort { index });
@@ -949,7 +964,8 @@ fn draw_message(
 /// Right-click on a message: copy it.
 fn copy_menu(response: &egui::Response, text: &ChatText, message: &str) {
     response.context_menu(|ui| {
-        if ui.button(&text.copy).clicked() {
+        crate::context_menu::style_menu_popup(ui, false);
+        if crate::context_menu::menu_row(ui, &text.copy, "", true, true).clicked() {
             ui.ctx().copy_text(message.to_string());
             ui.close();
         }
@@ -1145,12 +1161,7 @@ fn draw_keys(
     };
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        egui::ScrollArea::vertical()
-            .id_salt("chat-keys-scroll")
-            .max_height(260.0)
-            .show(ui, |ui| {
-                api_keys_editor(ui, &labels, keys, queue);
-            });
+        api_keys_editor(ui, &labels, keys, queue);
     });
 }
 

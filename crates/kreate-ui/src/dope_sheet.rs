@@ -326,6 +326,7 @@ pub fn dope_sheet(
     painter.rect_filled(names, 0.0, theme.base);
     let rows_clip = Rect::from_min_max(Pos2::new(rect.min.x, layout.keys.min.y), rect.max);
     let rows_painter = ui.painter().with_clip_rect(rows_clip);
+    let names_painter = ui.painter().with_clip_rect(names.intersect(rows_clip));
     for (i, row) in view.rows.iter().enumerate() {
         let y = layout.row_y(i);
         if y + ROW * 0.5 < layout.keys.min.y || y - ROW * 0.5 > rect.max.y {
@@ -338,7 +339,11 @@ pub fn dope_sheet(
                     Vec2::new(rect.width(), ROW - 1.0),
                 ),
                 0.0,
-                Color32::from_white_alpha(6),
+                if theme.dark() {
+                    Color32::from_white_alpha(6)
+                } else {
+                    Color32::from_black_alpha(8)
+                },
             );
         }
         // The fold: a triangle pointing right when shut, down when open.
@@ -358,13 +363,13 @@ pub fn dope_sheet(
                     c + Vec2::new(0.0, 3.5),
                 ]
             };
-            rows_painter.add(egui::Shape::convex_polygon(
+            names_painter.add(egui::Shape::convex_polygon(
                 points,
                 theme.text_dim,
                 Stroke::NONE,
             ));
         }
-        rows_painter.text(
+        names_painter.text(
             Pos2::new(names.min.x + 18.0 + row.depth as f32 * 12.0, y),
             egui::Align2::LEFT_CENTER,
             &row.label,
@@ -576,31 +581,48 @@ pub fn dope_sheet(
         let area = egui::Area::new(ui.id().with("sheet-interpolation"))
             .order(egui::Order::Foreground)
             .fixed_pos(at)
+            .constrain_to(ui.ctx().content_rect())
             .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    if !text.duplicate.is_empty() && ui.button(&text.duplicate).clicked() {
-                        out.push(SheetEdit::Duplicate);
-                        close = true;
-                    }
-                    if !text.delete.is_empty() && ui.button(&text.delete).clicked() {
-                        out.push(SheetEdit::Delete);
-                        close = true;
-                    }
-                    if !text.duplicate.is_empty() || !text.delete.is_empty() {
-                        ui.separator();
-                    }
-                    ui.label(egui::RichText::new(&text.interpolation).strong());
-                    ui.separator();
-                    for (i, label) in [&text.constant, &text.linear, &text.bezier]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        if ui.button(label).clicked() {
-                            out.push(SheetEdit::Interpolation(i as u32));
+                egui::Frame::popup(ui.style())
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .stroke(Stroke::new(1.0, theme.border_strong))
+                    .inner_margin(egui::Margin::symmetric(6, 6))
+                    .show(ui, |ui| {
+                        crate::context_menu::style_menu_popup(ui, false);
+                        if !text.duplicate.is_empty()
+                            && crate::context_menu::menu_row(
+                                ui,
+                                &text.duplicate,
+                                "Shift+D",
+                                true,
+                                true,
+                            )
+                            .clicked()
+                        {
+                            out.push(SheetEdit::Duplicate);
                             close = true;
                         }
-                    }
-                });
+                        if !text.delete.is_empty()
+                            && crate::context_menu::menu_row(ui, &text.delete, "X", true, true)
+                                .clicked()
+                        {
+                            out.push(SheetEdit::Delete);
+                            close = true;
+                        }
+                        if !text.duplicate.is_empty() || !text.delete.is_empty() {
+                            crate::context_menu::menu_separator(ui);
+                        }
+                        crate::context_menu::menu_section_header(ui, &text.interpolation);
+                        for (i, label) in [&text.constant, &text.linear, &text.bezier]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            if crate::context_menu::menu_row(ui, label, "", true, true).clicked() {
+                                out.push(SheetEdit::Interpolation(i as u32));
+                                close = true;
+                            }
+                        }
+                    });
             });
         let away = ui.input(|i| i.pointer.any_pressed())
             && pointer.is_some_and(|p| !area.response.rect.contains(p));

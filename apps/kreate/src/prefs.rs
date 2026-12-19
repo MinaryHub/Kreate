@@ -375,6 +375,34 @@ pub fn save_appearance(
     set_interface_line(path, "theme", appearance.tag())
 }
 
+/// The interface density (`compact` or `comfortable`), defaulting to `Compact`.
+pub fn load_density(path: &Path) -> kreate_ui::Density {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|l| {
+                let (key, value) = l.split_once('=')?;
+                if key.trim() != "density" {
+                    return None;
+                }
+                match value.trim() {
+                    "compact" => Some(kreate_ui::Density::Compact),
+                    "comfortable" => Some(kreate_ui::Density::Comfortable),
+                    _ => None,
+                }
+            })
+        })
+        .unwrap_or_default()
+}
+
+pub fn save_density(path: &Path, density: kreate_ui::Density) -> Result<(), std::io::Error> {
+    let tag = match density {
+        kreate_ui::Density::Compact => "compact",
+        kreate_ui::Density::Comfortable => "comfortable",
+    };
+    set_interface_line(path, "density", tag)
+}
+
 /// The interface's scales on offer: everything — text, controls, panels —
 /// drawn this much larger than the screen's own size.
 pub const UI_SCALES: [f32; 6] = [0.9, 1.0, 1.1, 1.25, 1.5, 1.75];
@@ -917,6 +945,22 @@ mod recent_tests {
         assert_eq!(load_ui_scale(&path), 1.25);
         std::fs::write(&path, "theme = sepia\n").unwrap();
         assert_eq!(load_appearance(&path), kreate_ui::Appearance::Dark);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_density_round_trips_and_defaults_to_compact() {
+        let dir = std::env::temp_dir().join(format!("kreate-density-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("interface.txt");
+        assert_eq!(load_density(&path), kreate_ui::Density::Compact);
+        save_density(&path, kreate_ui::Density::Comfortable).unwrap();
+        assert_eq!(load_density(&path), kreate_ui::Density::Comfortable);
+        save_density(&path, kreate_ui::Density::Compact).unwrap();
+        assert_eq!(load_density(&path), kreate_ui::Density::Compact);
+        std::fs::write(&path, "density = huge\n").unwrap();
+        assert_eq!(load_density(&path), kreate_ui::Density::Compact);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

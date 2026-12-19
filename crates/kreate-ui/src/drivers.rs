@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 
 /// One variable, as the editor shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -139,11 +139,13 @@ pub fn drivers_editor(
     text: &DriversText,
 ) -> Vec<DriverEdit> {
     let mut edits = Vec::new();
+    let theme = crate::theme::from_ui(ui);
     ui.horizontal(|ui| {
         ui.add_enabled_ui(!view.addable.is_empty(), |ui| {
             ui.menu_button(&text.add, |ui| {
+                crate::context_menu::style_menu_popup(ui, false);
                 for (label, target) in &view.addable {
-                    if ui.button(label).clicked() {
+                    if crate::context_menu::menu_row(ui, label, "", true, true).clicked() {
                         edits.push(DriverEdit::Add(target.clone()));
                         ui.close();
                     }
@@ -198,9 +200,7 @@ pub fn drivers_editor(
                     match &driver.result {
                         // i18n-exempt: a number, formatted
                         Ok(v) => ui.label(RichText::new(format!("= {v:.4}")).monospace()),
-                        Err(e) => {
-                            ui.label(RichText::new(e).color(Color32::from_rgb(0xe0, 0x60, 0x50)))
-                        }
+                        Err(e) => ui.label(RichText::new(e).color(theme.error_color())),
                     };
                     for (i, v) in driver.variables.iter().enumerate() {
                         // Two rows: a Drivers editor is often a side panel, and a
@@ -219,20 +219,31 @@ pub fn drivers_editor(
                                 .selected_text(object_name(v.object))
                                 .width((ui.available_width() - 8.0).clamp(60.0, 160.0))
                                 .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_label(v.object.is_none(), &text.none)
-                                        .clicked()
+                                    crate::context_menu::style_menu_popup(ui, false);
+                                    if crate::context_menu::menu_choice_row(
+                                        ui,
+                                        &text.none,
+                                        v.object.is_none(),
+                                        false,
+                                    )
+                                    .clicked()
                                     {
                                         value.object = None;
                                         changed = true;
+                                        ui.close();
                                     }
                                     for (uid, name) in &view.objects {
-                                        if ui
-                                            .selectable_label(v.object == Some(*uid), name)
-                                            .clicked()
+                                        if crate::context_menu::menu_choice_row(
+                                            ui,
+                                            name,
+                                            v.object == Some(*uid),
+                                            false,
+                                        )
+                                        .clicked()
                                         {
                                             value.object = Some(*uid);
                                             changed = true;
+                                            ui.close();
                                         }
                                     }
                                 });
@@ -245,13 +256,19 @@ pub fn drivers_editor(
                                 )
                                 .width(70.0)
                                 .show_ui(ui, |ui| {
+                                    crate::context_menu::style_menu_popup(ui, false);
                                     for (p, label) in text.properties.iter().enumerate() {
-                                        if ui
-                                            .selectable_label(v.property == p as u32, label)
-                                            .clicked()
+                                        if crate::context_menu::menu_choice_row(
+                                            ui,
+                                            label,
+                                            v.property == p as u32,
+                                            false,
+                                        )
+                                        .clicked()
                                         {
                                             value.property = p as u32;
                                             changed = true;
+                                            ui.close();
                                         }
                                     }
                                 });
@@ -259,11 +276,19 @@ pub fn drivers_editor(
                                 .selected_text(text.axes[(v.index as usize).min(2)].clone())
                                 .width(36.0)
                                 .show_ui(ui, |ui| {
+                                    crate::context_menu::style_menu_popup(ui, false);
                                     for (a, label) in text.axes.iter().enumerate() {
-                                        if ui.selectable_label(v.index == a as u32, label).clicked()
+                                        if crate::context_menu::menu_choice_row(
+                                            ui,
+                                            label,
+                                            v.index == a as u32,
+                                            false,
+                                        )
+                                        .clicked()
                                         {
                                             value.index = a as u32;
                                             changed = true;
+                                            ui.close();
                                         }
                                     }
                                 });

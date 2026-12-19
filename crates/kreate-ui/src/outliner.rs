@@ -380,7 +380,6 @@ pub fn outliner(
         })
         .fold(1.0f32, f32::max);
     let fit = ((ui.available_width() - ROW_ROOM) / deepest).clamp(3.0, INDENT);
-    ui.data_mut(|d| d.insert_temp(egui::Id::new("outliner-indent"), fit));
     let mut toggled: Option<u32> = None;
     let mut toggled_group: Option<String> = None;
     let mut expand_all: Option<bool> = None;
@@ -434,6 +433,7 @@ pub fn outliner(
                                 catalog,
                                 group,
                                 group_open,
+                                fit,
                                 queue,
                                 &mut renaming,
                             ) {
@@ -461,6 +461,7 @@ pub fn outliner(
                             vis_index,
                             &data,
                             open,
+                            fit,
                             queue,
                             &mut renaming,
                         ) {
@@ -477,17 +478,17 @@ pub fn outliner(
                     }
                     TreeRow::Data(index) => {
                         if let Some(data) = row(index) {
-                            draw_data_row(ui, catalog, &data);
+                            draw_data_row(ui, catalog, &data, fit);
                         }
                     }
                     TreeRow::Material(index, slot) => {
                         if let Some(data) = row(index) {
-                            draw_material_row(ui, &data, slot);
+                            draw_material_row(ui, &data, slot, fit);
                         }
                     }
                     TreeRow::Bone(index, bone) => {
                         if let Some(data) = row(index) {
-                            draw_bone_row(ui, &data, bone, queue);
+                            draw_bone_row(ui, &data, bone, fit, queue);
                         }
                     }
                 }
@@ -518,6 +519,10 @@ pub fn outliner(
             ui.data_mut(|d| d.insert_temp(collapsed_groups_id, collapsed_groups));
         } else {
             ui.data_mut(|d| d.insert_temp(expanded_id, std::collections::HashSet::<u32>::new()));
+            for grp in groups {
+                collapsed_groups.insert(grp.name.clone());
+            }
+            ui.data_mut(|d| d.insert_temp(collapsed_groups_id, collapsed_groups));
         }
     } else {
         if let Some(key) = toggled {
@@ -558,15 +563,6 @@ pub fn ancestors_of(depths: &[u16], index: usize) -> Vec<usize> {
 
 /// Indentation per level of the tree, in points.
 const INDENT: f32 = 14.0;
-
-/// The indentation this frame: [`INDENT`], or less when the tree is deeper
-/// than the panel is wide. A robot's links hang under joints under links,
-/// twenty levels down to its hand, and at full indentation the names went
-/// off the right edge and left only the expanders to look at.
-fn indent(ui: &Ui) -> f32 {
-    ui.data(|d| d.get_temp(egui::Id::new("outliner-indent")))
-        .unwrap_or(INDENT)
-}
 
 /// Room kept for a row's name, eye and expander, in points.
 const ROW_ROOM: f32 = 170.0;
@@ -625,26 +621,25 @@ fn rename_field(ui: &mut Ui, text: &mut String) -> Option<bool> {
     None
 }
 
+fn normalize_nonempty_name(raw: &str) -> Option<String> {
+    let normalized = kreate_i18n::normalize(raw.trim());
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
 fn draw_root(ui: &mut Ui, catalog: &Catalog, queue: &mut CommandQueue) -> Option<bool> {
     let mut expand_all = None;
     let row_resp = ui
         .horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
             collection_icon(ui, rect);
-            let response = ui.label(
+            ui.label(
                 egui::RichText::new(catalog.format("outliner-scene-collection", TextKind::Ui, &[]))
                     .strong(),
             );
-            // Dropped on the scene: out of any collection.
-            drop_highlight(ui, &response);
-            if let Some(dragged) = response.dnd_release_payload::<DraggedObjects>() {
-                for id in &dragged.0 {
-                    queue.push(Command::MoveObjectToCollection {
-                        object: *id,
-                        collection: String::new(),
-                    });
-                }
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if root_icon_button(
                     ui,
@@ -730,13 +725,14 @@ fn draw_collection_row(
     catalog: &Catalog,
     group: &OutlinerGroup,
     open: bool,
+    indent_px: f32,
     queue: &mut CommandQueue,
     renaming: &mut Option<Renaming>,
 ) -> bool {
     let mut toggled = false;
     let row_resp = ui
         .horizontal(|ui| {
-            ui.add_space(indent(ui).max(12.0) - 12.0);
+            ui.add_space(indent_px.max(12.0) - 12.0);
             let (chevron, chev_resp) =
                 ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::click());
             paint_chevron(ui, chevron, open, chev_resp.hovered());
@@ -756,19 +752,18 @@ fn draw_collection_row(
             if let Some(text) = typing {
                 if let Some(keep) = rename_field(ui, text) {
                     if keep {
-                        let mut params = kreate_reflect::PropertyMap::new();
-                        params.set(
-                            "name",
-                            kreate_reflect::PropertyValue::Text(group.name.clone()),
-                        );
-                        params.set(
-                            "new_name",
-                            kreate_reflect::PropertyValue::Text(text.clone()),
-                        );
-                        queue.push(Command::RunOperator {
-                            op_id: "collection.rename".into(),
-                            params,
-                        });
+                        if let Some(clean) = normalize_nonempty_name(text) {
+                            let mut params = kreate_reflect::PropertyMap::new();
+                            params.set(
+                                "name",
+                                kreate_reflect::PropertyValue::Text(group.name.clone()),
+                            );
+                            params.set("new_name", kreate_reflect::PropertyValue::Text(clean));
+                            queue.push(Command::RunOperator {
+                                op_id: "collection.rename".into(),
+                                params,
+                            });
+                        }
                     }
                     *renaming = None;
                 }
@@ -780,16 +775,6 @@ fn draw_collection_row(
                 let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
                 if response.double_clicked() {
                     *renaming = Some(Renaming::Collection(group.name.clone(), group.name.clone()));
-                }
-                // Dropped on a collection: into it, as Blender's.
-                drop_highlight(ui, &response);
-                if let Some(dragged) = response.dnd_release_payload::<DraggedObjects>() {
-                    for id in &dragged.0 {
-                        queue.push(Command::MoveObjectToCollection {
-                            object: *id,
-                            collection: group.name.clone(),
-                        });
-                    }
                 }
                 // Blender's right-click on a collection: rename it, or take it
                 // away and leave what was in it in the scene.
@@ -873,6 +858,7 @@ fn draw_object_row(
     vis_index: usize,
     row: &OutlinerRow,
     open: bool,
+    indent_px: f32,
     queue: &mut CommandQueue,
     renaming: &mut Option<Renaming>,
 ) -> bool {
@@ -882,7 +868,7 @@ fn draw_object_row(
     let behind = ui.painter().add(egui::Shape::Noop);
     let mut name_hovered = false;
     let drawn = ui.horizontal(|ui| {
-        ui.add_space(indent(ui) * (row.depth as f32 + 1.0));
+        ui.add_space(indent_px * (row.depth as f32 + 1.0));
 
         // The expander: a chevron when there is something to open, a gap the
         // same width when there is not, so the icons line up.
@@ -922,23 +908,41 @@ fn draw_object_row(
         if let Some(text) = typing {
             if let Some(keep) = rename_field(ui, text) {
                 if keep {
-                    // The rename acts on the active object, which the click
-                    // that began this made this one.
-                    let mut params = kreate_reflect::PropertyMap::new();
-                    params.set("name", kreate_reflect::PropertyValue::Text(text.clone()));
-                    queue.push(Command::RunOperator {
-                        op_id: "object.rename".into(),
-                        params,
-                    });
+                    if let Some(clean) = normalize_nonempty_name(text) {
+                        // The rename acts on the active object, which the click
+                        // that began this made this one.
+                        let mut params = kreate_reflect::PropertyMap::new();
+                        params.set("name", kreate_reflect::PropertyValue::Text(clean));
+                        queue.push(Command::RunOperator {
+                            op_id: "object.rename".into(),
+                            params,
+                        });
+                    }
                 }
                 *renaming = None;
             }
         } else {
-            let response = ui.add(
-                egui::Button::new(label)
-                    .frame(false)
-                    .sense(egui::Sense::click_and_drag()),
-            );
+            let badge_reserve = if row.mesh_users > 1 { 34.0 } else { 0.0 };
+            let name_w = (ui.available_width() - 24.0 - badge_reserve).max(40.0);
+            let (hit_rect, response) =
+                ui.allocate_exact_size(egui::vec2(name_w, 18.0), egui::Sense::click_and_drag());
+            if ui.is_rect_visible(hit_rect) {
+                let galley = egui::WidgetText::from(label).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    hit_rect.width(),
+                    egui::TextStyle::Body,
+                );
+                let text_pos = egui::pos2(
+                    hit_rect.left() + 2.0,
+                    hit_rect.center().y - galley.size().y * 0.5,
+                );
+                ui.painter().with_clip_rect(hit_rect).galley(
+                    text_pos,
+                    galley,
+                    ui.visuals().text_color(),
+                );
+            }
             name_hovered = response.hovered();
             // Drag the name onto another to parent it there, or onto a
             // collection's heading to move it in — Blender's outliner.
@@ -950,17 +954,6 @@ fn draw_object_row(
                     DraggedObjects(vec![row.id])
                 };
                 response.dnd_set_drag_payload(payload);
-            }
-            drop_highlight(ui, &response);
-            if let Some(dragged) = response.dnd_release_payload::<DraggedObjects>() {
-                for id in &dragged.0 {
-                    if *id != row.id {
-                        queue.push(Command::ParentObject {
-                            child: *id,
-                            parent: row.id,
-                        });
-                    }
-                }
             }
             if response.clicked() {
                 let modifiers = ui.input(|i| ClickModifiers {
@@ -1152,17 +1145,17 @@ fn draw_object_row(
         );
     }
     if row.depth > 0 {
-        paint_tree_guides(ui, full_rect, row.depth);
+        paint_tree_guides(ui, full_rect, row.depth, indent_px);
     }
     toggled
 }
 
 /// The datablock under an expanded object: what it is made of.
-fn draw_data_row(ui: &mut Ui, catalog: &Catalog, row: &OutlinerRow) {
+fn draw_data_row(ui: &mut Ui, catalog: &Catalog, row: &OutlinerRow, indent_px: f32) {
     let Some(name) = &row.data_name else { return };
     let resp = ui
         .horizontal(|ui| {
-            ui.add_space(indent(ui) * (row.depth as f32 + 2.0) + 12.0);
+            ui.add_space(indent_px * (row.depth as f32 + 2.0) + 12.0);
             let (icon_rect, _) =
                 ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
             object_icon(ui, row.kind, icon_rect, true);
@@ -1180,17 +1173,17 @@ fn draw_data_row(ui: &mut Ui, catalog: &Catalog, row: &OutlinerRow) {
         })
         .response;
     let full_rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), resp.rect.y_range());
-    paint_tree_guides(ui, full_rect, row.depth + 1);
+    paint_tree_guides(ui, full_rect, row.depth + 1, indent_px);
 }
 
 /// One material slot under an expanded object.
-fn draw_material_row(ui: &mut Ui, row: &OutlinerRow, slot: usize) {
+fn draw_material_row(ui: &mut Ui, row: &OutlinerRow, slot: usize, indent_px: f32) {
     let Some(name) = row.materials.get(slot) else {
         return;
     };
     let resp = ui
         .horizontal(|ui| {
-            ui.add_space(indent(ui) * (row.depth as f32 + 3.0) + 12.0);
+            ui.add_space(indent_px * (row.depth as f32 + 3.0) + 12.0);
             let theme = crate::theme::from_ui(ui);
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
             // The material's sphere, the same mark the properties tab wears.
@@ -1200,19 +1193,25 @@ fn draw_material_row(ui: &mut Ui, row: &OutlinerRow, slot: usize) {
         })
         .response;
     let full_rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), resp.rect.y_range());
-    paint_tree_guides(ui, full_rect, row.depth + 2);
+    paint_tree_guides(ui, full_rect, row.depth + 2, indent_px);
 }
 
 /// One bone under an expanded armature. A click selects it, as a click on
 /// the bone in the viewport would.
-fn draw_bone_row(ui: &mut Ui, row: &OutlinerRow, bone: usize, queue: &mut CommandQueue) {
+fn draw_bone_row(
+    ui: &mut Ui,
+    row: &OutlinerRow,
+    bone: usize,
+    indent_px: f32,
+    queue: &mut CommandQueue,
+) {
     let Some((name, depth, selected)) = row.bones.get(bone) else {
         return;
     };
     let behind = ui.painter().add(egui::Shape::Noop);
     let resp = ui
         .horizontal(|ui| {
-            ui.add_space(indent(ui) * (row.depth as f32 + 3.0 + *depth as f32) + 12.0);
+            ui.add_space(indent_px * (row.depth as f32 + 3.0 + *depth as f32) + 12.0);
             let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
             object_icon(ui, RowKind::Armature, rect, true);
             if ui.add(egui::Button::new(name).frame(false)).clicked() {
@@ -1233,7 +1232,7 @@ fn draw_bone_row(ui: &mut Ui, row: &OutlinerRow, bone: usize, queue: &mut Comman
             egui::Shape::rect_filled(full_rect, 4.0, theme.accent_wash),
         );
     }
-    paint_tree_guides(ui, full_rect, row.depth + 2 + *depth);
+    paint_tree_guides(ui, full_rect, row.depth + 2 + *depth, indent_px);
 }
 
 /// Compact vector icon button used in the outliner Scene Collection root row.
@@ -1259,9 +1258,8 @@ fn root_icon_button(
 }
 
 /// Subtle vertical hierarchy guide lines aligned under each ancestor indent level.
-fn paint_tree_guides(ui: &Ui, row_rect: egui::Rect, levels: usize) {
+fn paint_tree_guides(ui: &Ui, row_rect: egui::Rect, levels: usize, step: f32) {
     let theme = crate::theme::from_ui(ui);
-    let step = indent(ui);
     let stroke = egui::Stroke::new(1.0, theme.border.gamma_multiply(0.85));
     let painter = ui.painter();
     for d in 1..=levels {

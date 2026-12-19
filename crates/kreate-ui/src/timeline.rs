@@ -224,7 +224,11 @@ pub fn timeline(
             ui.separator();
             let mut frame = view.frame.round() as i32;
             if ui
-                .add(egui::DragValue::new(&mut frame).speed(0.25))
+                .add(
+                    egui::DragValue::new(&mut frame)
+                        .speed(0.25)
+                        .update_while_editing(false),
+                )
                 .changed()
             {
                 out.push(TimelineEdit::SetFrame(frame as f64));
@@ -232,12 +236,17 @@ pub fn timeline(
             ui.separator();
             let (mut start, mut end) = (view.start, view.end);
             ui.label(&text.start);
-            let a = ui.add(egui::DragValue::new(&mut start).speed(0.25));
+            let a = ui.add(
+                egui::DragValue::new(&mut start)
+                    .speed(0.25)
+                    .update_while_editing(false),
+            );
             ui.label(&text.end);
             let b = ui.add(
                 egui::DragValue::new(&mut end)
                     .speed(0.25)
-                    .range(start + 1..=i32::MAX),
+                    .range(start + 1..=i32::MAX)
+                    .update_while_editing(false),
             );
             if a.changed() || b.changed() {
                 out.push(TimelineEdit::SetRange {

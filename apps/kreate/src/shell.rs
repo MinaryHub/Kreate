@@ -527,6 +527,10 @@ pub struct ShellState {
     pub prefs_tab: u8,
     /// Pending workspace delete confirmation index (two-click guard).
     pub workspace_delete_confirm: Option<usize>,
+    /// Interface control density (`Compact` or `Comfortable`).
+    pub density: kreate_ui::Density,
+    /// File currently hovered over the window during an OS drag-and-drop.
+    pub hovered_file: Option<std::path::PathBuf>,
     /// The sketch being drawn, as the sketch tools see it, for the overlay:
     /// see [`SketchView`]. `None` outside sketch mode.
     pub sketch_view: Option<SketchView>,
@@ -1231,6 +1235,8 @@ impl Default for ShellState {
             scale_lock: false,
             prefs_tab: 0,
             workspace_delete_confirm: None,
+            density: kreate_ui::Density::default(),
+            hovered_file: None,
             sketch_view: None,
             length_unit: 0.001,
             sketch_lines: Vec::new(),
@@ -1361,7 +1367,7 @@ impl ShellState {
     /// Whether a search box or a pie has the keyboard. While one does, keys
     /// are its — and `Escape` closes it rather than doing anything else.
     pub fn overlay_open(&self) -> bool {
-        self.palette.open || self.pie.open.is_some()
+        self.palette.open || self.pie.open.is_some() || self.context_menu.at.is_some()
     }
 }
 
@@ -2428,6 +2434,7 @@ struct Labels {
     param_hint: String,
     world_image: String,
     duplicate: String,
+    duplicate_linked: String,
     object_copy: String,
     object_paste: String,
     delete: String,
@@ -2845,6 +2852,7 @@ impl Labels {
             param_hint: t("param-hint"),
             world_image: t("world-image"),
             duplicate: t("menu-duplicate"),
+            duplicate_linked: t("menu-duplicate-linked"),
             object_copy: t("object-copy"),
             object_paste: t("object-paste"),
             delete: t("menu-delete"),
@@ -3025,6 +3033,63 @@ pub fn draw(
         );
         draw_search(ui, state, &l, history, mode);
         draw_pie(ui, state, &l, doc, mode);
+        draw_rename(ui, state);
+        if !state.recoverable.is_empty() || state.autosave_error.is_some() {
+            let top_y = state.safe_insets[1] + 8.0;
+            let theme = kreate_ui::theme::from_ui(ui);
+            let banner = egui::Area::new(egui::Id::new("phone-recovery-banner"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(theme.raised)
+                        .stroke(egui::Stroke::new(1.0, theme.warn_color()))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(latest_path) =
+                                    state.recoverable.first().map(|r| r.path.clone())
+                                {
+                                    let restore = ui.add(
+                                        egui::Button::new(
+                                            egui::RichText::new(
+                                                state.catalog.get("recover-banner-restore"),
+                                            )
+                                            .color(theme.accent)
+                                            .strong(),
+                                        )
+                                        .stroke(egui::Stroke::new(1.0, theme.accent)),
+                                    );
+                                    if restore.clicked() {
+                                        state
+                                            .queue
+                                            .push(Command::RecoverDocument { path: latest_path });
+                                    }
+                                }
+                                if let Some(err) = state.autosave_error.clone() {
+                                    let warn = theme.warn_color();
+                                    let badge = ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(
+                                                    state.catalog.get("autosave-failed-badge"),
+                                                )
+                                                .color(warn)
+                                                .strong(),
+                                            )
+                                            .stroke(egui::Stroke::new(1.0, warn)),
+                                        )
+                                        .on_hover_text(err);
+                                    if badge.clicked() {
+                                        state.autosave_error = None;
+                                    }
+                                }
+                            });
+                        });
+                });
+            state.viewport_blockers.push(banner.response.rect);
+        }
         draw_toasts(ui, state);
         return rect;
     }
@@ -3881,13 +3946,80 @@ fn draw_search(
     if !state.palette.open {
         return;
     }
-    let entries = flatten(&searchable_menus_with_labels(
+    let mut entries = flatten(&searchable_menus_with_labels(
         l,
         mode,
         state.select_mode,
         history.can_undo(),
         history.can_redo(),
     ));
+    let mut push_core = |path: &str, id: &'static str, label: String, run: Run| {
+        if !entries.iter().any(|(_, e)| e.id == id) {
+            entries.push((path.to_string(), MenuEntry::new(id, &label, run)));
+        }
+    };
+    let view_path = l.menu_view.clone();
+    for (id, key, tag) in [
+        ("mode.object", "mode-object", "object"),
+        ("mode.edit", "mode-edit", "edit"),
+        ("mode.sculpt", "mode-sculpt", "sculpt"),
+        ("mode.sketch", "mode-sketch", "sketch"),
+    ] {
+        push_core(
+            &view_path,
+            id,
+            state.catalog.get(key),
+            Run::Command(Command::SetMode(tag.into())),
+        );
+    }
+    for (id, label, shading) in [
+        (
+            "view.shading_wireframe",
+            &l.shading_wireframe,
+            kreate_render::ShadingMode::Wireframe,
+        ),
+        (
+            "view.shading_material",
+            &l.shading_material,
+            kreate_render::ShadingMode::Material,
+        ),
+        (
+            "view.shading_rendered",
+            &l.shading_rendered,
+            kreate_render::ShadingMode::Rendered,
+        ),
+    ] {
+        push_core(
+            &view_path,
+            id,
+            label.clone(),
+            Run::Command(Command::SetShading(shading)),
+        );
+    }
+    push_core(
+        &view_path,
+        "view.toggle_xray",
+        l.overlay_xray.clone(),
+        dispatch("view.toggle_xray"),
+    );
+    push_core(
+        &view_path,
+        "view.toggle_grid",
+        l.overlay_grid.clone(),
+        dispatch("view.toggle_grid"),
+    );
+    push_core(
+        &view_path,
+        "view.toggle_face_orientation",
+        l.overlay_face_orientation.clone(),
+        dispatch("view.toggle_face_orientation"),
+    );
+    push_core(
+        &view_path,
+        "edit.adjust_last",
+        state.catalog.get("adjust-edit"),
+        dispatch("edit.adjust_last"),
+    );
     let items: Vec<kreate_ui::command_palette::PaletteItem> = entries
         .iter()
         .map(|(path, e)| {
@@ -4555,7 +4687,53 @@ fn draw_area(
                             });
                         });
                     let query = state.outliner_search.trim().to_lowercase();
-                    if query.is_empty() {
+                    if query.is_empty() && order.ids().is_empty() {
+                        ui.add_space(16.0);
+                        let theme = kreate_ui::theme::from_ui(ui);
+                        egui::Frame::new()
+                            .fill(theme.raised)
+                            .stroke(egui::Stroke::new(1.0, theme.border))
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::symmetric(14, 14))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width()).max(80.0));
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            state.catalog.get("outliner-empty-hint"),
+                                        )
+                                        .color(theme.text_dim),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let on_accent = if theme.dark() {
+                                            egui::Color32::from_rgb(16, 18, 22)
+                                        } else {
+                                            egui::Color32::WHITE
+                                        };
+                                        let add_btn = egui::Button::new(
+                                            egui::RichText::new(
+                                                state.catalog.get("outliner-empty-add-cube"),
+                                            )
+                                            .strong()
+                                            .color(on_accent),
+                                        )
+                                        .fill(theme.accent)
+                                        .stroke(egui::Stroke::new(1.0, theme.accent))
+                                        .corner_radius(5);
+                                        if ui.add(add_btn).clicked() {
+                                            state
+                                                .queue
+                                                .run("mesh.primitive_cube_add", PropertyMap::new());
+                                        }
+                                        if ui.button(state.catalog.get("welcome-sample")).clicked()
+                                        {
+                                            state.queue.push(Command::OpenSample);
+                                        }
+                                    });
+                                });
+                            });
+                    } else if query.is_empty() {
                         kreate_ui::outliner(
                             ui,
                             &state.catalog,
@@ -5123,12 +5301,11 @@ fn header_right_width(ui: &Ui, state: &ShellState, l: &Labels) -> f32 {
             .x
     };
     let button = |text: &str| text_width(text) + spacing.button_padding.x * 2.0;
-    // Four shading buttons at two points apart, a separator, Overlays, and
-    // the exposure when it is shown, each followed by the row's item spacing.
-    // Four since Wireframe joined them: counted as three, the menus were given
-    // one button's width too many and ran under Overlays.
+    // Three shading buttons at two points apart (Wireframe, Material, Rendered),
+    // a separator, Overlays, and the exposure when it is shown, each followed by
+    // the row's item spacing.
     let icon = 14.0 + spacing.button_padding.x * 2.0;
-    let mut width = icon * 4.0 + 2.0 * 3.0 + spacing.item_spacing.x;
+    let mut width = icon * 3.0 + 2.0 * 2.0 + spacing.item_spacing.x;
     width += spacing.item_spacing.x * 2.0 + 1.0; // the separator
     width += button(&l.overlays) + spacing.item_spacing.x;
     if state.view_status.shading == kreate_render::ShadingMode::Rendered {
@@ -6754,6 +6931,14 @@ fn object_nodes(l: &Labels) -> Vec<MenuNode> {
             MenuEntry::new(
                 "object.duplicate",
                 &l.duplicate,
+                op("object.duplicate", &[("linked", V::Bool(false))]),
+            )
+            .variant("linked", V::Bool(false)),
+        ),
+        MenuNode::Entry(
+            MenuEntry::new(
+                "object.duplicate",
+                &l.duplicate_linked,
                 op("object.duplicate", &[("linked", V::Bool(true))]),
             )
             .variant("linked", V::Bool(true)),
@@ -7145,6 +7330,46 @@ fn draw_viewport(
     draw_nav_gizmo(ui, state, gizmo_room);
     draw_context_menu(ui, state, rect);
     draw_imports(ui, state, rect);
+    if let Some(path) = &state.hovered_file {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        let label = state.catalog.format(
+            "drop-file-overlay",
+            TextKind::Ui,
+            &[("name", name.as_str())],
+        );
+        let theme = kreate_ui::theme::from_ui(ui);
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(
+            rect,
+            0.0,
+            egui::Color32::from_black_alpha(if theme.dark() { 110 } else { 72 }),
+        );
+        let inner = rect.shrink(14.0);
+        painter.rect_stroke(
+            inner,
+            10.0,
+            egui::Stroke::new(2.0, theme.accent),
+            egui::StrokeKind::Inside,
+        );
+        let galley = painter.layout_no_wrap(
+            label,
+            egui::TextStyle::Heading.resolve(ui.style()),
+            theme.text,
+        );
+        let pill_rect =
+            egui::Rect::from_center_size(rect.center(), galley.size() + egui::vec2(36.0, 20.0));
+        painter.rect_filled(pill_rect, 8.0, theme.raised.gamma_multiply(0.95));
+        painter.rect_stroke(
+            pill_rect,
+            8.0,
+            egui::Stroke::new(1.5, theme.accent),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(pill_rect.center() - galley.size() * 0.5, galley, theme.text);
+    }
 }
 
 /// The first start's card: what Kreate does, recent files, quick start actions
@@ -7467,18 +7692,34 @@ fn draw_toasts(ui: &mut Ui, state: &mut ShellState) {
         return;
     }
     let now = std::time::Instant::now();
+    let hover_id = egui::Id::new("kreate-toasts-hovered");
+    let was_hovered: bool = ui.ctx().data(|d| d.get_temp(hover_id)).unwrap_or(false);
+    if was_hovered {
+        let dt = ui.ctx().input(|i| i.unstable_dt).clamp(0.0, 0.25);
+        let pause = std::time::Duration::from_secs_f32(dt);
+        for t in &mut state.toasts {
+            t.created = (t.created + pause).min(now);
+        }
+    }
     state.toasts.retain(|t| {
         let ttl = if t.is_error { 6.5 } else { 4.2 };
         now.duration_since(t.created).as_secs_f32() < ttl
     });
     if state.toasts.is_empty() {
+        ui.ctx().data_mut(|d| d.insert_temp(hover_id, false));
         return;
     }
     let theme = kreate_ui::theme::from_ui(ui);
+    let bottom_offset =
+        34.0 + state.safe_insets[3].max(state.ime_inset) + if state.phone { 96.0 } else { 0.0 };
     let mut dismiss: Option<usize> = None;
+    let mut any_hovered = false;
     let area = egui::Area::new(egui::Id::new("kreate-toasts"))
         .order(egui::Order::Foreground)
-        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -34.0))
+        .anchor(
+            egui::Align2::RIGHT_BOTTOM,
+            egui::vec2(-12.0, -bottom_offset),
+        )
         .show(ui.ctx(), |ui| {
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Max), |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
@@ -7493,12 +7734,12 @@ fn draw_toasts(ui: &mut Ui, state: &mut ShellState) {
                         theme.raised.gamma_multiply(0.96 * alpha)
                     };
                     let status_color = if toast.is_error {
-                        theme.axis_x.gamma_multiply(alpha)
+                        theme.error_color().gamma_multiply(alpha)
                     } else {
                         theme.accent.gamma_multiply(alpha)
                     };
                     let border = if toast.is_error {
-                        theme.axis_x.gamma_multiply(0.85 * alpha)
+                        theme.error_color().gamma_multiply(0.85 * alpha)
                     } else {
                         theme.accent.gamma_multiply(0.70 * alpha)
                     };
@@ -7558,11 +7799,13 @@ fn draw_toasts(ui: &mut Ui, state: &mut ShellState) {
                                         .wrap()
                                         .sense(egui::Sense::click()),
                                 );
-                                badge_resp.clicked() || text_resp.clicked()
+                                let hovered = badge_resp.hovered() || text_resp.hovered();
+                                (badge_resp.clicked() || text_resp.clicked(), hovered)
                             })
                             .inner
                         });
                     let card_rect = resp.response.rect;
+                    any_hovered |= resp.response.hovered() || resp.inner.1;
                     let bar_rect = egui::Rect::from_min_max(
                         card_rect.min,
                         egui::pos2(
@@ -7580,12 +7823,18 @@ fn draw_toasts(ui: &mut Ui, state: &mut ShellState) {
                         },
                         status_color,
                     );
-                    if resp.response.clicked() || resp.inner {
+                    if resp.response.clicked() || resp.inner.0 {
                         dismiss = Some(idx);
                     }
                 }
             });
         });
+    any_hovered |= ui.ctx().input(|i| {
+        i.pointer
+            .hover_pos()
+            .is_some_and(|p| area.response.rect.contains(p))
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(hover_id, any_hovered));
     state.viewport_blockers.push(area.response.rect);
     if let Some(idx) = dismiss {
         if idx < state.toasts.len() {
@@ -7731,9 +7980,12 @@ fn draw_rename(ui: &mut egui::Ui, state: &mut ShellState) {
     state.viewport_blockers.push(shown.response.rect);
     if let Some(keep) = done {
         if keep {
-            let mut params = PropertyMap::new();
-            params.set("name", kreate_reflect::PropertyValue::Text(text.clone()));
-            state.queue.run("object.rename", params);
+            let clean = kreate_i18n::normalize(text.trim());
+            if !clean.is_empty() {
+                let mut params = PropertyMap::new();
+                params.set("name", kreate_reflect::PropertyValue::Text(clean));
+                state.queue.run("object.rename", params);
+            }
         }
         state.rename = None;
     }
@@ -8781,7 +9033,7 @@ fn draw_mesh_check_panel(ui: &mut Ui, state: &mut ShellState, doc: &Document, ob
                     if fits {
                         ui.weak(msg);
                     } else {
-                        ui.colored_label(egui::Color32::from_rgb(235, 110, 80), msg);
+                        ui.colored_label(kreate_ui::theme::from_ui(ui).warn_color(), msg);
                     }
                 }
             }
@@ -9333,76 +9585,135 @@ fn draw_shortcuts_window(ctx: &egui::Context, state: &mut ShellState) {
     if !state.shortcuts_open {
         return;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.shortcuts_open = false;
-        return;
+    let search_id = egui::Id::new("kreate-shortcuts-search");
+    let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    if escape_pressed {
+        let search_focused = ctx.memory(|m| m.has_focus(search_id));
+        if !state.shortcuts_query.is_empty() {
+            state.shortcuts_query.clear();
+        } else if search_focused {
+            ctx.memory_mut(|m| m.surrender_focus(search_id));
+        } else {
+            state.shortcuts_open = false;
+            return;
+        }
     }
     let title = state.catalog.get("shortcuts-title");
     let search_hint = state.catalog.get("shortcuts-search-hint");
     let close_label = state.catalog.get("welcome-close");
+    let empty_label = state.catalog.get("shortcuts-empty");
     let mut open = true;
     let resp = egui::Window::new(title)
         .id(egui::Id::new("kreate-shortcuts-window"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
+        .constrain_to(ctx.content_rect())
         .default_width(520.0)
         .default_height(460.0)
         .show(ctx, |ui| {
             let theme = kreate_ui::theme::from_ui(ui);
             ui.horizontal(|ui| {
+                let clear_w = if state.shortcuts_query.is_empty() {
+                    0.0
+                } else {
+                    28.0
+                };
                 ui.add(
                     egui::TextEdit::singleline(&mut state.shortcuts_query)
+                        .id(search_id)
                         .hint_text(&search_hint)
-                        .desired_width(ui.available_width() - 64.0),
+                        .desired_width((ui.available_width() - clear_w - 8.0).max(80.0)),
                 );
                 if !state.shortcuts_query.is_empty() && ui.button("×").clicked() {
                     state.shortcuts_query.clear();
                 }
             });
             ui.separator();
-            let q = state.shortcuts_query.trim().to_ascii_lowercase();
+            let raw_q = kreate_i18n::normalize(state.shortcuts_query.trim());
+            let q_lower = raw_q.to_lowercase();
+            let q_2beol = kreate_i18n::to_2beolsik_keys(&raw_q);
             let mut entries: Vec<_> = state
                 .command_info
                 .iter()
                 .filter(|(_, info)| !info.shortcut.is_empty())
                 .filter(|(id, info)| {
-                    if q.is_empty() {
+                    if q_lower.is_empty() {
                         return true;
                     }
-                    info.name.to_ascii_lowercase().contains(&q)
-                        || info.shortcut.to_ascii_lowercase().contains(&q)
-                        || id.to_ascii_lowercase().contains(&q)
+                    matches_outliner_query(&info.name, &q_lower)
+                        || info.shortcut.to_ascii_lowercase().contains(&q_lower)
+                        || id.to_ascii_lowercase().contains(&q_lower)
+                        || (!q_2beol.is_empty()
+                            && (info.shortcut.to_ascii_lowercase().contains(&q_2beol)
+                                || id.to_ascii_lowercase().contains(&q_2beol)))
                 })
                 .collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
+            fn category_of(id: &str) -> &str {
+                id.split('.').next().unwrap_or("other")
+            }
+            entries.sort_by(|a, b| category_of(a.0).cmp(category_of(b.0)).then(a.0.cmp(b.0)));
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .max_height(360.0)
                 .show(ui, |ui| {
-                    egui::Grid::new("shortcuts-grid")
-                        .num_columns(2)
-                        .striped(true)
-                        .spacing([16.0, 4.0])
-                        .show(ui, |ui| {
-                            for (_, info) in &entries {
-                                egui::Frame::new()
-                                    .fill(theme.sunken)
-                                    .stroke(egui::Stroke::new(1.0, theme.border))
-                                    .corner_radius(4.0)
-                                    .inner_margin(egui::Margin::symmetric(6, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            egui::RichText::new(&info.shortcut)
-                                                .monospace()
-                                                .strong()
-                                                .color(theme.text),
-                                        );
-                                    });
-                                ui.label(&info.name);
-                                ui.end_row();
-                            }
+                    if entries.is_empty() {
+                        ui.add_space(12.0);
+                        ui.vertical_centered(|ui| {
+                            ui.weak(&empty_label);
                         });
+                        return;
+                    }
+                    let mut current_cat: Option<&str> = None;
+                    let mut group_items: Vec<(&str, &str)> = Vec::new();
+                    let flush = |ui: &mut Ui, cat: &str, items: &[(&str, &str)]| {
+                        let mut chars = cat.chars();
+                        let heading = match chars.next() {
+                            Some(first) => {
+                                format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+                            }
+                            None => cat.to_string(),
+                        };
+                        kreate_ui::context_menu::menu_section_header(ui, &heading);
+                        egui::Grid::new(("shortcuts-grid", cat))
+                            .num_columns(2)
+                            .striped(true)
+                            .spacing([16.0, 4.0])
+                            .show(ui, |ui| {
+                                for (shortcut, name) in items {
+                                    egui::Frame::new()
+                                        .fill(theme.sunken)
+                                        .stroke(egui::Stroke::new(1.0, theme.border))
+                                        .corner_radius(4.0)
+                                        .inner_margin(egui::Margin::symmetric(6, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(*shortcut)
+                                                    .monospace()
+                                                    .strong()
+                                                    .color(theme.text),
+                                            );
+                                        });
+                                    ui.label(*name);
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(4.0);
+                    };
+                    for (id, info) in &entries {
+                        let cat = category_of(id);
+                        if current_cat != Some(cat) {
+                            if let Some(prev) = current_cat {
+                                flush(ui, prev, &group_items);
+                                group_items.clear();
+                            }
+                            current_cat = Some(cat);
+                        }
+                        group_items.push((info.shortcut.as_str(), info.name.as_str()));
+                    }
+                    if let Some(last) = current_cat {
+                        flush(ui, last, &group_items);
+                    }
                 });
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -10167,7 +10478,7 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
     let shown = egui::vec2(result.size.0 as f32 * fit, result.size.1 as f32 * fit);
     let mut save_clicked = false;
     let mut copy_clicked = false;
-    egui::Window::new(&l.render_result_title)
+    let win = egui::Window::new(&l.render_result_title)
         .id(egui::Id::new("render-result"))
         .open(&mut open)
         .collapsible(false)
@@ -10254,8 +10565,15 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
             if resp.hovered() {
                 let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
                 if scroll.abs() > 0.1 {
+                    let old_zoom = result.zoom.max(0.01);
                     let factor = (1.0 + scroll * 0.0025).clamp(0.75, 1.33);
-                    result.zoom = (result.zoom * factor).clamp(0.25, 8.0);
+                    let new_zoom = (old_zoom * factor).clamp(0.25, 8.0);
+                    let ratio = new_zoom / old_zoom;
+                    if let Some(pos) = resp.hover_pos() {
+                        let cursor_off = pos - (rect.center() + result.pan);
+                        result.pan -= cursor_off * (ratio - 1.0);
+                    }
+                    result.zoom = new_zoom;
                 }
             }
             if resp.dragged() {
@@ -10392,6 +10710,9 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
                     ));
             }
         });
+    if let Some(win) = win {
+        state.viewport_blockers.push(win.response.rect);
+    }
     if save_clicked {
         state.queue.push(Command::SaveRenderAs);
     }
@@ -12744,7 +13065,7 @@ fn draw_geometry_editor(
     };
     let mut editor = state.node_views.remove(&area).unwrap_or_default();
     editor.showing(graph_key(("geometry", doc.selection.active)));
-    editor.plain = false;
+    editor.plain = true;
     let mut asked = false;
     let edits = kreate_ui::node_editor(ui, view.as_ref(), &mut editor, &text, &mut asked);
     state.node_views.insert(area, editor);
@@ -13951,7 +14272,7 @@ fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
     let reset_label = state.catalog.get("workspace-reset-defaults");
     let rename_hint = state.catalog.get("workspace-rename-hint");
     let rename_id = ui.id().with("workspace-rename");
-    egui::ComboBox::from_id_salt("workspace")
+    let cb = egui::ComboBox::from_id_salt("workspace")
         .width(118.0)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .selected_text(egui::RichText::new(&current).strong())
@@ -14005,11 +14326,14 @@ fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
                     can_delete,
                     egui::Button::new(
                         egui::RichText::new(&del_confirm_label)
-                            .color(theme.axis_x)
+                            .color(theme.error_color())
                             .strong(),
                     )
-                    .fill(theme.axis_x.gamma_multiply(0.16))
-                    .stroke(egui::Stroke::new(1.0, theme.axis_x.gamma_multiply(0.55)))
+                    .fill(theme.error_color().gamma_multiply(0.16))
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        theme.error_color().gamma_multiply(0.55),
+                    ))
                     .corner_radius(4)
                     .min_size(egui::vec2(ui.available_width(), row_h)),
                 )
@@ -14042,6 +14366,9 @@ fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
                 ui.close();
             }
         });
+    if cb.inner.is_none() {
+        state.workspace_delete_confirm = None;
+    }
 }
 
 /// The edit-mode menus: Mesh, Edge and Face.
@@ -14523,8 +14850,18 @@ fn draw_tool_settings(
         .width(86.0)
         .selected_text(lit(gizmos[gizmo_idx].clone(), gizmo_idx != 0))
         .show_ui(ui, |ui| {
+            kreate_ui::context_menu::style_menu_popup(ui, state.touch);
             for (i, name) in gizmos.iter().enumerate() {
-                ui.selectable_value(&mut tools.transform_gizmo, i as u32, name.as_str());
+                if kreate_ui::context_menu::menu_choice_row(
+                    ui,
+                    name.as_str(),
+                    tools.transform_gizmo == i as u32,
+                    state.touch,
+                )
+                .clicked()
+                {
+                    tools.transform_gizmo = i as u32;
+                }
             }
         })
         .response
@@ -14533,14 +14870,31 @@ fn draw_tool_settings(
         .iter()
         .map(|m| get(state, m.label_key()))
         .collect();
+    let snap_on = tools.snap;
+    ui.toggle_value(&mut tools.snap, lit(get(state, "snap-toggle"), snap_on))
+        .on_hover_text(get(state, "snap-hint"));
+    let snap_mode_label = modes
+        .get(tools.snap_mode as usize)
+        .cloned()
+        .unwrap_or_default();
     egui::ComboBox::from_id_salt(("snap", area))
-        .width(56.0)
-        .selected_text(lit(get(state, "snap-toggle"), tools.snap))
+        .width(68.0)
+        .selected_text(lit(snap_mode_label, tools.snap))
         .show_ui(ui, |ui| {
+            kreate_ui::context_menu::style_menu_popup(ui, state.touch);
             ui.checkbox(&mut tools.snap, get(state, "snap-on"));
-            ui.separator();
+            kreate_ui::context_menu::menu_separator(ui);
             for (i, name) in modes.iter().enumerate() {
-                ui.selectable_value(&mut tools.snap_mode, i as u32, name.as_str());
+                if kreate_ui::context_menu::menu_choice_row(
+                    ui,
+                    name.as_str(),
+                    tools.snap_mode == i as u32,
+                    state.touch,
+                )
+                .clicked()
+                {
+                    tools.snap_mode = i as u32;
+                }
             }
         })
         .response
@@ -14552,18 +14906,38 @@ fn draw_tool_settings(
             .iter()
             .map(|c| get(state, &format!("falloff-{c}")))
             .collect();
+        let prop_on = tools.proportional;
+        ui.toggle_value(
+            &mut tools.proportional,
+            lit(get(state, "proportional-toggle"), prop_on),
+        )
+        .on_hover_text(get(state, "proportional-hint"));
+        let curve_label = curves
+            .get(tools.falloff as usize)
+            .cloned()
+            .unwrap_or_default();
         egui::ComboBox::from_id_salt(("proportional", area))
-            .width(88.0)
-            .selected_text(lit(get(state, "proportional-toggle"), tools.proportional))
+            .width(80.0)
+            .selected_text(lit(curve_label, tools.proportional))
             .show_ui(ui, |ui| {
+                kreate_ui::context_menu::style_menu_popup(ui, state.touch);
                 ui.checkbox(&mut tools.proportional, get(state, "proportional-on"));
                 ui.checkbox(
                     &mut tools.proportional_connected,
                     get(state, "proportional-connected"),
                 );
-                ui.separator();
+                kreate_ui::context_menu::menu_separator(ui);
                 for (i, name) in curves.iter().enumerate() {
-                    ui.selectable_value(&mut tools.falloff, i as u32, name.as_str());
+                    if kreate_ui::context_menu::menu_choice_row(
+                        ui,
+                        name.as_str(),
+                        tools.falloff == i as u32,
+                        state.touch,
+                    )
+                    .clicked()
+                    {
+                        tools.falloff = i as u32;
+                    }
                 }
             })
             .response
@@ -14963,15 +15337,16 @@ fn draw_modal_header(ui: &mut Ui, state: &ShellState, viewport: egui::Rect) {
     let left_bar_w = 3.5f32;
     let pad_left = 10.0 + left_bar_w;
     let pad_right = 11.0;
+    if viewport.height() < 36.0 || viewport.width() < 80.0 {
+        return;
+    }
+    let max_w = (viewport.width() - 12.0).max(80.0);
     let size = egui::vec2(
-        content_w + pad_left + pad_right,
+        (content_w + pad_left + pad_right).min(max_w),
         (max_h + 7.0).clamp(24.0, 28.0),
     );
     let top = viewport.top() + 10.0;
     let rect = egui::Rect::from_min_size(egui::pos2(viewport.center().x - size.x * 0.5, top), size);
-    if !viewport.contains_rect(rect) {
-        return;
-    }
 
     let radius = egui::CornerRadius::same(theme.radius.max(6));
     let shadow_color = egui::Color32::from_black_alpha(if theme.dark() { 72 } else { 28 });
@@ -15004,6 +15379,7 @@ fn draw_modal_header(ui: &mut Ui, state: &ShellState, viewport: egui::Rect) {
         egui::StrokeKind::Inside,
     );
 
+    let clip_painter = painter.with_clip_rect(rect.shrink2(egui::vec2(pad_right * 0.5, 0.0)));
     let mut x = rect.min.x + pad_left;
     let cy = rect.center().y;
     for (idx, seg) in segments.into_iter().enumerate() {
@@ -15013,7 +15389,7 @@ fn draw_modal_header(ui: &mut Ui, state: &ShellState, viewport: egui::Rect) {
         match seg {
             HudSegment::Text { galley, color } => {
                 let gsize = galley.size();
-                painter.galley(egui::pos2(x, cy - gsize.y * 0.5), galley, color);
+                clip_painter.galley(egui::pos2(x, cy - gsize.y * 0.5), galley, color);
                 x += gsize.x;
             }
             HudSegment::Capsule {
@@ -15029,14 +15405,14 @@ fn draw_modal_header(ui: &mut Ui, state: &ShellState, viewport: egui::Rect) {
                     egui::vec2(cap_w, height),
                 );
                 let cap_r = egui::CornerRadius::same(4);
-                painter.rect_filled(cap_rect, cap_r, theme.sunken);
-                painter.rect_stroke(
+                clip_painter.rect_filled(cap_rect, cap_r, theme.sunken);
+                clip_painter.rect_stroke(
                     cap_rect,
                     cap_r,
                     egui::Stroke::new(1.0, theme.border),
                     egui::StrokeKind::Inside,
                 );
-                painter.galley(egui::pos2(x + pad_x, cy - gsize.y * 0.5), galley, color);
+                clip_painter.galley(egui::pos2(x + pad_x, cy - gsize.y * 0.5), galley, color);
                 x += cap_w;
             }
         }
@@ -15063,7 +15439,7 @@ fn draw_nav_gizmo(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
     let centre = nav_gizmo::centre_for(viewport, radius);
     let balls = nav_gizmo::layout(state.camera_rotation, centre, radius);
 
-    state.gizmo_circle = Some((centre, radius));
+    state.gizmo_circle = Some((centre, radius + nav_gizmo::ball_radius(radius) + 4.0));
 
     let area = egui::Rect::from_center_size(centre, egui::Vec2::splat(radius * 2.2));
     let response = ui.interact(
@@ -16137,8 +16513,8 @@ fn draw_korchestra_panel(
             return;
         };
 
-        let warn_color = egui::Color32::from_rgb(235, 110, 90);
-        let ok_color = egui::Color32::from_rgb(100, 200, 130);
+        let warn_color = theme.warn_color();
+        let ok_color = theme.success_color();
 
         if twin.orphaned {
             ui.label(
@@ -18016,9 +18392,10 @@ fn draw_sketch_panel(ui: &mut Ui, state: &mut ShellState, object: &kreate_scene:
                         let mut shown = value * length.to_display;
                         let response = ui.add(
                             egui::DragValue::new(&mut shown)
-                                .speed(0.01 * length.to_display * 0.01)
+                                .speed((0.01 * length.to_display).max(0.005))
                                 .suffix(length.suffix)
-                                .max_decimals(length.decimals),
+                                .max_decimals(length.decimals)
+                                .update_while_editing(false),
                         );
                         if response.changed() {
                             let mut p = PropertyMap::new();
@@ -18030,8 +18407,12 @@ fn draw_sketch_panel(ui: &mut Ui, state: &mut ShellState, object: &kreate_scene:
                     }
                     kreate_scene::sketch::Constraint::Angle { value, .. } => {
                         let mut degrees = value.to_degrees();
-                        let response =
-                            ui.add(egui::DragValue::new(&mut degrees).speed(0.5).suffix("°"));
+                        let response = ui.add(
+                            egui::DragValue::new(&mut degrees)
+                                .speed(0.5)
+                                .suffix("°")
+                                .update_while_editing(false),
+                        );
                         if response.changed() {
                             let mut p = PropertyMap::new();
                             p.set("index", V::Int(i as i64));
@@ -18124,12 +18505,14 @@ fn draw_drawing_panel(ui: &mut Ui, state: &mut ShellState, d: &kreate_scene::dra
                 } else {
                     dim.value * length.to_display
                 };
-                let field = egui::DragValue::new(&mut shown).max_decimals(length.decimals);
+                let field = egui::DragValue::new(&mut shown)
+                    .max_decimals(length.decimals)
+                    .update_while_editing(false);
                 let field = if angle {
                     field.speed(0.5).suffix("°")
                 } else {
                     field
-                        .speed(0.01 * length.to_display * 0.01)
+                        .speed((0.01 * length.to_display).max(0.005))
                         .suffix(length.suffix)
                 };
                 let response = ui.add_enabled(dim.driving, field);
@@ -20656,7 +21039,7 @@ fn draw_app_bar_right(ui: &mut Ui, state: &mut ShellState, show_search_pill: boo
         }
     }
     if let Some(err) = state.autosave_error.clone() {
-        let warn = egui::Color32::from_rgb(235, 110, 80);
+        let warn = theme.warn_color();
         let badge = ui
             .add(
                 egui::Button::new(
@@ -20684,7 +21067,7 @@ fn draw_app_bar_right(ui: &mut Ui, state: &mut ShellState, show_search_pill: boo
             &[("count", count.as_str())],
         );
         let dot_color = if collab.live {
-            egui::Color32::from_rgb(0x4c, 0xd9, 0x64)
+            theme.success_color()
         } else {
             theme.info
         };
@@ -22847,9 +23230,10 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
     } else {
         " m"
     };
-    egui::Window::new(title)
+    let shown = egui::Window::new(title)
         .id(egui::Id::new("feature-edit"))
         .default_pos(egui::pos2(24.0, 226.0))
+        .constrain_to(ui.ctx().content_rect())
         .collapsible(false)
         .resizable(false)
         .show(ui.ctx(), |ui| {
@@ -23317,6 +23701,9 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
                 }
             });
         });
+    if let Some(shown) = shown {
+        state.viewport_blockers.push(shown.response.rect);
+    }
     if keep {
         state.feature_edit = Some(edit);
     }
@@ -23335,7 +23722,7 @@ fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
     // Placed below `draw_view_info` + statistics HUD so it never overlaps them.
     let anchor = viewport.min + egui::vec2(14.0, 96.0);
     let mut confirmed = false;
-    let mut cancelled = false;
+    let mut cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let shown = egui::Window::new(title)
         .id(egui::Id::new("fillet-float-dialog"))
         .default_pos(anchor)
@@ -23595,6 +23982,16 @@ fn translate_status_message(catalog: &Catalog, raw: &str) -> (String, bool) {
         "that does not look like an API key" => Some("status-msg-bad-api-key"),
         "Base URL must start with http:// or https://" => Some("status-msg-bad-base-url"),
         "the scene has no camera" => Some("status-msg-no-camera"),
+        "select faces to extrude" => Some("status-msg-select-faces-extrude"),
+        "new document" => Some("status-msg-new-document"),
+        "move done" => Some("status-msg-move-done"),
+        "move cancelled" => Some("status-msg-move-cancelled"),
+        "rotate done" => Some("status-msg-rotate-done"),
+        "rotate cancelled" => Some("status-msg-rotate-cancelled"),
+        "scale done" => Some("status-msg-scale-done"),
+        "scale cancelled" => Some("status-msg-scale-cancelled"),
+        "local view" => Some("status-msg-local-view"),
+        "circle select" => Some("status-msg-circle-select"),
         _ => None,
     };
     if let Some(k) = exact_key {
@@ -23617,8 +24014,14 @@ fn translate_status_message(catalog: &Catalog, raw: &str) -> (String, bool) {
     ] {
         if let Some(rest) = raw.strip_prefix(prefix) {
             if catalog.has(key) {
+                let target = rest.trim_end_matches('…');
+                let target = if key == "status-msg-cannot-open" {
+                    target.strip_suffix(" here").unwrap_or(target)
+                } else {
+                    target
+                };
                 return (
-                    catalog.format(key, TextKind::Ui, &[("target", rest.trim_end_matches('…'))]),
+                    catalog.format(key, TextKind::Ui, &[("target", target)]),
                     is_err,
                 );
             }
@@ -23650,24 +24053,20 @@ fn draw_preferences_contents(
         (3, "prefs-tab-keymap"),
         (4, "prefs-tab-korchestra"),
     ];
-    ui.horizontal_top(|ui| {
-        ui.vertical(|ui| {
-            ui.set_min_width(128.0);
-            ui.set_max_width(140.0);
+    let narrow = ui.available_width() < 420.0;
+    let draw_tabs_h = |ui: &mut Ui, state: &mut ShellState| {
+        ui.horizontal_wrapped(|ui| {
             for (id, key) in tabs {
                 let selected = state.prefs_tab == id;
                 let label = state.catalog.get(key);
-                if ui
-                    .add(
-                        egui::Button::selectable(selected, label).min_size(egui::vec2(124.0, 26.0)),
-                    )
-                    .clicked()
-                {
+                if ui.selectable_label(selected, label).clicked() {
                     state.prefs_tab = id;
                 }
             }
         });
         ui.separator();
+    };
+    let draw_body = |ui: &mut Ui, state: &mut ShellState| {
         ui.vertical(|ui| {
             ui.set_min_width((ui.available_width()).max(220.0));
             match state.prefs_tab {
@@ -23762,10 +24161,33 @@ fn draw_preferences_contents(
                                         && state.appearance != a
                                     {
                                         state.appearance = a;
-                                        kreate_ui::Theme::new(a, kreate_ui::Density::default())
-                                            .install(ui.ctx());
+                                        kreate_ui::Theme::new(a, state.density).install(ui.ctx());
                                         if let Some(path) = crate::prefs::interface_path() {
                                             let _ = crate::prefs::save_appearance(&path, a);
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(state.catalog.get("prefs-density"));
+                                for (d, key) in [
+                                    (kreate_ui::Density::Compact, "prefs-density-compact"),
+                                    (kreate_ui::Density::Comfortable, "prefs-density-comfortable"),
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            state.density == d,
+                                            state.catalog.get(key),
+                                        )
+                                        .clicked()
+                                        && state.density != d
+                                    {
+                                        state.density = d;
+                                        kreate_ui::Theme::new(state.appearance, d)
+                                            .install(ui.ctx());
+                                        if let Some(path) = crate::prefs::interface_path() {
+                                            let _ = crate::prefs::save_density(&path, d);
                                         }
                                     }
                                 }
@@ -23781,7 +24203,10 @@ fn draw_preferences_contents(
                                             (state.ui_scale - scale).abs() < 1e-3,
                                             label,
                                         )
-                                        .on_hover_text(state.catalog.get("prefs-ui-scale-desc"))
+                                        .on_hover_text(kreate_ui::text::wrap_tooltip(
+                                            ui,
+                                            &state.catalog.get("prefs-ui-scale-desc"),
+                                        ))
                                         .clicked()
                                     {
                                         state.ui_scale = scale;
@@ -23807,9 +24232,10 @@ fn draw_preferences_contents(
                                         &mut scale,
                                         crate::prefs::MIN_RESOLUTION_SCALE..=1.0,
                                     ))
-                                    .on_hover_text(
-                                        state.catalog.get("prefs-resolution-scale-desc"),
-                                    );
+                                    .on_hover_text(kreate_ui::text::wrap_tooltip(
+                                        ui,
+                                        &state.catalog.get("prefs-resolution-scale-desc"),
+                                    ));
                                 if resp.changed() {
                                     state.resolution_scale = scale;
                                 }
@@ -23829,7 +24255,10 @@ fn draw_preferences_contents(
                             let mut vt_changed = false;
                             ui.horizontal(|ui| {
                                 ui.label(state.catalog.get("prefs-view-transform"))
-                                    .on_hover_text(state.catalog.get("prefs-view-transform-desc"));
+                                    .on_hover_text(kreate_ui::text::wrap_tooltip(
+                                        ui,
+                                        &state.catalog.get("prefs-view-transform-desc"),
+                                    ));
                                 let current_label = state
                                     .catalog
                                     .get(&format!("view-transform-{}", state.view_transform.id()));
@@ -23857,7 +24286,10 @@ fn draw_preferences_contents(
                                     &mut state.trace_when_still,
                                     state.catalog.get("prefs-trace-when-still"),
                                 )
-                                .on_hover_text(state.catalog.get("prefs-trace-when-still-desc"))
+                                .on_hover_text(kreate_ui::text::wrap_tooltip(
+                                    ui,
+                                    &state.catalog.get("prefs-trace-when-still-desc"),
+                                ))
                                 .changed();
                             if vt_changed || still {
                                 if let Some(path) = crate::prefs::viewport_path() {
@@ -24047,7 +24479,33 @@ fn draw_preferences_contents(
                 }
             }
         });
-    });
+    };
+    if narrow {
+        draw_tabs_h(ui, state);
+        draw_body(ui, state);
+    } else {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_min_width(128.0);
+                ui.set_max_width(140.0);
+                for (id, key) in tabs {
+                    let selected = state.prefs_tab == id;
+                    let label = state.catalog.get(key);
+                    if ui
+                        .add(
+                            egui::Button::selectable(selected, label)
+                                .min_size(egui::vec2(124.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        state.prefs_tab = id;
+                    }
+                }
+            });
+            ui.separator();
+            draw_body(ui, state);
+        });
+    }
 }
 
 fn draw_preferences_window(
@@ -24129,6 +24587,7 @@ fn draw_export_dialog(ctx: &egui::Context, state: &mut ShellState, doc: &Documen
         .collapsible(false)
         .resizable(false)
         .max_width(max_dialog_w)
+        .constrain_to(ctx.content_rect())
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .open(&mut open)
         .show(ctx, |ui| {
@@ -24137,9 +24596,16 @@ fn draw_export_dialog(ctx: &egui::Context, state: &mut ShellState, doc: &Documen
                 ui.label(&scope_lbl);
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut dialog.selected_only, false, &scope_vis);
-                    ui.add_enabled_ui(has_selection, |ui| {
-                        ui.selectable_value(&mut dialog.selected_only, true, &scope_sel);
-                    });
+                    let sel_resp = ui
+                        .add_enabled_ui(has_selection, |ui| {
+                            ui.selectable_value(&mut dialog.selected_only, true, &scope_sel)
+                        })
+                        .inner;
+                    if !has_selection {
+                        sel_resp.on_disabled_hover_text(
+                            state.catalog.get("export-selected-disabled-hint"),
+                        );
+                    }
                 });
                 ui.add_space(6.0);
             }
@@ -24163,12 +24629,14 @@ fn draw_export_dialog(ctx: &egui::Context, state: &mut ShellState, doc: &Documen
                 egui::Color32::WHITE
             };
             kreate_ui::context_menu::menu_separator(ui);
+            let enter_confirm =
+                !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
             ui.horizontal(|ui| {
                 let primary_btn =
                     egui::Button::new(egui::RichText::new(&continue_lbl).strong().color(on_accent))
                         .fill(theme.accent)
                         .stroke(egui::Stroke::new(1.0, theme.accent));
-                if ui.add(primary_btn).clicked() {
+                if ui.add(primary_btn).clicked() || enter_confirm {
                     let metres = if supports_unit {
                         match dialog.unit_choice {
                             1 => 0.001,
@@ -24235,13 +24703,14 @@ fn draw_node_surface_quick_controls(
         return;
     };
     let node_raw = out_id as i64;
+    let dragging = ui.ctx().input(|i| i.pointer.any_down());
     let set_val = |state: &mut ShellState, field: u32, val: f32| {
         let mut p = PropertyMap::new();
         p.set("slot", V::Int(slot as i64));
         p.set("node", V::Int(node_raw));
         p.set("field", V::Int(field as i64));
         p.set("value", V::Float(val as f64));
-        state.queue.run("node.set_value", p);
+        send_edit(state, "node.set_value", p, dragging);
     };
     let set_col = |state: &mut ShellState, field: u32, srgb: [f32; 3]| {
         let mut p = PropertyMap::new();
@@ -24252,7 +24721,7 @@ fn draw_node_surface_quick_controls(
             "color",
             V::Vec3([srgb[0] as f64, srgb[1] as f64, srgb[2] as f64]),
         );
-        state.queue.run("node.set_color", p);
+        send_edit(state, "node.set_color", p, dragging);
     };
 
     ui.add_space(4.0);

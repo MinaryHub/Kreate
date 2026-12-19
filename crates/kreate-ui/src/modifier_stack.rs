@@ -100,8 +100,19 @@ pub fn modifier_stack(
 
     let theme = crate::theme::from_ui(ui);
     let last = rows.len().saturating_sub(1);
+    let mut seen_counts: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
     for (position, row) in rows.iter_mut().enumerate() {
-        let open_id = ui.id().with(("modifier-open", row.index));
+        let count_key = (row.op_id.clone(), row.name.clone());
+        let occ = seen_counts.entry(count_key).or_insert(0);
+        let occurrence = *occ;
+        *occ += 1;
+        let open_id = ui.id().with((
+            "modifier-open",
+            row.op_id.as_str(),
+            row.name.as_str(),
+            occurrence,
+        ));
         let mut open: bool = ui.data(|d| d.get_temp(open_id)).unwrap_or(true);
         header(ui, text, row, position, last, &mut open, queue);
         ui.data_mut(|d| d.insert_temp(open_id, open));

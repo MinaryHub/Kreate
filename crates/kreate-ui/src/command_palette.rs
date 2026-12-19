@@ -152,7 +152,7 @@ pub fn score(query: &str, item: &PaletteItem) -> Option<i32> {
 /// The entries to show, best first.
 pub fn ranked(items: &[PaletteItem], query: &str, recent: &[String]) -> Vec<usize> {
     if query.trim().is_empty() {
-        // Recent first, then the menus' own order.
+        // Recent first, then the menus' own order, with disabled rows below enabled ones.
         let mut out: Vec<usize> = recent
             .iter()
             .filter_map(|k| items.iter().position(|i| &i.key == k))
@@ -162,16 +162,17 @@ pub fn ranked(items: &[PaletteItem], query: &str, recent: &[String]) -> Vec<usiz
                 out.push(i);
             }
         }
+        out.sort_by_key(|&i| !items[i].enabled);
         return out;
     }
-    let mut scored: Vec<(i32, usize)> = items
+    let mut scored: Vec<(bool, i32, usize)> = items
         .iter()
         .enumerate()
-        .filter_map(|(i, item)| score(query, item).map(|s| (s, i)))
+        .filter_map(|(i, item)| score(query, item).map(|s| (item.enabled, s, i)))
         .collect();
-    // Best first; ties keep the menus' order, which is stable and learnable.
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored.into_iter().map(|(_, i)| i).collect()
+    // Enabled first, then best score; ties keep the menus' order, which is stable and learnable.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    scored.into_iter().map(|(_, _, i)| i).collect()
 }
 
 /// Draws the palette if it is open. Returns the entry to run.
@@ -323,9 +324,9 @@ pub fn command_palette(
                         .max_height(list_max_height)
                         .auto_shrink([false, true]);
                     if nav_moved {
-                        let target_y =
-                            state.selected as f32 * (row_height + ui.spacing().item_spacing.y);
-                        scroll = scroll.vertical_scroll_offset((target_y - 160.0).max(0.0));
+                        let target_y = state.selected as f32 * (row_height + 2.0);
+                        scroll = scroll
+                            .vertical_scroll_offset((target_y - list_max_height * 0.45).max(0.0));
                     }
                     ui.set_max_height(list_max_height);
                     scroll.show_rows(ui, row_height, order.len(), |ui, row_range| {

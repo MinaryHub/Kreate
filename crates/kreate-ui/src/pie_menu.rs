@@ -118,9 +118,28 @@ pub fn pie_menu(
     items: &[PieItem],
 ) -> Option<usize> {
     let open = state.open.clone()?;
+    let content = ctx.content_rect();
+    let pad_x = 175.0;
+    let pad_y = 145.0;
+    let center = egui::pos2(
+        if content.width() > pad_x * 2.0 {
+            open.center
+                .x
+                .clamp(content.left() + pad_x, content.right() - pad_x)
+        } else {
+            content.center().x
+        },
+        if content.height() > pad_y * 2.0 {
+            open.center
+                .y
+                .clamp(content.top() + pad_y, content.bottom() - pad_y)
+        } else {
+            content.center().y
+        },
+    );
     let now = ctx.input(|i| i.time);
-    let pointer = ctx.input(|i| i.pointer.hover_pos()).unwrap_or(open.center);
-    let hovered = slot_at(open.center, pointer, items.len());
+    let pointer = ctx.input(|i| i.pointer.hover_pos()).unwrap_or(center);
+    let hovered = slot_at(center, pointer, items.len());
 
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
@@ -130,30 +149,26 @@ pub fn pie_menu(
     let radius = 112.0;
     // The centre: a frosted dial ring and a pointer ray toward the hovered slot
     // so the selected direction reads immediately over any viewport background.
-    painter.circle_filled(open.center, DEAD_ZONE, theme.base.gamma_multiply(0.92));
-    painter.circle_stroke(
-        open.center,
-        DEAD_ZONE,
-        Stroke::new(1.5, theme.border_strong),
-    );
+    painter.circle_filled(center, DEAD_ZONE, theme.base.gamma_multiply(0.92));
+    painter.circle_stroke(center, DEAD_ZONE, Stroke::new(1.5, theme.border_strong));
     if let Some(slot) = hovered {
-        let toward = (pointer - open.center).normalized();
+        let toward = (pointer - center).normalized();
         let slot_dir = slot_direction(slot);
         painter.line_segment(
             [
-                open.center + slot_dir * (DEAD_ZONE + 2.0),
-                open.center + slot_dir * (radius - 28.0),
+                center + slot_dir * (DEAD_ZONE + 2.0),
+                center + slot_dir * (radius - 28.0),
             ],
             Stroke::new(1.5, theme.accent.gamma_multiply(0.55)),
         );
         painter.line_segment(
             [
-                open.center + toward * (DEAD_ZONE - 5.0),
-                open.center + toward * (DEAD_ZONE + 7.0),
+                center + toward * (DEAD_ZONE - 5.0),
+                center + toward * (DEAD_ZONE + 7.0),
             ],
             Stroke::new(3.0, theme.accent),
         );
-        painter.circle_filled(open.center + toward * (DEAD_ZONE + 7.0), 2.5, theme.accent);
+        painter.circle_filled(center + toward * (DEAD_ZONE + 7.0), 2.5, theme.accent);
     }
     let font = egui::FontId::proportional(13.0);
     // The title on a backing capsule of its own for legibility over bright models.
@@ -163,7 +178,7 @@ pub fn pie_menu(
         theme.text_dim,
     );
     let backing = Rect::from_center_size(
-        open.center + Vec2::new(0.0, -DEAD_ZONE - 16.0),
+        center + Vec2::new(0.0, -DEAD_ZONE - 16.0),
         heading.size() + Vec2::new(14.0, 6.0),
     );
     painter.rect(
@@ -179,7 +194,7 @@ pub fn pie_menu(
         theme.text_dim,
     );
     for (slot, item) in items.iter().enumerate().take(MAX_SLOTS) {
-        let at = open.center + slot_direction(slot) * radius;
+        let at = center + slot_direction(slot) * radius;
         let galley = painter.layout_no_wrap(item.label.clone(), font.clone(), theme.text);
         let dot_extra = if item.current { 12.0 } else { 0.0 };
         let size = galley.size() + Vec2::new(24.0 + dot_extra, 12.0);
