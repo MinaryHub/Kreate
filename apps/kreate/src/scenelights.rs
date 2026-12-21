@@ -64,7 +64,10 @@ fn studio(yaw: f32, room: Room) -> Preview {
     let turn = glam::Quat::from_rotation_z(yaw);
     let from = turn * room.key_direction();
     Preview {
-        world: [0.5, 0.5, 0.52],
+        world: match room {
+            Room::Studio => [3.0, 3.0, 3.05],
+            _ => [0.5, 0.5, 0.52],
+        },
         lights: vec![PlacedLight {
             falloff: Falloff::Parallel,
             direction: -from.normalize(),

@@ -328,6 +328,7 @@ const APP_ACTIONS: &[&str] = &[
     "render.animation",
     "render.stop",
     "render.view",
+    "render.turntable",
     // C: the selection brush, which is the application's until a stroke ends.
     "view.circle_select",
     // The sculpt brush is the application's setting, not the document's.

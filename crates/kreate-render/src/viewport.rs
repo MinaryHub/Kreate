@@ -1501,6 +1501,16 @@ fn mesh_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+#[derive(Default, Hash)]
+struct LightingHashes {
+    world: u64,
+    lights: u64,
+    transmissive: u64,
+    materials: Vec<u64>,
+    world_shape: u64,
+    display: u64,
+}
+
 /// Everything needed to draw one viewport.
 pub struct Viewport {
     solid: wgpu::RenderPipeline,
@@ -1819,7 +1829,7 @@ pub struct Viewport {
     resolve_again: std::cell::Cell<bool>,
     /// What the lights, the world and the display transform were last set
     /// to, for the mean's signature: a lamp moved is a different picture.
-    lighting_signature: u64,
+    lighting_hashes: LightingHashes,
     /// Whether selected objects are outlined.
     pub show_outline: bool,
     /// The surfaces see-through, Blender's X-ray: every edge behind shows.
@@ -3044,7 +3054,7 @@ impl Viewport {
             temporal_frame: 0,
             temporal_now: false,
             frame_jitter: (0.0, 0.0),
-            lighting_signature: 0,
+            lighting_hashes: LightingHashes::default(),
             show_outline: true,
             antialias: true,
             size: (width.max(1), height.max(1)),
@@ -3707,9 +3717,7 @@ impl Viewport {
             || draws.iter().any(|d| d.weights || d.sculpt_overlay);
         let need_rendered = self.shading.lit();
         let need_elements = self.show_elements;
-        let need_edges = self.show_wireframe
-            || self.show_elements
-            || draws.iter().any(|d| d.wire_only || d.selected);
+        let need_edges = draws.iter().any(|d| self.edge_show(d) != EdgeShow::None);
         let count = draws.len();
         if need_objects {
             self.objects.begin_write(count);
@@ -4155,15 +4163,15 @@ impl Viewport {
     /// to want and is what a document with no world means.
     pub fn set_world(&mut self, radiance: [f32; 3]) {
         self.world = radiance;
-        self.note_lighting(&radiance);
+        self.lighting_hashes.world = Self::hash_lighting(&radiance);
     }
 
-    /// Folds a lighting input into the mean's signature.
-    fn note_lighting(&mut self, what: &dyn std::fmt::Debug) {
+    /// Hashes a lighting input for the mean's signature.
+    fn hash_lighting(what: &dyn std::fmt::Debug) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         format!("{what:?}").hash(&mut h);
-        self.lighting_signature = self.lighting_signature.rotate_left(7) ^ h.finish();
+        h.finish()
     }
 
     /// Widens what the shadows are fitted to, in eye-relative metres.
@@ -4199,7 +4207,7 @@ impl Viewport {
         eye: glam::DVec3,
         lights: &[crate::lights::PlacedLight],
     ) {
-        self.note_lighting(&lights);
+        self.lighting_hashes.lights = Self::hash_lighting(&lights);
         let before = self.lights.capacity();
         // The count is kept by `Lights` and read by the cull pass, which is
         // now the only thing that needs to know how many of the buffer is live.
@@ -4310,7 +4318,7 @@ impl Viewport {
     /// what does not pass, so a material at a tenth transmission keeps nine
     /// tenths of its shadow.
     pub fn set_transmissive(&mut self, transmission: &[f32]) {
-        self.note_lighting(&transmission);
+        self.lighting_hashes.transmissive = Self::hash_lighting(&transmission);
         self.material_transmissive.clear();
         self.material_transmissive.extend_from_slice(transmission);
     }
@@ -4415,8 +4423,14 @@ impl Viewport {
     ) {
         self.materials.clear();
         self.material_pipeline_of.clear();
-        for source in materials {
-            self.note_lighting(&(source.wgsl, source.constants));
+        self.lighting_hashes.materials.clear();
+        for (i, source) in materials.iter().enumerate() {
+            self.lighting_hashes.materials.push(Self::hash_lighting(&(
+                i,
+                source.wgsl,
+                source.constants,
+                source.image_slots,
+            )));
             let layout = &self.rendered_layout;
             self.material_pipelines
                 .get(source.wgsl, |wgsl| rendered_pipeline(device, layout, wgsl));
@@ -4451,7 +4465,14 @@ impl Viewport {
         // Into the still view's signature, as a light is: a colour dragged on
         // a settled view must start its mean again, or the picture keeps the
         // old colour until something else moves.
-        self.note_lighting(&(index, constants));
+        let wgsl = self
+            .material_pipeline_of
+            .get(index)
+            .map(String::as_str)
+            .unwrap_or("");
+        if let Some(slot) = self.lighting_hashes.materials.get_mut(index) {
+            *slot = Self::hash_lighting(&(index, wgsl, constants, image_slots));
+        }
         if let Some(material) = self.materials.get(index) {
             material.set_constants(
                 queue,
@@ -4482,7 +4503,7 @@ impl Viewport {
     /// datablock, and a caller that set one and forgot the other would have a
     /// slider that works and one beside it that does not.
     pub fn set_world_shape(&mut self, queue: &wgpu::Queue, radians: f32, strength: f32) {
-        self.note_lighting(&(radians, strength));
+        self.lighting_hashes.world_shape = Self::hash_lighting(&(radians, strength));
         self.world_rotation = radians;
         self.world_strength = strength.max(0.0);
         queue.write_buffer(
@@ -4515,7 +4536,7 @@ impl Viewport {
     /// caller could set without the buffer following would show as a slider
     /// that does nothing.
     pub fn set_display(&mut self, queue: &wgpu::Queue, display: crate::display::Display) {
-        self.note_lighting(&display);
+        self.lighting_hashes.display = Self::hash_lighting(&display);
         self.display = display;
         queue.write_buffer(
             &self.screen_params,
@@ -5611,11 +5632,9 @@ impl Viewport {
         self.path_trace_lens
             .map(|l| (l.radius.to_bits(), l.focus.to_bits()))
             .hash(&mut h);
-        // The lighting inputs since the last frame, folded together, and
-        // started afresh for the next: the same calls with the same values
-        // give the same number.
-        self.lighting_signature.hash(&mut h);
-        self.lighting_signature = 0;
+        // Hash the current lighting inputs without resetting them, so setters
+        // called once before a frame loop match subsequent frames.
+        self.lighting_hashes.hash(&mut h);
         for d in draws {
             (d.mesh as *const GpuMesh as usize).hash(&mut h);
             for v in d.transform.to_cols_array() {

@@ -219,13 +219,13 @@ pub fn sun_view_of(
     // extent either way.
     let near = -max.z - MARGIN;
     let far = -min.z + MARGIN;
-    let half = glam::Vec3::new(
-        (max.x - min.x).max(1e-4) * 0.5 + MARGIN,
-        (max.y - min.y).max(1e-4) * 0.5 + MARGIN,
-        0.0,
-    );
-    let texel_x = half.x * 2.0 / SHADOW_RESOLUTION as f32;
-    let texel_y = half.y * 2.0 / SHADOW_RESOLUTION as f32;
+    let raw_half_x = (max.x - min.x).max(1e-4) * 0.5 + MARGIN;
+    let raw_half_y = (max.y - min.y).max(1e-4) * 0.5 + MARGIN;
+    // Reserve 1 texel of padding per side so light-space texel-grid snapping
+    // (at most 0.5 texel via `round`) never crops corners outside [-1, 1].
+    let texel_x = raw_half_x * 2.0 / (SHADOW_RESOLUTION as f32 - 2.0);
+    let texel_y = raw_half_y * 2.0 / (SHADOW_RESOLUTION as f32 - 2.0);
+    let half = glam::Vec3::new(raw_half_x + texel_x, raw_half_y + texel_y, 0.0);
     let texel = texel_x.max(texel_y);
     // Snap centre to light-space texel grid so orbiting/panning the camera
     // never causes shadow edges to crawl or shimmer across texel boundaries.
@@ -233,12 +233,12 @@ pub fn sun_view_of(
     let raw_cy = (min.y + max.y) * 0.5;
     let centre = glam::Vec3::new(
         if texel_x > 1e-6 {
-            (raw_cx / texel_x).floor() * texel_x
+            (raw_cx / texel_x).round() * texel_x
         } else {
             raw_cx
         },
         if texel_y > 1e-6 {
-            (raw_cy / texel_y).floor() * texel_y
+            (raw_cy / texel_y).round() * texel_y
         } else {
             raw_cy
         },

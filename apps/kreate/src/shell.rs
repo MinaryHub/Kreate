@@ -17681,7 +17681,7 @@ fn draw_hdri_pin_canvas(ui: &mut Ui, state: &mut ShellState) {
         let box_rect = egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(pw, ph));
         let rgb = kreate_render::studio::kelvin_to_rgb(pin.kelvin);
         let peak = rgb[0].max(rgb[1]).max(rgb[2]).max(1e-4);
-        let tone = |c: f32| ((c / peak).powf(1.0 / 2.2).clamp(0.0, 1.0) * 255.0) as u8;
+        let tone = |c: f32| (kreate_math::linear_to_srgb((c / peak).clamp(0.0, 1.0)) * 255.0) as u8;
         let fill =
             egui::Color32::from_rgba_unmultiplied(tone(rgb[0]), tone(rgb[1]), tone(rgb[2]), 195);
         let selected = state.studio_selected_pin == Some(i);

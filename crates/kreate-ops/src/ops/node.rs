@@ -365,7 +365,8 @@ pub struct AddNodeParams {
         "combine_xyz",
         "combine_rgb",
         "reroute",
-        "frame"
+        "frame",
+        "bevel"
     ))]
     pub kind: u32,
     /// Where it lands, in graph units.

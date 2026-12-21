@@ -1070,7 +1070,7 @@ mod tests {
                     },
                 },
                 sketch: uid2,
-                seeds: vec![[0.055, 0.025]],
+                seeds: vec![[0.055, 0.025]], // srgb-exempt: 2D sketch seed coordinate
                 operation: Operation::Cut,
                 order: 2,
                 suppressed: false,

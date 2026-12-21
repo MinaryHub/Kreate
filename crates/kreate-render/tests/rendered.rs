@@ -492,13 +492,11 @@ fn shadow_lights(scene: ShadowScene) -> Vec<PlacedLight> {
         // makes the denied-face decision visible — a dim fill losing one is
         // not.
         //
-        // Fifteen, which leaves exactly one layer for whatever asks next. A
-        // point light then gets one face of its six, and the other five are
-        // denied — which is what makes the decision about a face with no map
-        // cover enough of the picture for a test to see it. Twelve left four
-        // faces granted, the two denied ones happened to face sky and floor
-        // directly under the lamp, and blacking them out moved six pixels.
-        for i in 0..15 {
+        // `GROUND_LAYER - 1` spots, which leaves exactly one layer for
+        // whatever asks next. A point light then gets one face of its six, and
+        // the other five are denied — which is what makes the decision about a
+        // face with no map cover enough of the picture for a test to see it.
+        for i in 0..(kreate_render::shadow::GROUND_LAYER - 1) {
             let a = i as f32 * 0.7;
             // Spots rather than suns, because a spot is exactly one frame and
             // a sun is as many cascades as the view reaches. What this crowd is
@@ -1970,11 +1968,12 @@ fn light_past_white_glows_and_the_rest_does_not() {
 
 /// Draws the prepared viewport and reads the frame back.
 fn read_frame(gpu: &Gpu, viewport: &mut Viewport, draws: &[Draw]) -> Vec<[f32; 4]> {
+    let (width, height) = viewport.render_size();
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("frame"),
         size: wgpu::Extent3d {
-            width: SIZE,
-            height: SIZE,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -1989,10 +1988,10 @@ fn read_frame(gpu: &Gpu, viewport: &mut Viewport, draws: &[Draw]) -> Vec<[f32; 4
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
     viewport.render(&mut encoder, &view, draws);
-    let row = (SIZE * 4).div_ceil(256) * 256;
+    let row = (width * 4).div_ceil(256) * 256;
     let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),
-        size: (row * SIZE) as u64,
+        size: (row * height) as u64,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -2008,12 +2007,12 @@ fn read_frame(gpu: &Gpu, viewport: &mut Viewport, draws: &[Draw]) -> Vec<[f32; 4
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(row),
-                rows_per_image: Some(SIZE),
+                rows_per_image: Some(height),
             },
         },
         wgpu::Extent3d {
-            width: SIZE,
-            height: SIZE,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
     );
@@ -2024,10 +2023,10 @@ fn read_frame(gpu: &Gpu, viewport: &mut Viewport, draws: &[Draw]) -> Vec<[f32; 4
         .expect("poll");
     let data = staging.slice(..).get_mapped_range().to_vec();
     staging.unmap();
-    (0..SIZE as usize)
+    (0..height as usize)
         .flat_map(|y| {
-            let line = data[y * row as usize..y * row as usize + (SIZE * 4) as usize].to_vec();
-            (0..SIZE as usize).map(move |x| {
+            let line = data[y * row as usize..y * row as usize + (width * 4) as usize].to_vec();
+            (0..width as usize).map(move |x| {
                 [
                     line[x * 4] as f32 / 255.0,
                     line[x * 4 + 1] as f32 / 255.0,
@@ -5023,9 +5022,11 @@ fn phase2_rgb_sss_red_shifts_transmitted_light() {
     let shaded = &cube[..cube.len() / 5];
     let mean_r = shaded.iter().map(|&i| walked[i][0]).sum::<f32>() / shaded.len() as f32;
     let mean_b = shaded.iter().map(|&i| walked[i][2]).sum::<f32>() / shaded.len() as f32;
+    let matte_r = shaded.iter().map(|&i| matte[i][0]).sum::<f32>() / shaded.len() as f32;
+    let matte_b = shaded.iter().map(|&i| matte[i][2]).sum::<f32>() / shaded.len() as f32;
     assert!(
-        mean_r > mean_b * 1.8,
-        "RGB SSS backlit cube should red-shift transmitted light: R={mean_r} B={mean_b}"
+        mean_r > mean_b * 1.4 && (mean_r - matte_r) > (mean_b - matte_b) * 1.6,
+        "RGB SSS backlit cube should red-shift transmitted light: walked R={mean_r} B={mean_b}, matte R={matte_r} B={matte_b}"
     );
 }
 

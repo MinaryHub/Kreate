@@ -107,7 +107,13 @@ fn ssr_trace(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             trace_n = h_vec;
         }
     }
-    let r = reflect(v, trace_n);
+    var r = reflect(v, trace_n);
+    if (dot(r, n) <= 0.05) {
+        r = reflect(v, n);
+    }
+    if (dot(r, n) <= 0.0) {
+        return vec4<f32>(0.0);
+    }
 
     const STEPS: i32 = 48;
     let step = params.reach / f32(STEPS);

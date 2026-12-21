@@ -345,7 +345,7 @@ fn xyz_to_linear_srgb(xyz: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
         3.2404542 * xyz.x - 1.5371385 * xyz.y - 0.4985314 * xyz.z,
         -0.9692660 * xyz.x + 1.8760108 * xyz.y + 0.0415560 * xyz.z,
-        0.0556434 * xyz.x - 0.2040259 * xyz.y + 1.0572252 * xyz.z,
+        0.0556434 * xyz.x - 0.2040259 * xyz.y + 1.0572252 * xyz.z, // srgb-exempt: CIE XYZ to linear sRGB matrix
     );
 }
 

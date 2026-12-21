@@ -75,13 +75,13 @@ fn samples(q: vec2<i32>) -> f32 {
     return pt_sum[slot(q)].w;
 }
 
-// The variance of the mean of the picture's luminance at `q`: how far that
-// mean is likely off from the truth.
+// The unbiased variance of the mean of the picture's luminance at `q`: how far
+// that mean is likely off from the truth.
 fn variance(q: vec2<i32>) -> f32 {
     let i = slot(q);
     let n = max(pt_sum[i].w, 1.0);
     let mean = luminance(pt_sum[i].rgb) / n;
-    return max(pt_sum[i + 1u].w / n - mean * mean, 0.0) / n;
+    return max(pt_sum[i + 1u].w / n - mean * mean, 0.0) / max(n - 1.0, 1.0);
 }
 
 
@@ -118,7 +118,7 @@ fn denoise_step(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     // pixel's noise: four standard deviations of its mean, averaged over its
     // neighbours (one pixel's estimate is itself noisy) and shrinking as the
     // passes widen, since each pass leaves less noise for the next. Young
-    // means — too few samples to measure noise from — fall back to the
+    // means — too few samples to measure noise reliably — fall back to the
     // relative guess.
     var spread = 0.0;
     for (var y = -1; y <= 1; y++) {
@@ -126,7 +126,7 @@ fn denoise_step(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
             spread += variance(clamp(px + vec2<i32>(x, y), vec2<i32>(0), last));
         }
     }
-    let measured = samples(px) >= 8.0;
+    let measured = samples(px) >= 16.0;
     let sigma_l = 4.0 * sqrt(spread / 9.0) / sqrt(params.step);
     var sum = vec3<f32>(0.0);
     var total = 0.0;
@@ -149,11 +149,14 @@ fn denoise_step(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
             let w_albedo = exp(-dot(da, da) / 0.005);
             var w_colour = 1.0;
             if (measured) {
-                let apart = abs(l - luminance(c));
-                w_colour = exp(-apart / (sigma_l + 1e-4 * (l + luminance(c)) + 1e-12));
+                let lc = luminance(c);
+                let apart = abs(l - lc);
+                let floor_sigma = 0.25 * params.sigma * (l + lc) / sqrt(params.step);
+                w_colour = exp(-apart / (max(sigma_l, floor_sigma) + 1e-4 * (l + lc) + 1e-12));
             } else {
+                let step_sigma = 1.6 * params.sigma / sqrt(params.step);
                 let relative = abs(l - luminance(c)) / (0.5 * (l + luminance(c)) + 1e-4);
-                w_colour = exp(-relative * relative / (2.0 * params.sigma * params.sigma));
+                w_colour = exp(-relative * relative / (2.0 * step_sigma * step_sigma));
             }
             let w = KERNEL[abs(x)] * KERNEL[abs(y)] * w_depth * w_normal * w_albedo * w_colour;
             sum += c * w;

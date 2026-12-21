@@ -2750,8 +2750,9 @@ mod placing_tests {
     }
 
     /// The same slices handed over twice are one stored run, placed twice;
-    /// a copy of them is a mesh of its own, moved into the world; and a
-    /// glowing triangle placed at twice the size glows four times as much.
+    /// a copy of them is a mesh of its own, also kept in local space for BLAS
+    /// caching and placed via its transform; and a glowing triangle placed at
+    /// twice the size glows four times as much.
     #[test]
     fn a_mesh_handed_over_twice_is_stored_once_and_placed_twice() {
         let positions = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
@@ -2766,13 +2767,18 @@ mod placing_tests {
             mesh(&copy, &normals, &indices, away),
         ];
         let layout = lay_out(&meshes);
-        assert_eq!(layout.stored.len(), 2, "the world's run and the placed one");
+        assert_eq!(layout.stored.len(), 2, "the copy's run and the shared one");
         assert_eq!(layout.triangles.len(), 2, "each triangle stored once");
         assert_eq!(layout.placings.len(), 3);
-        // The copy went into the world, moved.
-        assert_eq!(layout.positions[0], Vec3::new(5.0, 0.0, -2.0));
-        // The placed one is kept in its own space.
+        // Both stored shapes are kept in local space so BLAS caching reuses geometry.
+        assert_eq!(layout.positions[0], Vec3::ZERO);
         assert_eq!(layout.positions[3], Vec3::ZERO);
+        // The shared mesh is deduplicated; the copy gets its own stored run.
+        assert_eq!(layout.placings[0].0, layout.placings[1].0);
+        assert_ne!(layout.placings[2].0, layout.placings[0].0);
+        assert_eq!(layout.placings[0].1, away);
+        assert_eq!(layout.placings[1].1, bigger);
+        assert_eq!(layout.placings[2].1, away);
         let glow = PtSurface {
             emission: [1.0; 3],
             ..Default::default()

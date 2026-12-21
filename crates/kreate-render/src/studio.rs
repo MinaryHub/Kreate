@@ -662,9 +662,12 @@ pub fn kelvin_to_rgb(kelvin: f32) -> [f32; 3] {
     } else {
         ((138.517_73 * (t - 10.0).ln() - 305.044_8) / 255.0).clamp(0.0, 1.0)
     };
-    // Decode sRGB approximation to linear light and normalize luminance.
-    let lin = |c: f32| c.powf(2.2);
-    let (lr, lg, lb) = (lin(r), lin(g), lin(b));
+    // Decode sRGB to linear light and normalize luminance.
+    let (lr, lg, lb) = (
+        kreate_math::srgb_to_linear(r),
+        kreate_math::srgb_to_linear(g),
+        kreate_math::srgb_to_linear(b),
+    );
     let lum = (0.2126 * lr + 0.7152 * lg + 0.0722 * lb).max(1e-5);
     [lr / lum, lg / lum, lb / lum]
 }
