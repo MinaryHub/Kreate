@@ -3186,6 +3186,11 @@ impl Viewport {
         self.render_size
     }
 
+    #[inline]
+    pub fn target_size(&self) -> (u32, u32) {
+        self.size
+    }
+
     /// The fraction of the target that holds the image, for the caller's UVs.
     ///
     /// Sampling the whole texture instead is the stretch this exists to avoid.

@@ -694,9 +694,35 @@ mod tests {
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                let mut buf = vec![0u8; 8192];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none() {
+                        if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdrs = String::from_utf8_lossy(&raw[..hdr_end]);
+                            let content_len = hdrs
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(hdr_end + 4 + content_len);
+                        }
+                    }
+                    if expected_total.is_some_and(|total| raw.len() >= total) {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).into_owned();
                 received.push(req);
                 let resp_body = r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
                 let resp = format!(

@@ -1968,7 +1968,7 @@ fn light_past_white_glows_and_the_rest_does_not() {
 
 /// Draws the prepared viewport and reads the frame back.
 fn read_frame(gpu: &Gpu, viewport: &mut Viewport, draws: &[Draw]) -> Vec<[f32; 4]> {
-    let (width, height) = viewport.render_size();
+    let (width, height) = viewport.target_size();
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("frame"),
         size: wgpu::Extent3d {
