@@ -2969,3 +2969,14 @@ status-msg-scale-done = Scale applied.
 status-msg-scale-cancelled = Scale cancelled.
 status-msg-local-view = Local view toggled.
 status-msg-circle-select = Circle select active. Click/drag to select, scroll to resize, Esc to finish.
+
+# --- Active Camera Discoverability ---
+camera-active-label = Active Camera
+camera-active-badge = CAM
+camera-active-badge-hint = Active camera used for camera view and rendering.
+camera-marker-tag = Marker
+camera-look-through = Look Through Camera
+camera-none = No camera in scene
+camera-add-button = + Add Camera
+camera-is-active = Active Scene Camera
+camera-marker-override-hint = Overridden by a timeline camera marker at this frame.

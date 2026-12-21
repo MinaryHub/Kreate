@@ -1587,6 +1587,8 @@ impl OutlinerOrder {
                 .and_then(|m| self.mesh_users.get(m.index() as usize))
                 .copied()
                 .unwrap_or(1) as usize,
+            active_camera: matches!(kind, RowKind::Camera)
+                && effective_scene_camera(doc) == Some(id),
         })
     }
 }
@@ -1761,7 +1763,7 @@ pub struct ViewportImage {
 }
 
 /// What the header says about the picture.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ViewStatus {
     pub shading: kreate_render::ShadingMode,
     /// The exposure the picture is being made at, in stops.
@@ -1786,6 +1788,10 @@ pub struct ViewStatus {
     pub camera_view: bool,
     /// Whether the viewport is isolated in Local View (`/`).
     pub local_view: bool,
+    /// Name of the active camera (or marker/viewed camera), if any.
+    pub active_camera_name: String,
+    /// Whether the active camera is overridden by a timeline camera marker.
+    pub camera_from_marker: bool,
 }
 
 /// The header's tool settings. The application owns snapping and
@@ -1851,6 +1857,8 @@ impl Default for ViewStatus {
             overlays: Overlays::default(),
             camera_view: false,
             local_view: false,
+            active_camera_name: String::new(),
+            camera_from_marker: false,
         }
     }
 }
@@ -8724,7 +8732,18 @@ fn draw_view_info(
     let painter = ui.painter().with_clip_rect(viewport);
     let font = egui::TextStyle::Body.resolve(ui.style());
     let mut view = if state.view_status.camera_view {
-        state.catalog.get("view-camera-badge")
+        let base = state.catalog.get("view-camera-badge");
+        if state.view_status.active_camera_name.is_empty() {
+            base
+        } else if state.view_status.camera_from_marker {
+            format!(
+                "{base} · {} ({})",
+                state.view_status.active_camera_name,
+                state.catalog.get("camera-marker-tag")
+            )
+        } else {
+            format!("{base} · {}", state.view_status.active_camera_name)
+        }
     } else if state.view_status.orthographic {
         l.view_user_orthographic.clone()
     } else {
@@ -11316,6 +11335,8 @@ fn draw_render_tab(
     }
     ui.separator();
     ui.heading(&l.tab_render);
+    draw_active_camera_picker(ui, state, doc, "render-active-camera");
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         if ui.button(&l.render_image).clicked() {
             state.queue.dispatch("render.image", PropertyMap::new());
@@ -14177,7 +14198,103 @@ fn draw_dimensions(
     }
 }
 
-/// The View tab: the viewport's lens and the 3D cursor.
+/// Resolves the camera used for viewport camera view and rendering at the
+/// current frame, matching `App::scene_camera(None)`.
+fn effective_scene_camera(doc: &Document) -> Option<kreate_scene::document::ObjectId> {
+    doc.camera_at(doc.playback.frame)
+        .or_else(|| doc.selection.active.filter(|a| doc.is_camera(*a)))
+        .or_else(|| {
+            doc.objects()
+                .map(|(id, _)| id)
+                .find(|id| doc.is_camera(*id))
+        })
+}
+
+/// Shared active camera selector dropdown with a one-click Camera View toggle,
+/// used in both the right N-sidebar View tab and the Render panel.
+fn draw_active_camera_picker(ui: &mut Ui, state: &mut ShellState, doc: &Document, id_salt: &str) {
+    let cameras: Vec<(kreate_scene::document::ObjectId, String)> = doc
+        .objects()
+        .filter(|(id, _)| doc.is_camera(*id))
+        .map(|(id, o)| (id, o.name.clone()))
+        .collect();
+    let label = state.catalog.get("camera-active-label");
+    if cameras.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(&label);
+            ui.weak(state.catalog.get("camera-none"));
+            if ui.button(state.catalog.get("camera-add-button")).clicked() {
+                state.queue.run("object.add_camera", PropertyMap::new());
+            }
+        });
+        return;
+    }
+    let marker_cam = doc.marker_camera(doc.playback.frame);
+    let effective = effective_scene_camera(doc);
+    let current_name = effective
+        .and_then(|eid| cameras.iter().find(|(id, _)| *id == eid))
+        .map(|(_, n)| n.as_str())
+        .unwrap_or("");
+    let selected_text = if marker_cam.is_some() && !current_name.is_empty() {
+        format!(
+            "{current_name} ({})",
+            state.catalog.get("camera-marker-tag")
+        )
+    } else {
+        current_name.to_string()
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(&label);
+        egui::ComboBox::from_id_salt(id_salt)
+            .width(136.0)
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                kreate_ui::context_menu::style_menu_popup(ui, state.touch);
+                for (cam_id, name) in &cameras {
+                    let is_current = effective == Some(*cam_id);
+                    let display = if marker_cam == Some(*cam_id) {
+                        format!("{name} ({})", state.catalog.get("camera-marker-tag"))
+                    } else {
+                        name.clone()
+                    };
+                    if kreate_ui::context_menu::menu_choice_row(
+                        ui,
+                        &display,
+                        is_current,
+                        state.touch,
+                    )
+                    .clicked()
+                        && doc.scene_camera != Some(*cam_id)
+                    {
+                        let mut p = PropertyMap::new();
+                        p.set("camera", kreate_reflect::PropertyValue::Text(name.clone()));
+                        state.queue.run("scene.camera_set", p);
+                    }
+                }
+            })
+            .response
+            .on_hover_text(state.catalog.get("camera-active-badge-hint"));
+        let theme = kreate_ui::theme::from_ui(ui);
+        let btn_text = egui::RichText::new(state.catalog.get("view-camera"));
+        let btn_text = if state.view_status.camera_view {
+            btn_text.color(theme.accent).strong()
+        } else {
+            btn_text
+        };
+        if ui
+            .button(btn_text)
+            .on_hover_text(state.catalog.get("nav-camera-hint"))
+            .clicked()
+        {
+            state.queue.dispatch("view.camera", PropertyMap::new());
+        }
+    });
+    if marker_cam.is_some() && doc.scene_camera.is_some() && marker_cam != doc.scene_camera {
+        ui.weak(state.catalog.get("camera-marker-override-hint"));
+    }
+}
+
+/// The View tab: active camera selector, viewport's lens, and 3D cursor.
 fn draw_view_sidebar(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -14185,6 +14302,8 @@ fn draw_view_sidebar(
     registry: &OperatorRegistry,
     l: &Labels,
 ) {
+    draw_active_camera_picker(ui, state, doc, "sidebar-active-camera");
+    ui.separator();
     ui.strong(&l.sidebar_lens);
     let mut lens = state.view_lens_mm;
     if ui
@@ -17052,6 +17171,58 @@ fn draw_camera_data(
     };
     ui.heading(&l.tab_data_camera);
     ui.separator();
+    if let Some((obj_id, obj_name)) = doc
+        .objects()
+        .find(|(_, o)| matches!(o.data, ObjectData::Camera(c) if c == id))
+        .map(|(oid, o)| (oid, o.name.clone()))
+    {
+        let marker_cam = doc.marker_camera(doc.playback.frame);
+        let is_scene_cam = doc.scene_camera == Some(obj_id);
+        let is_effective = effective_scene_camera(doc) == Some(obj_id);
+        let theme = kreate_ui::theme::from_ui(ui);
+        if is_effective {
+            let badge = if marker_cam == Some(obj_id) {
+                format!(
+                    "{} ({})",
+                    state.catalog.get("camera-is-active"),
+                    state.catalog.get("camera-marker-tag")
+                )
+            } else {
+                state.catalog.get("camera-is-active")
+            };
+            ui.label(egui::RichText::new(badge).color(theme.accent).strong());
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !is_scene_cam,
+                    egui::Button::new(state.catalog.get("view-camera-set-active")),
+                )
+                .clicked()
+            {
+                let mut p = PropertyMap::new();
+                p.set("camera", kreate_reflect::PropertyValue::Text(obj_name));
+                state.queue.run("scene.camera_set", p);
+            }
+            if ui
+                .button(state.catalog.get("camera-look-through"))
+                .clicked()
+            {
+                let key = object_key(obj_id);
+                state.queue.push(Command::SetSelection {
+                    objects: vec![key],
+                    active: Some(key),
+                });
+                state
+                    .queue
+                    .dispatch("view.camera_set_active", PropertyMap::new());
+            }
+        });
+        if marker_cam.is_some() && marker_cam != Some(obj_id) && is_scene_cam {
+            ui.weak(state.catalog.get("camera-marker-override-hint"));
+        }
+        ui.separator();
+    }
     let mut params =
         kreate_reflect::OpParams::to_map(&kreate_ops::ops::object::camera_params(camera));
     if kreate_ui::property_editor::property_editor(

@@ -1616,6 +1616,26 @@ impl App {
                         self.spawn_korchestra_sync(Vec::new(), removed, "Deleted in Kreate");
                     }
                 }
+                if op_id == "scene.camera_set"
+                    && self.camera_view.is_some()
+                    && self.doc.marker_camera(self.doc.playback.frame).is_none()
+                {
+                    if let Some(cam_id) = self
+                        .doc
+                        .scene_camera
+                        .filter(|id| self.camera_view_object != Some(*id))
+                    {
+                        self.camera_view_object = Some(cam_id);
+                        let destination = self.view_through(cam_id);
+                        self.camera_view_pose = Some(destination);
+                        self.motion.animate_to(
+                            self.camera,
+                            destination,
+                            kreate_render::DEFAULT_TRANSITION,
+                        );
+                        self.redraw.set(RedrawReason::CAMERA_MOVED);
+                    }
+                }
                 self.redraw.set(RedrawReason::SCENE_CHANGED);
             }
             Ok(other) => tracing::debug!(?other, op_id, "operator did not finish"),
@@ -17851,6 +17871,21 @@ impl App {
             }
             // What the header reports, from the same answer the picture was
             // made with.
+            let active_cam_id = self
+                .camera_view_object
+                .or_else(|| self.doc.camera_at(self.doc.playback.frame))
+                .or_else(|| self.doc.selection.active.filter(|a| self.doc.is_camera(*a)))
+                .or_else(|| {
+                    self.doc
+                        .objects()
+                        .map(|(id, _)| id)
+                        .find(|id| self.doc.is_camera(*id))
+                });
+            let camera_from_marker = self.doc.marker_camera(self.doc.playback.frame).is_some();
+            let active_camera_name = active_cam_id
+                .and_then(|id| self.doc.object(id))
+                .map(|o| o.name.clone())
+                .unwrap_or_default();
             self.ui.view_status = kreate::shell::ViewStatus {
                 overlays,
                 shading: gfx.viewport.shading,
@@ -17863,6 +17898,8 @@ impl App {
                 ),
                 camera_view: self.camera_view.is_some(),
                 local_view: self.local_view.is_some(),
+                active_camera_name,
+                camera_from_marker,
             };
         } else {
             if self.path_trace_key.take().is_some() {
@@ -17873,6 +17910,21 @@ impl App {
             }
             // The other modes light themselves, so there is no exposure to
             // report and the header says nothing rather than a stale number.
+            let active_cam_id = self
+                .camera_view_object
+                .or_else(|| self.doc.camera_at(self.doc.playback.frame))
+                .or_else(|| self.doc.selection.active.filter(|a| self.doc.is_camera(*a)))
+                .or_else(|| {
+                    self.doc
+                        .objects()
+                        .map(|(id, _)| id)
+                        .find(|id| self.doc.is_camera(*id))
+                });
+            let camera_from_marker = self.doc.marker_camera(self.doc.playback.frame).is_some();
+            let active_camera_name = active_cam_id
+                .and_then(|id| self.doc.object(id))
+                .map(|o| o.name.clone())
+                .unwrap_or_default();
             self.ui.view_status = kreate::shell::ViewStatus {
                 overlays,
                 shading: gfx.viewport.shading,
@@ -17882,6 +17934,8 @@ impl App {
                 ),
                 camera_view: self.camera_view.is_some(),
                 local_view: self.local_view.is_some(),
+                active_camera_name,
+                camera_from_marker,
                 ..Default::default()
             };
         }

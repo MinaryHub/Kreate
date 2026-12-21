@@ -88,6 +88,8 @@ pub struct OutlinerRow {
     /// hierarchy, and whether selected — Blender lists them there, and a rig
     /// of eighty bones is found by name, not by clicking in the viewport.
     pub bones: Vec<(String, usize, bool)>,
+    /// Whether this camera row is the active scene/render camera at the current frame.
+    pub active_camera: bool,
 }
 
 impl OutlinerRow {
@@ -107,6 +109,7 @@ impl OutlinerRow {
             bones: Vec::new(),
             has_children: false,
             has_parent: false,
+            active_camera: false,
         }
     }
 }
@@ -922,7 +925,8 @@ fn draw_object_row(
                 *renaming = None;
             }
         } else {
-            let badge_reserve = if row.mesh_users > 1 { 34.0 } else { 0.0 };
+            let badge_reserve = if row.mesh_users > 1 { 34.0 } else { 0.0 }
+                + if row.active_camera { 38.0 } else { 0.0 };
             let name_w = (ui.available_width() - 24.0 - badge_reserve).max(40.0);
             let (hit_rect, response) =
                 ui.allocate_exact_size(egui::vec2(name_w, 18.0), egui::Sense::click_and_drag());
@@ -1031,6 +1035,43 @@ fn draw_object_row(
                         ui.close();
                     }
                 }
+                if matches!(row.kind, RowKind::Camera) {
+                    crate::context_menu::menu_separator(ui);
+                    let set_active_lbl =
+                        catalog.format("view-camera-set-active", TextKind::Ui, &[]);
+                    if crate::context_menu::menu_row(
+                        ui,
+                        &set_active_lbl,
+                        "",
+                        !row.active_camera,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        let mut params = kreate_reflect::PropertyMap::new();
+                        params.set(
+                            "camera",
+                            kreate_reflect::PropertyValue::Text(row.name.clone()),
+                        );
+                        queue.push(Command::RunOperator {
+                            op_id: "scene.camera_set".into(),
+                            params,
+                        });
+                        ui.close();
+                    }
+                    let look_lbl = catalog.format("camera-look-through", TextKind::Ui, &[]);
+                    if crate::context_menu::menu_row(ui, &look_lbl, "", true, true).clicked() {
+                        queue.push(Command::SetSelection {
+                            objects: vec![row.id],
+                            active: Some(row.id),
+                        });
+                        queue.push(Command::Dispatch {
+                            op_id: "view.camera_set_active".into(),
+                            params: kreate_reflect::PropertyMap::new(),
+                        });
+                        ui.close();
+                    }
+                }
                 crate::context_menu::menu_separator(ui);
                 let dup_lbl = catalog.format("outliner-duplicate", TextKind::Ui, &[]);
                 if crate::context_menu::menu_row(ui, &dup_lbl, "", true, true).clicked() {
@@ -1051,6 +1092,31 @@ fn draw_object_row(
                     ui.close();
                 }
             });
+        }
+
+        // Active scene/render camera badge.
+        if row.active_camera {
+            let theme = crate::theme::from_ui(ui);
+            let badge = catalog.format("camera-active-badge", TextKind::Ui, &[]);
+            egui::Frame::new()
+                .fill(theme.accent_wash)
+                .stroke(egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.75)))
+                .corner_radius(3)
+                .inner_margin(egui::Margin::symmetric(4, 0))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(badge)
+                            .monospace()
+                            .size(9.5)
+                            .strong()
+                            .color(theme.accent),
+                    )
+                    .on_hover_text(catalog.format(
+                        "camera-active-badge-hint",
+                        TextKind::Tooltip,
+                        &[],
+                    ));
+                });
         }
 
         // A shared mesh is worth flagging in place: editing it changes every

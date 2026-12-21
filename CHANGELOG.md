@@ -10,6 +10,14 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Active Camera Discoverability & Switching (`outliner.rs`, `shell.rs`, `main.rs`, `en.ftl`, `ko.ftl`)**:
+  - Displayed the active camera's name (and `(Marker)` / `(마커)` tag when overridden by a timeline camera marker) in the top-left viewport **Camera View** badge.
+  - Added an accent **`CAM`** badge on the active scene/render camera row in the **Outliner**, along with **Set Active Camera** (`scene.camera_set`, preserving selection) and **Look Through Camera** in the camera right-click context menu.
+  - Added a shared **Active Camera** dropdown selector with a one-click **Camera View** toggle (and `+ Add Camera` fallback when none exist) to both the right **N-Sidebar (View)** tab and the **Render** tab; switching `scene.camera_set` while already in camera view now immediately transitions the viewport camera.
+  - Added active-camera status text plus **Set Active Camera** and **Look Through Camera** buttons to the **Camera Data** inspector tab.
+
 ## [0.26.7] - 2026-12-19
 
 ### Changed

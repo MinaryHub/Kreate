@@ -3338,3 +3338,14 @@ status-msg-scale-done = 크기 조절을 적용했습니다.
 status-msg-scale-cancelled = 크기 조절을 취소했습니다.
 status-msg-local-view = 로컬 보기를 전환했습니다.
 status-msg-circle-select = 원형 선택이 활성화되었습니다. 클릭/드래그로 선택, 스크롤로 크기 조절, Esc로 종료.
+
+# --- 활성 카메라 표시 및 전환 ---
+camera-active-label = 활성 카메라
+camera-active-badge = CAM
+camera-active-badge-hint = 카메라 시점과 렌더링에 사용되는 활성 카메라입니다.
+camera-marker-tag = 마커
+camera-look-through = 이 카메라로 보기
+camera-none = 장면에 카메라 없음
+camera-add-button = + 카메라 추가
+camera-is-active = 현재 활성 카메라
+camera-marker-override-hint = 현재 프레임의 타임라인 마커 카메라가 우선 적용 중입니다.
