@@ -10636,6 +10636,27 @@ impl App {
                         self.run_op("object.set_visible", params);
                     }
                 }
+                Command::InspectData { object } => {
+                    if let Some(id) = shell::object_from_key(&self.doc, object) {
+                        self.doc.selection.clear();
+                        self.doc.selection.add(id);
+                        self.doc.selection.active = Some(id);
+                        self.ui.focus_properties_tab(shell::PropertiesTab::Data);
+                        self.redraw
+                            .set(RedrawReason::UI | RedrawReason::SCENE_CHANGED);
+                    }
+                }
+                Command::InspectMaterial { object, slot } => {
+                    if let Some(id) = shell::object_from_key(&self.doc, object) {
+                        self.doc.selection.clear();
+                        self.doc.selection.add(id);
+                        self.doc.selection.active = Some(id);
+                        self.ui.material_slot = slot;
+                        self.ui.focus_properties_tab(shell::PropertiesTab::Material);
+                        self.redraw
+                            .set(RedrawReason::UI | RedrawReason::SCENE_CHANGED);
+                    }
+                }
                 Command::ToggleEditMode => self.toggle_edit_mode(),
                 // An unknown tag is ignored, which is what a script or a keymap
                 // written against a later version should get.
@@ -16628,10 +16649,19 @@ impl App {
 
         // --- run the interface, which tells us how big the viewport is -------
         let mut raw_input = state.take_egui_input(&window);
-        let dialog_wants_tab = self.ui.preferences_open
+        let dialog_wants_tab = self.egui_ctx.egui_wants_keyboard_input()
+            || self.ui.preferences_open
             || self.ui.shortcuts_open
             || self.ui.welcome_open
-            || self.ui.export_dialog.is_some();
+            || self.ui.export_dialog.is_some()
+            || self.ui.sheet.open
+            || self.ui.fits.open
+            || self.ui.contact.open
+            || self.ui.collab.open
+            || self.ui.feature_edit.is_some()
+            || self.ui.fillet_dialog.is_some()
+            || self.ui.object_pick.is_some()
+            || !self.ui.screen().floating().is_empty();
         if !dialog_wants_tab {
             shell::keep_tab_for_the_keymap(&self.egui_ctx, &mut raw_input);
         }

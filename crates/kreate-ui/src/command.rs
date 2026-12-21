@@ -181,6 +181,15 @@ pub enum Command {
         object: u32,
         visible: bool,
     },
+    /// Select an object and focus its Data tab in Properties (outliner data sub-row click).
+    InspectData {
+        object: u32,
+    },
+    /// Select an object, set active material slot, and focus Material tab in Properties.
+    InspectMaterial {
+        object: u32,
+        slot: u32,
+    },
     /// Run a script: operator calls, one per line, each its own undo step.
     ///
     /// From the console's input line. The application runs it through the

@@ -431,12 +431,20 @@ pub fn outliner(
                     TreeRow::Collection(g) => {
                         if let Some(group) = groups.get(g) {
                             let group_open = !collapsed_groups.contains(&group.name);
+                            let end = groups.get(g + 1).map_or(order.len(), |n| n.start);
+                            let members = if group.fixed && group.start <= end && end <= order.len()
+                            {
+                                &order[group.start..end]
+                            } else {
+                                &[]
+                            };
                             if draw_collection_row(
                                 ui,
                                 catalog,
                                 group,
                                 group_open,
                                 fit,
+                                members,
                                 queue,
                                 &mut renaming,
                             ) {
@@ -481,12 +489,12 @@ pub fn outliner(
                     }
                     TreeRow::Data(index) => {
                         if let Some(data) = row(index) {
-                            draw_data_row(ui, catalog, &data, fit);
+                            draw_data_row(ui, catalog, &data, fit, queue);
                         }
                     }
                     TreeRow::Material(index, slot) => {
                         if let Some(data) = row(index) {
-                            draw_material_row(ui, &data, slot, fit);
+                            draw_material_row(ui, &data, slot, fit, queue);
                         }
                     }
                     TreeRow::Bone(index, bone) => {
@@ -599,9 +607,8 @@ enum Renaming {
 /// Enter, or a click elsewhere, as Blender takes it — `Some(false)` on
 /// Escape, `None` while typing.
 fn rename_field(ui: &mut Ui, text: &mut String) -> Option<bool> {
-    let output = egui::TextEdit::singleline(text)
-        .desired_width(150.0)
-        .show(ui);
+    let w = (ui.available_width() - 8.0).max(60.0);
+    let output = egui::TextEdit::singleline(text).desired_width(w).show(ui);
     let response = output.response;
     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         return Some(false);
@@ -723,12 +730,14 @@ fn draw_root(ui: &mut Ui, catalog: &Catalog, queue: &mut CommandQueue) -> Option
 }
 
 /// A collection's heading: its chevron, its icon, its name, and its eye.
+#[allow(clippy::too_many_arguments)]
 fn draw_collection_row(
     ui: &mut Ui,
     catalog: &Catalog,
     group: &OutlinerGroup,
     open: bool,
     indent_px: f32,
+    fixed_members: &[u32],
     queue: &mut CommandQueue,
     renaming: &mut Option<Renaming>,
 ) -> bool {
@@ -746,64 +755,72 @@ fn draw_collection_row(
             collection_icon(ui, rect);
             if group.fixed {
                 ui.label(egui::RichText::new(&group.name).weak());
-                return;
-            }
-            let typing = match renaming {
-                Some(Renaming::Collection(name, text)) if *name == group.name => Some(text),
-                _ => None,
-            };
-            if let Some(text) = typing {
-                if let Some(keep) = rename_field(ui, text) {
-                    if keep {
-                        if let Some(clean) = normalize_nonempty_name(text) {
+            } else {
+                let typing = match renaming {
+                    Some(Renaming::Collection(name, text)) if *name == group.name => Some(text),
+                    _ => None,
+                };
+                if let Some(text) = typing {
+                    if let Some(keep) = rename_field(ui, text) {
+                        if keep {
+                            if let Some(clean) = normalize_nonempty_name(text) {
+                                let mut params = kreate_reflect::PropertyMap::new();
+                                params.set(
+                                    "name",
+                                    kreate_reflect::PropertyValue::Text(group.name.clone()),
+                                );
+                                params.set("new_name", kreate_reflect::PropertyValue::Text(clean));
+                                queue.push(Command::RunOperator {
+                                    op_id: "collection.rename".into(),
+                                    params,
+                                });
+                            }
+                        }
+                        *renaming = None;
+                    }
+                } else {
+                    let mut label = egui::RichText::new(&group.name);
+                    if group.hidden {
+                        label = label.weak();
+                    }
+                    let response = ui.add(
+                        egui::Label::new(label)
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    );
+                    let response = response.on_hover_text(&group.name);
+                    if response.double_clicked() {
+                        *renaming =
+                            Some(Renaming::Collection(group.name.clone(), group.name.clone()));
+                    }
+                    // Blender's right-click on a collection: rename it, or take it
+                    // away and leave what was in it in the scene.
+                    response.context_menu(|ui| {
+                        crate::context_menu::style_menu_popup(ui, false);
+                        let rename_lbl = catalog.format("outliner-rename", TextKind::Ui, &[]);
+                        if crate::context_menu::menu_row(ui, &rename_lbl, "", true, true).clicked()
+                        {
+                            *renaming =
+                                Some(Renaming::Collection(group.name.clone(), group.name.clone()));
+                            ui.close();
+                        }
+                        let remove_lbl =
+                            catalog.format("outliner-remove-collection", TextKind::Ui, &[]);
+                        if crate::context_menu::menu_row(ui, &remove_lbl, "", true, true).clicked()
+                        {
                             let mut params = kreate_reflect::PropertyMap::new();
                             params.set(
                                 "name",
                                 kreate_reflect::PropertyValue::Text(group.name.clone()),
                             );
-                            params.set("new_name", kreate_reflect::PropertyValue::Text(clean));
                             queue.push(Command::RunOperator {
-                                op_id: "collection.rename".into(),
+                                op_id: "collection.remove".into(),
                                 params,
                             });
+                            ui.close();
                         }
-                    }
-                    *renaming = None;
+                    });
                 }
-            } else {
-                let mut label = egui::RichText::new(&group.name);
-                if group.hidden {
-                    label = label.weak();
-                }
-                let response = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
-                if response.double_clicked() {
-                    *renaming = Some(Renaming::Collection(group.name.clone(), group.name.clone()));
-                }
-                // Blender's right-click on a collection: rename it, or take it
-                // away and leave what was in it in the scene.
-                response.context_menu(|ui| {
-                    crate::context_menu::style_menu_popup(ui, false);
-                    let rename_lbl = catalog.format("outliner-rename", TextKind::Ui, &[]);
-                    if crate::context_menu::menu_row(ui, &rename_lbl, "", true, true).clicked() {
-                        *renaming =
-                            Some(Renaming::Collection(group.name.clone(), group.name.clone()));
-                        ui.close();
-                    }
-                    let remove_lbl =
-                        catalog.format("outliner-remove-collection", TextKind::Ui, &[]);
-                    if crate::context_menu::menu_row(ui, &remove_lbl, "", true, true).clicked() {
-                        let mut params = kreate_reflect::PropertyMap::new();
-                        params.set(
-                            "name",
-                            kreate_reflect::PropertyValue::Text(group.name.clone()),
-                        );
-                        queue.push(Command::RunOperator {
-                            op_id: "collection.remove".into(),
-                            params,
-                        });
-                        ui.close();
-                    }
-                });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (eye, response) =
@@ -819,16 +836,26 @@ fn draw_collection_row(
                     &[],
                 ));
                 if response.clicked() {
-                    let mut params = kreate_reflect::PropertyMap::new();
-                    params.set(
-                        "name",
-                        kreate_reflect::PropertyValue::Text(group.name.clone()),
-                    );
-                    params.set("visible", kreate_reflect::PropertyValue::Bool(group.hidden));
-                    queue.push(Command::RunOperator {
-                        op_id: "collection.set_visible".into(),
-                        params,
-                    });
+                    if group.fixed {
+                        let visible = group.hidden;
+                        for &id in fixed_members {
+                            queue.push(Command::SetVisible {
+                                object: id,
+                                visible,
+                            });
+                        }
+                    } else {
+                        let mut params = kreate_reflect::PropertyMap::new();
+                        params.set(
+                            "name",
+                            kreate_reflect::PropertyValue::Text(group.name.clone()),
+                        );
+                        params.set("visible", kreate_reflect::PropertyValue::Bool(group.hidden));
+                        queue.push(Command::RunOperator {
+                            op_id: "collection.set_visible".into(),
+                            params,
+                        });
+                    }
                 }
             });
         })
@@ -947,6 +974,7 @@ fn draw_object_row(
                     ui.visuals().text_color(),
                 );
             }
+            let response = response.on_hover_text(&row.name);
             name_hovered = response.hovered();
             // Drag the name onto another to parent it there, or onto a
             // collection's heading to move it in — Blender's outliner.
@@ -1217,7 +1245,13 @@ fn draw_object_row(
 }
 
 /// The datablock under an expanded object: what it is made of.
-fn draw_data_row(ui: &mut Ui, catalog: &Catalog, row: &OutlinerRow, indent_px: f32) {
+fn draw_data_row(
+    ui: &mut Ui,
+    catalog: &Catalog,
+    row: &OutlinerRow,
+    indent_px: f32,
+    queue: &mut CommandQueue,
+) {
     let Some(name) = &row.data_name else { return };
     let resp = ui
         .horizontal(|ui| {
@@ -1225,17 +1259,25 @@ fn draw_data_row(ui: &mut Ui, catalog: &Catalog, row: &OutlinerRow, indent_px: f
             let (icon_rect, _) =
                 ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
             object_icon(ui, row.kind, icon_rect, true);
-            // Dim: this is a fact about the object, not a thing to select. The
-            // summary carries the counts a modeller wants to glance at.
             let text = match row.kind {
                 RowKind::Mesh { verts, faces } => format!("{name}  {verts}v {faces}f"),
                 _ => name.clone(),
             };
-            ui.weak(text).on_hover_text(catalog.format(
-                row.kind.i18n_key(),
-                TextKind::Tooltip,
-                &[],
-            ));
+            let tip = format!(
+                "{text}\n{}",
+                catalog.format(row.kind.i18n_key(), TextKind::Tooltip, &[])
+            );
+            let label = ui
+                .add(
+                    egui::Label::new(egui::RichText::new(text).weak())
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            if label.clicked() {
+                queue.push(Command::InspectData { object: row.id });
+            }
         })
         .response;
     let full_rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), resp.rect.y_range());
@@ -1243,7 +1285,13 @@ fn draw_data_row(ui: &mut Ui, catalog: &Catalog, row: &OutlinerRow, indent_px: f
 }
 
 /// One material slot under an expanded object.
-fn draw_material_row(ui: &mut Ui, row: &OutlinerRow, slot: usize, indent_px: f32) {
+fn draw_material_row(
+    ui: &mut Ui,
+    row: &OutlinerRow,
+    slot: usize,
+    indent_px: f32,
+    queue: &mut CommandQueue,
+) {
     let Some(name) = row.materials.get(slot) else {
         return;
     };
@@ -1255,7 +1303,20 @@ fn draw_material_row(ui: &mut Ui, row: &OutlinerRow, slot: usize, indent_px: f32
             // The material's sphere, the same mark the properties tab wears.
             ui.painter()
                 .circle_filled(rect.center(), 4.0, theme.text_dim);
-            ui.weak(name);
+            let label = ui
+                .add(
+                    egui::Label::new(egui::RichText::new(name).weak())
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(name);
+            if label.clicked() {
+                queue.push(Command::InspectMaterial {
+                    object: row.id,
+                    slot: slot as u32,
+                });
+            }
         })
         .response;
     let full_rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), resp.rect.y_range());

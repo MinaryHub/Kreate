@@ -77,105 +77,105 @@ impl Default for Workspaces {
 }
 
 /// The viewport with the scene beside it: what a new session opens onto.
+/// The timeline now lives on the collapsible bottom shelf so static 3D and CAD
+/// work keeps the full vertical height of the viewport.
 fn layout_screen() -> Screen {
+    let mut screen = Screen::single(EditorId::VIEWPORT);
+    let viewport = screen.areas()[0].0;
+    let outliner = screen
+        .split(viewport, Axis::Vertical, 0.76, EditorId::OUTLINER)
+        .expect("the screen has one area to split");
+    screen
+        .split(outliner, Axis::Horizontal, 0.38, EditorId::PROPERTIES)
+        .expect("the outliner was just created");
+    screen
+}
+
+/// The viewport with only the Properties inspector beside it.
+///
+/// No outliner: the properties editor is where the last operation's parameters
+/// and the modifier stack are, and those are what a hand reaches for while
+/// shaping something. The scene list is a different question.
+fn modeling_screen() -> Screen {
+    let mut screen = Screen::single(EditorId::VIEWPORT);
+    let viewport = screen.areas()[0].0;
+    screen
+        .split(viewport, Axis::Vertical, 0.78, EditorId::PROPERTIES)
+        .expect("the screen has one area to split");
+    screen
+}
+
+/// The scene beside Claude and the console, with the outliner and properties
+/// retained on the right so users can inspect what scripts and AI edit.
+fn scripting_screen() -> Screen {
     let mut screen = Screen::single(EditorId::VIEWPORT);
     let viewport = screen.areas()[0].0;
     let outliner = screen
         .split(viewport, Axis::Vertical, 0.78, EditorId::OUTLINER)
         .expect("the screen has one area to split");
     screen
-        .split(outliner, Axis::Horizontal, 0.4, EditorId::PROPERTIES)
+        .split(outliner, Axis::Horizontal, 0.38, EditorId::PROPERTIES)
         .expect("the outliner was just created");
-    // The timeline along the bottom of the viewport, where Blender's Layout
-    // keeps it: the clock is always in reach, and short enough not to cost
-    // the viewport anything a modeller would miss.
-    screen
-        .split(viewport, Axis::Horizontal, 0.84, EditorId::TIMELINE)
-        .expect("the viewport is still there to split");
-    screen
-}
-
-/// The viewport with only what a modelling tool needs beside it.
-///
-/// No outliner: the properties editor is where the last operation's parameters
-/// and the modifier stack are, and those are what a hand reaches for while
-/// shaping something. The scene list is a different question.
-fn modeling_screen() -> Screen {
-    // Blender's Modeling workspace keeps a small outliner above the
-    // properties: a modeller switching between parts of a model needs to name
-    // the part, and the tree is where names are.
-    let mut screen = Screen::single(EditorId::VIEWPORT);
-    let viewport = screen.areas()[0].0;
-    let side = screen
-        .split(viewport, Axis::Vertical, 0.82, EditorId::OUTLINER)
-        .expect("the screen has one area to split");
-    screen
-        .split(side, Axis::Horizontal, 0.3, EditorId::PROPERTIES)
-        .expect("the side was just created");
-    screen
-}
-
-/// The scene beside Claude and the console: ask for it or type it, and
-/// watch it happen.
-///
-/// Blender's Scripting workspace, with a conversation above the console —
-/// what Claude does arrives there as script lines like any other edit. The
-/// right side takes the larger share because a script line is long and a
-/// viewport is legible small.
-fn scripting_screen() -> Screen {
-    let mut screen = Screen::single(EditorId::VIEWPORT);
-    let viewport = screen.areas()[0].0;
     let claude = screen
-        .split(viewport, Axis::Vertical, 0.45, EditorId::CLAUDE)
-        .expect("the screen has one area to split");
+        .split(viewport, Axis::Vertical, 0.64, EditorId::CLAUDE)
+        .expect("the viewport is still there to split");
     screen
         .split(claude, Axis::Horizontal, 0.62, EditorId::CONSOLE)
         .expect("the Claude area was just created");
     screen
 }
 
-/// Blender's Shading workspace: the lit scene above, the material's graph
-/// below, and the properties at the side for the material's slots.
+/// Shading workspace: full-height Outliner + Properties on the right, with the
+/// lit scene above and the shader graph below on the left.
 fn shading_screen() -> Screen {
     let mut screen = Screen::single(EditorId::VIEWPORT);
     let viewport = screen.areas()[0].0;
-    screen
-        .split(viewport, Axis::Horizontal, 0.55, EditorId::SHADER)
+    let outliner = screen
+        .split(viewport, Axis::Vertical, 0.76, EditorId::OUTLINER)
         .expect("the screen has one area to split");
     screen
-        .split(viewport, Axis::Vertical, 0.78, EditorId::PROPERTIES)
+        .split(outliner, Axis::Horizontal, 0.35, EditorId::PROPERTIES)
+        .expect("the outliner was just created");
+    screen
+        .split(viewport, Axis::Horizontal, 0.56, EditorId::SHADER)
         .expect("the viewport is still there to split");
     screen
 }
 
-/// Blender's Animation workspace: the scene above, every key below with the
-/// clock under it, and the outliner and properties at the side — the tree to
-/// pick what is animated and the panel with its diamonds.
+/// Animation workspace: the scene above, every key below with the clock under
+/// it, and the outliner and properties at the side.
 fn animation_screen() -> Screen {
     let mut screen = Screen::single(EditorId::VIEWPORT);
     let viewport = screen.areas()[0].0;
     let outliner = screen
-        .split(viewport, Axis::Vertical, 0.8, EditorId::OUTLINER)
+        .split(viewport, Axis::Vertical, 0.78, EditorId::OUTLINER)
         .expect("the screen has one area to split");
     screen
         .split(outliner, Axis::Horizontal, 0.35, EditorId::PROPERTIES)
         .expect("the outliner was just created");
     let sheet = screen
-        .split(viewport, Axis::Horizontal, 0.55, EditorId::DOPE_SHEET)
+        .split(viewport, Axis::Horizontal, 0.56, EditorId::DOPE_SHEET)
         .expect("the viewport is still there to split");
     screen
-        .split(sheet, Axis::Horizontal, 0.66, EditorId::TIMELINE)
+        .split(sheet, Axis::Horizontal, 0.64, EditorId::TIMELINE)
         .expect("the dope sheet was just created");
     screen
 }
 
-/// The mesh and its UVs side by side, which is the only way to unwrap anything.
+/// The mesh and its UVs side by side, keeping Outliner and Properties on the
+/// right so material slots and objects remain reachable while unwrapping.
 fn uv_screen() -> Screen {
     let mut screen = Screen::single(EditorId::UV_EDITOR);
     let uv = screen.areas()[0].0;
-    screen
-        .split(uv, Axis::Vertical, 0.5, EditorId::VIEWPORT)
+    let outliner = screen
+        .split(uv, Axis::Vertical, 0.78, EditorId::OUTLINER)
         .expect("the screen has one area to split");
+    screen
+        .split(outliner, Axis::Horizontal, 0.35, EditorId::PROPERTIES)
+        .expect("the outliner was just created");
+    screen
+        .split(uv, Axis::Vertical, 0.55, EditorId::VIEWPORT)
+        .expect("the UV area is still there to split");
     screen
 }
 
@@ -288,6 +288,32 @@ impl Workspaces {
             }
             None => false,
         }
+    }
+
+    /// Resets the active workspace to its shipped default layout if its name
+    /// matches one of the built-in workspaces. Returns `false` for custom names.
+    pub fn reset_active(&mut self) -> bool {
+        let name = self.active().name.clone();
+        if let Some(screen) = default_screen_for_name(&name) {
+            let index = self.active.min(self.spaces.len() - 1);
+            self.spaces[index].screen = screen;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Returns the shipped default layout for a built-in workspace name.
+pub fn default_screen_for_name(name: &str) -> Option<Screen> {
+    match name {
+        "Layout" => Some(layout_screen()),
+        "Modeling" => Some(modeling_screen()),
+        "UV Editing" => Some(uv_screen()),
+        "Shading" => Some(shading_screen()),
+        "Animation" => Some(animation_screen()),
+        "Scripting" => Some(scripting_screen()),
+        _ => None,
     }
 }
 

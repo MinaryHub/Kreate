@@ -171,7 +171,7 @@ impl EditorRegistry {
             (EditorId::VIEWPORT, "editor-viewport", true),
             (EditorId::OUTLINER, "editor-outliner", false),
             (EditorId::PROPERTIES, "editor-properties", false),
-            (EditorId::UV_EDITOR, "editor-uv", false),
+            (EditorId::UV_EDITOR, "editor-uv", true),
             (EditorId::PREFERENCES, "editor-preferences", false),
             (EditorId::CONSOLE, "editor-console", false),
             (EditorId::CLAUDE, "editor-claude", false),
@@ -181,7 +181,7 @@ impl EditorRegistry {
             (EditorId::TIMELINE, "editor-timeline", true),
             (EditorId::DOPE_SHEET, "editor-dope-sheet", true),
             (EditorId::GRAPH, "editor-graph", true),
-            (EditorId::DRIVERS, "editor-drivers", true),
+            (EditorId::DRIVERS, "editor-drivers", false),
             (EditorId::NLA, "editor-nla", true),
         ] {
             registry.register(EditorInfo {
@@ -1534,17 +1534,25 @@ mod tests {
     }
 
     #[test]
-    fn the_viewport_is_the_only_builtin_that_reaches_the_edges() {
-        // Which used to be a comparison against one id in the shell. As a
-        // property of the registered editor, an editor that wants the same
-        // treatment says so where it is registered.
+    fn canvas_editors_reach_the_edges_and_panel_editors_keep_padding() {
         let registry = EditorRegistry::with_builtins();
-        assert!(registry.full_bleed(&EditorId::VIEWPORT));
+        for id in [
+            EditorId::VIEWPORT,
+            EditorId::UV_EDITOR,
+            EditorId::SHADER,
+            EditorId::GEOMETRY,
+            EditorId::TIMELINE,
+            EditorId::DOPE_SHEET,
+            EditorId::GRAPH,
+            EditorId::NLA,
+        ] {
+            assert!(registry.full_bleed(&id), "{id} should be full_bleed");
+        }
         for id in [
             EditorId::OUTLINER,
             EditorId::PROPERTIES,
-            EditorId::UV_EDITOR,
             EditorId::PREFERENCES,
+            EditorId::DRIVERS,
         ] {
             assert!(!registry.full_bleed(&id), "{id} claims the whole area");
         }

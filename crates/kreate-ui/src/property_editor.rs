@@ -281,9 +281,15 @@ pub fn property_editor_full(
 ) -> EditorOutcome {
     let mut out = EditorOutcome::default();
     let decorated = schema.iter().any(|d| mark(d.name).is_some());
+    let avail = ui.available_width().max(120.0);
+    let label_w = (avail * 0.38).clamp(64.0, 128.0);
+    let val_w = (avail - label_w - if decorated { 36.0 } else { 12.0 }).max(60.0);
+    let row_h = ui.spacing().interact_size.y;
     egui::Grid::new(("props", op_id))
         .num_columns(if decorated { 3 } else { 2 })
         .spacing([8.0, 4.0])
+        .min_col_width(16.0)
+        .max_col_width(val_w.max(label_w))
         .show(ui, |ui| {
             // Hidden parameters carry context, not choices: recorded and
             // replayed, never drawn. See `PropertyDesc::hidden`.
@@ -293,21 +299,31 @@ pub fn property_editor_full(
                 let driven = field_menu
                     .as_ref()
                     .is_some_and(|m| m.driven.iter().any(|d| *d));
-                let label = if driven {
-                    ui.label(egui::RichText::new(name).color(DRIVEN))
+                let full_tip = if tip.is_empty() {
+                    name.clone()
                 } else {
-                    ui.label(name)
+                    format!("{name}\n{}", crate::text::wrap_tooltip(ui, &tip))
                 };
-                let label = if !tip.is_empty() {
-                    // Wrapped here rather than by the layout engine: a tooltip
-                    // is prose, and `epaint` finds no break opportunity in a
-                    // Korean sentence — see `crate::text`.
-                    label.on_hover_text(crate::text::wrap_tooltip(ui, &tip))
+                let label_text = if driven {
+                    egui::RichText::new(name).color(DRIVEN)
                 } else {
-                    label
+                    egui::RichText::new(name)
                 };
+                let label = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(label_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(label_text)
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                            )
+                        },
+                    )
+                    .inner;
+                let label = label.on_hover_text(full_tip);
                 if let Some(m) = &field_menu {
-                    let label = label.interact(egui::Sense::click());
                     if let Some(a) = field_context_menu(&label, m, text) {
                         out.action = Some((desc.name, a));
                     }
@@ -772,7 +788,11 @@ fn property_widget_with_menu(
         }
         (PropertyKind::Text, Some(PropertyValue::Text(v))) => {
             let mut text = v;
-            if ui.text_edit_singleline(&mut text).changed() {
+            let w = ui.available_width().clamp(60.0, 220.0);
+            if ui
+                .add(egui::TextEdit::singleline(&mut text).desired_width(w))
+                .changed()
+            {
                 // Normalise on the way in: Hangul arriving as decomposed jamo
                 // from a paste or an IME renders as separate marks and compares
                 // unequal to the same word typed normally.
@@ -787,7 +807,10 @@ fn property_widget_with_menu(
         (PropertyKind::Enum { variants }, Some(PropertyValue::Enum(v))) => {
             let selected = variants.get(v as usize).copied().unwrap_or("?");
             let mut choice = v;
+            let w = ui.available_width().clamp(60.0, 200.0);
             egui::ComboBox::from_id_salt((desc.name, "enum"))
+                .width(w)
+                .truncate()
                 .selected_text(enum_variant_label(catalog, op_id, desc.name, selected))
                 .show_ui(ui, |ui| {
                     crate::context_menu::style_menu_popup(ui, false);

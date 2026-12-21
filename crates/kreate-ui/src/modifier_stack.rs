@@ -243,10 +243,15 @@ fn header(
                 if !row.enabled {
                     label = label.weak();
                 }
-                if ui
-                    .add(egui::Label::new(label).sense(egui::Sense::click()))
-                    .clicked()
-                {
+                let controls_reserve = 120.0;
+                let title_w = (ui.available_width() - controls_reserve).max(40.0);
+                let title_resp = ui.add_sized(
+                    [title_w, 18.0],
+                    egui::Label::new(label)
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                );
+                if title_resp.on_hover_text(&row.name).clicked() {
                     *open = !*open;
                 }
 

@@ -84,6 +84,10 @@ pub fn contact_window(
     if !form.open {
         return;
     }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        form.open = false;
+        return;
+    }
     let mut open = true;
     egui::Window::new(&text.title)
         .id(egui::Id::new("contact-window"))
@@ -91,6 +95,7 @@ pub fn contact_window(
         .collapsible(false)
         .resizable(true)
         .default_width(460.0)
+        .constrain_to(ctx.content_rect())
         // In the middle of the window, clear of the menus it was opened from.
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
@@ -183,12 +188,17 @@ pub fn about_window(
     if !*open {
         return;
     }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open = false;
+        return;
+    }
     let mut still = true;
     egui::Window::new(&text.title)
         .id(egui::Id::new("about-window"))
         .open(&mut still)
         .collapsible(false)
         .resizable(false)
+        .constrain_to(ctx.content_rect())
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| {

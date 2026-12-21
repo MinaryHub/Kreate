@@ -95,6 +95,10 @@ pub fn collab_window(
     if !form.open {
         return;
     }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        form.open = false;
+        return;
+    }
     let mut open = true;
     egui::Window::new(&text.title)
         .id(egui::Id::new("collab-window"))
@@ -102,6 +106,7 @@ pub fn collab_window(
         .collapsible(false)
         .resizable(false)
         .default_width(380.0)
+        .constrain_to(ctx.content_rect())
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| match view {

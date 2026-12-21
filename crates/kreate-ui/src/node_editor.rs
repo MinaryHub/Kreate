@@ -866,7 +866,7 @@ pub fn node_editor(
         let all = pressed_with(egui::Key::A, |m| !m.shift && !m.alt && !m.command);
         let none = pressed_with(egui::Key::A, |m| m.alt);
         let whole = !state.plain;
-        let duplicate = whole && pressed_with(egui::Key::D, |m| m.shift);
+        let duplicate = pressed_with(egui::Key::D, |m| m.shift);
         let group = whole && pressed_with(egui::Key::G, |m| m.command && !m.alt);
         let ungroup = whole && pressed_with(egui::Key::G, |m| m.alt && !m.command);
         let mute = whole && pressed_with(egui::Key::M, |m| !m.shift && !m.alt && !m.command);

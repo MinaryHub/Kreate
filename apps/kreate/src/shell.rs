@@ -645,6 +645,32 @@ pub struct ShellState {
     eng_edit_power_kw: String,
     eng_edit_material: String,
     eng_edit_kynex_template: String,
+    /// Which collapsible bottom shelf panel is expanded, if any.
+    pub bottom_shelf: Option<BottomShelf>,
+    /// Expanded height of the collapsible bottom shelf in logical points.
+    pub bottom_shelf_height: f32,
+    /// Whether the docked right-side AI Chat drawer is open.
+    pub ai_drawer_open: bool,
+    /// Width of the docked right-side AI Chat drawer in logical points.
+    pub ai_drawer_width: f32,
+    /// Whether the left floating viewport tool rail is expanded.
+    pub tool_rail_open: bool,
+    /// Area temporarily maximized to fill the central area.
+    pub maximized_area: Option<kreate_ui::AreaId>,
+    /// Two-step confirmation armed for resetting all workspaces to defaults.
+    workspace_reset_all_confirm: bool,
+    /// Cached world-space print-bed bounds for `draw_mesh_check_panel` to avoid
+    /// per-frame O(V) mesh scans.
+    mesh_check_cache: Option<(u64, u64, [f64; 3], [f64; 3])>,
+}
+
+/// Panels hosted inside the collapsible bottom shelf above the status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BottomShelf {
+    Timeline,
+    Assets,
+    Features,
+    Console,
 }
 
 /// One autosave the user is being offered back.
@@ -829,15 +855,17 @@ impl ShellState {
         }
     }
 
-    /// Whether an AI Chat editor is currently open (docked or floating) in the active workspace.
+    /// Whether an AI Chat editor is currently open (drawer, docked, or floating) in the active workspace.
     pub fn ai_chat_open(&self) -> bool {
         if self.phone {
             return self.phone_sheet == Some(PhoneSheet::Assistant);
         }
-        self.screen()
-            .areas()
-            .iter()
-            .any(|(_, e)| *e == kreate_ui::EditorId::CLAUDE)
+        self.ai_drawer_open
+            || self
+                .screen()
+                .areas()
+                .iter()
+                .any(|(_, e)| *e == kreate_ui::EditorId::CLAUDE)
             || self
                 .screen()
                 .floating()
@@ -845,9 +873,8 @@ impl ShellState {
                 .any(|f| f.editor == kreate_ui::EditorId::CLAUDE)
     }
 
-    /// Opens the AI Chat panel as a floating window (or closes an existing
-    /// floating AI Chat window when toggled from the top bar).
-    pub fn open_or_toggle_ai_chat(&mut self, window_w: f32, window_h: f32) {
+    /// Toggles the docked right-side AI Chat drawer (or closes a floating/Scripting AI Chat view).
+    pub fn open_or_toggle_ai_chat(&mut self, _window_w: f32, _window_h: f32) {
         if self.phone {
             self.phone_sheet = if self.phone_sheet == Some(PhoneSheet::Assistant) {
                 None
@@ -867,26 +894,38 @@ impl ShellState {
             .map(|f| f.id)
         {
             self.screen_mut().remove_floating(id);
+            self.ai_drawer_open = false;
             self.layout_dirty = true;
             return;
         }
-        // Already docked in the current workspace — nothing more to open.
         if self
             .screen()
             .areas()
             .iter()
             .any(|(_, e)| *e == kreate_ui::EditorId::CLAUDE)
         {
+            // Close the drawer flag and, if the user is in Scripting, switch back to Layout (0).
+            self.ai_drawer_open = false;
+            if self.workspaces.active().name == "Scripting" && self.workspaces.len() > 1 {
+                self.switch_workspace(0);
+            }
             return;
         }
-        let width = (window_w * 0.34).clamp(320.0, 420.0);
-        let height = (window_h - 110.0).clamp(360.0, 680.0);
-        let x = (window_w - width - 16.0).max(16.0);
-        let y = 64.0;
-        let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height));
-        self.screen_mut()
-            .add_floating(kreate_ui::EditorId::CLAUDE, rect);
-        self.layout_dirty = true;
+        self.ai_drawer_open = !self.ai_drawer_open;
+    }
+
+    /// Switches every visible Properties area in the active workspace to `tab`.
+    pub fn focus_properties_tab(&mut self, tab: PropertiesTab) {
+        let areas: Vec<kreate_ui::AreaId> = self
+            .screen()
+            .areas()
+            .into_iter()
+            .filter(|(_, kind)| *kind == kreate_ui::EditorId::PROPERTIES)
+            .map(|(id, _)| id)
+            .collect();
+        for area in areas {
+            self.property_tabs.insert(area, tab);
+        }
     }
 
     /// Which tab each properties area is showing.
@@ -1012,6 +1051,9 @@ impl ShellState {
                 }
                 AreaEdit::Close(area) => {
                     if self.screen_mut().close(area) {
+                        if self.maximized_area == Some(area) {
+                            self.maximized_area = None;
+                        }
                         // The state of an area that no longer exists would
                         // otherwise accumulate for the life of the session.
                         self.uv_views.remove(&area);
@@ -1027,6 +1069,7 @@ impl ShellState {
                     self.screen_mut().resize(split, ratio, extent);
                 }
                 AreaEdit::Switch(index) => {
+                    self.maximized_area = None;
                     self.workspaces.switch_to(index);
                 }
                 AreaEdit::Undock(area, rect, follow) => {
@@ -1290,6 +1333,14 @@ impl Default for ShellState {
             eng_edit_power_kw: String::new(),
             eng_edit_material: String::new(),
             eng_edit_kynex_template: String::new(),
+            bottom_shelf: None,
+            bottom_shelf_height: 220.0,
+            ai_drawer_open: false,
+            ai_drawer_width: 340.0,
+            tool_rail_open: true,
+            maximized_area: None,
+            workspace_reset_all_confirm: false,
+            mesh_check_cache: None,
         }
     }
 }
@@ -1457,6 +1508,11 @@ impl OutlinerOrder {
                 });
             }
             if i == sketches && !rows.is_empty() {
+                let all_hidden = rows.iter().all(|(key, _)| {
+                    object_from_key(doc, *key)
+                        .and_then(|id| doc.object(id))
+                        .is_some_and(|o| !o.visible)
+                });
                 self.groups.push(kreate_ui::outliner::OutlinerGroup {
                     start: self.ids.len(),
                     name: if self.sketch_heading.is_empty() {
@@ -1464,7 +1520,7 @@ impl OutlinerOrder {
                     } else {
                         self.sketch_heading.clone()
                     },
-                    hidden: false,
+                    hidden: all_hidden,
                     fixed: true,
                 });
             }
@@ -1871,29 +1927,36 @@ impl Default for ViewStatus {
 /// readable several entries before that.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum PropertiesTab {
-    /// The last operation's parameters. Blender's F9, docked; the same panel
-    /// also floats in the viewport's corner, which is where a hand looks.
+    /// How the scene renders: size, samples, where the file goes.
+    Render,
+    /// Scene/CAD setup: units, parameters, section view, assembly, measurements.
+    Scene,
+    /// The light arriving from no object in particular (World + Studio + Sky + HDRI Pins).
+    World,
+    /// The last operation's parameters. Blender's F9, docked.
     Tool,
     /// Where the active object is. Where the editor opens, as Blender's does.
     #[default]
     Object,
+    /// The modifier stack.
+    Modifiers,
     /// What the active object *is*: its datablock.
     Data,
     /// The active bone of an armature: its pose, and the bone as built.
     Bone,
     /// What it is made of.
     Material,
-    /// The light arriving from no object in particular.
-    World,
-    /// The modifier stack.
-    Modifiers,
     /// Rigid body, collision, cloth, particles; the scene's physics and bake.
     Physics,
-    /// How the scene renders: size, samples, where the file goes.
-    Render,
+    /// Engineering & inspection: physical properties, mesh check, robot joints, KOrchestra.
+    Inspect,
 }
 
 impl PropertiesTab {
+    pub fn is_global(self) -> bool {
+        matches!(self, Self::Render | Self::Scene | Self::World | Self::Tool)
+    }
+
     /// The tab's picture. The Data tab wears the icon of what the active
     /// object is — a bulb, a camera, a bone — as Blender's does, so the column
     /// says what that tab is about before it is opened.
@@ -1909,12 +1972,14 @@ impl PropertiesTab {
             Self::Modifiers => Icon::Modifiers,
             Self::Render => Icon::Render,
             Self::Physics => Icon::Physics,
+            Self::Scene => Icon::Scene,
+            Self::Inspect => Icon::Inspect,
         }
     }
 
     fn label_key(self) -> &'static str {
         match self {
-            Self::Tool => "tab-tool",
+            Self::Tool => "tab-last-action",
             Self::Object => "tab-object",
             Self::Data => "tab-data",
             Self::Bone => "tab-bone",
@@ -1923,6 +1988,8 @@ impl PropertiesTab {
             Self::Modifiers => "tab-modifiers",
             Self::Render => "tab-render",
             Self::Physics => "tab-physics",
+            Self::Scene => "tab-scene",
+            Self::Inspect => "tab-inspect",
         }
     }
 }
@@ -2170,7 +2237,6 @@ struct Labels {
     world_clear_image: String,
     material_pick_image: String,
     material_clear_image: String,
-    tab_material: String,
     material_new: String,
     material_browse: String,
     material_assign: String,
@@ -2406,10 +2472,6 @@ struct Labels {
     add_light_sun: String,
     add_light_spot: String,
     add_light_area: String,
-    tab_data_light: String,
-    tab_data_camera: String,
-    tab_world: String,
-    tab_render: String,
     menu_render: String,
     render_image: String,
     render_animation: String,
@@ -2436,7 +2498,6 @@ struct Labels {
     design_parameters: String,
     param_name: String,
     param_expression: String,
-    param_value: String,
     param_add: String,
     param_remove: String,
     param_hint: String,
@@ -2448,7 +2509,6 @@ struct Labels {
     delete: String,
     undo: String,
     redo: String,
-    modifiers: String,
     uv_none: String,
     uv_not_editing: String,
     area_menu: String,
@@ -2571,7 +2631,6 @@ impl Labels {
             world_clear_image: t("world-clear-image"),
             material_pick_image: t("material-pick-image"),
             material_clear_image: t("material-clear-image"),
-            tab_material: t("tab-material"),
             material_new: t("material-new"),
             material_browse: t("material-browse"),
             material_assign: t("material-assign"),
@@ -2824,10 +2883,6 @@ impl Labels {
             add_light_sun: t("menu-add-light-sun"),
             add_light_spot: t("menu-add-light-spot"),
             add_light_area: t("menu-add-light-area"),
-            tab_data_light: t("tab-data-light"),
-            tab_data_camera: t("tab-data-camera"),
-            tab_world: t("tab-world"),
-            tab_render: t("tab-render"),
             menu_render: t("menu-render"),
             render_image: t("render-image"),
             render_animation: t("render-animation"),
@@ -2854,7 +2909,6 @@ impl Labels {
             design_parameters: t("design-parameters"),
             param_name: t("param-name"),
             param_expression: t("param-expression"),
-            param_value: t("param-value"),
             param_add: t("param-add"),
             param_remove: t("param-remove"),
             param_hint: t("param-hint"),
@@ -2866,7 +2920,6 @@ impl Labels {
             delete: t("menu-delete"),
             undo: t("menu-undo"),
             redo: t("menu-redo"),
-            modifiers: t("panel-modifiers"),
             uv_none: t("uv-none"),
             uv_not_editing: t("uv-not-editing"),
             area_menu: t("area-menu"),
@@ -3381,7 +3434,47 @@ pub fn draw(
             }
         });
 
-    draw_history_strip(ui, state, &l);
+    draw_bottom_shelf(ui, state, doc, history, &l);
+
+    if state.ai_drawer_open
+        && !state.viewport_only
+        && !state
+            .screen()
+            .areas()
+            .iter()
+            .any(|(_, e)| *e == kreate_ui::EditorId::CLAUDE)
+    {
+        let theme = kreate_ui::theme::from_ui(ui);
+        let resp = egui::Panel::right("ai-drawer")
+            .resizable(true)
+            .default_size(state.ai_drawer_width)
+            .size_range(260.0..=520.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.base)
+                    .stroke(egui::Stroke::new(1.0, theme.border))
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let ai_title = state.catalog.get("chat-open-button");
+                    ui.label(egui::RichText::new(ai_title).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // i18n-exempt: close symbol
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(state.catalog.get("area-close"))
+                            .clicked()
+                        {
+                            state.ai_drawer_open = false;
+                        }
+                    });
+                });
+                ui.separator();
+                draw_chat(ui, state, &l);
+            });
+        state.ai_drawer_width = resp.response.rect.width().clamp(260.0, 520.0);
+    }
 
     // The screen. Boundaries are interacted with *before* the areas, so a drag
     // that starts on one is not stolen by whatever is under it — a handle is
@@ -3410,6 +3503,16 @@ pub fn draw(
                         ..view
                     }];
                     layout.handles.clear();
+                }
+            } else if let Some(max_id) = state.maximized_area {
+                if let Some(area) = layout.areas.iter().find(|a| a.id == max_id).cloned() {
+                    layout.areas = vec![kreate_ui::AreaRect {
+                        rect: screen,
+                        ..area
+                    }];
+                    layout.handles.clear();
+                } else {
+                    state.maximized_area = None;
                 }
             }
             screen_areas = layout.areas.clone();
@@ -3463,7 +3566,7 @@ pub fn draw(
         });
 
     // Areas floating in windows of their own, over the screen. Dragged by
-    // the title onto an area's edge, one docks there when let go.
+    // the header onto an area's edge, one docks there when let go.
     let ctx = ui.ctx().clone();
     let floating: Vec<kreate_ui::Floating> = state.screen().floating().to_vec();
     let pointer = ctx.input(|i| i.pointer.interact_pos());
@@ -3472,14 +3575,9 @@ pub fn draw(
     for f in floating {
         let drag = state.float_drag.get(&f.id).copied().unwrap_or_default();
         let last = drag.rect.unwrap_or(f.rect);
-        let title = state
-            .editors
-            .get(&f.editor)
-            .map(|info| state.catalog.format(info.name_key, TextKind::Ui, &[]))
-            .unwrap_or_else(|| f.editor.as_str().to_string());
-        let mut open = true;
-        let mut window = egui::Window::new(title)
+        let mut window = egui::Window::new("")
             .id(egui::Id::new(("floating-area", f.id.0)))
+            .title_bar(false)
             .default_rect(f.rect);
         // A tear-off follows the pointer until it is let go.
         if let (Some(grab), Some(p), true) = (drag.follow, pointer, down) {
@@ -3489,7 +3587,8 @@ pub fn draw(
             .min_size(egui::vec2(220.0, 160.0))
             .resizable(true)
             .collapsible(false)
-            .open(&mut open)
+            .constrain_to(ctx.content_rect())
+            .frame(egui::Frame::NONE)
             .show(&ctx, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 let area = kreate_ui::AreaRect {
@@ -3516,9 +3615,8 @@ pub fn draw(
                 );
                 ui.allocate_rect(rect, egui::Sense::hover());
             });
-        if !open {
-            // Closed with its window: gone, as a closed area is.
-            state.screen_mut().remove_floating(f.id);
+        // Check if the close button inside the floating area's single header removed it.
+        if !state.screen().floating().iter().any(|x| x.id == f.id) {
             state.float_drag.remove(&f.id);
             state.layout_dirty = true;
             continue;
@@ -3526,7 +3624,7 @@ pub fn draw(
         let Some(shown) = shown else { continue };
         let rect = shown.response.rect;
         state.viewport_blockers.push(rect);
-        // Moved, not resized: its title is being dragged.
+        // Moved, not resized: its header is being dragged.
         let moved =
             (rect.min - last.min).length() > 0.5 && (rect.size() - last.size()).length() < 0.5;
         let dragging = down && (drag.dragging || moved || drag.follow.is_some());
@@ -3590,17 +3688,15 @@ fn dock_zone(
     use kreate_ui::Side;
     let area = areas.iter().find(|a| a.rect.contains(p))?;
     let r = area.rect;
-    let fx = (p.x - r.min.x) / r.width().max(1.0);
-    let fy = (p.y - r.min.y) / r.height().max(1.0);
-    let (near, side) = [
-        (fx, Side::Left),
-        (1.0 - fx, Side::Right),
-        (fy, Side::Top),
-        (1.0 - fy, Side::Bottom),
+    let (near_px, side) = [
+        (p.x - r.min.x, Side::Left),
+        (r.max.x - p.x, Side::Right),
+        (p.y - r.min.y, Side::Top),
+        (r.max.y - p.y, Side::Bottom),
     ]
     .into_iter()
     .min_by(|a, b| a.0.total_cmp(&b.0))?;
-    if near > 0.3 {
+    if near_px > 32.0 {
         return None;
     }
     let (w, h) = (r.width() * DOCK_SHARE, r.height() * DOCK_SHARE);
@@ -4099,11 +4195,12 @@ fn draw_area(
     // caught it at (1002, 240).
     // On a phone the area's header gives way: what it held is in the
     // phone's own bars, and the screen has no room for a second row of it.
-    let header_height = if state.phone {
-        0.0
-    } else {
-        theme.row_height + 6.0
-    };
+    let header_height =
+        if state.phone || (state.viewport_only && area.editor == kreate_ui::EditorId::VIEWPORT) {
+            0.0
+        } else {
+            theme.row_height + 6.0
+        };
     let tile_r: u8 = if state.phone || state.viewport_only || state.is_floating(area.id) {
         0
     } else {
@@ -4181,20 +4278,20 @@ fn draw_area(
 
     // The header, in its own strip. Inset so the combo box does not sit on the
     // border.
-    ui.scope_builder(
-        egui::UiBuilder::new()
-            .max_rect(header.shrink(2.0))
-            // Salted with the area's id, so two editors of the same kind do not
-            // share widget state — two outliners scrolling together would be
-            // the visible symptom.
-            .id_salt(("area-header", area.id.0)),
-        |ui| {
-            ui.set_clip_rect(header);
-            if !state.phone {
-                draw_area_header(ui, state, area, l, mode);
-            }
-        },
-    );
+    if header_height > 0.0 {
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(header.shrink(2.0))
+                // Salted with the area's id, so two editors of the same kind do not
+                // share widget state — two outliners scrolling together would be
+                // the visible symptom.
+                .id_salt(("area-header", area.id.0)),
+            |ui| {
+                ui.set_clip_rect(header);
+                draw_area_header(ui, state, area, doc, l, mode);
+            },
+        );
+    }
 
     // The viewport takes its body whole: the rendered image is meant to reach
     // the edges, and padding around it would be a grey frame the user did not
@@ -4605,8 +4702,39 @@ fn draw_area(
                             }
                         }
                     }
-                    draw_adjust_float(ui, state, registry, history, inner);
+                    draw_feature_edit(ui, state, doc, inner);
                     draw_fillet_float(ui, state, inner);
+                    draw_adjust_float(ui, state, registry, history, inner);
+                    draw_ai_preview_banner(ui, state, inner);
+                    if state.viewport_only {
+                        let right_inset = viewport_safe_right_inset(inner, state);
+                        let pill = egui::Area::new(egui::Id::new("viewport-only-pill"))
+                            .order(egui::Order::Foreground)
+                            .pivot(egui::Align2::RIGHT_TOP)
+                            .fixed_pos(inner.right_top() + egui::vec2(-right_inset, 8.0))
+                            .show(ui.ctx(), |ui| {
+                                let theme = kreate_ui::theme::from_ui(ui);
+                                egui::Frame::popup(ui.style())
+                                    .fill(theme.raised.gamma_multiply(0.92))
+                                    .stroke(egui::Stroke::new(1.0, theme.border))
+                                    .corner_radius(6)
+                                    .inner_margin(egui::Margin::symmetric(6, 3))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            draw_overlays_menu(ui, state, l);
+                                            draw_shading_pills(ui, state, l);
+                                            ui.separator();
+                                            if ui
+                                                .small_button(state.catalog.get("panels-show"))
+                                                .clicked()
+                                            {
+                                                state.viewport_only = false;
+                                            }
+                                        });
+                                    });
+                            });
+                        state.viewport_blockers.push(pill.response.rect);
+                    }
                     if !state.phone && state.show_touch_bar {
                         draw_tablet_shortcut_bar(ui, state, history, inner, mode);
                     }
@@ -4619,81 +4747,7 @@ fn draw_area(
                     }
                 }
                 "outliner" => {
-                    draw_feature_list(ui, state);
                     let order = std::mem::take(&mut state.outliner);
-                    // A box to find an object by name: what a scene of
-                    // hundreds of parts needs before anything else.
-                    // Right to left, so the box takes what the clear button
-                    // leaves and the row never grows past the panel — a
-                    // wider row widens the tree under it and cuts off its
-                    // eyes.
-                    let avail_w = ui.available_width();
-                    let theme = kreate_ui::theme::from_ui(ui);
-                    egui::Frame::new()
-                        .fill(theme.raised)
-                        .stroke(egui::Stroke::new(1.0, theme.control_edge))
-                        .corner_radius(5)
-                        .inner_margin(egui::Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.set_width((avail_w - 14.0).max(16.0));
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let (icon_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(14.0, 16.0),
-                                    egui::Sense::hover(),
-                                );
-                                let c = icon_rect.center() + egui::vec2(-1.0, -1.0);
-                                let st = egui::Stroke::new(1.4, theme.text_dim);
-                                ui.painter().circle_stroke(c, 4.2, st);
-                                ui.painter().line_segment(
-                                    [c + egui::vec2(3.0, 3.0), c + egui::vec2(5.5, 5.5)],
-                                    st,
-                                );
-                                let clear_w = if state.outliner_search.is_empty() {
-                                    0.0
-                                } else {
-                                    20.0
-                                };
-                                let input_w = (ui.available_width() - clear_w).max(12.0);
-                                let hint = state.catalog.get("outliner-search");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut state.outliner_search)
-                                        .frame(egui::Frame::new())
-                                        .hint_text(hint)
-                                        .desired_width(input_w),
-                                );
-                                if !state.outliner_search.is_empty() {
-                                    let (xr, xresp) = ui.allocate_exact_size(
-                                        egui::vec2(16.0, 16.0),
-                                        egui::Sense::click(),
-                                    );
-                                    if xresp.hovered() {
-                                        ui.painter().rect_filled(xr, 3.5, theme.border);
-                                    }
-                                    let xc = xr.center();
-                                    let r = 3.0;
-                                    let xs = egui::Stroke::new(
-                                        1.4,
-                                        if xresp.hovered() {
-                                            theme.text
-                                        } else {
-                                            theme.text_dim
-                                        },
-                                    );
-                                    ui.painter().line_segment(
-                                        [xc + egui::vec2(-r, -r), xc + egui::vec2(r, r)],
-                                        xs,
-                                    );
-                                    ui.painter().line_segment(
-                                        [xc + egui::vec2(-r, r), xc + egui::vec2(r, -r)],
-                                        xs,
-                                    );
-                                    if xresp.clicked() {
-                                        state.outliner_search.clear();
-                                    }
-                                }
-                            });
-                        });
                     let query = state.outliner_search.trim().to_lowercase();
                     if query.is_empty() && order.ids().is_empty() {
                         ui.add_space(16.0);
@@ -4896,14 +4950,13 @@ fn draw_area_header(
     ui: &mut Ui,
     state: &mut ShellState,
     area: &kreate_ui::AreaRect,
+    doc: &Document,
     l: &Labels,
-    mode: kreate_ops::operator::Mode,
+    _mode: kreate_ops::operator::Mode,
 ) {
+    let theme = kreate_ui::theme::from_ui(ui);
     ui.horizontal(|ui| {
         flat_buttons(ui);
-        // From the registry, so an editor an add-on registered appears in the
-        // dropdown without the shell being told about it. A variant list here
-        // was the other half of what made registration impossible.
         let names: Vec<(kreate_ui::EditorId, String)> = state
             .editors
             .iter()
@@ -4914,9 +4967,6 @@ fn draw_area_header(
                 )
             })
             .collect();
-        // An area showing an editor this build does not have says so, with the
-        // id it is asking for. Falling back to a blank would leave the user
-        // unable to tell a missing add-on from a broken layout.
         let current = names
             .iter()
             .find(|(id, _)| *id == area.editor)
@@ -4925,6 +4975,8 @@ fn draw_area_header(
             .unwrap_or_else(|| format!("? {}", area.editor));
 
         egui::ComboBox::from_id_salt(("editor-kind", area.id.0))
+            .width(104.0)
+            .truncate()
             .selected_text(current)
             .show_ui(ui, |ui| {
                 for (id, name) in &names {
@@ -4935,18 +4987,19 @@ fn draw_area_header(
             });
 
         let is_viewport = area.editor == kreate_ui::EditorId::VIEWPORT;
-
-        // **The right-hand group is measured first and given its width; the
-        // menus get what is left, clipped.** A right-to-left layout laid over
-        // whatever the menus had not used drew *on top of them* the moment an
-        // area was narrower than the two together — the UV Editing workspace's
-        // half-width viewport had "Overlays" printed across "Face" and the
-        // shading buttons cut off at the edge. Blender clips a header that does
-        // not fit; nothing overlaps.
-        let right_width = if is_viewport {
-            header_right_width(ui, state, l)
+        let is_floating = state.is_floating(area.id);
+        let can_close = is_floating
+            || (state.screen().area_count() > 1 && state.primary_viewport != Some(area.id));
+        let is_maximized = state.maximized_area == Some(area.id);
+        let controls_w = if is_floating {
+            24.0
         } else {
-            0.0
+            24.0 + if can_close { 22.0 } else { 0.0 }
+        };
+        let right_width = if is_viewport {
+            header_right_width(ui, state, l) + controls_w + 4.0
+        } else {
+            controls_w + 4.0
         };
         let left_width = (ui.available_width() - right_width).max(0.0);
         let scrolled = egui::ScrollArea::horizontal()
@@ -4955,99 +5008,174 @@ fn draw_area_header(
             .max_width(left_width)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if is_viewport {
-                        // The mode and its menus are the toolbar's now, as
-                        // Fusion has them; the brush stays with the picture
-                        // it paints.
-                        draw_brush_settings(ui, state, area.id.0, mode);
-                    }
-
-                    // Every editor has a View menu, and the area operations
-                    // live at the bottom of it — which is where Blender keeps
-                    // them, and which is what makes "how do I split this" one
-                    // answer for every editor.
                     draw_view_menu(ui, state, area, l, is_viewport);
 
-                    if is_viewport {
-                        // The element buttons stay buttons rather than becoming
-                        // a menu. They are a *state* — which one is lit tells
-                        // you what a click in the viewport will pick — and a
-                        // state behind a menu is a state you cannot see.
-                        // Pictures rather than words: with Mesh, Edge and Face
-                        // menus in the same row, buttons reading "Edge" and
-                        // "Face" meant something else two inches away.
-                        if mode.info().element_buttons {
+                    match area.editor.as_str() {
+                        "outliner" => {
                             ui.separator();
-                            let spacing = ui.spacing().item_spacing.x;
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for element in kreate_ui::element_icon::Element::ALL {
-                                let index = element.index();
-                                let name = state.catalog.get(element.label_key());
-                                if kreate_ui::element_icon::element_button(
-                                    ui,
-                                    element,
-                                    state.select_mode == index,
-                                )
-                                .on_hover_text(&name)
-                                .clicked()
-                                {
-                                    state.queue.push(Command::SetSelectMode(index));
-                                }
-                            }
-                            ui.spacing_mut().item_spacing.x = spacing;
-                        }
-                        // Blender's Pivot Point, where it keeps it: in the
-                        // header, for the modes G/R/S work on objects or mesh
-                        // elements in.
-                        if mode.edits_elements()
-                            || matches!(
-                                mode.acts_on(),
-                                kreate_ops::mode::ActsOn::Objects
-                                    | kreate_ops::mode::ActsOn::MeshElements
-                                    | kreate_ops::mode::ActsOn::Bones
-                                    | kreate_ops::mode::ActsOn::BoneJoints
-                            )
-                        {
-                            ui.separator();
-                            let names = [
-                                &l.pivot_median,
-                                &l.pivot_individual,
-                                &l.pivot_active,
-                                &l.pivot_cursor,
-                            ];
-                            let current = names[state.pivot.min(3) as usize].clone();
-                            egui::ComboBox::from_id_salt(("pivot", area.id.0))
-                                .width(80.0)
-                                .selected_text(current)
-                                .show_ui(ui, |ui| {
-                                    for (i, name) in names.iter().enumerate() {
-                                        ui.selectable_value(
-                                            &mut state.pivot,
-                                            i as u32,
-                                            name.as_str(),
+                            let search_w = (left_width - 78.0).clamp(64.0, 220.0);
+                            egui::Frame::new()
+                                .fill(theme.sunken)
+                                .stroke(egui::Stroke::new(1.0, theme.control_edge))
+                                .corner_radius(4)
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.set_width(search_w);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let clear_w = if state.outliner_search.is_empty() {
+                                            0.0
+                                        } else {
+                                            16.0
+                                        };
+                                        let hint = state.catalog.get("outliner-search");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut state.outliner_search)
+                                                .frame(egui::Frame::new())
+                                                .hint_text(hint)
+                                                .desired_width(
+                                                    (ui.available_width() - clear_w).max(16.0),
+                                                ),
                                         );
-                                    }
-                                })
-                                .response
-                                .on_hover_text(&l.pivot_label);
-                            draw_tool_settings(ui, state, area.id.0, mode);
+                                        if !state.outliner_search.is_empty()
+                                            // i18n-exempt: clear symbol
+                                            && ui.small_button("×").clicked()
+                                        {
+                                            state.outliner_search.clear();
+                                        }
+                                    });
+                                });
                         }
+                        "uv" => {
+                            ui.separator();
+                            let mut uv_view =
+                                state.uv_views.get(&area.id).cloned().unwrap_or_default();
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            if ui
+                                .small_button(state.catalog.get("uv-toolbar-unwrap"))
+                                .on_hover_text(state.catalog.get("op-uv-unwrap-desc"))
+                                .clicked()
+                            {
+                                state.queue.run("uv.unwrap", PropertyMap::new());
+                            }
+                            if ui
+                                .small_button(state.catalog.get("uv-toolbar-smart"))
+                                .clicked()
+                            {
+                                let mut p = PropertyMap::new();
+                                p.set("method", kreate_reflect::PropertyValue::Enum(1));
+                                state.queue.run("uv.unwrap", p);
+                            }
+                            if ui
+                                .small_button(state.catalog.get("uv-toolbar-pack"))
+                                .clicked()
+                            {
+                                state.queue.run("uv.pack", PropertyMap::new());
+                            }
+                            if ui
+                                .small_button(state.catalog.get("uv-toolbar-pin"))
+                                .clicked()
+                            {
+                                state.queue.run("uv.pin", PropertyMap::new());
+                            }
+                            if ui
+                                .small_button(state.catalog.get("uv-toolbar-unpin"))
+                                .clicked()
+                            {
+                                let mut p = PropertyMap::new();
+                                p.set("clear", kreate_reflect::PropertyValue::Bool(true));
+                                state.queue.run("uv.pin", p);
+                            }
+                            ui.separator();
+                            ui.checkbox(
+                                &mut uv_view.sticky,
+                                state.catalog.get("uv-toolbar-sticky"),
+                            )
+                            .on_hover_text(state.catalog.get("uv-toolbar-sticky-hint"));
+                            ui.checkbox(
+                                &mut uv_view.checker,
+                                state.catalog.get("uv-toolbar-checker"),
+                            )
+                            .on_hover_text(state.catalog.get("uv-toolbar-checker-hint"));
+                            ui.checkbox(
+                                &mut uv_view.show_stretch,
+                                state.catalog.get("uv-toolbar-stretch"),
+                            )
+                            .on_hover_text(state.catalog.get("uv-toolbar-stretch-hint"));
+                            state.uv_views.insert(area.id, uv_view);
+                        }
+                        "shader" => {
+                            ui.separator();
+                            if let Some(mat_name) = doc
+                                .selection
+                                .active
+                                .and_then(|id| doc.object(id))
+                                .and_then(|o| o.mesh())
+                                .and_then(|m| doc.mesh_slots(m).get(state.material_slot as usize))
+                                .and_then(|s| *s)
+                                .and_then(|mat| doc.material(mat))
+                                .map(|m| m.name.as_str())
+                            {
+                                // i18n-exempt: user material datablock name
+                                ui.label(egui::RichText::new(mat_name).strong().small());
+                            }
+                            ui.weak(
+                                egui::RichText::new(state.catalog.get("node-add-menu")).small(),
+                            );
+                        }
+                        "geometry_nodes" => {
+                            ui.separator();
+                            if let Some(obj_name) = doc
+                                .selection
+                                .active
+                                .and_then(|id| doc.object(id))
+                                .map(|o| o.name.as_str())
+                            {
+                                // i18n-exempt: user object name
+                                ui.label(egui::RichText::new(obj_name).strong().small());
+                            }
+                        }
+                        _ => {}
                     }
                 });
             });
         header_overflow(ui, scrolled);
 
-        if is_viewport {
-            // The right-hand group: how the picture is made. Right-aligned
-            // like Blender's shading buttons, so it stays put when the menus
-            // to its left change with the mode.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if can_close
+                // i18n-exempt: close symbol
+                && ui
+                    .small_button("×")
+                    .on_hover_text(state.catalog.get("area-close"))
+                    .clicked()
+            {
+                if is_floating {
+                    state.screen_mut().remove_floating(area.id);
+                    state.layout_dirty = true;
+                } else {
+                    state.close_area(area.id);
+                }
+            }
+            if !is_floating {
+                let max_tip = state.catalog.get(if is_maximized {
+                    "area-restore"
+                } else {
+                    "area-maximize"
+                });
+                // i18n-exempt: maximize/restore symbol
+                let max_sym = if is_maximized { "❐" } else { "□" };
+                if ui.small_button(max_sym).on_hover_text(max_tip).clicked() {
+                    state.maximized_area = if is_maximized { None } else { Some(area.id) };
+                }
+            }
+            if is_viewport {
                 draw_shading_pills(ui, state, l);
                 ui.separator();
                 draw_overlays_menu(ui, state, l);
                 draw_exposure(ui, state, l);
-            });
-        }
+            }
+        });
     });
 }
 
@@ -6158,6 +6286,16 @@ fn searchable_menus_with_labels(
         nodes: view_nodes(l),
     });
     out.extend(viewport_menus(l, mode, select_mode));
+    if !mode.info().menus.contains(&kreate_ops::mode::Menu::Object) {
+        out.push(TopMenu {
+            label: l.m("menu-mechanical"),
+            nodes: vec![MenuNode::Entry(MenuEntry::new(
+                "mech.fits",
+                &l.m("mech-fits"),
+                Run::Fits,
+            ))],
+        });
+    }
     out
 }
 
@@ -7718,8 +7856,19 @@ fn draw_toasts(ui: &mut Ui, state: &mut ShellState) {
         return;
     }
     let theme = kreate_ui::theme::from_ui(ui);
-    let bottom_offset =
-        34.0 + state.safe_insets[3].max(state.ime_inset) + if state.phone { 96.0 } else { 0.0 };
+    let shelf_offset = if state.phone || state.viewport_only {
+        0.0
+    } else {
+        28.0 + if state.bottom_shelf.is_some() {
+            state.bottom_shelf_height
+        } else {
+            0.0
+        }
+    };
+    let bottom_offset = 32.0
+        + shelf_offset
+        + state.safe_insets[3].max(state.ime_inset)
+        + if state.phone { 96.0 } else { 0.0 };
     let mut dismiss: Option<usize> = None;
     let mut any_hovered = false;
     let area = egui::Area::new(egui::Id::new("kreate-toasts"))
@@ -7876,7 +8025,7 @@ fn draw_imports(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
     }
     let width = 340.0f32.min(viewport.width() - 16.0).max(120.0);
     let mut cancel = None;
-    egui::Area::new(egui::Id::new("imports"))
+    let shown = egui::Area::new(egui::Id::new("imports"))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(
             viewport.center().x - width / 2.0,
@@ -7942,6 +8091,7 @@ fn draw_imports(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
                 }
             });
         });
+    state.viewport_blockers.push(shown.response.rect);
     if cancel.is_some() {
         state.cancel_import = cancel;
     }
@@ -8167,133 +8317,45 @@ pub fn bone_under(
     best
 }
 
-/// Where the tool column stood: its tools now live in the ribbon's first
-/// group, as Fusion's do, so the picture is the model's alone. An empty
-/// rectangle at the viewport's corner, for what lays itself out beside it.
+/// Compact floating left viewport tool rail holding ONLY persistent state tools
+/// (Select Box/Lasso/Circle, Move/Rotate/Scale gizmo toggles, or Sculpt brushes).
+/// Returns the occupied rectangle so `draw_view_info` shifts right cleanly.
 fn draw_toolbar(
-    _ui: &mut Ui,
-    _state: &mut ShellState,
-    _mode: kreate_ops::operator::Mode,
+    ui: &mut Ui,
+    state: &mut ShellState,
+    mode: kreate_ops::operator::Mode,
     viewport: egui::Rect,
 ) -> egui::Rect {
-    egui::Rect::from_min_size(viewport.min, egui::Vec2::ZERO)
-}
-
-/// How wide a ribbon button is: wide enough for its name, from `least` up
-/// to a limit past which the name is cut — so "Clear Mask" reads whole and a
-/// long one does not push the row off the window.
-fn ribbon_button_width(ui: &Ui, name: &str, least: f32) -> f32 {
-    let text = ui
-        .painter()
-        .layout_no_wrap(
-            name.to_string(),
-            egui::FontId::proportional(11.0),
-            egui::Color32::WHITE,
-        )
-        .size()
-        .x;
-    (text + 10.0).clamp(least, 84.0)
-}
-
-/// One tool in the ribbon: its picture and, under it, its name — as every
-/// other ribbon button has, so a tool is read rather than guessed.
-fn ribbon_tool(
-    ui: &mut Ui,
-    name: &str,
-    active: bool,
-    paint: impl FnOnce(&Ui, egui::Rect, egui::Color32),
-) -> egui::Response {
-    let theme = kreate_ui::theme::from_ui(ui);
-    let size = egui::vec2(ribbon_button_width(ui, name, 48.0), 40.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    if active {
-        ui.painter().rect(
-            rect,
-            5.0,
-            theme.accent_wash,
-            egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.55)),
-            egui::StrokeKind::Inside,
-        );
-        let bar = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 8.0, rect.bottom() - 2.5),
-            egui::pos2(rect.right() - 8.0, rect.bottom() - 0.5),
-        );
-        ui.painter().rect_filled(bar, 1.0, theme.accent);
-    } else if response.hovered() {
-        ui.painter().rect(
-            rect,
-            5.0,
-            theme.raised,
-            egui::Stroke::new(1.0, theme.border),
-            egui::StrokeKind::Inside,
-        );
-    }
-    let picture = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.top() + 13.0),
-        egui::vec2(18.0, 18.0),
-    );
-    paint(ui, picture, if active { theme.accent } else { theme.text });
-    // The name, cut to the button's width.
-    let font = egui::FontId::proportional(11.0);
-    let fits = |t: &str| {
-        ui.painter()
-            .layout_no_wrap(t.to_string(), font.clone(), theme.text)
-            .size()
-            .x
-            <= size.x - 4.0
-    };
-    let mut text = name.to_string();
-    while !fits(&text) && text.chars().count() > 1 {
-        text.pop();
-    }
-    ui.painter().text(
-        egui::pos2(rect.center().x, rect.bottom() - 3.0),
-        egui::Align2::CENTER_BOTTOM,
-        text,
-        font,
-        theme.text,
-    );
-    response
-}
-
-/// The tools, in a row: the ribbon's first group.
-///
-/// Every click goes out through `Dispatch`, the door a key press uses: Move
-/// starts the drag G starts, and Extrude runs the same operator E does with
-/// the same defaults. Each tooltip carries its key, which is how a toolbar
-/// stops being needed.
-fn draw_tool_buttons(ui: &mut Ui, state: &mut ShellState, mode: kreate_ops::operator::Mode) {
     use kreate_ui::toolbar::Tool;
-    // A skeleton being built has one tool of its own after the common ones:
-    // Extrude, which is most of what building one is.
-    let bones = mode.acts_on() == kreate_ops::mode::ActsOn::BoneJoints;
-    // Sculpt mode's column is its brushes, as Blender's is: what a drag does
-    // there is decided by the brush, and the transform tools mean nothing.
+    if mode == kreate_ops::operator::Mode::Sketch {
+        return egui::Rect::from_min_size(viewport.min, egui::Vec2::ZERO);
+    }
+    let theme = kreate_ui::theme::from_ui(ui);
+    let pos = viewport.left_top() + egui::vec2(8.0, 10.0);
+    if !state.tool_rail_open {
+        let shown = egui::Area::new(egui::Id::new("tool-rail-tab"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ui.ctx(), |ui| {
+                // i18n-exempt: chevron symbol
+                if ui
+                    .small_button("›")
+                    .on_hover_text(state.catalog.get("tool-rail-toggle"))
+                    .clicked()
+                {
+                    state.tool_rail_open = true;
+                }
+            });
+        state.viewport_blockers.push(shown.response.rect);
+        return shown.response.rect;
+    }
+
     let sculpt = mode.acts_on() == kreate_ops::mode::ActsOn::Sculpt;
-    let tools: Vec<Tool> = if sculpt {
-        Tool::SCULPT.to_vec()
-    } else if mode.info().edit_tools {
-        Tool::COMMON
-            .iter()
-            .chain(Tool::EDIT.iter())
-            .copied()
-            .collect()
-    } else if bones {
-        Tool::COMMON
-            .iter()
-            .copied()
-            .chain([Tool::Extrude])
-            .collect()
+    let tools: &[Tool] = if sculpt {
+        &Tool::SCULPT[..5]
     } else {
-        Tool::COMMON.to_vec()
+        &Tool::COMMON
     };
-    let gap = 2.0;
-    // A gap between the common group and the edit group, the way Blender
-    // separates its tool groups: the eye finds the boundary before it reads.
-    let groups_gap = 8.0;
-    // The lit tool is the transform in progress, if any; otherwise Select,
-    // which is what a click does when nothing else is going on. The header
-    // says which gesture is running, so that is what is read.
     let active = if sculpt {
         Tool::SCULPT[(state.sculpt.brush as usize).min(Tool::SCULPT.len() - 1)]
     } else {
@@ -8309,140 +8371,113 @@ fn draw_tool_buttons(ui: &mut Ui, state: &mut ShellState, mode: kreate_ops::oper
             })
     };
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
-        for (i, tool) in tools.iter().enumerate() {
-            if !sculpt && i == Tool::COMMON.len() {
-                ui.add_space(groups_gap - gap);
-            }
-            let name = state.catalog.get(tool.label_key());
-            let op = match tool {
-                Tool::Select => None,
-                // The mode's own G, R and S: one table, the one the
-                // modal transform reads too, so the tooltip names the
-                // operator the key actually runs.
-                Tool::Move => Some(mode.info().transform[0]),
-                Tool::Rotate => Some(mode.info().transform[1]),
-                Tool::Scale => Some(mode.info().transform[2]),
-                Tool::Extrude if bones => Some("armature.extrude"),
-                Tool::Extrude => Some("mesh.extrude_region"),
-                Tool::Inset => Some("mesh.inset"),
-                Tool::Bevel => Some("mesh.bevel"),
-                Tool::LoopCut => Some("mesh.loop_cut"),
-                t if t.is_sculpt() => None,
-                _ => None,
-            };
-            let tip = match op.and_then(|id| state.command_info.get(id)) {
-                Some(info) if !info.shortcut.is_empty() => {
-                    // i18n-exempt: a name and a key, both already translated
-                    format!(
-                        "{name}
-{}",
-                        info.shortcut
-                    )
-                }
-                _ => name.clone(),
-            };
-            let response = if *tool == Tool::Select {
-                // Which shape a drag selects with, and a click for
-                // the next: box, lasso, circle.
-                let shape = state.tools.select_tool.min(2);
-                let names = ["select-tool-box", "select-tool-lasso", "select-tool-circle"];
-                // i18n-exempt: translated names joined
-                let tip = if shape == 0 {
-                    format!(
-                        "{}\n{}\n{}",
-                        state.catalog.get(names[0]),
-                        state.catalog.get("status-drag-box"),
-                        state.catalog.get("select-tool-hint"),
-                    )
-                } else {
-                    format!(
-                        "{}\n{}",
-                        state.catalog.get(names[shape as usize]),
-                        state.catalog.get("select-tool-hint"),
-                    )
-                };
-                let resp = ribbon_tool(ui, &name, *tool == active, |ui, area, ink| {
-                    kreate_ui::toolbar::paint_select(ui, shape, area, ink)
+    let shown = egui::Area::new(egui::Id::new("tool-rail"))
+        .order(egui::Order::Middle)
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .fill(theme.raised.gamma_multiply(0.92))
+                .stroke(egui::Stroke::new(1.0, theme.border))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(4, 5))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
+                        for tool in tools {
+                            let is_active = *tool == active;
+                            let size = egui::vec2(30.0, 30.0);
+                            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                            if is_active {
+                                ui.painter().rect(
+                                    rect,
+                                    5.0,
+                                    theme.accent_wash,
+                                    egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.7)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(rect, 5.0, theme.sunken);
+                            }
+                            let icon_rect =
+                                egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+                            let ink = if is_active { theme.accent } else { theme.text };
+                            if *tool == Tool::Select {
+                                let shape = state.tools.select_tool.min(2);
+                                kreate_ui::toolbar::paint_select(ui, shape, icon_rect, ink);
+                                let br = rect.right_bottom() - egui::vec2(3.0, 3.0);
+                                ui.painter().add(egui::Shape::convex_polygon(
+                                    vec![br, br - egui::vec2(4.0, 0.0), br - egui::vec2(0.0, 4.0)],
+                                    ink.gamma_multiply(0.75),
+                                    egui::Stroke::NONE,
+                                ));
+                            } else {
+                                kreate_ui::toolbar::paint_tool(ui, *tool, icon_rect, ink);
+                            }
+                            let tip = state.catalog.get(tool.label_key());
+                            let resp = resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tip);
+                            if resp.clicked() {
+                                match tool {
+                                    Tool::Select => {
+                                        if state.tools.transform_gizmo != 0 {
+                                            state.tools.transform_gizmo = 0;
+                                        } else {
+                                            state.tools.select_tool =
+                                                (state.tools.select_tool + 1) % 3;
+                                        }
+                                    }
+                                    Tool::Move => {
+                                        state.tools.transform_gizmo =
+                                            if state.tools.transform_gizmo == 1 {
+                                                0
+                                            } else {
+                                                1
+                                            };
+                                    }
+                                    Tool::Rotate => {
+                                        state.tools.transform_gizmo =
+                                            if state.tools.transform_gizmo == 2 {
+                                                0
+                                            } else {
+                                                2
+                                            };
+                                    }
+                                    Tool::Scale => {
+                                        state.tools.transform_gizmo =
+                                            if state.tools.transform_gizmo == 3 {
+                                                0
+                                            } else {
+                                                3
+                                            };
+                                    }
+                                    t if t.is_sculpt() => {
+                                        if let Some(i) = Tool::SCULPT.iter().position(|t| t == tool)
+                                        {
+                                            state.sculpt.brush = i as u32;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        ui.add_space(2.0);
+                        // i18n-exempt: collapse symbol
+                        if ui
+                            .add_sized(
+                                [30.0, 16.0],
+                                egui::Button::new(egui::RichText::new("‹").small()).frame(false),
+                            )
+                            .on_hover_text(state.catalog.get("tool-rail-toggle"))
+                            .clicked()
+                        {
+                            state.tool_rail_open = false;
+                        }
+                    });
                 });
-                // Subtle corner flyout triangle showing Box / Lasso / Circle variants.
-                let theme = kreate_ui::theme::from_ui(ui);
-                let br = resp.rect.right_bottom() - egui::vec2(3.0, 3.0);
-                let tri_col = if *tool == active {
-                    theme.accent.gamma_multiply(0.75)
-                } else {
-                    theme.text_dim.gamma_multiply(0.75)
-                };
-                ui.painter().add(egui::Shape::convex_polygon(
-                    vec![br, br - egui::vec2(4.5, 0.0), br - egui::vec2(0.0, 4.5)],
-                    tri_col,
-                    egui::Stroke::NONE,
-                ));
-                resp.on_hover_text(tip)
-            } else {
-                ribbon_tool(ui, &name, *tool == active, |ui, area, ink| {
-                    kreate_ui::toolbar::paint_tool(ui, *tool, area, ink)
-                })
-                .on_hover_text(tip)
-            };
-            if response.clicked() {
-                match tool {
-                    Tool::Select => {
-                        if state.tools.transform_gizmo != 0 {
-                            state.tools.transform_gizmo = 0;
-                        } else {
-                            state.tools.select_tool = (state.tools.select_tool + 1) % 3;
-                        }
-                    }
-                    Tool::Move => {
-                        state.tools.transform_gizmo = if state.tools.transform_gizmo == 1 {
-                            0
-                        } else {
-                            1
-                        };
-                    }
-                    Tool::Rotate => {
-                        state.tools.transform_gizmo = if state.tools.transform_gizmo == 2 {
-                            0
-                        } else {
-                            2
-                        };
-                    }
-                    Tool::Scale => {
-                        state.tools.transform_gizmo = if state.tools.transform_gizmo == 3 {
-                            0
-                        } else {
-                            3
-                        };
-                    }
-                    // Through the key's door, so the drag that places
-                    // the new bones starts as E starts it.
-                    Tool::Extrude if bones => {
-                        state.queue.dispatch("armature.extrude", PropertyMap::new())
-                    }
-                    // Through the key's door, so the tool drags the new
-                    // faces out as E does.
-                    Tool::Extrude => state
-                        .queue
-                        .dispatch("mesh.extrude_region", PropertyMap::new()),
-                    // Like the extrude, through the keys' door: the
-                    // pointer then sets how much.
-                    Tool::Inset => state.queue.dispatch("mesh.inset", PropertyMap::new()),
-                    Tool::Bevel => state.queue.dispatch("mesh.bevel", PropertyMap::new()),
-                    Tool::LoopCut => state.queue.dispatch("mesh.loop_cut", PropertyMap::new()),
-                    // The brush the next stroke uses: the same
-                    // setting as the header's brush menu.
-                    t if t.is_sculpt() => {
-                        if let Some(i) = Tool::SCULPT.iter().position(|t| t == tool) {
-                            state.sculpt.brush = i as u32;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    });
+        });
+    state.viewport_blockers.push(shown.response.rect);
+    shown.response.rect
 }
 
 /// Sculpt mode's other settings, in the header's drop-downs as Blender keeps
@@ -8660,50 +8695,6 @@ fn draw_sculpt_menus(ui: &mut Ui, state: &mut ShellState) {
     }
 }
 
-/// Sculpt mode's brush settings, in the ribbon beside the brushes: where
-/// the hand already is, and off the picture, where a box over the corner
-/// covered the view's own words.
-fn draw_sculpt_ribbon(ui: &mut Ui, state: &mut ShellState) {
-    let theme = kreate_ui::theme::from_ui(ui);
-    ui.vertical(|ui| {
-        ui.set_min_height(64.0);
-        // Side by side, so the group is no taller than the others.
-        ui.horizontal(|ui| {
-            egui::Grid::new("sculpt-ribbon-grid")
-                .num_columns(2)
-                .spacing([6.0, 2.0])
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new(state.catalog.get("paint-radius")).small());
-                    ui.add(
-                        egui::DragValue::new(&mut state.sculpt.radius)
-                            .range(4.0..=400.0)
-                            .speed(1.0)
-                            .suffix(" px"),
-                    );
-                    ui.end_row();
-                    ui.label(egui::RichText::new(state.catalog.get("paint-strength")).small());
-                    ui.add(
-                        egui::DragValue::new(&mut state.sculpt.strength)
-                            .range(0.0..=1.0)
-                            .speed(0.01)
-                            .max_decimals(2),
-                    );
-                    ui.end_row();
-                });
-            ui.checkbox(
-                &mut state.sculpt.mirror_x,
-                egui::RichText::new(state.catalog.get("sculpt-mirror-x")).small(),
-            );
-        });
-        ui.label(
-            egui::RichText::new(state.catalog.get("ribbon-brush").to_uppercase())
-                .small()
-                .strong()
-                .color(theme.text_dim),
-        );
-    });
-}
-
 /// Buttons in this scope drawn without an outline: the menu bar, the
 /// toolbar and the area headers, where every word is a button and an
 /// outline on each was clutter. Fields and dialog buttons keep theirs (see
@@ -8892,7 +8883,7 @@ fn draw_physical_panel(
         .map(|m| format!("{} · {:.0} kg/m³", m.name, m.density.unwrap_or_default()));
     let title = state.catalog.get("panel-physical");
     let open = !mass.closed;
-    kreate_ui::panel::section(ui, &title, true, |ui| {
+    kreate_ui::panel::section(ui, &title, false, |ui| {
         if let Some(info) = registry.get("scene.density_set") {
             let mut params = PropertyMap::new();
             params.set(
@@ -8927,9 +8918,9 @@ fn draw_physical_panel(
                 ),
                 (
                     "physical-inertia",
-                    // About the centroid, along the world's axes.
+                    // About the centroid, along the world's axes — stacked vertically for narrow docks.
                     format!(
-                        "{:.3e}, {:.3e}, {:.3e} kg·m²",
+                        "Ixx {:.3e}\nIyy {:.3e}\nIzz {:.3e} kg·m²",
                         mass.inertia[0] * density,
                         mass.inertia[1] * density,
                         mass.inertia[2] * density
@@ -9022,16 +9013,29 @@ fn draw_mesh_check_panel(ui: &mut Ui, state: &mut ShellState, doc: &Document, ob
         });
         if let Some(mesh_id) = doc.object(object).and_then(|o| o.mesh()) {
             if let Some(mesh) = doc.mesh(mesh_id) {
-                let to_world = doc.world_transform(object);
-                let (mut lo, mut hi) = (
-                    kreate_math::DVec3::splat(f64::INFINITY),
-                    kreate_math::DVec3::splat(f64::NEG_INFINITY),
-                );
-                for p in mesh.positions() {
-                    let wp = to_world.transform_point3(p.as_dvec3());
-                    lo = lo.min(wp);
-                    hi = hi.max(wp);
-                }
+                let doc_ver = doc.version();
+                let obj_key = object_key(object) as u64;
+                let (lo, hi) = match state.mesh_check_cache {
+                    Some((v, k, cached_lo, cached_hi)) if v == doc_ver && k == obj_key => (
+                        kreate_math::DVec3::from_array(cached_lo),
+                        kreate_math::DVec3::from_array(cached_hi),
+                    ),
+                    _ => {
+                        let to_world = doc.world_transform(object);
+                        let (mut lo, mut hi) = (
+                            kreate_math::DVec3::splat(f64::INFINITY),
+                            kreate_math::DVec3::splat(f64::NEG_INFINITY),
+                        );
+                        for p in mesh.positions() {
+                            let wp = to_world.transform_point3(p.as_dvec3());
+                            lo = lo.min(wp);
+                            hi = hi.max(wp);
+                        }
+                        state.mesh_check_cache =
+                            Some((doc_ver, obj_key, lo.to_array(), hi.to_array()));
+                        (lo, hi)
+                    }
+                };
                 if lo.x.is_finite() {
                     let size_mm = (hi - lo) * 1000.0;
                     let bed = PRINT_BED_PRESETS[preset_idx].1;
@@ -9755,12 +9759,13 @@ fn draw_update_check(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
     let Some(said) = state.update_check.clone() else {
         return;
     };
-    let mut open = true;
+    let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let mut close = false;
-    egui::Window::new(&l.help_updates)
+    let win = egui::Window::new(&l.help_updates)
         .id(egui::Id::new("update-check"))
         .collapsible(false)
         .resizable(false)
+        .constrain_to(ctx.content_rect())
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .open(&mut open)
         .show(ctx, |ui| {
@@ -9785,6 +9790,9 @@ fn draw_update_check(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
                 close = true;
             }
         });
+    if let Some(win) = win {
+        state.viewport_blockers.push(win.response.rect);
+    }
     if !open || close {
         state.update_check = None;
     }
@@ -9896,7 +9904,7 @@ fn draw_sheet(ctx: &egui::Context, state: &mut ShellState) {
         return;
     }
     let mut d = state.sheet.clone();
-    let mut open = true;
+    let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let t = |key: &str| state.catalog.get(key);
     let mut export = None;
     let gdt_labels = [
@@ -9913,145 +9921,157 @@ fn draw_sheet(ctx: &egui::Context, state: &mut ShellState) {
         t("sheet-gdt-mc-mmc"),
         t("sheet-gdt-mc-lmc"),
     ];
-    egui::Window::new(t("sheet-window"))
+    let max_body_h = (ctx.content_rect().height() - 140.0).max(260.0);
+    let win = egui::Window::new(t("sheet-window"))
         .id(egui::Id::new("drawing-sheet"))
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
+        .constrain_to(ctx.content_rect())
         .default_pos(egui::pos2(24.0, 226.0))
         .show(ctx, |ui| {
-            ui.weak(t("sheet-hint"));
-            egui::Grid::new("sheet-grid").num_columns(2).show(ui, |ui| {
-                ui.label(t("sheet-paper"));
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("sheet-paper")
-                        .width(60.0)
-                        .selected_text(Paper::ALL[d.paper.min(4)].name())
-                        .show_ui(ui, |ui| {
-                            for (i, p) in Paper::ALL.iter().enumerate() {
-                                ui.selectable_value(&mut d.paper, i, p.name());
+            egui::ScrollArea::vertical()
+                .id_salt("drawing-sheet-scroll")
+                .max_height(max_body_h)
+                .show(ui, |ui| {
+                    ui.weak(t("sheet-hint"));
+                    egui::Grid::new("sheet-grid").num_columns(2).show(ui, |ui| {
+                        ui.label(t("sheet-paper"));
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("sheet-paper")
+                                .width(60.0)
+                                .selected_text(Paper::ALL[d.paper.min(4)].name())
+                                .show_ui(ui, |ui| {
+                                    for (i, p) in Paper::ALL.iter().enumerate() {
+                                        ui.selectable_value(&mut d.paper, i, p.name());
+                                    }
+                                });
+                            ui.checkbox(&mut d.landscape, t("sheet-landscape"));
+                        });
+                        ui.end_row();
+                        ui.label(t("sheet-scale"));
+                        let shown = |i: usize| {
+                            if i == 0 {
+                                t("sheet-scale-auto")
+                            } else {
+                                scale_label(SCALES[i - 1])
+                            }
+                        };
+                        egui::ComboBox::from_id_salt("sheet-scale")
+                            .width(90.0)
+                            .selected_text(shown(d.scale))
+                            .show_ui(ui, |ui| {
+                                for i in 0..=SCALES.len() {
+                                    ui.selectable_value(&mut d.scale, i, shown(i));
+                                }
+                            });
+                        ui.end_row();
+                        ui.label(t("sheet-projection"));
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut d.third_angle, true, t("sheet-l-third"));
+                            ui.radio_value(&mut d.third_angle, false, t("sheet-l-first"));
+                        });
+                        ui.end_row();
+                        ui.label(t("sheet-views"));
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut d.iso, t("sheet-iso"));
+                            ui.checkbox(&mut d.section, t("sheet-section"));
+                            ui.checkbox(&mut d.multi_page, t("sheet-multi-page"));
+                        });
+                        ui.end_row();
+                        ui.label(t("sheet-detail"));
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut d.detail_enabled, t("sheet-detail-scale"));
+                            if d.detail_enabled {
+                                ui.add(
+                                    egui::DragValue::new(&mut d.detail_scale)
+                                        .range(1.5..=10.0)
+                                        .speed(0.1)
+                                        .fixed_decimals(1)
+                                        .suffix("×"),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut d.detail_x)
+                                        .range(0.1..=0.9)
+                                        .speed(0.02)
+                                        .fixed_decimals(2)
+                                        .prefix("X "),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(&mut d.detail_y)
+                                        .range(0.1..=0.9)
+                                        .speed(0.02)
+                                        .fixed_decimals(2)
+                                        .prefix("Y "),
+                                );
                             }
                         });
-                    ui.checkbox(&mut d.landscape, t("sheet-landscape"));
-                });
-                ui.end_row();
-                ui.label(t("sheet-scale"));
-                let shown = |i: usize| {
-                    if i == 0 {
-                        t("sheet-scale-auto")
-                    } else {
-                        scale_label(SCALES[i - 1])
-                    }
-                };
-                egui::ComboBox::from_id_salt("sheet-scale")
-                    .width(90.0)
-                    .selected_text(shown(d.scale))
-                    .show_ui(ui, |ui| {
-                        for i in 0..=SCALES.len() {
-                            ui.selectable_value(&mut d.scale, i, shown(i));
+                        ui.end_row();
+                        ui.label(t("sheet-gdt-label"));
+                        ui.vertical(|ui| {
+                            let mut remove_idx = None;
+                            for (idx, row) in d.gdt_rows.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let cur = row.symbol.min(gdt_labels.len() - 1);
+                                    egui::ComboBox::from_id_salt(("sheet-gdt-sym", idx))
+                                        .width(92.0)
+                                        .selected_text(&gdt_labels[cur])
+                                        .show_ui(ui, |ui| {
+                                            for (i, lbl) in gdt_labels.iter().enumerate().skip(1) {
+                                                ui.selectable_value(&mut row.symbol, i, lbl);
+                                            }
+                                        });
+                                    ui.add(
+                                        egui::DragValue::new(&mut row.tolerance_mm)
+                                            .range(0.001..=10.0)
+                                            .speed(0.005)
+                                            .suffix(" mm"),
+                                    );
+                                    let cur_mc = row.material_condition.min(mc_labels.len() - 1);
+                                    egui::ComboBox::from_id_salt(("sheet-gdt-mc", idx))
+                                        .width(44.0)
+                                        .selected_text(&mc_labels[cur_mc])
+                                        .show_ui(ui, |ui| {
+                                            for (i, lbl) in mc_labels.iter().enumerate() {
+                                                ui.selectable_value(
+                                                    &mut row.material_condition,
+                                                    i,
+                                                    lbl,
+                                                );
+                                            }
+                                        });
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut row.datum)
+                                            .desired_width(36.0)
+                                            .hint_text("A B"),
+                                    );
+                                    if ui.small_button("×").clicked() {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            }
+                            if let Some(idx) = remove_idx {
+                                d.gdt_rows.remove(idx);
+                            }
+                            if d.gdt_rows.len() < 8 && ui.small_button(t("sheet-gdt-add")).clicked()
+                            {
+                                d.gdt_rows.push(SheetGdtRow::default());
+                            }
+                        });
+                        ui.end_row();
+                        for (key, value) in [
+                            ("sheet-l-title", &mut d.title),
+                            ("sheet-l-number", &mut d.number),
+                            ("sheet-l-material", &mut d.material),
+                            ("sheet-l-drawn", &mut d.author),
+                            ("sheet-l-date", &mut d.date),
+                        ] {
+                            ui.label(t(key));
+                            ui.add(egui::TextEdit::singleline(value).desired_width(220.0));
+                            ui.end_row();
                         }
                     });
-                ui.end_row();
-                ui.label(t("sheet-projection"));
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut d.third_angle, true, t("sheet-l-third"));
-                    ui.radio_value(&mut d.third_angle, false, t("sheet-l-first"));
                 });
-                ui.end_row();
-                ui.label(t("sheet-views"));
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut d.iso, t("sheet-iso"));
-                    ui.checkbox(&mut d.section, t("sheet-section"));
-                    ui.checkbox(&mut d.multi_page, t("sheet-multi-page"));
-                });
-                ui.end_row();
-                ui.label(t("sheet-detail"));
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut d.detail_enabled, t("sheet-detail-scale"));
-                    if d.detail_enabled {
-                        ui.add(
-                            egui::DragValue::new(&mut d.detail_scale)
-                                .range(1.5..=10.0)
-                                .speed(0.1)
-                                .fixed_decimals(1)
-                                .suffix("×"),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut d.detail_x)
-                                .range(0.1..=0.9)
-                                .speed(0.02)
-                                .fixed_decimals(2)
-                                .prefix("X "),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut d.detail_y)
-                                .range(0.1..=0.9)
-                                .speed(0.02)
-                                .fixed_decimals(2)
-                                .prefix("Y "),
-                        );
-                    }
-                });
-                ui.end_row();
-                ui.label(t("sheet-gdt-label"));
-                ui.vertical(|ui| {
-                    let mut remove_idx = None;
-                    for (idx, row) in d.gdt_rows.iter_mut().enumerate() {
-                        ui.horizontal(|ui| {
-                            let cur = row.symbol.min(gdt_labels.len() - 1);
-                            egui::ComboBox::from_id_salt(("sheet-gdt-sym", idx))
-                                .width(92.0)
-                                .selected_text(&gdt_labels[cur])
-                                .show_ui(ui, |ui| {
-                                    for (i, lbl) in gdt_labels.iter().enumerate().skip(1) {
-                                        ui.selectable_value(&mut row.symbol, i, lbl);
-                                    }
-                                });
-                            ui.add(
-                                egui::DragValue::new(&mut row.tolerance_mm)
-                                    .range(0.001..=10.0)
-                                    .speed(0.005)
-                                    .suffix(" mm"),
-                            );
-                            let cur_mc = row.material_condition.min(mc_labels.len() - 1);
-                            egui::ComboBox::from_id_salt(("sheet-gdt-mc", idx))
-                                .width(44.0)
-                                .selected_text(&mc_labels[cur_mc])
-                                .show_ui(ui, |ui| {
-                                    for (i, lbl) in mc_labels.iter().enumerate() {
-                                        ui.selectable_value(&mut row.material_condition, i, lbl);
-                                    }
-                                });
-                            ui.add(
-                                egui::TextEdit::singleline(&mut row.datum)
-                                    .desired_width(36.0)
-                                    .hint_text("A B"),
-                            );
-                            if ui.small_button("×").clicked() {
-                                remove_idx = Some(idx);
-                            }
-                        });
-                    }
-                    if let Some(idx) = remove_idx {
-                        d.gdt_rows.remove(idx);
-                    }
-                    if d.gdt_rows.len() < 8 && ui.small_button(t("sheet-gdt-add")).clicked() {
-                        d.gdt_rows.push(SheetGdtRow::default());
-                    }
-                });
-                ui.end_row();
-                for (key, value) in [
-                    ("sheet-l-title", &mut d.title),
-                    ("sheet-l-number", &mut d.number),
-                    ("sheet-l-material", &mut d.material),
-                    ("sheet-l-drawn", &mut d.author),
-                    ("sheet-l-date", &mut d.date),
-                ] {
-                    ui.label(t(key));
-                    ui.add(egui::TextEdit::singleline(value).desired_width(220.0));
-                    ui.end_row();
-                }
-            });
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button(t("sheet-export-pdf")).clicked() {
@@ -10062,6 +10082,9 @@ fn draw_sheet(ctx: &egui::Context, state: &mut ShellState) {
                 }
             });
         });
+    if let Some(win) = win {
+        state.viewport_blockers.push(win.response.rect);
+    }
     d.open = open;
     state.sheet = d;
     if let Some(pdf) = export {
@@ -10104,12 +10127,14 @@ fn draw_fits(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
         return;
     }
     let mut d = state.fits.clone();
-    let mut open = true;
-    egui::Window::new(l.m("mech-fits"))
+    let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let win = egui::Window::new(l.m("mech-fits"))
         .id(egui::Id::new("fits-calculator"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
+        .constrain_to(ctx.content_rect())
+        .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
         .show(ctx, |ui| {
             egui::Grid::new("fits-grid").num_columns(2).show(ui, |ui| {
@@ -10209,6 +10234,9 @@ fn draw_fits(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
             };
             ui.strong(l.m(kind));
         });
+    if let Some(win) = win {
+        state.viewport_blockers.push(win.response.rect);
+    }
     d.open = open;
     state.fits = d;
 }
@@ -10489,12 +10517,14 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
     if result.display_dirty {
         result.rebuild_display_texture(ctx);
     }
-    let mut open = true;
+    let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let screen = ctx.content_rect();
-    let fit = ((screen.width() * 0.8) / result.size.0.max(1) as f32)
-        .min((screen.height() * 0.70) / result.size.1.max(1) as f32)
+    let img_w = result.size.0.max(1) as f32;
+    let img_h = result.size.1.max(1) as f32;
+    let init_fit = ((screen.width() * 0.8) / img_w)
+        .min((screen.height() * 0.70) / img_h)
         .min(1.0);
-    let shown = egui::vec2(result.size.0 as f32 * fit, result.size.1 as f32 * fit);
+    let init_shown = egui::vec2(img_w * init_fit, img_h * init_fit);
     let mut save_clicked = false;
     let mut copy_clicked = false;
     let win = egui::Window::new(&l.render_result_title)
@@ -10502,6 +10532,8 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
+        .constrain_to(screen)
+        .default_size(init_shown + egui::vec2(16.0, 96.0))
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(screen.center())
         .show(ctx, |ui| {
@@ -10574,7 +10606,12 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
                     result.rebuild_display_texture(ui.ctx());
                 }
             }
-            // Interactive zoomed & panned canvas with A/B split-wipe + hover pixel inspector.
+            // Interactive zoomed & panned canvas sized from available space (aspect-preserving).
+            let avail = ui.available_size();
+            let max_w = avail.x.max(240.0);
+            let max_h = (avail.y - 68.0).max(160.0);
+            let fit = (max_w / img_w).min(max_h / img_h);
+            let shown = egui::vec2(img_w * fit, img_h * fit);
             let texture = result
                 .player
                 .as_mut()
@@ -11016,7 +11053,6 @@ fn draw_physics_tab(
     use kreate_ops::ops::physics as ph;
     use kreate_reflect::OpParams as _;
     use kreate_reflect::PropertyValue as V;
-    ui.heading(state.catalog.get("tab-physics"));
     let active = doc.selection.active.and_then(|id| doc.object(id));
     match active {
         None => {
@@ -11212,46 +11248,44 @@ fn draw_physics_tab(
     });
 }
 
-/// The Render tab: the scene's render settings, and the buttons that use them.
-fn draw_render_tab(
+/// The Scene / CAD tab: units, parametric expressions, section view, assembly
+/// tools, and live measurements.
+fn draw_scene_tab(
     ui: &mut Ui,
     state: &mut ShellState,
     doc: &Document,
     registry: &OperatorRegistry,
     l: &Labels,
 ) {
-    // The scene's units, first: they are the scene's as much as how it
-    // renders, and a design is set up in them before anything is drawn.
-    ui.heading(&l.design_units);
-    if let Some(info) = registry.get("scene.units_set") {
-        let mut params =
-            kreate_reflect::OpParams::to_map(&kreate_ops::ops::design::units_params(doc));
-        if kreate_ui::property_editor(ui, &state.catalog, info.id, info.schema, &mut params) {
-            send_edit(state, "scene.units_set", params, false);
+    kreate_ui::panel::section(ui, &l.design_units, true, |ui| {
+        if let Some(info) = registry.get("scene.units_set") {
+            let mut params =
+                kreate_reflect::OpParams::to_map(&kreate_ops::ops::design::units_params(doc));
+            if kreate_ui::property_editor(ui, &state.catalog, info.id, info.schema, &mut params) {
+                send_edit(state, "scene.units_set", params, false);
+            }
         }
-    }
-    // The parameters: the numbers the design is set up by.
-    ui.separator();
-    ui.strong(&l.design_parameters);
-    draw_parameters(ui, state, doc, l);
-    // The section view: a plane through the scene, its far side cut away.
-    ui.separator();
-    ui.strong(&l.design_section);
-    if let Some(info) = registry.get("scene.section_set") {
-        let mut params =
-            kreate_reflect::OpParams::to_map(&kreate_ops::ops::design::section_params(doc));
-        if kreate_ui::property_editor(ui, &state.catalog, info.id, info.schema, &mut params) {
-            let dragging = ui.ctx().input(|i| i.pointer.any_down());
-            send_edit(state, "scene.section_set", params, dragging);
+    });
+    let params_open = !doc.design.parameters.is_empty();
+    kreate_ui::panel::section(ui, &l.design_parameters, params_open, |ui| {
+        draw_parameters(ui, state, doc, l);
+    });
+    let section_open = doc.design.section.is_some();
+    kreate_ui::panel::section(ui, &l.design_section, section_open, |ui| {
+        if let Some(info) = registry.get("scene.section_set") {
+            let mut params =
+                kreate_reflect::OpParams::to_map(&kreate_ops::ops::design::section_params(doc));
+            if kreate_ui::property_editor(ui, &state.catalog, info.id, info.schema, &mut params) {
+                let dragging = ui.ctx().input(|i| i.pointer.any_down());
+                send_edit(state, "scene.section_set", params, dragging);
+            }
         }
-    }
-    // Assembly: non-destructive exploded view slider, part grounding, and
-    // multi-constraint mate solving.
-    ui.separator();
-    ui.strong(state.catalog.get("design-assembly"));
-    {
+    });
+    let assembly_title = state.catalog.get("design-assembly");
+    let assembly_open = doc.design.exploded.factor > 0.0 || !doc.design.assembly_mates.is_empty();
+    kreate_ui::panel::section(ui, &assembly_title, assembly_open, |ui| {
         let mut factor = (doc.design.exploded.factor * 100.0) as f32;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(state.catalog.get("design-explode-view"));
             let resp = ui.add(
                 egui::Slider::new(&mut factor, 0.0..=100.0)
@@ -11276,7 +11310,7 @@ fn draw_render_tab(
                 state.queue.run("assembly.explode_view", p);
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let has_active = doc.selection.active.is_some() || !doc.selection.objects.is_empty();
             if ui
                 .add_enabled(
@@ -11298,46 +11332,54 @@ fn draw_render_tab(
                 state.queue.run("assembly.solve", PropertyMap::new());
             }
         });
-    }
-    // The dimensions on the scene: what each reads, and a way to take it off.
+    });
     if !doc.design.measurements.is_empty() {
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.strong(&l.design_dimensions);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button(&l.design_clear).clicked() {
-                    let mut p = PropertyMap::new();
-                    p.set("all", kreate_reflect::PropertyValue::Bool(true));
-                    state.queue.run("measure.remove", p);
-                }
-            });
-        });
-        for (i, m) in doc.design.measurements.iter().enumerate() {
-            // i18n-exempt: a measured length or angle
-            let value = match (m.length(), m.angle()) {
-                (Some(d), _) => kreate_reflect::format_length(d),
-                (_, Some(a)) => format!("{:.2}°", a.to_degrees()),
-                _ => continue,
-            };
+        kreate_ui::panel::section(ui, &l.design_dimensions, true, |ui| {
             ui.horizontal(|ui| {
-                // i18n-exempt: a number and a measured value
-                ui.label(format!("{}.  {value}", i + 1));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // i18n-exempt: a close mark
-                    if ui.small_button("x").clicked() {
+                    if ui.small_button(&l.design_clear).clicked() {
                         let mut p = PropertyMap::new();
-                        p.set("index", kreate_reflect::PropertyValue::Int(i as i64));
+                        p.set("all", kreate_reflect::PropertyValue::Bool(true));
                         state.queue.run("measure.remove", p);
                     }
                 });
             });
-        }
+            for (i, m) in doc.design.measurements.iter().enumerate() {
+                // i18n-exempt: a measured length or angle
+                let value = match (m.length(), m.angle()) {
+                    (Some(d), _) => kreate_reflect::format_length(d),
+                    (_, Some(a)) => format!("{:.2}°", a.to_degrees()),
+                    _ => continue,
+                };
+                ui.horizontal(|ui| {
+                    // i18n-exempt: a number and a measured value
+                    ui.label(format!("{}.  {value}", i + 1));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // i18n-exempt: a close mark
+                        if ui.small_button("x").clicked() {
+                            let mut p = PropertyMap::new();
+                            p.set("index", kreate_reflect::PropertyValue::Int(i as i64));
+                            state.queue.run("measure.remove", p);
+                        }
+                    });
+                });
+            }
+        });
     }
-    ui.separator();
-    ui.heading(&l.tab_render);
+}
+
+/// The Render tab: the scene's render camera, output buttons, quality presets,
+/// render settings, view transform, optics, and playback frame range.
+fn draw_render_tab(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    doc: &Document,
+    registry: &OperatorRegistry,
+    l: &Labels,
+) {
     draw_active_camera_picker(ui, state, doc, "render-active-camera");
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button(&l.render_image).clicked() {
             state.queue.dispatch("render.image", PropertyMap::new());
         }
@@ -11345,7 +11387,7 @@ fn draw_render_tab(
             state.queue.dispatch("render.animation", PropertyMap::new());
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button(&l.render_turntable).clicked() {
             state.queue.dispatch("render.turntable", PropertyMap::new());
         }
@@ -11366,87 +11408,35 @@ fn draw_render_tab(
         ui.weak(state.catalog.get("render-oidn-builtin"));
     }
     ui.separator();
-    // The room a part is shown in when the scene brings no light of its own:
-    // Fusion's environment library. What it lights, what its metal reflects
-    // and what is behind it.
-    ui.horizontal(|ui| {
-        use kreate_render::studio::Preset;
-        ui.label(state.catalog.get("render-environment"))
-            .on_hover_text(state.catalog.get("render-environment-desc"));
-        let name = |p: Preset| {
-            state
+    // The quality in one choice: samples, bounces and the denoiser together.
+    ui.horizontal_wrapped(|ui| {
+        ui.label(state.catalog.get("render-quality"));
+        let current = kreate_scene::render::QualityPreset::of(&doc.render);
+        for (i, preset) in kreate_scene::render::QualityPreset::ALL.iter().enumerate() {
+            let name = state
                 .catalog
-                .get(&format!("render-environment-{}", p.name()))
-        };
-        // A room of the program's, or a picture of the user's own.
-        let file_name = |f: &std::path::Path| {
-            f.file_stem()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default()
-        };
-        let shown = match &state.environment_file {
-            Some(f) => file_name(f),
-            None => name(state.studio_preset),
-        };
-        let mut room = None;
-        let mut file = None;
-        let mut add = false;
-        egui::ComboBox::from_id_salt("render-environment")
-            .selected_text(shown)
-            .show_ui(ui, |ui| {
-                for p in Preset::ALL {
-                    let on = state.environment_file.is_none() && state.studio_preset == p;
-                    if ui.selectable_label(on, name(p)).clicked() {
-                        room = Some(p);
-                    }
-                }
-                if !state.environment_files.is_empty() {
-                    ui.separator();
-                }
-                for f in &state.environment_files {
-                    let on = state.environment_file.as_ref() == Some(f);
-                    // i18n-exempt: the user's own file's name
-                    if ui
-                        .selectable_label(on, file_name(f))
-                        .on_hover_text(f.display().to_string())
-                        .clicked()
-                    {
-                        file = Some(f.clone());
-                    }
-                }
-                ui.separator();
-                if ui
-                    .button(state.catalog.get("render-environment-add"))
-                    .on_hover_text(state.catalog.get("render-environment-add-desc"))
-                    .clicked()
-                {
-                    add = true;
-                    ui.close();
-                }
-            });
-        if let Some(room) = room {
-            choose_environment(state, room);
-        }
-        if let Some(file) = file {
-            choose_environment_file(state, Some(file));
-        }
-        if add {
-            state.queue.push(Command::EnvironmentAdd);
-        }
-        // The one in use, when it is the user's own, can be taken off the list.
-        if state.environment_file.is_some()
-            && ui
-                .small_button("✕")
-                .on_hover_text(state.catalog.get("render-environment-remove"))
+                .get(&format!("render-quality-{}", preset.tag()));
+            if ui
+                .selectable_label(current == Some(*preset), name)
                 .clicked()
-        {
-            let gone = state.environment_file.take();
-            state.environment_files.retain(|f| Some(f) != gone.as_ref());
-            choose_environment_file(state, None);
+            {
+                let mut m = PropertyMap::new();
+                m.set("quality", kreate_reflect::PropertyValue::Enum(i as u32));
+                state.queue.run("render.set_quality", m);
+            }
         }
     });
+    if let Some(info) = registry.get("render.set_settings") {
+        let mut params =
+            kreate_reflect::OpParams::to_map(&kreate_ops::ops::render::render_params(doc));
+        if kreate_ui::property_editor(ui, &state.catalog, info.id, info.schema, &mut params) {
+            let dragging = ui.ctx().input(|i| i.pointer.any_down());
+            send_edit(state, "render.set_settings", params, dragging);
+        }
+    }
+    ui.separator();
     // View Transform (AgX / AgX Punchy / AgX High Contrast / Khronos PBR Neutral / ACES 2.0 / Standard).
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(state.catalog.get("prefs-view-transform"));
         let current_label = state
             .catalog
@@ -11478,149 +11468,6 @@ fn draw_render_tab(
                 );
             }
         }
-    });
-    // Physical Sky (Nishita-style altitude/ozone + Preetham dome).
-    let sky_heading = state.catalog.get("render-sky-heading");
-    kreate_ui::panel::section(ui, &sky_heading, state.custom_sky, |ui| {
-        let mut use_sky = state.custom_sky;
-        if ui
-            .checkbox(&mut use_sky, state.catalog.get("render-sky-custom"))
-            .changed()
-        {
-            state.custom_sky = use_sky;
-            if use_sky {
-                state.studio_pins_active = false;
-            }
-        }
-        ui.add_enabled_ui(state.custom_sky, |ui| {
-            let sky = &mut state.sky_params;
-            ui.add(
-                egui::Slider::new(&mut sky.elevation_deg, -2.0..=89.0)
-                    .text(state.catalog.get("render-sky-elevation"))
-                    .suffix("°"),
-            );
-            ui.add(
-                egui::Slider::new(&mut sky.azimuth_deg, 0.0..=360.0)
-                    .text(state.catalog.get("render-sky-azimuth"))
-                    .suffix("°"),
-            );
-            ui.add(
-                egui::Slider::new(&mut sky.turbidity, 1.5..=10.0)
-                    .text(state.catalog.get("render-sky-turbidity")),
-            );
-            ui.add(
-                egui::Slider::new(&mut sky.altitude_m, 0.0..=15_000.0)
-                    .text(state.catalog.get("render-sky-altitude")),
-            );
-            ui.add(
-                egui::Slider::new(&mut sky.ozone, 0.0..=3.0)
-                    .text(state.catalog.get("render-sky-ozone")),
-            );
-            ui.add(
-                egui::Slider::new(&mut sky.dust, 0.0..=4.0)
-                    .text(state.catalog.get("render-sky-dust")),
-            );
-            ui.add(
-                egui::Slider::new(&mut sky.sun_disc_intensity, 0.0..=2.0)
-                    .text(state.catalog.get("render-sky-sun-disc")),
-            );
-            if ui.button(state.catalog.get("render-sky-reset")).clicked() {
-                *sky = kreate_render::studio::SkyParams::default();
-            }
-        });
-    });
-    // Interactive HDRI Light Studio (KeyShot-style softbox light pins).
-    let studio_heading = state.catalog.get("render-studio-heading");
-    kreate_ui::panel::section(ui, &studio_heading, state.studio_pins_active, |ui| {
-        let mut active = state.studio_pins_active;
-        if ui
-            .checkbox(&mut active, state.catalog.get("render-studio-enable"))
-            .changed()
-        {
-            state.studio_pins_active = active;
-            if active {
-                state.custom_sky = false;
-            }
-        }
-        ui.add_enabled_ui(state.studio_pins_active, |ui| {
-            ui.checkbox(
-                &mut state.studio_solo_dark,
-                state.catalog.get("render-studio-solo"),
-            );
-            ui.add(
-                egui::Slider::new(&mut state.hdri_rotation_deg, -180.0..=180.0)
-                    .text(state.catalog.get("render-studio-rotation"))
-                    .suffix("°"),
-            );
-            draw_hdri_pin_canvas(ui, state);
-            ui.weak(state.catalog.get("render-studio-hint"));
-            ui.horizontal(|ui| {
-                if ui
-                    .button(state.catalog.get("render-studio-add-pin"))
-                    .clicked()
-                    && state.studio_pins.len() < 16
-                {
-                    let n = state.studio_pins.len();
-                    let u = (0.2 + 0.19 * n as f32).rem_euclid(1.0);
-                    state.studio_pins.push(kreate_render::studio::StudioPin {
-                        u,
-                        v: 0.28,
-                        ..Default::default()
-                    });
-                    state.studio_selected_pin = Some(n);
-                }
-                let has_sel = state
-                    .studio_selected_pin
-                    .is_some_and(|i| i < state.studio_pins.len());
-                if ui
-                    .add_enabled(
-                        has_sel,
-                        egui::Button::new(state.catalog.get("render-studio-del-pin")),
-                    )
-                    .clicked()
-                {
-                    if let Some(idx) = state.studio_selected_pin {
-                        if idx < state.studio_pins.len() {
-                            state.studio_pins.remove(idx);
-                            state.studio_selected_pin = if state.studio_pins.is_empty() {
-                                None
-                            } else {
-                                Some(idx.min(state.studio_pins.len() - 1))
-                            };
-                        }
-                    }
-                }
-                if ui
-                    .button(state.catalog.get("render-studio-reset"))
-                    .clicked()
-                {
-                    state.studio_pins = default_studio_pins();
-                    state.studio_selected_pin = Some(0);
-                    state.hdri_rotation_deg = 0.0;
-                }
-            });
-            if let Some(idx) = state.studio_selected_pin {
-                if let Some(pin) = state.studio_pins.get_mut(idx) {
-                    ui.add(
-                        egui::Slider::new(&mut pin.kelvin, 1800.0..=12_000.0)
-                            .text(state.catalog.get("render-studio-kelvin"))
-                            .suffix("K"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut pin.intensity, 0.5..=60.0)
-                            .text(state.catalog.get("render-studio-intensity")),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut pin.width, 0.05..=1.2)
-                            .text(state.catalog.get("render-studio-width")),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut pin.height, 0.05..=1.2)
-                            .text(state.catalog.get("render-studio-height")),
-                    );
-                }
-            }
-        });
     });
     // Optical Post-Processing & Colour Grading (zero GPU cost when neutral).
     let optics_heading = state.catalog.get("render-optics-heading");
@@ -11658,32 +11505,6 @@ fn draw_render_tab(
             *opt = kreate_render::optics::OpticsSettings::default();
         }
     });
-    // The quality in one choice: samples, bounces and the denoiser together.
-    ui.horizontal(|ui| {
-        ui.label(state.catalog.get("render-quality"));
-        let current = kreate_scene::render::QualityPreset::of(&doc.render);
-        for (i, preset) in kreate_scene::render::QualityPreset::ALL.iter().enumerate() {
-            let name = state
-                .catalog
-                .get(&format!("render-quality-{}", preset.tag()));
-            if ui
-                .selectable_label(current == Some(*preset), name)
-                .clicked()
-            {
-                let mut m = PropertyMap::new();
-                m.set("quality", kreate_reflect::PropertyValue::Enum(i as u32));
-                state.queue.run("render.set_quality", m);
-            }
-        }
-    });
-    let Some(info) = registry.get("render.set_settings") else {
-        return;
-    };
-    let mut params = kreate_reflect::OpParams::to_map(&kreate_ops::ops::render::render_params(doc));
-    if kreate_ui::property_editor(ui, &state.catalog, info.id, info.schema, &mut params) {
-        let dragging = ui.ctx().input(|i| i.pointer.any_down());
-        send_edit(state, "render.set_settings", params, dragging);
-    }
     if let Some(range_info) = registry.get("scene.set_frame_range") {
         ui.separator();
         let mut range_params = PropertyMap::new();
@@ -12154,43 +11975,6 @@ fn draw_uv_editor(
     // Resolve active material's base-colour image so the UV canvas shows the
     // texture being mapped rather than a grey void.
     view.texture = resolve_uv_backdrop_texture(ui.ctx(), state, doc);
-
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if ui
-            .button(state.catalog.get("uv-toolbar-unwrap"))
-            .on_hover_text(state.catalog.get("op-uv-unwrap-desc"))
-            .clicked()
-        {
-            state.queue.run("uv.unwrap", PropertyMap::new());
-        }
-        if ui.button(state.catalog.get("uv-toolbar-smart")).clicked() {
-            let mut p = PropertyMap::new();
-            p.set("method", kreate_reflect::PropertyValue::Enum(1));
-            state.queue.run("uv.unwrap", p);
-        }
-        if ui.button(state.catalog.get("uv-toolbar-pack")).clicked() {
-            state.queue.run("uv.pack", PropertyMap::new());
-        }
-        if ui.button(state.catalog.get("uv-toolbar-pin")).clicked() {
-            state.queue.run("uv.pin", PropertyMap::new());
-        }
-        if ui.button(state.catalog.get("uv-toolbar-unpin")).clicked() {
-            let mut p = PropertyMap::new();
-            p.set("clear", kreate_reflect::PropertyValue::Bool(true));
-            state.queue.run("uv.pin", p);
-        }
-        ui.separator();
-        ui.checkbox(&mut view.sticky, state.catalog.get("uv-toolbar-sticky"))
-            .on_hover_text(state.catalog.get("uv-toolbar-sticky-hint"));
-        ui.checkbox(&mut view.checker, state.catalog.get("uv-toolbar-checker"))
-            .on_hover_text(state.catalog.get("uv-toolbar-checker-hint"));
-        ui.checkbox(
-            &mut view.show_stretch,
-            state.catalog.get("uv-toolbar-stretch"),
-        )
-        .on_hover_text(state.catalog.get("uv-toolbar-stretch-hint"));
-    });
 
     let commands = kreate_ui::uv_editor(
         ui,
@@ -13868,7 +13652,7 @@ fn drag_handles(ui: &mut Ui, state: &mut ShellState, layout: &kreate_ui::Layout)
         let response = ui.interact(
             rect,
             ui.id().with(("split", handle.id.0)),
-            egui::Sense::drag(),
+            egui::Sense::click_and_drag(),
         );
         let horizontal = handle.axis == kreate_ui::Axis::Vertical;
         let dragging = state.dragging == Some(handle.id);
@@ -13930,6 +13714,23 @@ fn drag_handles(ui: &mut Ui, state: &mut ShellState, layout: &kreate_ui::Layout)
         if response.drag_stopped() {
             state.dragging = None;
         }
+        let extent = if horizontal {
+            handle.parent.width()
+        } else {
+            handle.parent.height()
+        };
+        response.context_menu(|ui| {
+            kreate_ui::context_menu::style_menu_popup(ui, state.touch);
+            let reset_lbl = state.catalog.get("area-reset-split");
+            if kreate_ui::context_menu::menu_row(ui, &reset_lbl, "", true, state.touch).clicked() {
+                if extent > 0.0 {
+                    state
+                        .area_edits
+                        .push(AreaEdit::Resize(handle.id, 0.5, extent));
+                }
+                ui.close();
+            }
+        });
     }
 }
 
@@ -14013,121 +13814,128 @@ fn draw_item_sidebar(
                 }
             });
             ui.separator();
-            match state.sidebar_tab {
-                SidebarTab::Item => {}
-                SidebarTab::Tool => {
-                    // The header's own controls, one under another. Their
-                    // own id space: the header draws the same ones.
-                    ui.vertical(|ui| draw_tool_settings(ui, state, area.0 | 0x8000_0000, mode));
-                    return;
-                }
-                SidebarTab::View => {
-                    draw_view_sidebar(ui, state, doc, registry, l);
-                    return;
-                }
-            }
-
-            let Some(active) = doc.selection.active.and_then(|id| doc.object(id)) else {
-                // Said out loud rather than drawn as three empty boxes: a
-                // coordinate field with nothing behind it invites a number that
-                // goes nowhere.
-                ui.weak(&l.sidebar_nothing);
-                return;
-            };
-            // i18n-exempt: an object's name is the user's own text
-            ui.label(&active.name);
-
-            // Editing a mesh, the item is the selection: where its middle is,
-            // in the world, to be typed — or the vertex, when it is one.
-            if mode.acts_on() == kreate_ops::mode::ActsOn::MeshElements {
-                match (
-                    kreate_ops::ops::mesh::selection_median(doc),
-                    registry.get("mesh.median_set"),
-                ) {
-                    (Some((median, count)), Some(info)) => {
-                        ui.strong(if count == 1 {
-                            &l.sidebar_vertex
-                        } else {
-                            &l.sidebar_median
-                        });
-                        let mut params = kreate_reflect::PropertyMap::new();
-                        params.set(
-                            "location",
-                            kreate_reflect::PropertyValue::Vec3(median.to_array()),
-                        );
-                        if kreate_ui::property_editor(
-                            ui,
-                            &state.catalog,
-                            info.id,
-                            info.schema,
-                            &mut params,
-                        ) {
-                            let dragging = ui.ctx().input(|i| i.pointer.any_down());
-                            send_edit(state, "mesh.median_set", params, dragging);
+            egui::ScrollArea::vertical()
+                .id_salt(("n-sidebar-scroll", area.0))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    match state.sidebar_tab {
+                        SidebarTab::Item => {}
+                        SidebarTab::Tool => {
+                            // The header's own controls, one under another. Their
+                            // own id space: the header draws the same ones.
+                            ui.vertical(|ui| {
+                                draw_tool_settings(ui, state, area.0 | 0x8000_0000, mode)
+                            });
+                            return;
+                        }
+                        SidebarTab::View => {
+                            draw_view_sidebar(ui, state, doc, registry, l);
+                            return;
                         }
                     }
-                    _ => {
+
+                    let Some(active) = doc.selection.active.and_then(|id| doc.object(id)) else {
+                        // Said out loud rather than drawn as three empty boxes: a
+                        // coordinate field with nothing behind it invites a number that
+                        // goes nowhere.
                         ui.weak(&l.sidebar_nothing);
+                        return;
+                    };
+                    // i18n-exempt: an object's name is the user's own text
+                    ui.label(&active.name);
+
+                    // Editing a mesh, the item is the selection: where its middle is,
+                    // in the world, to be typed — or the vertex, when it is one.
+                    if mode.acts_on() == kreate_ops::mode::ActsOn::MeshElements {
+                        match (
+                            kreate_ops::ops::mesh::selection_median(doc),
+                            registry.get("mesh.median_set"),
+                        ) {
+                            (Some((median, count)), Some(info)) => {
+                                ui.strong(if count == 1 {
+                                    &l.sidebar_vertex
+                                } else {
+                                    &l.sidebar_median
+                                });
+                                let mut params = kreate_reflect::PropertyMap::new();
+                                params.set(
+                                    "location",
+                                    kreate_reflect::PropertyValue::Vec3(median.to_array()),
+                                );
+                                if kreate_ui::property_editor(
+                                    ui,
+                                    &state.catalog,
+                                    info.id,
+                                    info.schema,
+                                    &mut params,
+                                ) {
+                                    let dragging = ui.ctx().input(|i| i.pointer.any_down());
+                                    send_edit(state, "mesh.median_set", params, dragging);
+                                }
+                            }
+                            _ => {
+                                ui.weak(&l.sidebar_nothing);
+                            }
+                        }
+                        return;
                     }
-                }
-                return;
-            }
 
-            // In pose mode and the skeleton's edit mode the item is the active
-            // bone, as in Blender: its pose, or its head, tail and roll.
-            let bone_op = match mode.acts_on() {
-                kreate_ops::mode::ActsOn::Bones => Some("pose.set_bone"),
-                kreate_ops::mode::ActsOn::BoneJoints => Some("armature.bone_set"),
-                _ => None,
-            };
-            if let Some(op_id) = bone_op {
-                let object = doc
-                    .selection
-                    .active
-                    .expect("an active object was just read");
-                let Some((index, name)) = active_bone(doc, object) else {
-                    ui.weak(&l.sidebar_nothing);
-                    return;
-                };
-                // i18n-exempt: a bone's name is the user's own text
-                ui.strong(&name);
-                if op_id == "pose.set_bone" {
-                    draw_pose_bone_fields(ui, state, doc, registry, object, &name);
-                } else {
-                    draw_rest_bone_fields(ui, state, doc, registry, object, index);
-                }
-                return;
-            }
+                    // In pose mode and the skeleton's edit mode the item is the active
+                    // bone, as in Blender: its pose, or its head, tail and roll.
+                    let bone_op = match mode.acts_on() {
+                        kreate_ops::mode::ActsOn::Bones => Some("pose.set_bone"),
+                        kreate_ops::mode::ActsOn::BoneJoints => Some("armature.bone_set"),
+                        _ => None,
+                    };
+                    if let Some(op_id) = bone_op {
+                        let object = doc
+                            .selection
+                            .active
+                            .expect("an active object was just read");
+                        let Some((index, name)) = active_bone(doc, object) else {
+                            ui.weak(&l.sidebar_nothing);
+                            return;
+                        };
+                        // i18n-exempt: a bone's name is the user's own text
+                        ui.strong(&name);
+                        if op_id == "pose.set_bone" {
+                            draw_pose_bone_fields(ui, state, doc, registry, object, &name);
+                        } else {
+                            draw_rest_bone_fields(ui, state, doc, registry, object, index);
+                        }
+                        return;
+                    }
 
-            let Some(info) = registry.get("object.set_transform") else {
-                return;
-            };
-            let t = active.transform;
-            let [rx, ry, rz] = kreate_scene::animation::to_euler(t.rotation).to_array();
-            // The values the operator would need in order to leave things
-            // exactly as they are. Everything the panel does is edit one of
-            // them and send all of them, which is what makes the operator
-            // absolute rather than a delta — see `object.set_transform`.
-            let mut params = kreate_reflect::PropertyMap::new();
-            params.set(
-                "location",
-                kreate_reflect::PropertyValue::Vec3(t.translation.to_array()),
-            );
-            params.set(
-                "rotation",
-                kreate_reflect::PropertyValue::Vec3([rx, ry, rz]),
-            );
-            params.set(
-                "scale",
-                kreate_reflect::PropertyValue::Vec3(t.scale.to_array()),
-            );
+                    let Some(info) = registry.get("object.set_transform") else {
+                        return;
+                    };
+                    let t = active.transform;
+                    let [rx, ry, rz] = kreate_scene::animation::to_euler(t.rotation).to_array();
+                    // The values the operator would need in order to leave things
+                    // exactly as they are. Everything the panel does is edit one of
+                    // them and send all of them, which is what makes the operator
+                    // absolute rather than a delta — see `object.set_transform`.
+                    let mut params = kreate_reflect::PropertyMap::new();
+                    params.set(
+                        "location",
+                        kreate_reflect::PropertyValue::Vec3(t.translation.to_array()),
+                    );
+                    params.set(
+                        "rotation",
+                        kreate_reflect::PropertyValue::Vec3([rx, ry, rz]),
+                    );
+                    params.set(
+                        "scale",
+                        kreate_reflect::PropertyValue::Vec3(t.scale.to_array()),
+                    );
 
-            let object = doc
-                .selection
-                .active
-                .expect("an active object was just read");
-            draw_object_transform(ui, state, doc, info, object, params, l);
-            draw_dimensions(ui, state, doc, registry, object, l);
+                    let object = doc
+                        .selection
+                        .active
+                        .expect("an active object was just read");
+                    draw_object_transform(ui, state, doc, info, object, params, l);
+                    draw_dimensions(ui, state, doc, registry, object, l);
+                });
         },
     );
 }
@@ -14363,16 +14171,11 @@ fn draw_view_sidebar(
 /// modeller does dozens of times an hour, and a tab is one click where a
 /// dropdown is two. It is also the only affordance that shows the *set* — a
 /// user who cannot see that other layouts exist does not go looking for them.
-fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
-    let active = state.workspaces.active_index();
-    // Collected first: the loop borrows the queue, and iterating the list while
-    // pushing to it is the same mistake the layout edits are deferred to avoid.
-    let names: Vec<String> = state
+fn workspace_display_names(state: &ShellState) -> Vec<String> {
+    state
         .workspaces
         .iter()
         .map(|space| {
-            // The built-in layouts' names are the program's words and are
-            // translated; a name the user gave one is theirs.
             let key = format!("workspace-{}", space.name.to_lowercase().replace(' ', "-"));
             if state.catalog.has(&key) {
                 state.catalog.get(&key)
@@ -14380,113 +14183,237 @@ fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
                 space.name.clone()
             }
         })
-        .collect();
-    // One dropdown at the toolbar's left, as Fusion keeps its workspaces: the
-    // layout is chosen far less often than a tool, and a row of tabs took the
-    // width the tools want.
+        .collect()
+}
+
+fn draw_workspace_manage_menu(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    names: &[String],
+    include_list: bool,
+) {
+    let active = state.workspaces.active_index();
     let current = names.get(active).cloned().unwrap_or_default();
     let dup_label = state.catalog.get("workspace-duplicate");
     let del_label = state.catalog.get("workspace-delete");
     let del_confirm_label = state.catalog.get("workspace-delete-confirm");
-    let reset_label = state.catalog.get("workspace-reset-defaults");
+    let reset_cur_label = state.catalog.get("workspace-reset-current");
+    let reset_all_label = state.catalog.get("workspace-reset-defaults");
+    let reset_all_confirm_label = state.catalog.get("workspace-reset-all-confirm");
     let rename_hint = state.catalog.get("workspace-rename-hint");
-    let rename_id = ui.id().with("workspace-rename");
+    let rename_apply = state.catalog.get("workspace-rename-apply");
+    let rename_id = egui::Id::new("workspace-rename-input");
+
+    kreate_ui::context_menu::style_menu_popup(ui, state.touch);
+    if include_list {
+        for (index, name) in names.iter().enumerate() {
+            if kreate_ui::context_menu::menu_choice_row(ui, name, index == active, false).clicked()
+            {
+                state.workspace_delete_confirm = None;
+                state.workspace_reset_all_confirm = false;
+                state.switch_workspace(index);
+                ui.close();
+            }
+        }
+        kreate_ui::context_menu::menu_separator(ui);
+    }
+    if kreate_ui::context_menu::menu_row(ui, &dup_label, "", true, state.touch).clicked() {
+        state.workspace_delete_confirm = None;
+        state.workspace_reset_all_confirm = false;
+        let copy_name = format!("{current} +");
+        state.workspaces.duplicate_active(copy_name);
+        if let Some(path) = crate::prefs::workspace_path() {
+            let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
+        }
+        ui.close();
+    }
+    let mut typed: String = ui.data_mut(|d| d.get_temp(rename_id)).unwrap_or_default();
+    let mut apply_rename = false;
+    ui.horizontal(|ui| {
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut typed)
+                .hint_text(&rename_hint)
+                .desired_width(120.0),
+        );
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            apply_rename = true;
+        }
+        if ui
+            .add_enabled(!typed.trim().is_empty(), egui::Button::new(&rename_apply))
+            .clicked()
+        {
+            apply_rename = true;
+        }
+    });
+    if apply_rename && !typed.trim().is_empty() {
+        if state.workspaces.rename(active, typed.trim()) {
+            if let Some(path) = crate::prefs::workspace_path() {
+                let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
+            }
+        }
+        typed.clear();
+        state.workspace_delete_confirm = None;
+        state.workspace_reset_all_confirm = false;
+        ui.close();
+    }
+    ui.data_mut(|d| d.insert_temp(rename_id, typed));
+    let armed = state.workspace_delete_confirm == Some(active);
+    let can_delete = names.len() > 1;
+    let del_clicked = if armed {
+        let theme = kreate_ui::theme::from_ui(ui);
+        let row_h = if state.touch { 34.0 } else { 24.0 };
+        ui.add_enabled(
+            can_delete,
+            egui::Button::new(
+                egui::RichText::new(&del_confirm_label)
+                    .color(theme.error_color())
+                    .strong(),
+            )
+            .fill(theme.error_color().gamma_multiply(0.16))
+            .stroke(egui::Stroke::new(
+                1.0,
+                theme.error_color().gamma_multiply(0.55),
+            ))
+            .corner_radius(4)
+            .min_size(egui::vec2(ui.available_width(), row_h)),
+        )
+        .clicked()
+    } else {
+        kreate_ui::context_menu::menu_row(ui, &del_label, "", can_delete, state.touch).clicked()
+    };
+    if del_clicked {
+        if armed {
+            if state.workspaces.remove(active) {
+                if let Some(path) = crate::prefs::workspace_path() {
+                    let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
+                }
+            }
+            state.workspace_delete_confirm = None;
+            ui.close();
+        } else {
+            state.workspace_delete_confirm = Some(active);
+            state.workspace_reset_all_confirm = false;
+        }
+    }
+    kreate_ui::context_menu::menu_separator(ui);
+    let is_builtin =
+        kreate_ui::workspace::default_screen_for_name(&state.workspaces.active().name).is_some();
+    if kreate_ui::context_menu::menu_row(ui, &reset_cur_label, "", is_builtin, state.touch)
+        .clicked()
+    {
+        state.workspace_delete_confirm = None;
+        state.workspace_reset_all_confirm = false;
+        if state.workspaces.reset_active() {
+            state.maximized_area = None;
+            if let Some(path) = crate::prefs::workspace_path() {
+                let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
+            }
+        }
+        ui.close();
+    }
+    let reset_all_armed = state.workspace_reset_all_confirm;
+    let reset_all_clicked = if reset_all_armed {
+        let theme = kreate_ui::theme::from_ui(ui);
+        let row_h = if state.touch { 34.0 } else { 24.0 };
+        ui.add(
+            egui::Button::new(
+                egui::RichText::new(&reset_all_confirm_label)
+                    .color(theme.error_color())
+                    .strong(),
+            )
+            .fill(theme.error_color().gamma_multiply(0.16))
+            .stroke(egui::Stroke::new(
+                1.0,
+                theme.error_color().gamma_multiply(0.55),
+            ))
+            .corner_radius(4)
+            .min_size(egui::vec2(ui.available_width(), row_h)),
+        )
+        .clicked()
+    } else {
+        kreate_ui::context_menu::menu_row(ui, &reset_all_label, "", true, state.touch).clicked()
+    };
+    if reset_all_clicked {
+        if reset_all_armed {
+            state.workspace_delete_confirm = None;
+            state.workspace_reset_all_confirm = false;
+            state.maximized_area = None;
+            state.workspaces = kreate_ui::Workspaces::default();
+            if let Some(path) = crate::prefs::workspace_path() {
+                let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
+            }
+            ui.close();
+        } else {
+            state.workspace_reset_all_confirm = true;
+            state.workspace_delete_confirm = None;
+        }
+    }
+}
+
+fn draw_workspace_tabs(ui: &mut Ui, state: &mut ShellState) {
+    let active = state.workspaces.active_index();
+    let names = workspace_display_names(state);
+    let theme = kreate_ui::theme::from_ui(ui);
+    ui.spacing_mut().item_spacing.x = 2.0;
+    for (index, name) in names.iter().enumerate() {
+        let is_active = index == active;
+        let text = if is_active {
+            egui::RichText::new(name).strong().color(theme.text)
+        } else {
+            egui::RichText::new(name).color(theme.text_dim)
+        };
+        let btn = ui.add(
+            egui::Button::new(text)
+                .fill(if is_active {
+                    theme.raised
+                } else {
+                    egui::Color32::TRANSPARENT
+                })
+                .stroke(egui::Stroke::NONE)
+                .corner_radius(4)
+                .min_size(egui::vec2(0.0, 22.0)),
+        );
+        if is_active {
+            let r = btn.rect;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(r.left() + 4.0, r.bottom() - 1.0),
+                    egui::pos2(r.right() - 4.0, r.bottom() - 1.0),
+                ],
+                egui::Stroke::new(2.0, theme.accent),
+            );
+        }
+        if btn.clicked() && !is_active {
+            state.workspace_delete_confirm = None;
+            state.workspace_reset_all_confirm = false;
+            state.switch_workspace(index);
+        }
+    }
+    // i18n-exempt: dropdown caret symbol
+    let manage = ui.menu_button("▾", |ui| {
+        draw_workspace_manage_menu(ui, state, &names, false);
+    });
+    if manage.inner.is_none() {
+        state.workspace_delete_confirm = None;
+        state.workspace_reset_all_confirm = false;
+    }
+}
+
+fn draw_workspace_switcher(ui: &mut Ui, state: &mut ShellState) {
+    let active = state.workspaces.active_index();
+    let names = workspace_display_names(state);
+    let current = names.get(active).cloned().unwrap_or_default();
     let cb = egui::ComboBox::from_id_salt("workspace")
-        .width(118.0)
+        .width(108.0)
+        .truncate()
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .selected_text(egui::RichText::new(&current).strong())
         .show_ui(ui, |ui| {
-            kreate_ui::context_menu::style_menu_popup(ui, state.touch);
-            for (index, name) in names.iter().enumerate() {
-                if kreate_ui::context_menu::menu_choice_row(ui, name, index == active, false)
-                    .clicked()
-                {
-                    state.workspace_delete_confirm = None;
-                    state.switch_workspace(index);
-                    ui.close();
-                }
-            }
-            kreate_ui::context_menu::menu_separator(ui);
-            if kreate_ui::context_menu::menu_row(ui, &dup_label, "", true, state.touch).clicked() {
-                state.workspace_delete_confirm = None;
-                let copy_name = format!("{current} +");
-                state.workspaces.duplicate_active(copy_name);
-                if let Some(path) = crate::prefs::workspace_path() {
-                    let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
-                }
-                ui.close();
-            }
-            let mut typed: String = ui.data_mut(|d| d.get_temp(rename_id)).unwrap_or_default();
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut typed)
-                    .hint_text(&rename_hint)
-                    .desired_width(148.0),
-            );
-            if field.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                && !typed.trim().is_empty()
-            {
-                if state.workspaces.rename(active, typed.trim()) {
-                    if let Some(path) = crate::prefs::workspace_path() {
-                        let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
-                    }
-                }
-                typed.clear();
-                state.workspace_delete_confirm = None;
-                ui.close();
-            }
-            ui.data_mut(|d| d.insert_temp(rename_id, typed));
-            let armed = state.workspace_delete_confirm == Some(active);
-            let can_delete = names.len() > 1;
-            let del_clicked = if armed {
-                let theme = kreate_ui::theme::from_ui(ui);
-                let row_h = if state.touch { 34.0 } else { 24.0 };
-                ui.add_enabled(
-                    can_delete,
-                    egui::Button::new(
-                        egui::RichText::new(&del_confirm_label)
-                            .color(theme.error_color())
-                            .strong(),
-                    )
-                    .fill(theme.error_color().gamma_multiply(0.16))
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        theme.error_color().gamma_multiply(0.55),
-                    ))
-                    .corner_radius(4)
-                    .min_size(egui::vec2(ui.available_width(), row_h)),
-                )
-                .clicked()
-            } else {
-                kreate_ui::context_menu::menu_row(ui, &del_label, "", can_delete, state.touch)
-                    .clicked()
-            };
-            if del_clicked {
-                if armed {
-                    if state.workspaces.remove(active) {
-                        if let Some(path) = crate::prefs::workspace_path() {
-                            let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
-                        }
-                    }
-                    state.workspace_delete_confirm = None;
-                    ui.close();
-                } else {
-                    state.workspace_delete_confirm = Some(active);
-                }
-            }
-            kreate_ui::context_menu::menu_separator(ui);
-            if kreate_ui::context_menu::menu_row(ui, &reset_label, "", true, state.touch).clicked()
-            {
-                state.workspace_delete_confirm = None;
-                state.workspaces = kreate_ui::Workspaces::default();
-                if let Some(path) = crate::prefs::workspace_path() {
-                    let _ = crate::prefs::save_workspaces(&path, &state.workspaces);
-                }
-                ui.close();
-            }
+            draw_workspace_manage_menu(ui, state, &names, true);
         });
     if cb.inner.is_none() {
         state.workspace_delete_confirm = None;
+        state.workspace_reset_all_confirm = false;
     }
 }
 
@@ -15633,6 +15560,7 @@ fn draw_nav_gizmo(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
     let gap = 3.0;
     let col_x = (viewport.max.x - 12.0 - btn_size.x).max(viewport.min.x + 4.0);
     let start_y = centre.y + radius + 8.0;
+    state.nav_companion_rect = None;
     if start_y + (btn_size.y + gap) * 5.0 < viewport.max.y - 8.0 {
         let theme = kreate_ui::theme::from_ui(ui);
         let col_rect = egui::Rect::from_min_size(
@@ -15809,6 +15737,12 @@ fn draw_adjust_float(
     history: &History,
     viewport: egui::Rect,
 ) {
+    let sketch_card_open = state.sketch_view.as_ref().is_some_and(|v| {
+        v.tool == "pattern" || v.tool == "revolve" || (v.tool == "extrude" && !v.seeds.is_empty())
+    });
+    if state.feature_edit.is_some() || state.fillet_dialog.is_some() || sketch_card_open {
+        return;
+    }
     let Some(entry) = history.last() else {
         return;
     };
@@ -16116,102 +16050,123 @@ fn draw_properties(
 
     ui.horizontal_top(|ui| {
         let theme = kreate_ui::theme::from_ui(ui);
+        let data = doc
+            .selection
+            .active
+            .and_then(|id| doc.object(id))
+            .map_or(RowKind::Empty, |o| match o.data {
+                ObjectData::Light(_) => RowKind::Light,
+                ObjectData::Camera(_) => RowKind::Camera,
+                ObjectData::Armature(_) => RowKind::Armature,
+                ObjectData::Mesh(_) => RowKind::Mesh { verts: 0, faces: 0 },
+                ObjectData::Empty => RowKind::Empty,
+            });
+        let mut draw_tab_btn = |ui: &mut Ui, tab: PropertiesTab, current: &mut PropertiesTab| {
+            let name = state.catalog.get(tab.label_key());
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(28.0, 25.0), egui::Sense::click());
+            let selected = tab == *current;
+            if selected {
+                ui.painter().rect(
+                    rect,
+                    theme.radius as f32,
+                    theme.accent_wash,
+                    egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.55)),
+                    egui::StrokeKind::Inside,
+                );
+                let bar = egui::Rect::from_min_max(
+                    egui::pos2(rect.min.x + 1.0, rect.min.y + 4.5),
+                    egui::pos2(rect.min.x + 3.2, rect.max.y - 4.5),
+                );
+                ui.painter().rect_filled(bar, 1.2, theme.accent);
+            } else if response.hovered() {
+                ui.painter().rect(
+                    rect,
+                    theme.radius as f32,
+                    theme.raised,
+                    egui::Stroke::new(1.0, theme.border),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let ink = if selected {
+                theme.accent
+            } else if response.hovered() {
+                theme.text
+            } else {
+                theme.text_dim
+            };
+            kreate_ui::icons::paint_icon(ui, rect.shrink(4.0), tab.icon(data), ink);
+            if response.on_hover_text(&name).clicked() {
+                *current = tab;
+                state.set_properties_tab(area, tab);
+            }
+        };
         egui::Frame::new()
             .fill(theme.sunken)
             .stroke(egui::Stroke::new(1.0, theme.border))
             .corner_radius(6)
             .inner_margin(egui::Margin::same(3))
             .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    for tab in &tabs {
-                        let name = state.catalog.get(tab.label_key());
-                        let (rect, response) =
-                            ui.allocate_exact_size(egui::vec2(28.0, 25.0), egui::Sense::click());
-                        let selected = *tab == current;
-                        if selected {
-                            ui.painter().rect(
-                                rect,
-                                theme.radius as f32,
-                                theme.accent_wash,
-                                egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.55)),
-                                egui::StrokeKind::Inside,
-                            );
-                            let bar = egui::Rect::from_min_max(
-                                egui::pos2(rect.min.x + 1.0, rect.min.y + 4.5),
-                                egui::pos2(rect.min.x + 3.2, rect.max.y - 4.5),
-                            );
-                            ui.painter().rect_filled(bar, 1.2, theme.accent);
-                        } else if response.hovered() {
-                            ui.painter().rect(
-                                rect,
-                                theme.radius as f32,
-                                theme.raised,
-                                egui::Stroke::new(1.0, theme.border),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        let ink = if selected {
-                            theme.accent
-                        } else if response.hovered() {
-                            theme.text
-                        } else {
-                            theme.text_dim
-                        };
-                        let data = doc.selection.active.and_then(|id| doc.object(id)).map_or(
-                            RowKind::Empty,
-                            |o| match o.data {
-                                ObjectData::Light(_) => RowKind::Light,
-                                ObjectData::Camera(_) => RowKind::Camera,
-                                ObjectData::Armature(_) => RowKind::Armature,
-                                ObjectData::Mesh(_) => RowKind::Mesh { verts: 0, faces: 0 },
-                                ObjectData::Empty => RowKind::Empty,
-                            },
-                        );
-                        kreate_ui::icons::paint_icon(ui, rect.shrink(4.0), tab.icon(data), ink);
-                        if response.on_hover_text(&name).clicked() {
-                            current = *tab;
-                            state.set_properties_tab(area, *tab);
-                        }
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt(("props-rail", area.0))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let mut drew_global = false;
+                            for tab in tabs.iter().copied().filter(|t| t.is_global()) {
+                                drew_global = true;
+                                draw_tab_btn(ui, tab, &mut current);
+                            }
+                            let has_selection = tabs.iter().any(|t| !t.is_global());
+                            if drew_global && has_selection {
+                                let (sep, _) = ui.allocate_exact_size(
+                                    egui::vec2(28.0, 5.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().line_segment(
+                                    [
+                                        egui::pos2(sep.left() + 4.0, sep.center().y),
+                                        egui::pos2(sep.right() - 4.0, sep.center().y),
+                                    ],
+                                    egui::Stroke::new(1.0, theme.border_strong),
+                                );
+                            }
+                            for tab in tabs.iter().copied().filter(|t| !t.is_global()) {
+                                draw_tab_btn(ui, tab, &mut current);
+                            }
+                        });
+                    });
             });
         ui.add_space(4.0);
         ui.vertical(|ui| {
-            // The tab's name over it: the column beside is pictures alone.
-            // The modifier stack heads itself.
-            if current != PropertiesTab::Modifiers {
-                ui.horizontal(|ui| {
-                    let (bar_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(3.0, 14.0), egui::Sense::hover());
-                    ui.painter().rect_filled(bar_rect, 1.5, theme.accent);
-                    ui.label(
-                        egui::RichText::new(state.catalog.get(current.label_key()))
-                            .strong()
-                            .color(theme.text),
-                    );
-                });
-                ui.add_space(2.0);
-            }
-            // A solid scroll bar, shown whenever there is more, rather than
-            // one that appears only under the pointer: a panel cut off at
-            // the bottom has to say so.
+            // Sticky tab title above the scroll area (so individual tab drawers don't repeat headings).
+            ui.horizontal(|ui| {
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(3.0, 14.0), egui::Sense::hover());
+                ui.painter().rect_filled(bar_rect, 1.5, theme.accent);
+                ui.label(
+                    egui::RichText::new(state.catalog.get(current.label_key()))
+                        .strong()
+                        .color(theme.text),
+                );
+            });
+            ui.add_space(2.0);
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             let out = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| match current {
+                    PropertiesTab::Render => draw_render_tab(ui, state, doc, registry, l),
+                    PropertiesTab::Scene => draw_scene_tab(ui, state, doc, registry, l),
+                    PropertiesTab::World => draw_world_tab(ui, state, doc, registry, l),
                     PropertiesTab::Tool => draw_adjust_panel(ui, state, registry, history),
                     PropertiesTab::Object => draw_object_tab(ui, state, doc, registry, l),
+                    PropertiesTab::Modifiers => draw_modifier_stack(ui, state, modifier_rows),
                     PropertiesTab::Data => draw_data_tab(ui, state, doc, registry, l),
                     PropertiesTab::Bone => draw_bone_tab(ui, state, doc, registry),
                     PropertiesTab::Material => draw_material_tab(ui, state, doc, registry, l, mode),
-                    PropertiesTab::World => draw_world_tab(ui, state, doc, registry, l),
-                    PropertiesTab::Modifiers => {
-                        ui.heading(&l.modifiers);
-                        draw_modifier_stack(ui, state, modifier_rows);
-                    }
-                    PropertiesTab::Render => draw_render_tab(ui, state, doc, registry, l),
                     PropertiesTab::Physics => draw_physics_tab(ui, state, doc, registry),
+                    PropertiesTab::Inspect => draw_inspect_tab(ui, state, doc, registry),
                 });
             // More below: the bottom edge fades into the panel.
             let rect = out.inner_rect;
@@ -16236,93 +16191,65 @@ fn draw_properties(
     });
 }
 
-/// Which tabs this document's active object has.
-///
-/// A function of the document alone, so the rule can be checked without a
-/// window. Every entry is a `poll` in all but name, and it is the same argument
-/// operators make: a context that cannot use a thing should not be offered it,
-/// or every context grows an empty panel.
+/// Which tabs this document's active object has (pinned Global tabs first, then Selection tabs).
 pub fn available_tabs(doc: &Document) -> Vec<PropertiesTab> {
     let active = doc.selection.active.and_then(|id| doc.object(id));
-    let has_data = matches!(
-        active.map(|o| &o.data),
-        Some(kreate_scene::document::ObjectData::Light(_))
-            | Some(kreate_scene::document::ObjectData::Camera(_))
-            | Some(kreate_scene::document::ObjectData::Armature(_))
-            | Some(kreate_scene::document::ObjectData::Mesh(_))
-    );
-    // An armature with an active bone that is really there: the tab shows
-    // one bone, and with none it would be an empty panel.
+    let has_data = active.is_some_and(|o| {
+        matches!(
+            o.data,
+            ObjectData::Light(_)
+                | ObjectData::Camera(_)
+                | ObjectData::Armature(_)
+                | ObjectData::Mesh(_)
+        ) || o.drawing.is_some()
+    });
+    let has_mesh = active.is_some_and(|o| o.mesh().is_some());
     let has_bone = doc
         .selection
         .active
         .is_some_and(|id| active_bone(doc, id).is_some());
     [
+        PropertiesTab::Render,
+        PropertiesTab::Scene,
+        PropertiesTab::World,
         PropertiesTab::Tool,
         PropertiesTab::Object,
+        PropertiesTab::Modifiers,
         PropertiesTab::Data,
         PropertiesTab::Bone,
         PropertiesTab::Material,
-        PropertiesTab::World,
-        PropertiesTab::Modifiers,
         PropertiesTab::Physics,
-        PropertiesTab::Render,
+        PropertiesTab::Inspect,
     ]
     .into_iter()
     .filter(|tab| match tab {
+        PropertiesTab::Render => true,
+        PropertiesTab::Scene => true,
+        PropertiesTab::World => doc.active_world().is_some(),
+        PropertiesTab::Tool => true,
         PropertiesTab::Object => active.is_some(),
+        PropertiesTab::Modifiers => has_mesh,
         PropertiesTab::Data => has_data,
         PropertiesTab::Bone => has_bone,
-        // Whenever the active object is a *mesh*, not whenever it already has
-        // a material. Offering the tab only once a material exists made the
-        // whole material system unreachable: nothing else creates one, so a
-        // new document's cube had no way to get its first. The tab is where
-        // that happens, which is why it has to be there before there is
-        // anything in it, the same way the Modifiers tab shows an empty stack.
-        PropertiesTab::Material => matches!(
-            active.map(|o| &o.data),
-            Some(kreate_scene::document::ObjectData::Mesh(_))
-        ),
-        // The world is the document's, not a selection's — so it is offered
-        // whenever there is one, including with nothing selected at all. That
-        // is the tab somebody reaches for to turn the background down, and
-        // needing to click an object first would be a puzzle.
-        PropertiesTab::World => doc.active_world().is_some(),
-        // The stack is per object, but an empty one is worth showing: it is
-        // where a modifier gets added from.
-        PropertiesTab::Modifiers => active.is_some(),
-        // The object's physics and the scene's: any object, since the scene's
-        // world and bake are there too.
-        PropertiesTab::Physics => active.is_some(),
-        PropertiesTab::Tool => true,
-        // The scene's, whatever is selected.
-        PropertiesTab::Render => true,
+        PropertiesTab::Material => has_mesh,
+        PropertiesTab::Physics => has_mesh,
+        PropertiesTab::Inspect => active.is_some(),
     })
     .collect()
 }
 
 /// The tab to actually draw, given the one that was remembered.
-///
-/// The remembered one may have just gone away — a light was deselected, say.
-/// Falling back rather than drawing nothing, because a panel that empties as
-/// the selection changes reads as the editor breaking.
 pub fn chosen_tab(remembered: PropertiesTab, available: &[PropertiesTab]) -> PropertiesTab {
     if available.contains(&remembered) {
         remembered
     } else if available.contains(&PropertiesTab::Object) {
-        // What there is to show about what is selected, before the last
-        // operation, which the viewport's corner already shows.
         PropertiesTab::Object
     } else {
         PropertiesTab::Tool
     }
 }
 
-/// The Object tab: where the active object is.
-///
-/// The same operator the viewport's sidebar drives, and deliberately the same
-/// values — two panels that computed a rotation differently would disagree
-/// about what the object is doing.
+/// The Object tab: Transform + Dimensions, Relations, and per-object constraints.
 fn draw_object_tab(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -16333,9 +16260,9 @@ fn draw_object_tab(
     let Some(active) = doc.selection.active.and_then(|id| doc.object(id)) else {
         return;
     };
-    // i18n-exempt: an object's name is the user's own text
     let sel_count = doc.selection.objects.len();
     ui.horizontal(|ui| {
+        // i18n-exempt: an object's name is the user's own text
         ui.label(egui::RichText::new(&active.name).strong());
         if sel_count > 1 {
             let theme = kreate_ui::theme::from_ui(ui);
@@ -16372,26 +16299,18 @@ fn draw_object_tab(
         "scale",
         kreate_reflect::PropertyValue::Vec3(t.scale.to_array()),
     );
-    // In a panel, the way Blender's Object tab is a stack of them. One today;
-    // the shape is what lets the next — relations, visibility — arrive as a
-    // title rather than as more rows.
     let object = doc
         .selection
         .active
         .expect("an active object was just read");
     kreate_ui::panel::section(ui, &l.panel_transform, true, |ui| {
         draw_object_transform(ui, state, doc, info, object, params, l);
+        draw_dimensions(ui, state, doc, registry, object, l);
     });
     draw_arch_panel(ui, state, registry, active);
     draw_follow_path_panel(ui, state, doc, registry, l, active);
     draw_mate_panel(ui, state, doc, registry, l, active);
-    draw_robot_panel(ui, state, doc, object);
-    draw_physical_panel(ui, state, doc, registry);
-    draw_korchestra_panel(ui, state, object, active);
-    draw_mesh_check_panel(ui, state, doc, object);
     draw_nla_panel(ui, state, doc, registry, object);
-    // What the object hangs from and what bends it: Blender's Relations
-    // panel, and the Armature modifier's one field.
     let parent = active
         .parent
         .and_then(|p| doc.object(p))
@@ -16407,8 +16326,17 @@ fn draw_object_tab(
             egui::Grid::new("relations").num_columns(2).show(ui, |ui| {
                 if let Some(parent) = &parent {
                     ui.label(state.catalog.get("relations-parent"));
-                    // i18n-exempt: an object's name is the user's own text
-                    ui.label(parent);
+                    ui.horizontal(|ui| {
+                        // i18n-exempt: an object's name is the user's own text
+                        ui.label(parent);
+                        if ui
+                            .small_button(state.catalog.get("clear-parent-short"))
+                            .on_hover_text(state.catalog.get("outliner-clear-parent"))
+                            .clicked()
+                        {
+                            state.queue.run("object.clear_parent", PropertyMap::new());
+                        }
+                    });
                     ui.end_row();
                 }
                 if let Some(skin) = &skin {
@@ -16442,6 +16370,28 @@ fn draw_object_tab(
             });
         });
     }
+}
+
+/// The Inspect tab: mass/physical properties, 3D print/mesh checks, robotics
+/// joints, and KOrchestra digital-twin overlays for the active object.
+fn draw_inspect_tab(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    doc: &Document,
+    registry: &OperatorRegistry,
+) {
+    let Some(object) = doc.selection.active else {
+        return;
+    };
+    let Some(active) = doc.object(object) else {
+        return;
+    };
+    draw_physical_panel(ui, state, doc, registry);
+    if active.mesh().is_some() {
+        draw_mesh_check_panel(ui, state, doc, object);
+    }
+    draw_robot_panel(ui, state, doc, object);
+    draw_korchestra_panel(ui, state, object, active);
 }
 
 /// Engineering metadata (`engineering_kind`, `entity_uid`, `engineering_props`)
@@ -16481,16 +16431,13 @@ fn draw_korchestra_panel(
     }
 
     let twin = crate::korchestra::twin_state_for_object(&state.twin_states, active).cloned();
-    let default_open = active
-        .engineering_kind
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-        || twin.is_some();
+    let default_open = false;
     let title = state.catalog.get("panel-korchestra");
     let theme = kreate_ui::theme::from_ui(ui);
 
     kreate_ui::panel::section(ui, &title, default_open, |ui| {
         let mut commit = false;
+        let field_w = (ui.available_width() * 0.55).clamp(64.0, 180.0);
         egui::Grid::new("korchestra-engineering-grid")
             .num_columns(2)
             .spacing([8.0, 4.0])
@@ -16504,7 +16451,8 @@ fn draw_korchestra_panel(
                     };
                     egui::ComboBox::from_id_salt("korchestra-eng-kind-combo")
                         .selected_text(current)
-                        .width(120.0)
+                        .width(field_w)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             for &kind in crate::korchestra::ENGINEERING_KINDS {
                                 let label = if kind.is_empty() { "-" } else { kind };
@@ -16527,9 +16475,9 @@ fn draw_korchestra_panel(
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut state.eng_edit_entity_uid)
                         .hint_text(placeholder)
-                        .desired_width(150.0),
+                        .desired_width(field_w),
                 );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if resp.lost_focus() {
                     commit = true;
                 }
                 ui.end_row();
@@ -16538,9 +16486,9 @@ fn draw_korchestra_panel(
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut state.eng_edit_stroke_mm)
                         .hint_text("150")
-                        .desired_width(150.0),
+                        .desired_width(field_w),
                 );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if resp.lost_focus() {
                     commit = true;
                 }
                 ui.end_row();
@@ -16549,9 +16497,9 @@ fn draw_korchestra_panel(
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut state.eng_edit_power_kw)
                         .hint_text("1.5")
-                        .desired_width(150.0),
+                        .desired_width(field_w),
                 );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if resp.lost_focus() {
                     commit = true;
                 }
                 ui.end_row();
@@ -16560,9 +16508,9 @@ fn draw_korchestra_panel(
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut state.eng_edit_material)
                         .hint_text("AL6061")
-                        .desired_width(150.0),
+                        .desired_width(field_w),
                 );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if resp.lost_focus() {
                     commit = true;
                 }
                 ui.end_row();
@@ -16571,9 +16519,9 @@ fn draw_korchestra_panel(
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut state.eng_edit_kynex_template)
                         .hint_text("pneumatic_cylinder")
-                        .desired_width(150.0),
+                        .desired_width(field_w),
                 );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if resp.lost_focus() {
                     commit = true;
                 }
                 ui.end_row();
@@ -17160,7 +17108,7 @@ fn draw_camera_data(
     state: &mut ShellState,
     doc: &Document,
     registry: &OperatorRegistry,
-    l: &Labels,
+    _l: &Labels,
     id: kreate_scene::document::CameraId,
 ) {
     let Some(camera) = doc.camera(id) else {
@@ -17169,8 +17117,6 @@ fn draw_camera_data(
     let Some(info) = registry.get("camera.set_properties") else {
         return;
     };
-    ui.heading(&l.tab_data_camera);
-    ui.separator();
     if let Some((obj_id, obj_name)) = doc
         .objects()
         .find(|(_, o)| matches!(o.data, ObjectData::Camera(c) if c == id))
@@ -17223,27 +17169,73 @@ fn draw_camera_data(
         }
         ui.separator();
     }
-    let mut params =
-        kreate_reflect::OpParams::to_map(&kreate_ops::ops::object::camera_params(camera));
-    if kreate_ui::property_editor::property_editor(
-        ui,
-        &state.catalog,
-        info.id,
-        info.schema,
-        &mut params,
-    ) {
-        let dragging = ui.ctx().input(|i| i.pointer.any_down());
-        send_edit(state, "camera.set_properties", params, dragging);
-    }
-    ui.add_space(6.0);
-    let label = if state.picking_focus {
-        state.catalog.get("camera-pick-focus-active")
-    } else {
-        state.catalog.get("camera-pick-focus")
-    };
-    if ui.selectable_label(state.picking_focus, label).clicked() {
-        state.picking_focus = !state.picking_focus;
-    }
+    let is_ortho = camera.projection == kreate_scene::camera::Projection::Orthographic;
+    let draw_cam_fields =
+        |ui: &mut Ui, state: &mut ShellState, id_salt: &str, keep: &dyn Fn(&str) -> bool| {
+            let mut params =
+                kreate_reflect::OpParams::to_map(&kreate_ops::ops::object::camera_params(camera));
+            let changed = ui
+                .push_id(id_salt, |ui| {
+                    kreate_ui::property_editor::property_editor_where(
+                        ui,
+                        &state.catalog,
+                        info.id,
+                        info.schema,
+                        &mut params,
+                        keep,
+                    )
+                })
+                .inner;
+            if changed {
+                let dragging = ui.ctx().input(|i| i.pointer.any_down());
+                send_edit(state, "camera.set_properties", params, dragging);
+            }
+        };
+
+    let lens_title = state.catalog.get("cam-sec-lens");
+    kreate_ui::panel::section(ui, &lens_title, true, |ui| {
+        draw_cam_fields(ui, state, "cam-sec-lens", &|name| {
+            name == "orthographic"
+                || if is_ortho {
+                    name == "ortho_scale"
+                } else {
+                    matches!(name, "focal_length_mm" | "sensor_width_mm" | "sensor_fit")
+                }
+        });
+    });
+
+    let dof_title = state.catalog.get("cam-sec-dof");
+    kreate_ui::panel::section(ui, &dof_title, false, |ui| {
+        draw_cam_fields(ui, state, "cam-sec-dof", &|name| {
+            matches!(name, "f_stop" | "focus_distance")
+        });
+        ui.add_space(4.0);
+        let label = if state.picking_focus {
+            state.catalog.get("camera-pick-focus-active")
+        } else {
+            state.catalog.get("camera-pick-focus")
+        };
+        if ui.selectable_label(state.picking_focus, label).clicked() {
+            state.picking_focus = !state.picking_focus;
+        }
+    });
+
+    let clip_title = state.catalog.get("cam-sec-clip");
+    kreate_ui::panel::section(ui, &clip_title, false, |ui| {
+        draw_cam_fields(ui, state, "cam-sec-clip", &|name| {
+            matches!(
+                name,
+                "shift_x"
+                    | "shift_y"
+                    | "clip_near"
+                    | "clip_far"
+                    | "auto_exposure"
+                    | "shutter"
+                    | "iso"
+                    | "exposure_compensation"
+            )
+        });
+    });
 }
 
 /// The Material tab: what the active object is made of.
@@ -17330,10 +17322,11 @@ fn draw_object_pick(ctx: &egui::Context, state: &mut ShellState, doc: &Document,
         ObjectPick::Boolean { .. } => l.menu_boolean.clone(),
         ObjectPick::Field { .. } => catalog.get("pick-object-title"),
     };
-    egui::Window::new(title)
+    let shown = egui::Window::new(title)
         .id(egui::Id::new("object-pick"))
         .collapsible(false)
         .resizable(false)
+        .constrain_to(ctx.content_rect())
         .anchor(egui::Align2::LEFT_TOP, egui::vec2(16.0, 190.0))
         .show(ctx, |ui| {
             let theme = kreate_ui::theme::from_ui(ui);
@@ -17426,6 +17419,9 @@ fn draw_object_pick(ctx: &egui::Context, state: &mut ShellState, doc: &Document,
                 }
             }
         });
+    if let Some(shown) = shown {
+        state.viewport_blockers.push(shown.response.rect);
+    }
     if next != pick {
         state.object_pick = Some(next);
     }
@@ -17454,7 +17450,7 @@ fn draw_physical_library(ui: &mut Ui, state: &mut ShellState, doc: &Document, sl
         .and_then(kreate_scene::material_library::find)
         .map(|m| state.catalog.get(&m.name_key()));
     let mut chosen = None;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.menu_button(format!("{title} \u{25BC}"), |ui| {
             kreate_ui::context_menu::style_menu_popup(ui, state.touch);
             for category in Category::ALL {
@@ -17506,11 +17502,6 @@ fn draw_physical_library(ui: &mut Ui, state: &mut ShellState, doc: &Document, sl
         })
         .response
         .on_hover_text(state.catalog.get("physical-library-hint"));
-        if let Some(shown) = &shown {
-            let theme = kreate_ui::theme::from_ui(ui);
-            // i18n-exempt: the library entry's translated name
-            ui.label(egui::RichText::new(shown).color(theme.text_dim));
-        }
         ui.menu_button(
             format!("{} \u{25BC}", state.catalog.get("material-quick-preset")),
             |ui| {
@@ -17549,6 +17540,11 @@ fn draw_physical_library(ui: &mut Ui, state: &mut ShellState, doc: &Document, sl
             },
         );
     });
+    if let Some(shown) = &shown {
+        let theme = kreate_ui::theme::from_ui(ui);
+        // i18n-exempt: the library entry's translated name
+        ui.label(egui::RichText::new(shown).small().color(theme.text_dim));
+    }
     if let Some((id, name)) = chosen {
         let mut p = PropertyMap::new();
         p.set(
@@ -17783,13 +17779,9 @@ fn draw_material_tab(
     let Some(object) = doc.selection.active else {
         return;
     };
-    ui.heading(&l.tab_material);
 
     // **The slot list.** A face names a slot and a slot names a material, so
-    // this is where a model says how many parts it has. It could not be here
-    // until the rendered pass drew one call per slot: before that a second
-    // slot was a material nobody could see, and a list of them would have been
-    // a control that did nothing.
+    // this is where a model says how many parts it has.
     let slots = doc
         .object(object)
         .and_then(|o| match &o.data {
@@ -17797,26 +17789,18 @@ fn draw_material_tab(
             _ => None,
         })
         .unwrap_or(&[]);
-    // Clamped here rather than kept in step: what shortens the list is a
-    // document edit, and an undo can lengthen it again.
     let slot = state
         .material_slot
         .min(slots.len().saturating_sub(1) as u32);
     state.material_slot = slot;
 
     ui.horizontal_top(|ui| {
-        // In a frame and full width, so it reads as a list rather than as a
-        // column of chips: the row is the thing being selected, and a
-        // highlight that stops at the end of the word does not say so.
         let buttons = 34.0;
         let width = (ui.available_width() - buttons).max(80.0);
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::symmetric(2, 2))
             .show(ui, |ui| {
                 ui.set_width(width);
-                // Explicitly vertical: this frame is inside a horizontal
-                // layout, so it inherits one and the rows came out side by
-                // side and running off the panel.
                 ui.vertical(|ui| {
                     for (at, held) in slots.iter().enumerate() {
                         let name = match held.and_then(|id| doc.material(id)) {
@@ -17824,28 +17808,17 @@ fn draw_material_tab(
                             Some(material) => material.name.clone(),
                             None => l.material_empty_slot.clone(),
                         };
-                        // `left_text` with an empty body, which is how a
-                        // button's label sits against the left edge: a list
-                        // row's text starts where the row starts, and centred
-                        // names in a column read as a stack of buttons rather
-                        // than as a list.
                         let row = egui::Button::selectable(at as u32 == slot, "").left_text(name);
                         let height = ui.spacing().interact_size.y;
                         if ui.add_sized([ui.available_width(), height], row).clicked() {
                             state.material_slot = at as u32;
                         }
                     }
-                    // An empty frame collapses to nothing, which reads as a
-                    // missing control rather than as an empty list.
                     if slots.is_empty() {
                         ui.weak(&l.material_no_slots);
                     }
                 });
             });
-        // Blender's plus and minus, and the same division of labour: the plus
-        // adds an *empty* slot and the New button below fills it. Two steps,
-        // because they are two decisions — how many parts this model has, and
-        // what each one is made of.
         ui.vertical(|ui| {
             if ui
                 .button(ADD_GLYPH)
@@ -17877,8 +17850,6 @@ fn draw_material_tab(
         }
         p
     };
-    // Blender's browse button: put a material that already exists in this
-    // slot, so parts and models can share one.
     if !slots.is_empty() && doc.materials().next().is_some() {
         let current = slots
             .get(slot as usize)
@@ -17905,7 +17876,6 @@ fn draw_material_tab(
                 });
         });
     }
-    // Blender's Assign and Select, in edit mode: which faces are this slot.
     if mode.edits_elements() && !slots.is_empty() {
         ui.horizontal(|ui| {
             if ui
@@ -17934,9 +17904,6 @@ fn draw_material_tab(
     }
     ui.separator();
 
-    // An empty slot, or no slots at all. Both want the same button, because
-    // both are "there is nothing here to edit yet" — and a panel that drew
-    // nothing was the reason every material control was once unreachable.
     let Some(material) = doc.material_at(object, slot as usize) else {
         ui.add_space(4.0);
         ui.weak(&l.material_none);
@@ -17950,94 +17917,147 @@ fn draw_material_tab(
         return;
     };
 
-    // The slot's material on a ball, under the material preview's light:
-    // what it is made of, without switching the view to see it. Unless a
-    // physical material is being pointed at above, which it shows instead.
     if let Some(id) = doc.material_id_at(object, slot as usize) {
         state
             .material_preview_wanted
             .get_or_insert(crate::material_preview::PreviewOf::Material(id));
     }
-    draw_material_preview_interactive(ui, state, 140.0);
+    let preview_title = state.catalog.get("render-quality-preview");
+    kreate_ui::panel::section(ui, &preview_title, true, |ui| {
+        draw_material_preview_interactive(ui, state, 140.0);
+    });
 
     // Blender's "Use Nodes". On, the graph is the material and the Shader
-    // Editor is where it is edited; the flat controls below would be editing
-    // fields the picture no longer reads, so they are not offered.
+    // Editor is where it is edited.
     let uses_nodes = material.graph.is_some();
-    if ui
-        .selectable_label(uses_nodes, &l.node_use_nodes)
-        .on_hover_text(&l.node_use_nodes_hint)
-        .clicked()
-    {
-        let mut p = PropertyMap::new();
-        p.set("slot", kreate_reflect::PropertyValue::Int(slot as i64));
-        p.set("enabled", kreate_reflect::PropertyValue::Bool(!uses_nodes));
-        state.queue.run("material.use_nodes", p);
-    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .selectable_label(uses_nodes, &l.node_use_nodes)
+            .on_hover_text(&l.node_use_nodes_hint)
+            .clicked()
+        {
+            let mut p = PropertyMap::new();
+            p.set("slot", kreate_reflect::PropertyValue::Int(slot as i64));
+            p.set("enabled", kreate_reflect::PropertyValue::Bool(!uses_nodes));
+            state.queue.run("material.use_nodes", p);
+        }
+        if uses_nodes
+            && ui
+                .button(state.catalog.get("material-open-shader-editor"))
+                .clicked()
+        {
+            let shading_idx = state.workspaces.iter().position(|w| w.name == "Shading");
+            if let Some(idx) = shading_idx {
+                state.maximized_area = None;
+                state.switch_workspace(idx);
+            }
+        }
+    });
     if uses_nodes {
         ui.add_space(4.0);
         ui.weak(&l.material_uses_nodes);
         if let Some(graph) = &material.graph {
             draw_node_surface_quick_controls(ui, state, graph, slot, l);
         }
-        // Surface layers (clearcoat, sheen, anisotropy, subsurface, volume
-        // attenuation) plus alpha-clip / double-sided / thin-glass still drive
+        // Surface layers plus alpha-clip / double-sided / thin-glass still drive
         // the compiled shader when Use Nodes is on, so keep them editable here.
-        if let Some(info) = registry.get("material.set_properties") {
-            kreate_ui::panel::section(ui, &l.panel_surface, false, |ui| {
-                let mut params = kreate_reflect::OpParams::to_map(
-                    &kreate_ops::ops::object::material_params(material, slot),
-                );
-                let text = field_menu_text(&state.catalog);
-                let out = kreate_ui::property_editor_full(
-                    ui,
-                    &state.catalog,
-                    info.id,
-                    info.schema,
-                    &mut params,
-                    |name| {
-                        matches!(
-                            name,
-                            "thin"
-                                | "alpha_clip"
-                                | "double_sided"
-                                | "specular"
-                                | "coat"
-                                | "coat_roughness"
-                                | "sheen"
-                                | "sheen_roughness"
-                                | "anisotropy"
-                                | "anisotropy_rotation"
-                                | "subsurface"
-                                | "subsurface_color"
-                                | "subsurface_radius"
-                                | "attenuation_color"
-                                | "attenuation_distance"
-                        )
-                    },
-                    |_| None,
-                    &l.key_property,
-                    |_| None,
-                    &text,
-                );
-                if out.changed {
-                    let dragging = ui.ctx().input(|i| i.pointer.any_down());
-                    send_edit(state, "material.set_properties", params, dragging);
-                }
-            });
-        }
+        kreate_ui::panel::section(ui, &l.panel_surface, false, |ui| {
+            let mut params = kreate_reflect::OpParams::to_map(
+                &kreate_ops::ops::object::material_params(material, slot),
+            );
+            let text = field_menu_text(&state.catalog);
+            let out = kreate_ui::property_editor_full(
+                ui,
+                &state.catalog,
+                info.id,
+                info.schema,
+                &mut params,
+                |name| {
+                    matches!(
+                        name,
+                        "thin"
+                            | "alpha_clip"
+                            | "double_sided"
+                            | "specular"
+                            | "coat"
+                            | "coat_roughness"
+                            | "sheen"
+                            | "sheen_roughness"
+                            | "anisotropy"
+                            | "anisotropy_rotation"
+                            | "subsurface"
+                            | "subsurface_color"
+                            | "subsurface_radius"
+                            | "attenuation_color"
+                            | "attenuation_distance"
+                    )
+                },
+                |_| None,
+                &l.key_property,
+                |_| None,
+                &text,
+            );
+            if out.changed {
+                let dragging = ui.ctx().input(|i| i.pointer.any_down());
+                send_edit(state, "material.set_properties", params, dragging);
+            }
+        });
         return;
     }
 
-    // The base colour texture. The image node, the compiler's layer
-    // assignment, the texture array and the surface coordinates all stand, and
-    // until there is a control here none of it is a feature anybody has.
-    //
-    // The slot says what is in it. A button alone could not be read: with a
-    // texture assigned and a white colour the panel looked exactly like a
-    // panel with no texture, so the one question somebody opens this tab to
-    // answer had no answer on screen.
-    kreate_ui::panel::section(ui, &l.panel_surface, true, |ui| {
+    let text = field_menu_text(&state.catalog);
+    let has_normal_map = material.normal_image.is_some();
+    let draw_mat_fields =
+        |ui: &mut Ui, state: &mut ShellState, id_salt: &str, keep: &dyn Fn(&str) -> bool| {
+            let mut params = kreate_reflect::OpParams::to_map(
+                &kreate_ops::ops::object::material_params(material, slot),
+            );
+            let out = ui
+                .push_id(id_salt, |ui| {
+                    kreate_ui::property_editor_full(
+                        ui,
+                        &state.catalog,
+                        info.id,
+                        info.schema,
+                        &mut params,
+                        keep,
+                        |name| material_animated(name).map(|p| key_mark(doc, material.action, p)),
+                        &l.key_property,
+                        |name| {
+                            Some(kreate_ui::FieldMenu {
+                                animatable: material_animated(name).is_some(),
+                                keyed_here: material_animated(name).is_some_and(|p| {
+                                    key_mark(doc, material.action, p) == kreate_ui::KeyMark::Keyed
+                                }),
+                                driven: Vec::new(),
+                                resettable: true,
+                            })
+                        },
+                        &text,
+                    )
+                })
+                .inner;
+            if out.changed {
+                let dragging = ui.ctx().input(|i| i.pointer.any_down());
+                send_edit(state, "material.set_properties", params.clone(), dragging);
+            }
+            if let Some(property) = out.keyed.and_then(material_animated) {
+                toggle_key(state, doc, material.action, 0, slot, property);
+            }
+            if let Some((field, action)) = out.action {
+                field_action(
+                    state,
+                    info,
+                    params,
+                    field,
+                    action,
+                    FieldOwner::Material(slot),
+                );
+            }
+        };
+
+    let base_title = state.catalog.get("mat-sec-base");
+    kreate_ui::panel::section(ui, &base_title, true, |ui| {
         for (index, map) in kreate_scene::MaterialMap::ALL.into_iter().enumerate() {
             let label = match map {
                 kreate_scene::MaterialMap::BaseColor => &l.material_base_colour,
@@ -18103,54 +18123,66 @@ fn draw_material_tab(
             });
         }
         ui.separator();
-        let mut params = kreate_reflect::OpParams::to_map(
-            &kreate_ops::ops::object::material_params(material, slot),
-        );
-        let text = field_menu_text(&state.catalog);
-        let out = kreate_ui::property_editor_full(
-            ui,
-            &state.catalog,
-            info.id,
-            info.schema,
-            &mut params,
-            // The slot is *which* material is being edited, not a property of it.
-            // Drawn as a spinner it would be a second, worse copy of the list
-            // above, and one that could point at a slot the list does not show.
-            // The normal strength only once there is a normal map for it to
-            // scale: a dial that does nothing is the dead control this panel was
-            // cleaned of once already.
-            |name| name != "slot" && (name != "normal_strength" || material.normal_image.is_some()),
-            |name| material_animated(name).map(|p| key_mark(doc, material.action, p)),
-            &l.key_property,
-            |name| {
-                Some(kreate_ui::FieldMenu {
-                    animatable: material_animated(name).is_some(),
-                    keyed_here: material_animated(name).is_some_and(|p| {
-                        key_mark(doc, material.action, p) == kreate_ui::KeyMark::Keyed
-                    }),
-                    driven: Vec::new(),
-                    resettable: true,
-                })
-            },
-            &text,
-        );
-        if out.changed {
-            let dragging = ui.ctx().input(|i| i.pointer.any_down());
-            send_edit(state, "material.set_properties", params.clone(), dragging);
-        }
-        if let Some(property) = out.keyed.and_then(material_animated) {
-            toggle_key(state, doc, material.action, 0, slot, property);
-        }
-        if let Some((field, action)) = out.action {
-            field_action(
-                state,
-                info,
-                params,
-                field,
-                action,
-                FieldOwner::Material(slot),
-            );
-        }
+        draw_mat_fields(ui, state, "mat-sec-base", &|name| {
+            matches!(
+                name,
+                "color"
+                    | "metallic"
+                    | "roughness"
+                    | "diffuse_roughness"
+                    | "specular"
+                    | "anisotropy"
+                    | "anisotropy_rotation"
+                    | "shadow_catcher"
+            ) || (name == "normal_strength" && has_normal_map)
+        });
+    });
+
+    let coat_title = state.catalog.get("mat-sec-coat");
+    kreate_ui::panel::section(ui, &coat_title, false, |ui| {
+        draw_mat_fields(ui, state, "mat-sec-coat", &|name| {
+            matches!(
+                name,
+                "coat"
+                    | "coat_roughness"
+                    | "coat_ior"
+                    | "coat_tint"
+                    | "sheen"
+                    | "sheen_roughness"
+                    | "iridescence"
+                    | "iridescence_ior"
+                    | "iridescence_thickness"
+            )
+        });
+    });
+
+    let trans_title = state.catalog.get("mat-sec-transmission");
+    kreate_ui::panel::section(ui, &trans_title, false, |ui| {
+        draw_mat_fields(ui, state, "mat-sec-transmission", &|name| {
+            matches!(
+                name,
+                "transmission"
+                    | "ior"
+                    | "thin"
+                    | "dispersion"
+                    | "dispersion_abbe"
+                    | "subsurface"
+                    | "subsurface_color"
+                    | "subsurface_radius"
+                    | "attenuation_color"
+                    | "attenuation_distance"
+            )
+        });
+    });
+
+    let emit_title = state.catalog.get("mat-sec-emission");
+    kreate_ui::panel::section(ui, &emit_title, false, |ui| {
+        draw_mat_fields(ui, state, "mat-sec-emission", &|name| {
+            matches!(
+                name,
+                "emission" | "emission_strength" | "alpha" | "alpha_clip" | "double_sided"
+            )
+        });
     });
 }
 
@@ -18176,7 +18208,6 @@ fn draw_world_tab(
     let Some(info) = registry.get("world.set_properties") else {
         return;
     };
-    ui.heading(&l.tab_world);
     // The control §7.7 recorded as missing. An environment that can be loaded,
     // saved and shaded and cannot be *chosen* is a feature the user does not
     // have — which is the gate that section exists to state.
@@ -18212,6 +18243,227 @@ fn draw_world_tab(
             send_edit(state, "world.set_properties", params, dragging);
         }
     });
+    // The room a part is shown in when the scene brings no light of its own:
+    // Fusion's environment library. What it lights, what its metal reflects
+    // and what is behind it.
+    ui.separator();
+    ui.horizontal_wrapped(|ui| {
+        use kreate_render::studio::Preset;
+        ui.label(state.catalog.get("render-environment"))
+            .on_hover_text(state.catalog.get("render-environment-desc"));
+        let name = |p: Preset| {
+            state
+                .catalog
+                .get(&format!("render-environment-{}", p.name()))
+        };
+        let file_name = |f: &std::path::Path| {
+            f.file_stem()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        };
+        let shown = match &state.environment_file {
+            Some(f) => file_name(f),
+            None => name(state.studio_preset),
+        };
+        let mut room = None;
+        let mut file = None;
+        let mut add = false;
+        egui::ComboBox::from_id_salt("render-environment")
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                for p in Preset::ALL {
+                    let on = state.environment_file.is_none() && state.studio_preset == p;
+                    if ui.selectable_label(on, name(p)).clicked() {
+                        room = Some(p);
+                    }
+                }
+                if !state.environment_files.is_empty() {
+                    ui.separator();
+                }
+                for f in &state.environment_files {
+                    let on = state.environment_file.as_ref() == Some(f);
+                    // i18n-exempt: the user's own file's name
+                    if ui
+                        .selectable_label(on, file_name(f))
+                        .on_hover_text(f.display().to_string())
+                        .clicked()
+                    {
+                        file = Some(f.clone());
+                    }
+                }
+                ui.separator();
+                if ui
+                    .button(state.catalog.get("render-environment-add"))
+                    .on_hover_text(state.catalog.get("render-environment-add-desc"))
+                    .clicked()
+                {
+                    add = true;
+                    ui.close();
+                }
+            });
+        if let Some(room) = room {
+            choose_environment(state, room);
+        }
+        if let Some(file) = file {
+            choose_environment_file(state, Some(file));
+        }
+        if add {
+            state.queue.push(Command::EnvironmentAdd);
+        }
+        if state.environment_file.is_some()
+            && ui
+                .small_button("✕")
+                .on_hover_text(state.catalog.get("render-environment-remove"))
+                .clicked()
+        {
+            let gone = state.environment_file.take();
+            state.environment_files.retain(|f| Some(f) != gone.as_ref());
+            choose_environment_file(state, None);
+        }
+    });
+    // Physical Sky (Nishita-style altitude/ozone + Preetham dome).
+    let sky_heading = state.catalog.get("render-sky-heading");
+    kreate_ui::panel::section(ui, &sky_heading, state.custom_sky, |ui| {
+        let mut use_sky = state.custom_sky;
+        if ui
+            .checkbox(&mut use_sky, state.catalog.get("render-sky-custom"))
+            .changed()
+        {
+            state.custom_sky = use_sky;
+            if use_sky {
+                state.studio_pins_active = false;
+            }
+        }
+        ui.add_enabled_ui(state.custom_sky, |ui| {
+            let sky = &mut state.sky_params;
+            ui.add(
+                egui::Slider::new(&mut sky.elevation_deg, -2.0..=89.0)
+                    .text(state.catalog.get("render-sky-elevation"))
+                    .suffix("°"),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.azimuth_deg, 0.0..=360.0)
+                    .text(state.catalog.get("render-sky-azimuth"))
+                    .suffix("°"),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.turbidity, 1.5..=10.0)
+                    .text(state.catalog.get("render-sky-turbidity")),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.altitude_m, 0.0..=15_000.0)
+                    .text(state.catalog.get("render-sky-altitude")),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.ozone, 0.0..=3.0)
+                    .text(state.catalog.get("render-sky-ozone")),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.dust, 0.0..=4.0)
+                    .text(state.catalog.get("render-sky-dust")),
+            );
+            ui.add(
+                egui::Slider::new(&mut sky.sun_disc_intensity, 0.0..=2.0)
+                    .text(state.catalog.get("render-sky-sun-disc")),
+            );
+            if ui.button(state.catalog.get("render-sky-reset")).clicked() {
+                *sky = kreate_render::studio::SkyParams::default();
+            }
+        });
+    });
+    // Interactive HDRI Light Studio (KeyShot-style softbox light pins).
+    let studio_heading = state.catalog.get("render-studio-heading");
+    kreate_ui::panel::section(ui, &studio_heading, state.studio_pins_active, |ui| {
+        let mut active = state.studio_pins_active;
+        if ui
+            .checkbox(&mut active, state.catalog.get("render-studio-enable"))
+            .changed()
+        {
+            state.studio_pins_active = active;
+            if active {
+                state.custom_sky = false;
+            }
+        }
+        ui.add_enabled_ui(state.studio_pins_active, |ui| {
+            ui.checkbox(
+                &mut state.studio_solo_dark,
+                state.catalog.get("render-studio-solo"),
+            );
+            ui.add(
+                egui::Slider::new(&mut state.hdri_rotation_deg, -180.0..=180.0)
+                    .text(state.catalog.get("render-studio-rotation"))
+                    .suffix("°"),
+            );
+            draw_hdri_pin_canvas(ui, state);
+            ui.weak(state.catalog.get("render-studio-hint"));
+            ui.horizontal(|ui| {
+                if ui
+                    .button(state.catalog.get("render-studio-add-pin"))
+                    .clicked()
+                    && state.studio_pins.len() < 16
+                {
+                    let n = state.studio_pins.len();
+                    let u = (0.2 + 0.19 * n as f32).rem_euclid(1.0);
+                    state.studio_pins.push(kreate_render::studio::StudioPin {
+                        u,
+                        v: 0.28,
+                        ..Default::default()
+                    });
+                    state.studio_selected_pin = Some(n);
+                }
+                let has_sel = state
+                    .studio_selected_pin
+                    .is_some_and(|i| i < state.studio_pins.len());
+                if ui
+                    .add_enabled(
+                        has_sel,
+                        egui::Button::new(state.catalog.get("render-studio-del-pin")),
+                    )
+                    .clicked()
+                {
+                    if let Some(idx) = state.studio_selected_pin {
+                        if idx < state.studio_pins.len() {
+                            state.studio_pins.remove(idx);
+                            state.studio_selected_pin = if state.studio_pins.is_empty() {
+                                None
+                            } else {
+                                Some(idx.min(state.studio_pins.len() - 1))
+                            };
+                        }
+                    }
+                }
+                if ui
+                    .button(state.catalog.get("render-studio-reset"))
+                    .clicked()
+                {
+                    state.studio_pins = default_studio_pins();
+                    state.studio_selected_pin = Some(0);
+                    state.hdri_rotation_deg = 0.0;
+                }
+            });
+            if let Some(idx) = state.studio_selected_pin {
+                if let Some(pin) = state.studio_pins.get_mut(idx) {
+                    ui.add(
+                        egui::Slider::new(&mut pin.kelvin, 1800.0..=12_000.0)
+                            .text(state.catalog.get("render-studio-kelvin"))
+                            .suffix("K"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut pin.intensity, 0.5..=60.0)
+                            .text(state.catalog.get("render-studio-intensity")),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut pin.width, 0.05..=1.2)
+                            .text(state.catalog.get("render-studio-width")),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut pin.height, 0.05..=1.2)
+                            .text(state.catalog.get("render-studio-height")),
+                    );
+                }
+            }
+        });
+    });
 }
 
 /// The Data tab: what the active object *is*.
@@ -18246,7 +18498,9 @@ fn draw_data_tab(
         }
         kreate_scene::document::ObjectData::Mesh(id) => {
             draw_curve_panel(ui, state, registry, l, active);
-            draw_sketch_panel(ui, state, active);
+            if !active.sketch.is_empty() || !active.sketch_lines.is_empty() {
+                draw_sketch_panel(ui, state, active);
+            }
             draw_vertex_groups(ui, state, doc, id, active);
             draw_shape_keys(ui, state, active);
         }
@@ -18376,40 +18630,12 @@ fn draw_parameters(ui: &mut Ui, state: &mut ShellState, doc: &Document, l: &Labe
     use kreate_reflect::PropertyValue as V;
     let unit = doc.design.length_unit.symbol();
     let mut run: Vec<(&'static str, PropertyMap)> = Vec::new();
-    egui::Grid::new("design-parameters")
-        .num_columns(4)
-        .spacing([8.0, 4.0])
-        .show(ui, |ui| {
-            ui.weak(&l.param_name);
-            ui.weak(&l.param_expression);
-            ui.weak(&l.param_value);
-            ui.label("");
-            ui.end_row();
-            for p in &doc.design.parameters {
-                // i18n-exempt: the parameter's own name
-                ui.label(&p.name);
-                let buffer = state
-                    .param_edits
-                    .entry(p.name.clone())
-                    .or_insert_with(|| p.expression.clone());
-                let field = ui.add(egui::TextEdit::singleline(buffer).desired_width(110.0));
-                let done = field.lost_focus()
-                    || (field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                // Escape is "never mind": it left the field, and leaving
-                // the field kept what had been typed.
-                let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                if done {
-                    let typed = buffer.trim().to_string();
-                    if !escaped && !typed.is_empty() && typed != p.expression {
-                        let mut m = PropertyMap::new();
-                        m.set("name", V::Text(p.name.clone()));
-                        m.set("expression", V::Text(typed));
-                        run.push(("design.parameter_set", m));
-                    }
-                    state.param_edits.remove(&p.name);
-                }
-                // i18n-exempt: a number and the scene's unit
-                ui.label(format!("{:.3} {unit}", p.value));
+    let field_w = (ui.available_width() - 8.0).clamp(100.0, 260.0);
+    for p in &doc.design.parameters {
+        ui.horizontal(|ui| {
+            // i18n-exempt: the parameter's own name
+            ui.label(egui::RichText::new(&p.name).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .small_button("✕")
                     .on_hover_text(&l.param_remove)
@@ -18419,36 +18645,73 @@ fn draw_parameters(ui: &mut Ui, state: &mut ShellState, doc: &Document, l: &Labe
                     m.set("name", V::Text(p.name.clone()));
                     run.push(("design.parameter_remove", m));
                 }
-                ui.end_row();
-            }
-            // A new one.
-            let (name, expression) = &mut state.param_new;
-            ui.add(
-                egui::TextEdit::singleline(name)
-                    .hint_text(&l.param_name)
-                    .desired_width(70.0),
-            );
-            ui.add(
-                egui::TextEdit::singleline(expression)
-                    .hint_text(&l.param_expression)
-                    .desired_width(110.0),
-            );
-            ui.label("");
-            let ready = kreate_scene::design::valid_parameter_name(name.trim())
-                && !expression.trim().is_empty();
-            if ui
-                .add_enabled(ready, egui::Button::new(&l.param_add))
-                .clicked()
-            {
-                let mut m = PropertyMap::new();
-                m.set("name", V::Text(name.trim().to_string()));
-                m.set("expression", V::Text(expression.trim().to_string()));
-                run.push(("design.parameter_set", m));
-                name.clear();
-                expression.clear();
-            }
-            ui.end_row();
+                // i18n-exempt: a number and the scene's unit
+                ui.weak(format!("{:.3} {unit}", p.value));
+            });
         });
+        let buffer = state
+            .param_edits
+            .entry(p.name.clone())
+            .or_insert_with(|| p.expression.clone());
+        let field = ui.add(
+            egui::TextEdit::singleline(buffer)
+                .desired_width(field_w)
+                .hint_text(&l.param_expression),
+        );
+        let done = field.lost_focus()
+            || (field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+        // Escape is "never mind": it left the field, and leaving
+        // the field kept what had been typed.
+        let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if done {
+            let typed = buffer.trim().to_string();
+            if !escaped && !typed.is_empty() && typed != p.expression {
+                let mut m = PropertyMap::new();
+                m.set("name", V::Text(p.name.clone()));
+                m.set("expression", V::Text(typed));
+                run.push(("design.parameter_set", m));
+            }
+            state.param_edits.remove(&p.name);
+        }
+        ui.add_space(4.0);
+    }
+    if !doc.design.parameters.is_empty() {
+        ui.separator();
+    }
+    // A new one (2-line responsive form).
+    let (name, expression) = &mut state.param_new;
+    let ready =
+        kreate_scene::design::valid_parameter_name(name.trim()) && !expression.trim().is_empty();
+    let mut add_clicked = false;
+    ui.horizontal(|ui| {
+        let name_w = (ui.available_width() - 56.0).clamp(64.0, 180.0);
+        ui.add(
+            egui::TextEdit::singleline(name)
+                .hint_text(&l.param_name)
+                .desired_width(name_w),
+        );
+        if ui
+            .add_enabled(ready, egui::Button::new(&l.param_add))
+            .clicked()
+        {
+            add_clicked = true;
+        }
+    });
+    let expr_resp = ui.add(
+        egui::TextEdit::singleline(expression)
+            .hint_text(&l.param_expression)
+            .desired_width(field_w),
+    );
+    if add_clicked
+        || (ready && expr_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+    {
+        let mut m = PropertyMap::new();
+        m.set("name", V::Text(name.trim().to_string()));
+        m.set("expression", V::Text(expression.trim().to_string()));
+        run.push(("design.parameter_set", m));
+        name.clear();
+        expression.clear();
+    }
     ui.weak(&l.param_hint);
     for (op, m) in run {
         state.queue.run(op, m);
@@ -18925,7 +19188,7 @@ fn draw_armature_data(
         return;
     };
     // i18n-exempt: the datablock's name is the user's own text
-    ui.heading(&armature.name);
+    ui.strong(&armature.name);
     ui.separator();
     let mut params =
         kreate_reflect::OpParams::to_map(&kreate_ops::ops::armature::display_params(armature));
@@ -18956,7 +19219,7 @@ fn draw_bone_tab(ui: &mut Ui, state: &mut ShellState, doc: &Document, registry: 
         return;
     };
     // i18n-exempt: the bone's name is the user's own text
-    ui.heading(&name);
+    ui.strong(&name);
     ui.separator();
     let title = state.catalog.get("panel-pose");
     kreate_ui::panel::section(ui, &title, true, |ui| {
@@ -19318,7 +19581,6 @@ fn draw_light_data(
         return;
     };
 
-    ui.heading(&l.tab_data_light);
     // Said out loud, because it is the behaviour people are surprised by and
     // it is deliberate: the datablock is shared, so this edits every copy.
     // How many objects share this bulb. Counted here rather than stored,
@@ -19335,8 +19597,8 @@ fn draw_light_data(
                 .catalog
                 .get_args("light-shared", &[("count", count.as_str())]),
         );
+        ui.separator();
     }
-    ui.separator();
 
     // The values that would leave the light exactly as it is. One function, in
     // the operator's own crate, so the panel and the operator cannot come to
@@ -19559,6 +19821,7 @@ pub fn load_catalog(locale: &str) -> Catalog {
 // --- the Fusion-style frame: application bar, toolbar, history strip --------
 
 /// A picture for a toolbar button or an application-bar button.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RibbonIcon {
     Plane,
@@ -19620,6 +19883,7 @@ enum RibbonIcon {
     NewTexture,
 }
 
+#[allow(dead_code)]
 impl RibbonIcon {
     /// Which picture a menu entry gets on the toolbar, if any. An entry with
     /// none stays in its group's menu only.
@@ -20819,7 +21083,12 @@ const SEARCH_PILL_WIDTH: f32 = 164.0;
 
 /// Exact horizontal room needed by the right-aligned app bar cluster (Search
 /// plus any active recovery, autosave-error, or collaboration badges).
-fn app_bar_right_width(ui: &Ui, state: &ShellState, show_search_pill: bool) -> f32 {
+fn app_bar_right_width(
+    ui: &Ui,
+    state: &ShellState,
+    show_search_pill: bool,
+    show_assets_btn: bool,
+) -> f32 {
     let spacing = ui.spacing();
     let font = egui::TextStyle::Button.resolve(ui.style());
     let text_w = |text: &str| {
@@ -20837,6 +21106,9 @@ fn app_bar_right_width(ui: &Ui, state: &ShellState, show_search_pill: bool) -> f
         bar_button_size(ui).x
     };
     let mut width = search_w + 4.0;
+    if show_assets_btn {
+        width += gap + button_w(&state.catalog.get("drawer-assets-button"));
+    }
     if !state.recoverable.is_empty() && !state.recovery_banner_dismissed {
         width += gap + button_w(&state.catalog.get("recover-banner-dismiss"));
         width += gap + button_w(&state.catalog.get("recover-banner-restore"));
@@ -20860,10 +21132,8 @@ fn app_bar_right_width(ui: &Ui, state: &ShellState, show_search_pill: bool) -> f
     width
 }
 
-/// The desktop and tablet application title bar: menus, quick actions, document
-/// tab, and right-aligned search/status badges. Collapses top-level menus into
-/// a single `Menus` dropdown on narrow/tablet screens and reserves exact room
-/// for the right-aligned controls so left and right sides never overlap.
+/// The desktop and tablet application title bar: menus, quick actions, 1-click
+/// workspace tabs (on wide screens), and right-aligned drawer/search/status badges.
 fn draw_top_menu_bar(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -20880,11 +21150,13 @@ fn draw_top_menu_bar(
 
     let total_w = ui.available_width();
     let show_search_pill = !state.touch && total_w >= 960.0;
-    let right_w = app_bar_right_width(ui, state, show_search_pill);
+    let show_assets_btn = !state.touch && total_w >= 860.0;
+    let show_ws_tabs = !state.touch && total_w >= 1040.0;
+    let right_w = app_bar_right_width(ui, state, show_search_pill, show_assets_btn);
     let left_w = (total_w - right_w - 6.0).max(48.0);
     let row_h = ui.spacing().interact_size.y.max(bar_button_size(ui).y);
     let collapse_menus = total_w < if state.touch { 920.0 } else { 780.0 };
-    let show_doc_tab = total_w >= if state.touch { 660.0 } else { 540.0 };
+    let show_doc_tab = !show_ws_tabs && total_w >= if state.touch { 660.0 } else { 540.0 };
     let doc_max_w = (total_w * 0.22).clamp(72.0, 220.0);
 
     ui.horizontal(|ui| {
@@ -20914,7 +21186,6 @@ fn draw_top_menu_bar(
                                     }
                                 });
                             } else {
-                                // File and Edit, from the same tree F3 searches.
                                 for menu in top_bar_menus(l, can_undo, can_redo) {
                                     ui.menu_button(&menu.label, |ui| {
                                         if state.touch {
@@ -20934,12 +21205,18 @@ fn draw_top_menu_bar(
                                 show_doc_tab,
                                 doc_max_w,
                             );
+                            ui.separator();
+                            if show_ws_tabs {
+                                draw_workspace_tabs(ui, state);
+                            } else {
+                                draw_workspace_switcher(ui, state);
+                            }
                         });
                     });
             },
         );
         let right_resp = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            draw_app_bar_right(ui, state, show_search_pill)
+            draw_app_bar_right(ui, state, show_search_pill, show_assets_btn)
         });
         #[cfg(test)]
         {
@@ -21085,7 +21362,12 @@ fn draw_app_bar_left(
     }
 }
 
-fn draw_app_bar_right(ui: &mut Ui, state: &mut ShellState, show_search_pill: bool) -> egui::Rect {
+fn draw_app_bar_right(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    show_search_pill: bool,
+    show_assets_btn: bool,
+) -> egui::Rect {
     let theme = kreate_ui::theme::from_ui(ui);
     let search_info = state.command_info.get("app.search");
     let search_name = search_info
@@ -21176,6 +21458,21 @@ fn draw_app_bar_right(ui: &mut Ui, state: &mut ShellState, show_search_pill: boo
     if search_resp.clicked() {
         state.palette.open();
     }
+    if show_assets_btn {
+        let open = state.bottom_shelf == Some(BottomShelf::Assets);
+        let resp = ui
+            .add(egui::Button::new(state.catalog.get("drawer-assets-button")).selected(open))
+            .on_hover_text(state.catalog.get("drawer-assets-hint"));
+        bounds = bounds.union(resp.rect);
+        if resp.clicked() {
+            state.viewport_only = false;
+            state.bottom_shelf = if open {
+                None
+            } else {
+                Some(BottomShelf::Assets)
+            };
+        }
+    }
     if !state.recoverable.is_empty() && !state.recovery_banner_dismissed {
         let latest_name = state.recoverable[0].name.clone();
         let latest_path = state.recoverable[0].path.clone();
@@ -21252,12 +21549,8 @@ fn draw_app_bar_right(ui: &mut Ui, state: &mut ShellState, show_search_pill: boo
     bounds
 }
 
-/// The toolbar under the application bar, as Fusion lays it out: the
-/// workspace on the left, then the mode tabs over the mode's tool groups.
-///
-/// The groups are the mode's own menus — the same tree the header menus and
-/// F3 read — with the entries that have a picture brought out as buttons, so
-/// a tool is one click and the rest of its group is one more.
+/// Single-row contextual action bar (`~36px` tall), replacing the old `104px`
+/// two-deck ribbon and absorbing the viewport header's duplicated tool settings.
 fn draw_ribbon(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -21272,413 +21565,341 @@ fn draw_ribbon(
         .frame(
             egui::Frame::new()
                 .fill(theme.base)
+                .stroke(egui::Stroke::new(1.0, theme.border))
                 .inner_margin(egui::Margin {
                     left: (8.0 + inset_l).round().clamp(0.0, 120.0) as i8,
                     right: (8.0 + inset_r).round().clamp(0.0, 120.0) as i8,
-                    top: 4,
-                    bottom: 4,
+                    top: 3,
+                    bottom: 3,
                 }),
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 flat_buttons(ui);
-                draw_workspace_switcher(ui, state);
-                ui.separator();
-                ui.vertical(|ui| {
-                    // The mode tabs: this object's modes, as `Mode::offered`
-                    // decides, underlined in the mode's tint when open.
-                    let has = kreate_ops::mode::Has::of(doc);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let has = kreate_ops::mode::Has::of(doc);
+                let mode_name = state.catalog.format(mode.label_key(), TextKind::Ui, &[]);
+                let (pill_bg, pill_text) = match theme.mode_tint(mode.tag()) {
+                    Some((wash, text)) => (wash, text),
+                    None => (theme.raised, theme.text),
+                };
+                egui::ComboBox::from_id_salt("mode-selector")
+                    .width(104.0)
+                    .truncate()
+                    .selected_text(egui::RichText::new(mode_name).strong().color(pill_text))
+                    .show_ui(ui, |ui| {
+                        kreate_ui::context_menu::style_menu_popup(ui, state.touch);
                         for kind in Mode::ALL
                             .iter()
                             .copied()
                             .filter(|k| *k == mode || k.offered(has))
                         {
                             let name = state.catalog.format(kind.label_key(), TextKind::Ui, &[]);
-                            let open = kind == mode;
-                            // The open mode as a chip in its own tint (object
-                            // mode, the resting state, on the raised step):
-                            // the one state everything else depends on,
-                            // readable at a glance.
-                            let (fill, colour) = match (open, theme.mode_tint(kind.tag())) {
-                                (true, Some((fill, text))) => (fill, text),
-                                (true, None) => (theme.raised, theme.text),
-                                (false, _) => (egui::Color32::TRANSPARENT, theme.text_dim),
-                            };
-                            let mut text = egui::RichText::new(name).size(13.0).color(colour);
-                            if open {
-                                text = text.strong();
-                            }
-                            let response = ui.add_enabled(
-                                kind.can_enter(has),
-                                egui::Button::new(text)
-                                    .fill(fill)
-                                    .stroke(egui::Stroke::NONE)
-                                    .min_size(egui::vec2(0.0, 24.0)),
+                            let enabled = kind.can_enter(has);
+                            let resp = ui.add_enabled(
+                                enabled,
+                                egui::Button::new(name)
+                                    .selected(kind == mode)
+                                    .frame(kind == mode)
+                                    .min_size(egui::vec2(ui.available_width(), 22.0)),
                             );
-                            let r = response.rect;
-                            if open {
-                                let under = theme
-                                    .mode_tint(kind.tag())
-                                    .map_or(theme.accent, |(_, text)| text);
-                                ui.painter().line_segment(
-                                    [
-                                        egui::pos2(r.left() + 4.0, r.bottom()),
-                                        egui::pos2(r.right() - 4.0, r.bottom()),
-                                    ],
-                                    egui::Stroke::new(2.0, under),
-                                );
-                            }
-                            if response.clicked() && !open {
+                            let resp = if !enabled {
+                                resp.on_hover_text(state.catalog.get("mode-disabled-hint"))
+                            } else {
+                                resp
+                            };
+                            if resp.clicked() && kind != mode {
                                 state.queue.push(Command::SetMode(kind.tag().to_string()));
+                                ui.close();
                             }
-                            ui.add_space(4.0);
                         }
                     });
-                    // The groups, the tools first (omitted in Sketch Mode where
-                    // 3D move/rotate/scale gizmos do not apply, keeping Constrain,
-                    // Extrude and Finish Sketch visible on laptop screens).
-                    ui.horizontal(|ui| {
-                        if mode != kreate_ops::operator::Mode::Sketch {
-                            // As wide as its buttons: a centred column would
-                            // take the whole row.
-                            ui.vertical(|ui| {
-                                ui.set_min_height(64.0);
-                                draw_tool_buttons(ui, state, mode);
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(
-                                        state.catalog.get("ribbon-tools").to_uppercase(),
-                                    )
-                                    .small()
-                                    .strong()
-                                    .color(theme.text_dim),
-                                );
-                            });
-                            ui.separator();
-                        }
-                        if mode.acts_on() == kreate_ops::mode::ActsOn::Sculpt {
-                            draw_sculpt_ribbon(ui, state);
-                            ui.separator();
-                        }
-                        let menus = viewport_menus(l, mode, state.select_mode);
-                        // The groups that fit; the rest behind "»" rather
-                        // than cut off at the window's edge. Precompute widths
-                        // once to avoid O(M^2) text layouts per frame.
-                        let more_width = 36.0;
-                        let widths: Vec<f32> = menus
-                            .iter()
-                            .map(|m| tool_group_width(ui, l, m) + 12.0)
-                            .collect();
-                        let mut rest: f32 = widths.iter().sum();
-                        let mut room = ui.available_width();
-                        let mut shown = 0;
-                        for (i, (menu, &w)) in menus.iter().zip(&widths).enumerate() {
-                            if rest > room && w > room - more_width {
-                                break;
-                            }
-                            if i > 0 {
-                                ui.separator();
-                            }
-                            draw_tool_group(ui, state, l, menu, &theme);
-                            room -= w;
-                            rest -= w;
-                            shown += 1;
-                        }
-                        if shown < menus.len() {
-                            ui.separator();
-                            let touch = state.touch;
-                            ui.menu_button(egui::RichText::new("»").size(18.0), |ui| {
-                                kreate_ui::context_menu::style_menu_popup(ui, touch);
-                                for menu in &menus[shown..] {
-                                    ui.menu_button(&menu.label, |ui| {
-                                        draw_nodes(ui, state, l, &menu.nodes)
-                                    });
-                                }
-                            })
-                            .response
-                            .on_hover_text(state.catalog.get("ribbon-more"));
-                        }
-                    });
-                });
-            });
-        });
-}
+                let _ = pill_bg;
 
-/// One group of the toolbar: up to three of its entries as buttons, and its
-/// name, which opens the whole menu.
-/// The entries a toolbar group shows as buttons, with their pictures.
-fn ribbon_buttons<'a>(l: &Labels, menu: &'a TopMenu) -> Vec<(&'a MenuEntry, RibbonIcon)> {
-    fn featured<'a>(
-        nodes: &'a [MenuNode],
-        most: usize,
-        out: &mut Vec<(&'a MenuEntry, RibbonIcon)>,
-    ) {
-        for node in nodes {
-            match node {
-                MenuNode::Entry(e) => {
-                    if let Some(icon) = RibbonIcon::of(e) {
-                        if out.len() < most && !out.iter().any(|(_, i)| *i == icon) {
-                            out.push((e, icon));
+                // Vertex / Edge / Face element buttons (only in element modes).
+                if mode.info().element_buttons {
+                    ui.separator();
+                    let spacing = ui.spacing().item_spacing.x;
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for element in kreate_ui::element_icon::Element::ALL {
+                        let index = element.index();
+                        let name = state.catalog.get(element.label_key());
+                        if kreate_ui::element_icon::element_button(
+                            ui,
+                            element,
+                            state.select_mode == index,
+                        )
+                        .on_hover_text(&name)
+                        .clicked()
+                        {
+                            state.queue.push(Command::SetSelectMode(index));
                         }
                     }
+                    ui.spacing_mut().item_spacing.x = spacing;
                 }
-                MenuNode::Sub(_, children) => featured(children, most, out),
-                _ => {}
-            }
-        }
-    }
-    // The sketch's drawing tools are what it is used for: all of them on
-    // show, selecting first.
-    let most = if menu.label == l.menu_sketch {
-        9
-    } else if menu.label == l.menu_modify {
-        5
-    } else {
-        3
-    };
-    let mut buttons = Vec::new();
-    featured(&menu.nodes, most, &mut buttons);
-    buttons
-}
 
-/// How wide a toolbar group is drawn: its buttons, or its name alone.
-fn tool_group_width(ui: &Ui, l: &Labels, menu: &TopMenu) -> f32 {
-    ribbon_buttons(l, menu)
-        .iter()
-        .map(|(entry, _)| ribbon_button_width(ui, &entry.label, 52.0))
-        .sum::<f32>()
-        .max(56.0)
-}
+                ui.separator();
+                let show_transform_settings = mode.edits_elements()
+                    || matches!(
+                        mode.acts_on(),
+                        kreate_ops::mode::ActsOn::Objects
+                            | kreate_ops::mode::ActsOn::MeshElements
+                            | kreate_ops::mode::ActsOn::Bones
+                            | kreate_ops::mode::ActsOn::BoneJoints
+                    );
 
-fn draw_tool_group(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    l: &Labels,
-    menu: &TopMenu,
-    theme: &kreate_ui::Theme,
-) {
-    let buttons = ribbon_buttons(l, menu);
-    // The sketch tool in hand, lit, so it is plain whether a click draws.
-    let in_hand = state.sketch_view.as_ref().map(|v| v.tool);
-    let held = |entry: &MenuEntry| {
-        entry.id == "app.sketch_tool"
-            && entry.variant.iter().any(|(n, v)| {
-                *n == "tool"
-                    && matches!(v, kreate_reflect::PropertyValue::Text(t) if Some(t.as_str()) == in_hand)
-            })
-    };
-    // As wide as its buttons, its name centred under them; a group with no
-    // buttons is its name alone, at the buttons' height.
-    let widths: Vec<f32> = buttons
-        .iter()
-        .map(|(entry, _)| ribbon_button_width(ui, &entry.label, 52.0))
-        .collect();
-    let width = widths.iter().sum::<f32>().max(56.0);
-    let layout = egui::Layout::top_down(egui::Align::Center);
-    ui.allocate_ui_with_layout(egui::vec2(width, 64.0), layout, |ui| {
-        if buttons.is_empty() {
-            ui.add_space(20.0);
-        }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            for ((entry, icon), w) in buttons.iter().zip(&widths) {
-                let size = egui::vec2(*w, 40.0);
-                let sense = if entry.enabled {
-                    egui::Sense::click()
-                } else {
-                    egui::Sense::hover()
-                };
-                let (rect, response) = ui.allocate_exact_size(size, sense);
-                if held(entry) {
-                    ui.painter().rect(
-                        rect,
-                        5.0,
-                        theme.accent_wash,
-                        egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.55)),
-                        egui::StrokeKind::Inside,
-                    );
-                    let bar = egui::Rect::from_min_max(
-                        egui::pos2(rect.left() + 8.0, rect.bottom() - 2.5),
-                        egui::pos2(rect.right() - 8.0, rect.bottom() - 0.5),
-                    );
-                    ui.painter().rect_filled(bar, 1.0, theme.accent);
-                } else if response.hovered() && entry.enabled {
-                    ui.painter().rect(
-                        rect,
-                        5.0,
-                        theme.raised,
-                        egui::Stroke::new(1.0, theme.border),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                let picture = egui::Rect::from_center_size(
-                    egui::pos2(rect.center().x, rect.top() + 13.0),
-                    egui::vec2(20.0, 20.0),
-                );
-                let colour = if entry.enabled {
-                    icon.colour(theme)
-                } else {
-                    theme.border_strong
-                };
-                icon.paint(ui.painter(), picture, colour);
-                // The name under it, cut to the button's width.
-                let font = egui::FontId::proportional(11.0);
-                let mut text = entry.label.clone();
-                let fits = |t: &str| {
-                    ui.painter()
-                        .layout_no_wrap(t.to_string(), font.clone(), theme.text)
-                        .size()
-                        .x
-                        <= size.x - 4.0
-                };
-                while !fits(&text) && text.chars().count() > 1 {
-                    text.pop();
-                }
-                ui.painter().text(
-                    egui::pos2(rect.center().x, rect.bottom() - 3.0),
-                    egui::Align2::CENTER_BOTTOM,
-                    text,
-                    font,
-                    if entry.enabled {
-                        theme.text
-                    } else {
-                        theme.text_faint
-                    },
-                );
-                let mut map = PropertyMap::new();
-                for (name, value) in &entry.variant {
-                    map.set(name, value.clone());
-                }
-                let detail = menu_tooltip(state, entry.id, &map);
-                let tip = if detail.is_empty() {
-                    entry.label.clone()
-                } else {
-                    // i18n-exempt: translated label over translated description/shortcut
-                    format!("{}\n{detail}", entry.label)
-                };
-                if response.on_hover_text(tip).clicked() {
-                    run_entry(state, entry);
-                }
-            }
-        });
-        let menu_btn = ui.menu_button(
-            egui::RichText::new(format!("{}  ", menu.label.to_uppercase()))
-                .small()
-                .strong()
-                .color(theme.text_dim),
-            |ui| draw_nodes(ui, state, l, &menu.nodes),
-        );
-        let mr = menu_btn.response.rect;
-        let mc = egui::pos2(mr.right() - 7.0, mr.center().y + 0.5);
-        let ms = 2.5;
-        let chev_col = if menu_btn.response.hovered() {
-            theme.text
-        } else {
-            theme.text_dim
-        };
-        ui.painter().add(egui::Shape::convex_polygon(
-            vec![
-                egui::pos2(mc.x - ms, mc.y - ms * 0.5),
-                egui::pos2(mc.x + ms, mc.y - ms * 0.5),
-                egui::pos2(mc.x, mc.y + ms * 0.65),
-            ],
-            chev_col,
-            egui::Stroke::NONE,
-        ));
-    });
-}
-
-/// The history as a strip of steps along the bottom, as Fusion's timeline
-/// shows a design's: the steps that are applied, a marker, the ones undone
-/// after it. A click on a step goes back, or forward, to just after it.
-fn draw_history_strip(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
-    let theme = kreate_ui::theme::from_ui(ui);
-    Panel::bottom("history")
-        .frame(
-            egui::Frame::new()
-                .fill(theme.base)
-                .inner_margin(egui::Margin::symmetric(8, 3)),
-        )
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let at = state.history_at;
-                let total = state.history_steps.len();
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if bar_button(ui, RibbonIcon::Undo, at > 0, &l.undo).clicked() {
-                    state.queue.push(Command::Undo);
-                }
-                if bar_button(ui, RibbonIcon::Redo, at < total, &l.redo).clicked() {
-                    state.queue.push(Command::Redo);
-                }
-                ui.add_space(8.0);
+                let menus = viewport_menus(l, mode, state.select_mode);
                 egui::ScrollArea::horizontal()
-                    .id_salt("history-strip")
-                    .stick_to_right(true)
+                    .id_salt("contextual-action-bar")
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            // The last few dozen: a history of thousands is
-                            // not a strip.
-                            const SHOWN: usize = 60;
-                            let first = total.saturating_sub(SHOWN);
-                            if at == first && first == 0 {
-                                marker(ui, &theme);
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if mode.acts_on() == kreate_ops::mode::ActsOn::Sculpt {
+                                draw_brush_settings(ui, state, 0x7000_0001, mode);
+                                ui.separator();
+                            } else if matches!(
+                                mode.acts_on(),
+                                kreate_ops::mode::ActsOn::Weights
+                                    | kreate_ops::mode::ActsOn::Texture
+                            ) {
+                                draw_brush_settings(ui, state, 0x7000_0002, mode);
+                                ui.separator();
                             }
-                            // Empty, it says what it is for, rather than
-                            // being a bare strip nobody can place.
-                            if total == 0 {
-                                ui.label(
-                                    egui::RichText::new(state.catalog.get("history-empty"))
-                                        .small()
-                                        .color(theme.text_faint),
-                                );
-                            }
-                            for (i, raw_label) in state.history_steps.iter().enumerate().skip(first)
-                            {
-                                let applied = i + 1;
-                                let undone = applied > at;
-                                let label = translate_history_label(state, raw_label);
-                                let short: String = label.chars().take(14).collect();
-                                let short = if short.chars().count() < label.chars().count() {
-                                    format!("{short}…")
-                                } else {
-                                    short
-                                };
-                                let text = egui::RichText::new(short).small().color(if undone {
-                                    theme.text_faint
-                                } else {
-                                    theme.text
+
+                            for menu in &menus {
+                                let touch = state.touch;
+                                ui.menu_button(&menu.label, |ui| {
+                                    kreate_ui::context_menu::style_menu_popup(ui, touch);
+                                    draw_nodes(ui, state, l, &menu.nodes);
                                 });
-                                let chip = egui::Button::new(text)
-                                    .fill(if undone {
-                                        egui::Color32::TRANSPARENT
-                                    } else {
-                                        theme.raised
+                            }
+
+                            if mode.info().edit_tools {
+                                ui.separator();
+                                for (op_id, label_key) in [
+                                    ("mesh.extrude_region", "tool-extrude"),
+                                    ("mesh.inset", "tool-inset"),
+                                    ("mesh.bevel", "tool-bevel"),
+                                    ("mesh.loop_cut", "tool-loop-cut"),
+                                ] {
+                                    let lbl = state.catalog.get(label_key);
+                                    let tip = menu_tooltip(state, op_id, &PropertyMap::new());
+                                    if ui
+                                        .add(egui::Button::new(lbl).corner_radius(4))
+                                        .on_hover_text(tip)
+                                        .clicked()
+                                    {
+                                        state.queue.dispatch(op_id, PropertyMap::new());
+                                    }
+                                }
+                            } else if mode == Mode::Sketch {
+                                ui.separator();
+                                let in_hand = state.sketch_view.as_ref().map(|v| v.tool);
+                                for tool in [
+                                    "select",
+                                    "line",
+                                    "rectangle",
+                                    "circle",
+                                    "arc",
+                                    "fillet",
+                                    "trim",
+                                    "dimension",
+                                ] {
+                                    let lbl = tool_label(state, tool);
+                                    let active = in_hand == Some(tool);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(lbl)
+                                                .selected(active)
+                                                .corner_radius(4),
+                                        )
+                                        .clicked()
+                                    {
+                                        let mut p = PropertyMap::new();
+                                        p.set(
+                                            "tool",
+                                            kreate_reflect::PropertyValue::Text(tool.to_string()),
+                                        );
+                                        state.queue.dispatch("app.sketch_tool", p);
+                                    }
+                                }
+                            }
+
+                            if show_transform_settings {
+                                ui.separator();
+                                let names = [
+                                    &l.pivot_median,
+                                    &l.pivot_individual,
+                                    &l.pivot_active,
+                                    &l.pivot_cursor,
+                                ];
+                                let current = names[state.pivot.min(3) as usize].clone();
+                                egui::ComboBox::from_id_salt("action-bar-pivot")
+                                    .width(76.0)
+                                    .truncate()
+                                    .selected_text(current)
+                                    .show_ui(ui, |ui| {
+                                        for (i, name) in names.iter().enumerate() {
+                                            ui.selectable_value(
+                                                &mut state.pivot,
+                                                i as u32,
+                                                name.as_str(),
+                                            );
+                                        }
                                     })
-                                    .stroke(egui::Stroke::new(
-                                        1.0,
-                                        if undone { theme.border } else { theme.raised },
-                                    ))
-                                    .corner_radius(4);
-                                if ui.add(chip).on_hover_text(label.as_str()).clicked() {
-                                    state.queue.push(Command::UndoTo(applied));
-                                }
-                                if applied == at {
-                                    marker(ui, &theme);
-                                }
+                                    .response
+                                    .on_hover_text(&l.pivot_label);
+                                draw_tool_settings(ui, state, 0x7000_0003, mode);
                             }
                         });
                     });
             });
         });
+}
 
-    fn marker(ui: &mut Ui, theme: &kreate_ui::Theme) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(4.0, 20.0), egui::Sense::hover());
-        ui.painter().rect_filled(rect, 2.0, theme.accent);
+const BOTTOM_SHELF_TIMELINE_AREA: kreate_ui::AreaId = kreate_ui::AreaId(0xBEEF_0001);
+
+/// Collapsible bottom shelf bar (`26px`) and optional expanded drawer hosting
+/// `Timeline`, `Assets`, `Features`, or `Console` without altering the workspace tree.
+fn draw_bottom_shelf(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    _doc: &Document,
+    history: &History,
+    l: &Labels,
+) {
+    if state.phone || state.viewport_only {
+        return;
     }
+    let theme = kreate_ui::theme::from_ui(ui);
+    let [inset_l, _, inset_r, _] = state.safe_insets;
+    let bar_frame = egui::Frame::new()
+        .fill(theme.raised)
+        .stroke(egui::Stroke::new(1.0, theme.border))
+        .inner_margin(egui::Margin {
+            left: (8.0 + inset_l).round().clamp(0.0, 120.0) as i8,
+            right: (8.0 + inset_r).round().clamp(0.0, 120.0) as i8,
+            top: 2,
+            bottom: 2,
+        });
+    Panel::bottom("bottom-shelf-bar")
+        .frame(bar_frame)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let feature_count = state.features.len();
+                let features_lbl = if feature_count > 0 {
+                    format!("{} ({feature_count})", state.catalog.get("shelf-features"))
+                } else {
+                    state.catalog.get("shelf-features")
+                };
+                for (shelf, label) in [
+                    (BottomShelf::Timeline, state.catalog.get("shelf-timeline")),
+                    (BottomShelf::Assets, state.catalog.get("shelf-assets")),
+                    (BottomShelf::Features, features_lbl),
+                    (BottomShelf::Console, state.catalog.get("shelf-console")),
+                ] {
+                    let open = state.bottom_shelf == Some(shelf);
+                    let marker = if open { "▾ " } else { "▴ " };
+                    // i18n-exempt: chevron marker plus translated shelf label
+                    let text = format!("{marker}{label}");
+                    let btn = ui.add(
+                        egui::Button::new(egui::RichText::new(text).small().strong())
+                            .selected(open)
+                            .corner_radius(4)
+                            .min_size(egui::vec2(0.0, 20.0)),
+                    );
+                    if btn.clicked() {
+                        state.bottom_shelf = if open { None } else { Some(shelf) };
+                    }
+                }
+                if state.bottom_shelf != Some(BottomShelf::Timeline) {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let frame_now = state.timeline.frame.round() as i64;
+                        let frame_end = state.timeline.end as i64;
+                        // i18n-exempt: numeric playback frame counter
+                        ui.weak(
+                            egui::RichText::new(format!("{frame_now} / {frame_end}"))
+                                .small()
+                                .monospace(),
+                        );
+                        let playing = state.timeline.playing;
+                        // i18n-exempt: play/pause transport symbol
+                        let play_sym = if playing { "⏸" } else { "▶" };
+                        if ui.small_button(play_sym).clicked() {
+                            state.queue.dispatch("time.play", PropertyMap::new());
+                        }
+                    });
+                } else {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // i18n-exempt: close symbol
+                        if ui.small_button("×").clicked() {
+                            state.bottom_shelf = None;
+                        }
+                    });
+                }
+            });
+        });
+
+    if let Some(shelf) = state.bottom_shelf {
+        let resp = Panel::bottom("bottom-shelf-body")
+            .resizable(true)
+            .default_size(state.bottom_shelf_height)
+            .size_range(120.0..=480.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme.base)
+                    .stroke(egui::Stroke::new(1.0, theme.border))
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show(ui, |ui| match shelf {
+                BottomShelf::Timeline => draw_timeline(ui, state, BOTTOM_SHELF_TIMELINE_AREA, l),
+                BottomShelf::Assets => draw_assets(ui, state),
+                BottomShelf::Features => draw_feature_list(ui, state),
+                BottomShelf::Console => draw_console(ui, state, history, l),
+            });
+        state.bottom_shelf_height = resp.response.rect.height().clamp(120.0, 480.0);
+    }
+}
+
+/// Top-center banner shown inside the 3D viewport whenever an AI preview is
+/// waiting for confirmation while the AI Chat drawer is closed.
+fn draw_ai_preview_banner(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
+    if state.ai_chat_open() || state.ai_pending.is_none() {
+        return;
+    }
+    let theme = kreate_ui::theme::from_ui(ui);
+    let shown = egui::Area::new(egui::Id::new("ai-preview-banner"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::CENTER_TOP)
+        .fixed_pos(egui::pos2(viewport.center().x, viewport.top() + 42.0))
+        .constrain_to(viewport)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style())
+                .fill(theme.raised)
+                .stroke(egui::Stroke::new(1.0, theme.accent))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(state.catalog.get("ai-preview-banner")).strong(),
+                        );
+                        if ui.small_button(state.catalog.get("chat-apply")).clicked() {
+                            state.ai_pending_decision = Some(true);
+                        }
+                        if ui.small_button(state.catalog.get("chat-discard")).clicked() {
+                            state.ai_pending_decision = Some(false);
+                        }
+                        if ui.small_button(state.catalog.get("ai-open-chat")).clicked() {
+                            state.ai_drawer_open = true;
+                        }
+                    });
+                });
+        });
+    state.viewport_blockers.push(shown.response.rect);
 }
 
 /// The sketch tools, by the names the keys and menus use.
@@ -22253,6 +22474,7 @@ fn draw_sketches(
             );
         }
     }
+    let mut glyph_obstacles: Vec<egui::Rect> = placed_badges.iter().map(|b| b.0).collect();
     for (k, (rect, galley, b)) in placed_badges.into_iter().enumerate() {
         let sel = state.selected_constraint == Some((b.drafting, b.index));
         let resp = ui.interact(
@@ -22320,8 +22542,17 @@ fn draw_sketches(
     for (at, text) in &view.glyphs {
         if let Some(p) = project(at) {
             let galley = painter.layout_no_wrap(text.clone(), font.clone(), theme.text);
-            let r =
-                egui::Align2::CENTER_CENTER.anchor_size(p + egui::vec2(8.0, -8.0), galley.size());
+            let mut centre = p + egui::vec2(8.0, -8.0);
+            let mut r = egui::Align2::CENTER_CENTER.anchor_size(centre, galley.size());
+            for _ in 0..8 {
+                if glyph_obstacles.iter().any(|b| b.intersects(r.expand(2.0))) {
+                    centre.x += r.width() + 5.0;
+                    r = egui::Align2::CENTER_CENTER.anchor_size(centre, galley.size());
+                } else {
+                    break;
+                }
+            }
+            glyph_obstacles.push(r.expand(2.0));
             painter.rect_filled(r.expand(2.0), 2.0, theme.sunken.gamma_multiply(0.85));
             painter.rect_stroke(
                 r.expand(2.0),
@@ -22472,13 +22703,31 @@ fn draw_sketches(
         format!("{} {}", view.typed, view.unit.1)
     };
     if !prompt.is_empty() {
-        let at = inner.left_bottom() + egui::vec2(12.0, -14.0);
         let galley =
             painter.layout_no_wrap(prompt.clone(), egui::FontId::proportional(12.0), theme.text);
-        let pill = egui::Align2::LEFT_BOTTOM
-            .anchor_size(at, galley.size())
-            .expand2(egui::vec2(6.0, 2.0));
-        painter.rect_filled(pill, 4.0, theme.sunken.gamma_multiply(0.84));
+        let pill = match ui.ctx().pointer_hover_pos().filter(|p| inner.contains(*p)) {
+            Some(p) => {
+                let raw = egui::Align2::LEFT_TOP
+                    .anchor_size(p + egui::vec2(16.0, 18.0), galley.size())
+                    .expand2(egui::vec2(6.0, 2.0));
+                let dx = (inner.max.x - 6.0 - raw.max.x).min(0.0);
+                let dy = (inner.max.y - 6.0 - raw.max.y).min(0.0);
+                raw.translate(egui::vec2(dx, dy))
+            }
+            None => {
+                let at = inner.left_bottom() + egui::vec2(12.0, -14.0);
+                egui::Align2::LEFT_BOTTOM
+                    .anchor_size(at, galley.size())
+                    .expand2(egui::vec2(6.0, 2.0))
+            }
+        };
+        painter.rect_filled(pill, 4.0, theme.sunken.gamma_multiply(0.9));
+        painter.rect_stroke(
+            pill,
+            4.0,
+            egui::Stroke::new(1.0, theme.accent.gamma_multiply(0.7)),
+            egui::StrokeKind::Inside,
+        );
         painter.galley(pill.min + egui::vec2(6.0, 2.0), galley, theme.text);
     }
     // Whether the sketch is fully defined, over the prompt: in the ink
@@ -23369,8 +23618,6 @@ fn draw_feature_list(ui: &mut Ui, state: &mut ShellState) {
                     }
                 });
         });
-    ui.separator();
-    draw_feature_edit(ui, state);
 }
 
 /// A feature whose amount is a count or a ratio, shown and set as it is
@@ -23379,11 +23626,14 @@ fn unitless(kind: &str) -> bool {
     matches!(kind, "pattern" | "circular" | "sweep" | "loft" | "mirror")
 }
 
-fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
+fn draw_feature_edit(ui: &Ui, state: &mut ShellState, _doc: &Document, viewport: egui::Rect) {
     let Some(mut edit) = state.feature_edit.take() else {
         return;
     };
-    let mut keep = true;
+    let mut keep = !ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if !keep {
+        return;
+    }
     let (ok, cancel) = (
         state.catalog.get("dialog-ok"),
         state.catalog.get("dialog-cancel"),
@@ -23401,487 +23651,519 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState) {
     } else {
         " m"
     };
-    let shown = egui::Window::new(title)
-        .id(egui::Id::new("feature-edit"))
-        .default_pos(egui::pos2(24.0, 226.0))
-        .constrain_to(ui.ctx().content_rect())
-        .collapsible(false)
-        .resizable(false)
+    let right_inset = viewport_safe_right_inset(viewport, state);
+    let panel_w = 272.0f32.min((viewport.width() - right_inset - 16.0).max(180.0));
+    let shown = egui::Area::new(egui::Id::new("feature-edit"))
+        .order(egui::Order::Middle)
+        .pivot(egui::Align2::RIGHT_TOP)
+        .fixed_pos(viewport.right_top() + egui::vec2(-right_inset, 132.0))
+        .constrain_to(viewport)
         .show(ui.ctx(), |ui| {
-            egui::Grid::new("feature-edit-grid")
-                .num_columns(2)
+            let theme = kreate_ui::theme::from_ui(ui);
+            egui::Frame::popup(ui.style())
+                .corner_radius(egui::CornerRadius::same(8))
+                .stroke(egui::Stroke::new(1.0, theme.border_strong))
+                .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    let kind = edit.row.kind.as_str();
-                    if edit.row.revolve {
-                        ui.label(state.catalog.get("feature-angle"));
-                        ui.add(
-                            egui::DragValue::new(&mut edit.amount)
-                                .speed(1.0)
-                                .suffix("°"),
-                        );
-                        if kind == "draft" {
-                            ui.end_row();
-                            ui.label(state.catalog.get("feature-pull-direction"));
-                            ui.horizontal(|ui| {
+                    ui.set_width(panel_w);
+                    ui.label(egui::RichText::new(title).strong());
+                    ui.add_space(4.0);
+                    egui::Grid::new("feature-edit-grid")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            let kind = edit.row.kind.as_str();
+                            if edit.row.revolve {
+                                ui.label(state.catalog.get("feature-angle"));
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.amount)
+                                        .speed(1.0)
+                                        .suffix("°"),
+                                );
+                                if kind == "draft" {
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-pull-direction"));
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut edit.aux_vec[0])
+                                                .speed(0.05)
+                                                .prefix("X "),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut edit.aux_vec[1])
+                                                .speed(0.05)
+                                                .prefix("Y "),
+                                        );
+                                        ui.add(
+                                            egui::DragValue::new(&mut edit.aux_vec[2])
+                                                .speed(0.05)
+                                                .prefix("Z "),
+                                        );
+                                    });
+                                }
+                            } else if kind == "pattern" {
+                                ui.label(state.catalog.get("feature-count"));
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.amount)
+                                        .speed(0.1)
+                                        .range(1.0..=1000.0)
+                                        .fixed_decimals(0),
+                                );
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-step"));
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut edit.aux_vec[0])
+                                            .speed(0.1)
+                                            .prefix("X ")
+                                            .suffix(unit_suffix),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut edit.aux_vec[1])
+                                            .speed(0.1)
+                                            .prefix("Y ")
+                                            .suffix(unit_suffix),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut edit.aux_vec[2])
+                                            .speed(0.1)
+                                            .prefix("Z ")
+                                            .suffix(unit_suffix),
+                                    );
+                                });
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-count2"));
+                                let mut c2 = edit.aux_u32.max(1);
+                                ui.add(egui::DragValue::new(&mut c2).speed(0.1).range(1..=1000));
+                                edit.aux_u32 = c2;
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-step2"));
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut edit.aux_vec2[0])
+                                            .speed(0.1)
+                                            .prefix("X ")
+                                            .suffix(unit_suffix),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut edit.aux_vec2[1])
+                                            .speed(0.1)
+                                            .prefix("Y ")
+                                            .suffix(unit_suffix),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut edit.aux_vec2[2])
+                                            .speed(0.1)
+                                            .prefix("Z ")
+                                            .suffix(unit_suffix),
+                                    );
+                                });
+                            } else if kind == "circular" {
+                                ui.label(state.catalog.get("feature-count"));
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.amount)
+                                        .speed(0.1)
+                                        .range(1.0..=1000.0)
+                                        .fixed_decimals(0),
+                                );
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-axis"));
+                                let axes = ["X", "Y", "Z"];
+                                let cur_axis = (edit.aux_u32 as usize).min(2);
+                                egui::ComboBox::from_id_salt("feature-edit-circ-axis")
+                                    .selected_text(axes[cur_axis])
+                                    .show_ui(ui, |ui| {
+                                        for (idx, lbl) in axes.iter().enumerate() {
+                                            ui.selectable_value(
+                                                &mut edit.aux_u32,
+                                                idx as u32,
+                                                *lbl,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-spread-angle"));
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.aux_f64)
+                                        .speed(1.0)
+                                        .range(-360.0..=360.0)
+                                        .suffix("°"),
+                                );
+                            } else if kind == "mirror" {
+                                ui.label(state.catalog.get("feature-axis"));
+                                let axes = ["X", "Y", "Z"];
+                                let cur_axis = (edit.aux_u32 as usize).min(2);
+                                egui::ComboBox::from_id_salt("feature-edit-mirror-axis")
+                                    .selected_text(axes[cur_axis])
+                                    .show_ui(ui, |ui| {
+                                        for (idx, lbl) in axes.iter().enumerate() {
+                                            ui.selectable_value(
+                                                &mut edit.aux_u32,
+                                                idx as u32,
+                                                *lbl,
+                                            );
+                                        }
+                                    });
+                            } else if kind == "sweep" {
+                                ui.label(state.catalog.get("feature-scale-end"));
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.amount)
+                                        .speed(0.01)
+                                        .range(0.0..=10.0),
+                                );
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-caps"));
+                                ui.checkbox(&mut edit.row.symmetric, "");
+                            } else if kind == "sheet_metal" {
+                                ui.label(state.catalog.get("feature-flange-height"));
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.amount)
+                                        .speed(0.1)
+                                        .suffix(unit_suffix),
+                                );
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-thickness"));
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.aux_f64)
+                                        .speed(0.05)
+                                        .range(0.001..=1000.0)
+                                        .suffix(unit_suffix),
+                                );
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-bend-radius"));
                                 ui.add(
                                     egui::DragValue::new(&mut edit.aux_vec[0])
                                         .speed(0.05)
-                                        .prefix("X "),
+                                        .range(0.001..=1000.0)
+                                        .suffix(unit_suffix),
                                 );
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-k-factor"));
                                 ui.add(
                                     egui::DragValue::new(&mut edit.aux_vec[1])
-                                        .speed(0.05)
-                                        .prefix("Y "),
+                                        .speed(0.01)
+                                        .range(0.05..=0.95),
                                 );
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-bend-angle"));
                                 ui.add(
                                     egui::DragValue::new(&mut edit.aux_vec[2])
-                                        .speed(0.05)
-                                        .prefix("Z "),
+                                        .speed(1.0)
+                                        .range(-180.0..=180.0)
+                                        .suffix("°"),
                                 );
-                            });
-                        }
-                    } else if kind == "pattern" {
-                        ui.label(state.catalog.get("feature-count"));
-                        ui.add(
-                            egui::DragValue::new(&mut edit.amount)
-                                .speed(0.1)
-                                .range(1.0..=1000.0)
-                                .fixed_decimals(0),
-                        );
-                        ui.end_row();
-                        ui.label(state.catalog.get("feature-step"));
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut edit.aux_vec[0])
-                                    .speed(0.1)
-                                    .prefix("X ")
-                                    .suffix(unit_suffix),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut edit.aux_vec[1])
-                                    .speed(0.1)
-                                    .prefix("Y ")
-                                    .suffix(unit_suffix),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut edit.aux_vec[2])
-                                    .speed(0.1)
-                                    .prefix("Z ")
-                                    .suffix(unit_suffix),
-                            );
-                        });
-                        ui.end_row();
-                        ui.label(state.catalog.get("feature-count2"));
-                        let mut c2 = edit.aux_u32.max(1);
-                        ui.add(egui::DragValue::new(&mut c2).speed(0.1).range(1..=1000));
-                        edit.aux_u32 = c2;
-                        ui.end_row();
-                        ui.label(state.catalog.get("feature-step2"));
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut edit.aux_vec2[0])
-                                    .speed(0.1)
-                                    .prefix("X ")
-                                    .suffix(unit_suffix),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut edit.aux_vec2[1])
-                                    .speed(0.1)
-                                    .prefix("Y ")
-                                    .suffix(unit_suffix),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut edit.aux_vec2[2])
-                                    .speed(0.1)
-                                    .prefix("Z ")
-                                    .suffix(unit_suffix),
-                            );
-                        });
-                    } else if kind == "circular" {
-                        ui.label(state.catalog.get("feature-count"));
-                        ui.add(
-                            egui::DragValue::new(&mut edit.amount)
-                                .speed(0.1)
-                                .range(1.0..=1000.0)
-                                .fixed_decimals(0),
-                        );
-                        ui.end_row();
-                        ui.label(state.catalog.get("feature-axis"));
-                        let axes = ["X", "Y", "Z"];
-                        let cur_axis = (edit.aux_u32 as usize).min(2);
-                        egui::ComboBox::from_id_salt("feature-edit-circ-axis")
-                            .selected_text(axes[cur_axis])
-                            .show_ui(ui, |ui| {
-                                for (idx, lbl) in axes.iter().enumerate() {
-                                    ui.selectable_value(&mut edit.aux_u32, idx as u32, *lbl);
-                                }
-                            });
-                        ui.end_row();
-                        ui.label(state.catalog.get("feature-spread-angle"));
-                        ui.add(
-                            egui::DragValue::new(&mut edit.aux_f64)
-                                .speed(1.0)
-                                .range(-360.0..=360.0)
-                                .suffix("°"),
-                        );
-                    } else if kind == "mirror" {
-                        ui.label(state.catalog.get("feature-axis"));
-                        let axes = ["X", "Y", "Z"];
-                        let cur_axis = (edit.aux_u32 as usize).min(2);
-                        egui::ComboBox::from_id_salt("feature-edit-mirror-axis")
-                            .selected_text(axes[cur_axis])
-                            .show_ui(ui, |ui| {
-                                for (idx, lbl) in axes.iter().enumerate() {
-                                    ui.selectable_value(&mut edit.aux_u32, idx as u32, *lbl);
-                                }
-                            });
-                    } else if kind == "sweep" {
-                        ui.label(state.catalog.get("feature-scale-end"));
-                        ui.add(
-                            egui::DragValue::new(&mut edit.amount)
-                                .speed(0.01)
-                                .range(0.0..=10.0),
-                        );
-                        ui.end_row();
-                        ui.label(state.catalog.get("feature-caps"));
-                        ui.checkbox(&mut edit.row.symmetric, "");
-                    } else if kind == "sheet_metal" {
-                        ui.label(state.catalog.get("feature-flange-height"));
-                        ui.add(
-                            egui::DragValue::new(&mut edit.amount)
-                                .speed(0.1)
-                                .suffix(unit_suffix),
-                        );
-                        ui.end_row();
-                        ui.label(state.catalog.get("feature-thickness"));
-                        ui.add(
-                            egui::DragValue::new(&mut edit.aux_f64)
-                                .speed(0.05)
-                                .range(0.001..=1000.0)
-                                .suffix(unit_suffix),
-                        );
-                        ui.end_row();
-                        ui.label(state.catalog.get("feature-bend-radius"));
-                        ui.add(
-                            egui::DragValue::new(&mut edit.aux_vec[0])
-                                .speed(0.05)
-                                .range(0.001..=1000.0)
-                                .suffix(unit_suffix),
-                        );
-                        ui.end_row();
-                        ui.label(state.catalog.get("feature-k-factor"));
-                        ui.add(
-                            egui::DragValue::new(&mut edit.aux_vec[1])
-                                .speed(0.01)
-                                .range(0.05..=0.95),
-                        );
-                        ui.end_row();
-                        ui.label(state.catalog.get("feature-bend-angle"));
-                        ui.add(
-                            egui::DragValue::new(&mut edit.aux_vec[2])
-                                .speed(1.0)
-                                .range(-180.0..=180.0)
-                                .suffix("°"),
-                        );
-                        ui.end_row();
-                        ui.label(state.catalog.get("feature-flat"));
-                        ui.checkbox(&mut edit.row.symmetric, "");
-                    } else if kind == "loft" {
-                        ui.label("");
-                        ui.label("");
-                    } else if kind == "imported_brep" {
-                        ui.label("");
-                        ui.weak(state.catalog.get("feature-imported-brep-hint"));
-                    } else {
-                        let amount_key = match kind {
-                            "shell" | "rib" => "feature-thickness",
-                            "fillet" | "chamfer" => "feature-radius",
-                            "hole" => "feature-depth",
-                            _ => "feature-distance",
-                        };
-                        ui.label(state.catalog.get(amount_key));
-                        ui.add(
-                            egui::DragValue::new(&mut edit.amount)
-                                .speed(0.1)
-                                .suffix(unit_suffix),
-                        );
-                        if kind == "extrude" {
-                            ui.end_row();
-                            ui.label(state.catalog.get("feature-symmetric"));
-                            ui.checkbox(&mut edit.row.symmetric, "");
-                            ui.end_row();
-                            ui.label(state.catalog.get("feature-through-all"));
-                            ui.checkbox(&mut edit.row.through, "");
-                            ui.end_row();
-                            ui.label(state.catalog.get("feature-second-side"));
-                            ui.add(
-                                egui::DragValue::new(&mut edit.second)
-                                    .speed(0.1)
-                                    .suffix(unit_suffix),
-                            );
-                            ui.end_row();
-                            ui.label(state.catalog.get("feature-start-offset"));
-                            ui.add(
-                                egui::DragValue::new(&mut edit.offset)
-                                    .speed(0.1)
-                                    .suffix(unit_suffix),
-                            );
-                            ui.end_row();
-                            ui.label(state.catalog.get("feature-taper"));
-                            ui.add(
-                                egui::DragValue::new(&mut edit.taper_deg)
-                                    .speed(0.5)
-                                    .range(-80.0..=80.0)
-                                    .suffix("°"),
-                            );
-                        } else if kind == "hole" {
-                            ui.end_row();
-                            ui.label(state.catalog.get("feature-through-all"));
-                            ui.checkbox(&mut edit.row.symmetric, "");
-                            ui.end_row();
-                            ui.label(state.catalog.get("feature-hole-kind"));
-                            let kinds = [
-                                state.catalog.get("feature-hole-plain"),
-                                state.catalog.get("feature-hole-cbore"),
-                                state.catalog.get("feature-hole-csink"),
-                                state.catalog.get("feature-hole-tapped"),
-                            ];
-                            let cur_kind = (edit.aux_u32 as usize).min(3);
-                            egui::ComboBox::from_id_salt("feature-edit-hole-kind")
-                                .selected_text(&kinds[cur_kind])
-                                .show_ui(ui, |ui| {
-                                    for (idx, lbl) in kinds.iter().enumerate() {
-                                        ui.selectable_value(&mut edit.aux_u32, idx as u32, lbl);
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-flat"));
+                                ui.checkbox(&mut edit.row.symmetric, "");
+                            } else if kind == "loft" {
+                                ui.label("");
+                                ui.label("");
+                            } else if kind == "imported_brep" {
+                                ui.label("");
+                                ui.weak(state.catalog.get("feature-imported-brep-hint"));
+                            } else {
+                                let amount_key = match kind {
+                                    "shell" | "rib" => "feature-thickness",
+                                    "fillet" | "chamfer" => "feature-radius",
+                                    "hole" => "feature-depth",
+                                    _ => "feature-distance",
+                                };
+                                ui.label(state.catalog.get(amount_key));
+                                ui.add(
+                                    egui::DragValue::new(&mut edit.amount)
+                                        .speed(0.1)
+                                        .suffix(unit_suffix),
+                                );
+                                if kind == "extrude" {
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-symmetric"));
+                                    ui.checkbox(&mut edit.row.symmetric, "");
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-through-all"));
+                                    ui.checkbox(&mut edit.row.through, "");
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-second-side"));
+                                    ui.add(
+                                        egui::DragValue::new(&mut edit.second)
+                                            .speed(0.1)
+                                            .suffix(unit_suffix),
+                                    );
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-start-offset"));
+                                    ui.add(
+                                        egui::DragValue::new(&mut edit.offset)
+                                            .speed(0.1)
+                                            .suffix(unit_suffix),
+                                    );
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-taper"));
+                                    ui.add(
+                                        egui::DragValue::new(&mut edit.taper_deg)
+                                            .speed(0.5)
+                                            .range(-80.0..=80.0)
+                                            .suffix("°"),
+                                    );
+                                } else if kind == "hole" {
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-through-all"));
+                                    ui.checkbox(&mut edit.row.symmetric, "");
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-hole-kind"));
+                                    let kinds = [
+                                        state.catalog.get("feature-hole-plain"),
+                                        state.catalog.get("feature-hole-cbore"),
+                                        state.catalog.get("feature-hole-csink"),
+                                        state.catalog.get("feature-hole-tapped"),
+                                    ];
+                                    let cur_kind = (edit.aux_u32 as usize).min(3);
+                                    egui::ComboBox::from_id_salt("feature-edit-hole-kind")
+                                        .selected_text(&kinds[cur_kind])
+                                        .show_ui(ui, |ui| {
+                                            for (idx, lbl) in kinds.iter().enumerate() {
+                                                ui.selectable_value(
+                                                    &mut edit.aux_u32,
+                                                    idx as u32,
+                                                    lbl,
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-hole-size"));
+                                    let sizes = &kreate_mesh::mech::METRIC;
+                                    let cur_size = (edit.aux_u32_b as usize).min(sizes.len() - 1);
+                                    egui::ComboBox::from_id_salt("feature-edit-hole-size")
+                                        .selected_text(sizes[cur_size].name)
+                                        .show_ui(ui, |ui| {
+                                            for (idx, sz) in sizes.iter().enumerate() {
+                                                ui.selectable_value(
+                                                    &mut edit.aux_u32_b,
+                                                    idx as u32,
+                                                    sz.name,
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-hole-diameter"));
+                                    ui.add(
+                                        egui::DragValue::new(&mut edit.aux_f64)
+                                            .speed(0.1)
+                                            .range(0.0..=10000.0)
+                                            .suffix(unit_suffix),
+                                    );
+                                } else if kind == "shell" {
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-open-side"));
+                                    let sides = [
+                                        state.catalog.get("feature-open-none"),
+                                        "+X".to_string(),
+                                        "-X".to_string(),
+                                        "+Y".to_string(),
+                                        "-Y".to_string(),
+                                        "+Z".to_string(),
+                                        "-Z".to_string(),
+                                    ];
+                                    let cur_side = (edit.aux_u32 as usize).min(6);
+                                    egui::ComboBox::from_id_salt("feature-edit-shell-side")
+                                        .selected_text(&sides[cur_side])
+                                        .show_ui(ui, |ui| {
+                                            for (idx, lbl) in sides.iter().enumerate() {
+                                                ui.selectable_value(
+                                                    &mut edit.aux_u32,
+                                                    idx as u32,
+                                                    lbl,
+                                                );
+                                            }
+                                        });
+                                } else if kind == "rib" {
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-rib-depth"));
+                                    ui.add(
+                                        egui::DragValue::new(&mut edit.aux_f64)
+                                            .speed(0.1)
+                                            .range(0.0..=10000.0)
+                                            .suffix(unit_suffix),
+                                    );
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-flip-dir"));
+                                    ui.checkbox(&mut edit.row.symmetric, "");
+                                } else if matches!(kind, "fillet" | "chamfer") {
+                                    ui.end_row();
+                                    ui.label(state.catalog.get("feature-chamfer"));
+                                    let mut is_chamfer = edit.aux_u32 != 0;
+                                    ui.checkbox(&mut is_chamfer, "");
+                                    edit.aux_u32 = u32::from(is_chamfer);
+                                    if is_chamfer {
+                                        ui.end_row();
+                                        ui.label(state.catalog.get("feature-distance2"));
+                                        ui.add(
+                                            egui::DragValue::new(&mut edit.aux_f64)
+                                                .speed(0.1)
+                                                .range(0.0..=10000.0)
+                                                .suffix(unit_suffix),
+                                        );
                                     }
-                                });
+                                }
+                            }
                             ui.end_row();
-                            ui.label(state.catalog.get("feature-hole-size"));
-                            let sizes = &kreate_mesh::mech::METRIC;
-                            let cur_size = (edit.aux_u32_b as usize).min(sizes.len() - 1);
-                            egui::ComboBox::from_id_salt("feature-edit-hole-size")
-                                .selected_text(sizes[cur_size].name)
+                            ui.label(state.catalog.get("feature-operation"));
+                            let op_labels = [
+                                state.catalog.get("feature-op-join"),
+                                state.catalog.get("feature-op-cut"),
+                                state.catalog.get("feature-op-intersect"),
+                            ];
+                            let current_op = edit.row.operation.min(2) as usize;
+                            egui::ComboBox::from_id_salt("feature-edit-op")
+                                .selected_text(&op_labels[current_op])
                                 .show_ui(ui, |ui| {
-                                    for (idx, sz) in sizes.iter().enumerate() {
+                                    for (idx, lbl) in op_labels.iter().enumerate() {
                                         ui.selectable_value(
-                                            &mut edit.aux_u32_b,
+                                            &mut edit.row.operation,
                                             idx as u32,
-                                            sz.name,
+                                            lbl,
                                         );
                                     }
                                 });
                             ui.end_row();
-                            ui.label(state.catalog.get("feature-hole-diameter"));
+                            ui.label(state.catalog.get("feature-expression"));
                             ui.add(
-                                egui::DragValue::new(&mut edit.aux_f64)
-                                    .speed(0.1)
-                                    .range(0.0..=10000.0)
-                                    .suffix(unit_suffix),
-                            );
-                        } else if kind == "shell" {
-                            ui.end_row();
-                            ui.label(state.catalog.get("feature-open-side"));
-                            let sides = [
-                                state.catalog.get("feature-open-none"),
-                                "+X".to_string(),
-                                "-X".to_string(),
-                                "+Y".to_string(),
-                                "-Y".to_string(),
-                                "+Z".to_string(),
-                                "-Z".to_string(),
-                            ];
-                            let cur_side = (edit.aux_u32 as usize).min(6);
-                            egui::ComboBox::from_id_salt("feature-edit-shell-side")
-                                .selected_text(&sides[cur_side])
-                                .show_ui(ui, |ui| {
-                                    for (idx, lbl) in sides.iter().enumerate() {
-                                        ui.selectable_value(&mut edit.aux_u32, idx as u32, lbl);
-                                    }
-                                });
-                        } else if kind == "rib" {
-                            ui.end_row();
-                            ui.label(state.catalog.get("feature-rib-depth"));
-                            ui.add(
-                                egui::DragValue::new(&mut edit.aux_f64)
-                                    .speed(0.1)
-                                    .range(0.0..=10000.0)
-                                    .suffix(unit_suffix),
+                                egui::TextEdit::singleline(&mut edit.expression)
+                                    .hint_text(state.catalog.get("feature-expression-hint"))
+                                    .desired_width(120.0),
                             );
                             ui.end_row();
-                            ui.label(state.catalog.get("feature-flip-dir"));
-                            ui.checkbox(&mut edit.row.symmetric, "");
-                        } else if matches!(kind, "fillet" | "chamfer") {
-                            ui.end_row();
-                            ui.label(state.catalog.get("feature-chamfer"));
-                            let mut is_chamfer = edit.aux_u32 != 0;
-                            ui.checkbox(&mut is_chamfer, "");
-                            edit.aux_u32 = u32::from(is_chamfer);
-                            if is_chamfer {
-                                ui.end_row();
-                                ui.label(state.catalog.get("feature-distance2"));
-                                ui.add(
-                                    egui::DragValue::new(&mut edit.aux_f64)
-                                        .speed(0.1)
-                                        .range(0.0..=10000.0)
-                                        .suffix(unit_suffix),
-                                );
-                            }
-                        }
-                    }
-                    ui.end_row();
-                    ui.label(state.catalog.get("feature-operation"));
-                    let op_labels = [
-                        state.catalog.get("feature-op-join"),
-                        state.catalog.get("feature-op-cut"),
-                        state.catalog.get("feature-op-intersect"),
-                    ];
-                    let current_op = edit.row.operation.min(2) as usize;
-                    egui::ComboBox::from_id_salt("feature-edit-op")
-                        .selected_text(&op_labels[current_op])
-                        .show_ui(ui, |ui| {
-                            for (idx, lbl) in op_labels.iter().enumerate() {
-                                ui.selectable_value(&mut edit.row.operation, idx as u32, lbl);
-                            }
                         });
-                    ui.end_row();
-                    ui.label(state.catalog.get("feature-expression"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut edit.expression)
-                            .hint_text(state.catalog.get("feature-expression-hint"))
-                            .desired_width(120.0),
-                    );
-                    ui.end_row();
+                    ui.horizontal(|ui| {
+                        // Enter is OK and Escape is Cancel, unless a field is being
+                        // typed into, when they are the field's.
+                        let typing = ui.ctx().egui_wants_keyboard_input();
+                        let (enter, escape) = ui.input(|i| {
+                            (
+                                !typing && i.key_pressed(egui::Key::Enter),
+                                !typing && i.key_pressed(egui::Key::Escape),
+                            )
+                        });
+                        if ui.button(&cancel).clicked() || escape {
+                            keep = false;
+                        }
+                        if ui.button(&ok).clicked() || enter {
+                            use kreate_reflect::PropertyValue as V;
+                            let mut p = PropertyMap::new();
+                            p.set("body", V::Text(edit.row.body.clone()));
+                            p.set("index", V::Int(edit.row.index as i64));
+                            let amount = if edit.row.revolve {
+                                edit.amount.to_radians()
+                            } else if matches!(edit.row.kind.as_str(), "pattern" | "circular") {
+                                edit.amount.round()
+                            } else if unitless(&edit.row.kind) {
+                                edit.amount
+                            } else {
+                                edit.amount * unit
+                            };
+                            p.set("amount", V::Float(amount));
+                            p.set("symmetric", V::Bool(edit.row.symmetric));
+                            p.set("operation", V::Enum(edit.row.operation.min(2)));
+                            match edit.row.kind.as_str() {
+                                "extrude" => {
+                                    p.set("through", V::Bool(edit.row.through));
+                                    p.set("second", V::Float(edit.second * unit));
+                                    p.set("offset", V::Float(edit.offset * unit));
+                                    p.set("taper", V::Float(edit.taper_deg.to_radians()));
+                                }
+                                "fillet" | "chamfer" => {
+                                    p.set("aux_flags", V::Int(1 | 4));
+                                    p.set("aux_u32", V::Int(edit.aux_u32 as i64));
+                                    p.set("aux_f64", V::Float(edit.aux_f64 * unit));
+                                }
+                                "shell" | "mirror" => {
+                                    p.set("aux_flags", V::Int(1));
+                                    p.set("aux_u32", V::Int(edit.aux_u32 as i64));
+                                }
+                                "rib" => {
+                                    p.set("aux_flags", V::Int(4));
+                                    p.set("aux_f64", V::Float(edit.aux_f64 * unit));
+                                }
+                                "pattern" => {
+                                    p.set("aux_flags", V::Int(1 | 8 | 16));
+                                    p.set("aux_u32", V::Int(edit.aux_u32 as i64));
+                                    p.set(
+                                        "aux_vec",
+                                        V::Vec3([
+                                            edit.aux_vec[0] * unit,
+                                            edit.aux_vec[1] * unit,
+                                            edit.aux_vec[2] * unit,
+                                        ]),
+                                    );
+                                    p.set(
+                                        "aux_vec2",
+                                        V::Vec3([
+                                            edit.aux_vec2[0] * unit,
+                                            edit.aux_vec2[1] * unit,
+                                            edit.aux_vec2[2] * unit,
+                                        ]),
+                                    );
+                                }
+                                "circular" => {
+                                    p.set("aux_flags", V::Int(1 | 4));
+                                    p.set("aux_u32", V::Int(edit.aux_u32 as i64));
+                                    p.set("aux_f64", V::Float(edit.aux_f64.to_radians()));
+                                }
+                                "sheet_metal" => {
+                                    p.set("aux_flags", V::Int(4 | 8));
+                                    p.set("aux_f64", V::Float(edit.aux_f64 * unit));
+                                    p.set(
+                                        "aux_vec",
+                                        V::Vec3([
+                                            edit.aux_vec[0] * unit,
+                                            edit.aux_vec[1],
+                                            edit.aux_vec[2].to_radians(),
+                                        ]),
+                                    );
+                                }
+                                "hole" => {
+                                    p.set("aux_flags", V::Int(1 | 2 | 4));
+                                    p.set("aux_u32", V::Int(edit.aux_u32 as i64));
+                                    p.set("aux_u32_b", V::Int(edit.aux_u32_b as i64));
+                                    p.set("aux_f64", V::Float(edit.aux_f64 * unit));
+                                }
+                                "draft" => {
+                                    p.set("aux_flags", V::Int(8));
+                                    p.set("aux_vec", V::Vec3(edit.aux_vec));
+                                }
+                                _ => {}
+                            }
+                            state.queue.run("feature.set", p);
+                            // Then held to the parameters, or let go.
+                            let order = edit.row.order / 2;
+                            let expression = edit.expression.trim().to_string();
+                            if !expression.is_empty() {
+                                let mut p = PropertyMap::new();
+                                p.set("kind", V::Enum(1));
+                                p.set("object", V::Text(edit.row.body.clone()));
+                                p.set("index", V::Int(order as i64));
+                                p.set("expression", V::Text(expression));
+                                state.queue.run("design.bind", p);
+                            } else if edit.row.expression.is_some() {
+                                let mut p = PropertyMap::new();
+                                p.set("kind", V::Enum(1));
+                                p.set("object", V::Text(edit.row.body.clone()));
+                                p.set("index", V::Int(order as i64));
+                                state.queue.run("design.unbind", p);
+                            }
+                            keep = false;
+                        }
+                    });
                 });
-            ui.horizontal(|ui| {
-                // Enter is OK and Escape is Cancel, unless a field is being
-                // typed into, when they are the field's.
-                let typing = ui.ctx().egui_wants_keyboard_input();
-                let (enter, escape) = ui.input(|i| {
-                    (
-                        !typing && i.key_pressed(egui::Key::Enter),
-                        !typing && i.key_pressed(egui::Key::Escape),
-                    )
-                });
-                if ui.button(&cancel).clicked() || escape {
-                    keep = false;
-                }
-                if ui.button(&ok).clicked() || enter {
-                    use kreate_reflect::PropertyValue as V;
-                    let mut p = PropertyMap::new();
-                    p.set("body", V::Text(edit.row.body.clone()));
-                    p.set("index", V::Int(edit.row.index as i64));
-                    let amount = if edit.row.revolve {
-                        edit.amount.to_radians()
-                    } else if matches!(edit.row.kind.as_str(), "pattern" | "circular") {
-                        edit.amount.round()
-                    } else if unitless(&edit.row.kind) {
-                        edit.amount
-                    } else {
-                        edit.amount * unit
-                    };
-                    p.set("amount", V::Float(amount));
-                    p.set("symmetric", V::Bool(edit.row.symmetric));
-                    p.set("operation", V::Enum(edit.row.operation.min(2)));
-                    match edit.row.kind.as_str() {
-                        "extrude" => {
-                            p.set("through", V::Bool(edit.row.through));
-                            p.set("second", V::Float(edit.second * unit));
-                            p.set("offset", V::Float(edit.offset * unit));
-                            p.set("taper", V::Float(edit.taper_deg.to_radians()));
-                        }
-                        "fillet" | "chamfer" => {
-                            p.set("aux_flags", V::Int(1 | 4));
-                            p.set("aux_u32", V::Int(edit.aux_u32 as i64));
-                            p.set("aux_f64", V::Float(edit.aux_f64 * unit));
-                        }
-                        "shell" | "mirror" => {
-                            p.set("aux_flags", V::Int(1));
-                            p.set("aux_u32", V::Int(edit.aux_u32 as i64));
-                        }
-                        "rib" => {
-                            p.set("aux_flags", V::Int(4));
-                            p.set("aux_f64", V::Float(edit.aux_f64 * unit));
-                        }
-                        "pattern" => {
-                            p.set("aux_flags", V::Int(1 | 8 | 16));
-                            p.set("aux_u32", V::Int(edit.aux_u32 as i64));
-                            p.set(
-                                "aux_vec",
-                                V::Vec3([
-                                    edit.aux_vec[0] * unit,
-                                    edit.aux_vec[1] * unit,
-                                    edit.aux_vec[2] * unit,
-                                ]),
-                            );
-                            p.set(
-                                "aux_vec2",
-                                V::Vec3([
-                                    edit.aux_vec2[0] * unit,
-                                    edit.aux_vec2[1] * unit,
-                                    edit.aux_vec2[2] * unit,
-                                ]),
-                            );
-                        }
-                        "circular" => {
-                            p.set("aux_flags", V::Int(1 | 4));
-                            p.set("aux_u32", V::Int(edit.aux_u32 as i64));
-                            p.set("aux_f64", V::Float(edit.aux_f64.to_radians()));
-                        }
-                        "sheet_metal" => {
-                            p.set("aux_flags", V::Int(4 | 8));
-                            p.set("aux_f64", V::Float(edit.aux_f64 * unit));
-                            p.set(
-                                "aux_vec",
-                                V::Vec3([
-                                    edit.aux_vec[0] * unit,
-                                    edit.aux_vec[1],
-                                    edit.aux_vec[2].to_radians(),
-                                ]),
-                            );
-                        }
-                        "hole" => {
-                            p.set("aux_flags", V::Int(1 | 2 | 4));
-                            p.set("aux_u32", V::Int(edit.aux_u32 as i64));
-                            p.set("aux_u32_b", V::Int(edit.aux_u32_b as i64));
-                            p.set("aux_f64", V::Float(edit.aux_f64 * unit));
-                        }
-                        "draft" => {
-                            p.set("aux_flags", V::Int(8));
-                            p.set("aux_vec", V::Vec3(edit.aux_vec));
-                        }
-                        _ => {}
-                    }
-                    state.queue.run("feature.set", p);
-                    // Then held to the parameters, or let go.
-                    let order = edit.row.order / 2;
-                    let expression = edit.expression.trim().to_string();
-                    if !expression.is_empty() {
-                        let mut p = PropertyMap::new();
-                        p.set("kind", V::Enum(1));
-                        p.set("object", V::Text(edit.row.body.clone()));
-                        p.set("index", V::Int(order as i64));
-                        p.set("expression", V::Text(expression));
-                        state.queue.run("design.bind", p);
-                    } else if edit.row.expression.is_some() {
-                        let mut p = PropertyMap::new();
-                        p.set("kind", V::Enum(1));
-                        p.set("object", V::Text(edit.row.body.clone()));
-                        p.set("index", V::Int(order as i64));
-                        state.queue.run("design.unbind", p);
-                    }
-                    keep = false;
-                }
-            });
         });
-    if let Some(shown) = shown {
-        state.viewport_blockers.push(shown.response.rect);
-    }
+    state.viewport_blockers.push(shown.response.rect);
     if keep {
         state.feature_edit = Some(edit);
     }
 }
 
-/// Floating Fillet / Chamfer input card over the 3D viewport (clear of view HUD).
+/// Floating Fillet / Chamfer input card in the unified Top-Right viewport slot.
 fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
+    if state.feature_edit.is_some() {
+        return;
+    }
     let Some(mut dialog) = state.fillet_dialog.clone() else {
         return;
     };
@@ -23890,110 +24172,117 @@ fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
     } else {
         "feature-fillet"
     });
-    // Placed below `draw_view_info` + statistics HUD so it never overlaps them.
-    let anchor = viewport.min + egui::vec2(14.0, 96.0);
+    let right_inset = viewport_safe_right_inset(viewport, state);
+    let panel_w = 256.0f32.min((viewport.width() - right_inset - 16.0).max(168.0));
     let mut confirmed = false;
     let mut cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
-    let shown = egui::Window::new(title)
-        .id(egui::Id::new("fillet-float-dialog"))
-        .default_pos(anchor)
+    let shown = egui::Area::new(egui::Id::new("fillet-float-dialog"))
+        .order(egui::Order::Middle)
+        .pivot(egui::Align2::RIGHT_TOP)
+        .fixed_pos(viewport.right_top() + egui::vec2(-right_inset, 132.0))
         .constrain_to(viewport)
-        .collapsible(false)
-        .resizable(false)
         .show(ui.ctx(), |ui| {
-            let edges_text = state.catalog.format(
-                "fillet-dialog-edges",
-                TextKind::Ui,
-                &[("count", &dialog.edge_count.to_string())],
-            );
-            ui.weak(edges_text);
-            let step = if ui.input(|i| i.modifiers.shift) {
-                0.05
-            } else {
-                0.25
-            };
-            ui.horizontal(|ui| {
-                ui.label(state.catalog.get("fillet-dialog-radius"));
-                let mut r_val = dialog
-                    .radius_text
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| *v > 0.0)
-                    .unwrap_or(1.0);
-                let drag = ui.add(
-                    egui::DragValue::new(&mut r_val)
-                        .speed(step)
-                        .range(0.01..=10_000.0)
-                        .max_decimals(3)
-                        .suffix(format!(" {}", dialog.unit_symbol))
-                        .update_while_editing(false),
-                );
-                if drag.changed() {
-                    dialog.radius_text = format!("{r_val:.3}")
-                        .trim_end_matches('0')
-                        .trim_end_matches('.')
-                        .to_string();
-                }
-                if drag.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    confirmed = true;
-                }
-            });
-            if dialog.chamfer {
-                ui.horizontal(|ui| {
-                    ui.label(state.catalog.get("fillet-dialog-distance2"));
-                    let mut d2_val = dialog
-                        .distance2_text
-                        .trim()
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| *v >= 0.0)
-                        .unwrap_or(0.0);
-                    let drag2 = ui.add(
-                        egui::DragValue::new(&mut d2_val)
-                            .speed(step)
-                            .range(0.0..=10_000.0)
-                            .max_decimals(3)
-                            .suffix(format!(" {}", dialog.unit_symbol))
-                            .update_while_editing(false),
+            let theme = kreate_ui::theme::from_ui(ui);
+            egui::Frame::popup(ui.style())
+                .corner_radius(egui::CornerRadius::same(8))
+                .stroke(egui::Stroke::new(1.0, theme.border_strong))
+                .inner_margin(egui::Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_width(panel_w);
+                    ui.label(egui::RichText::new(title).strong());
+                    ui.add_space(4.0);
+                    let edges_text = state.catalog.format(
+                        "fillet-dialog-edges",
+                        TextKind::Ui,
+                        &[("count", &dialog.edge_count.to_string())],
                     );
-                    if drag2.changed() {
-                        dialog.distance2_text = if d2_val <= 1e-6 {
-                            String::new()
-                        } else {
-                            format!("{d2_val:.3}")
+                    ui.weak(edges_text);
+                    let step = if ui.input(|i| i.modifiers.shift) {
+                        0.05
+                    } else {
+                        0.25
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(state.catalog.get("fillet-dialog-radius"));
+                        let mut r_val = dialog
+                            .radius_text
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| *v > 0.0)
+                            .unwrap_or(1.0);
+                        let drag = ui.add(
+                            egui::DragValue::new(&mut r_val)
+                                .speed(step)
+                                .range(0.01..=10_000.0)
+                                .max_decimals(3)
+                                .suffix(format!(" {}", dialog.unit_symbol))
+                                .update_while_editing(false),
+                        );
+                        if drag.changed() {
+                            dialog.radius_text = format!("{r_val:.3}")
                                 .trim_end_matches('0')
                                 .trim_end_matches('.')
-                                .to_string()
-                        };
+                                .to_string();
+                        }
+                        if drag.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            confirmed = true;
+                        }
+                    });
+                    if dialog.chamfer {
+                        ui.horizontal(|ui| {
+                            ui.label(state.catalog.get("fillet-dialog-distance2"));
+                            let mut d2_val = dialog
+                                .distance2_text
+                                .trim()
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|v| *v >= 0.0)
+                                .unwrap_or(0.0);
+                            let drag2 = ui.add(
+                                egui::DragValue::new(&mut d2_val)
+                                    .speed(step)
+                                    .range(0.0..=10_000.0)
+                                    .max_decimals(3)
+                                    .suffix(format!(" {}", dialog.unit_symbol))
+                                    .update_while_editing(false),
+                            );
+                            if drag2.changed() {
+                                dialog.distance2_text = if d2_val <= 1e-6 {
+                                    String::new()
+                                } else {
+                                    format!("{d2_val:.3}")
+                                        .trim_end_matches('0')
+                                        .trim_end_matches('.')
+                                        .to_string()
+                                };
+                            }
+                            if drag2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                confirmed = true;
+                            }
+                        });
                     }
-                    if drag2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        confirmed = true;
-                    }
+                    ui.checkbox(
+                        &mut dialog.tangent_chain,
+                        state.catalog.get("fillet-dialog-tangent-chain"),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button(state.catalog.get("dialog-cancel")).clicked() {
+                            cancelled = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                dialog.edge_count > 0,
+                                egui::Button::new(state.catalog.get("dialog-ok")),
+                            )
+                            .clicked()
+                        {
+                            confirmed = true;
+                        }
+                    });
                 });
-            }
-            ui.checkbox(
-                &mut dialog.tangent_chain,
-                state.catalog.get("fillet-dialog-tangent-chain"),
-            );
-            ui.horizontal(|ui| {
-                if ui.button(state.catalog.get("dialog-cancel")).clicked() {
-                    cancelled = true;
-                }
-                if ui
-                    .add_enabled(
-                        dialog.edge_count > 0,
-                        egui::Button::new(state.catalog.get("dialog-ok")),
-                    )
-                    .clicked()
-                {
-                    confirmed = true;
-                }
-            });
         });
-    if let Some(inner) = shown {
-        state.viewport_blockers.push(inner.response.rect);
-    }
+    state.viewport_blockers.push(shown.response.rect);
     if confirmed {
         state.queue.push(Command::FilletConfirm {
             radius_text: dialog.radius_text,
@@ -24074,21 +24363,6 @@ fn draw_viewport_asset_drop(ui: &Ui, state: &mut ShellState, inner: egui::Rect) 
         });
         egui::DragAndDrop::clear_payload(ui.ctx());
     }
-}
-
-/// Translates an English operator history label (`"Add Primitive"`, `"Translate"`, etc.)
-/// using the active locale's catalog when a matching command/operator entry exists.
-fn translate_history_label(state: &ShellState, raw: &str) -> String {
-    let key_from_words = format!(
-        "hist-{}",
-        raw.trim()
-            .to_ascii_lowercase()
-            .replace([' ', '_', '.'], "-")
-    );
-    if state.catalog.has(&key_from_words) {
-        return state.catalog.get(&key_from_words);
-    }
-    raw.to_string()
 }
 
 /// Builds the `ChatKey` rows for both the Chat panel and Preferences from
@@ -25450,10 +25724,10 @@ mod tests {
         let state = ShellState::default();
         let areas = state.screen().areas();
         assert!(state.has_editor(kreate_ui::EditorId::VIEWPORT));
-        assert_eq!(areas.len(), 4, "viewport, timeline, outliner, properties");
+        assert_eq!(areas.len(), 3, "viewport, outliner, properties");
         assert!(
-            state.has_editor(kreate_ui::EditorId::TIMELINE),
-            "Layout keeps its clock in reach"
+            !state.has_editor(kreate_ui::EditorId::TIMELINE),
+            "Layout keeps the viewport full-height with timeline in the bottom shelf"
         );
 
         let mut ids: Vec<_> = areas.iter().map(|(id, _)| *id).collect();
@@ -25724,14 +25998,30 @@ mod tests {
     }
 
     #[test]
+    fn a_drawing_object_unlocks_the_data_tab() {
+        let mut doc = Document::new();
+        let mut obj = kreate_scene::document::Object::new(
+            "Sketch2D",
+            kreate_scene::document::ObjectData::Empty,
+        );
+        obj.drawing = Some(Box::default());
+        let id = doc.add_object(obj);
+        doc.selection.add(id);
+        assert!(available_tabs(&doc).contains(&PropertiesTab::Data));
+    }
+
+    #[test]
     fn with_nothing_active_only_the_document_wide_tabs_remain() {
         // An empty document still has a properties editor, and it still has to
-        // show something: the last operation, and the render settings, which
-        // are the scene's and need no selection.
+        // show the document-wide tabs: Render, Scene, and Tool (last action).
         let doc = Document::new();
         assert_eq!(
             available_tabs(&doc),
-            vec![PropertiesTab::Tool, PropertiesTab::Render]
+            vec![
+                PropertiesTab::Render,
+                PropertiesTab::Scene,
+                PropertiesTab::Tool
+            ]
         );
     }
 
@@ -26351,15 +26641,18 @@ mod tests {
     // --- what the chrome can actually draw -------------------------------
 
     /// Every tab, so that a new one cannot be added without a glyph.
-    const ALL_TABS: [PropertiesTab; 8] = [
+    const ALL_TABS: [PropertiesTab; 11] = [
+        PropertiesTab::Render,
+        PropertiesTab::Scene,
+        PropertiesTab::World,
         PropertiesTab::Tool,
         PropertiesTab::Object,
+        PropertiesTab::Modifiers,
         PropertiesTab::Data,
         PropertiesTab::Bone,
         PropertiesTab::Material,
-        PropertiesTab::World,
-        PropertiesTab::Modifiers,
         PropertiesTab::Physics,
+        PropertiesTab::Inspect,
     ];
 
     #[test]
@@ -27333,6 +27626,30 @@ mod mobile_layout {
             assert_eq!(
                 state.chat_input, "한자",
                 "{w}x{h}: IME preedit/commit/backspace did not land in chat_input"
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_layout_gives_viewport_dominant_height_and_no_top_bar_overlap() {
+        for (w, h) in [(1440.0, 900.0), (1280.0, 720.0)] {
+            let (left, right, viewport) = run_layout_case(
+                [w, h],
+                "ko-KR",
+                false,
+                false,
+                [0.0; 4],
+                kreate_ops::operator::Mode::Object,
+                false,
+            );
+            assert!(
+                left.max.x <= right.min.x + 0.5,
+                "{w}x{h} (ko-KR): title bar left ({left:?}) overlaps right ({right:?})"
+            );
+            assert!(
+                viewport.height() > h * 0.65,
+                "{w}x{h} (ko-KR): expected viewport height > 65% of {h}, got {} ({viewport:?})",
+                viewport.height()
             );
         }
     }

@@ -32,6 +32,10 @@ pub enum Icon {
     Render,
     /// A ball falling, with the lines of its fall: physics.
     Physics,
+    /// A ruler and axes: scene units, CAD parameters, assembly, and section view.
+    Scene,
+    /// A caliper / check mark inside a lens: physical properties, mesh check, engineering.
+    Inspect,
 }
 
 /// Paints `icon` into `rect` in `ink`.
@@ -121,6 +125,43 @@ pub fn paint_icon(ui: &Ui, rect: Rect, icon: Icon, ink: Color32) {
                 s * 0.45,
                 Stroke::new(1.8, ink),
             );
+        }
+        Icon::Scene => {
+            // An L-shaped drafting square with tick marks: scene units & CAD setup.
+            let top = c + Vec2::new(-s * 0.7, -s * 0.8);
+            let corner = c + Vec2::new(-s * 0.7, s * 0.7);
+            let right = c + Vec2::new(s * 0.8, s * 0.7);
+            p.line_segment([top, corner], Stroke::new(1.7, ink));
+            p.line_segment([corner, right], Stroke::new(1.7, ink));
+            for i in 0..3 {
+                let d = s * (0.15 + i as f32 * 0.35);
+                p.line_segment(
+                    [
+                        Pos2::new(corner.x, corner.y - d),
+                        Pos2::new(corner.x + s * 0.28, corner.y - d),
+                    ],
+                    line,
+                );
+                p.line_segment(
+                    [
+                        Pos2::new(corner.x + d, corner.y),
+                        Pos2::new(corner.x + d, corner.y - s * 0.28),
+                    ],
+                    line,
+                );
+            }
+        }
+        Icon::Inspect => {
+            // A gauge / circle with a check mark: inspection & engineering checks.
+            p.circle_stroke(c, s * 0.9, line);
+            p.add(egui::Shape::line(
+                vec![
+                    c + Vec2::new(-s * 0.42, 0.05 * s),
+                    c + Vec2::new(-s * 0.1, s * 0.38),
+                    c + Vec2::new(s * 0.46, -s * 0.32),
+                ],
+                Stroke::new(1.6, ink),
+            ));
         }
     }
 }

@@ -2391,9 +2391,12 @@ fn shot_graph_editor() {
         doc.selection.add(cube);
         doc.playback.frame = 30.0;
         let Some(shot) = composite_with(&doc, locale, false, |state| {
-            // Layout's timeline, made a graph editor: the layout edits are
-            // deferred to the frame's end, so a workspace switch here would
-            // leave nothing to change yet.
+            // Switch to Animation, which owns the timeline area (Layout keeps
+            // the viewport full-height with a collapsible bottom shelf).
+            let anim_idx = state.workspaces.iter().position(|w| w.name == "Animation");
+            if let Some(idx) = anim_idx {
+                state.workspaces.switch_to(idx);
+            }
             let timelines: Vec<_> = state
                 .screen()
                 .areas()
@@ -2401,7 +2404,7 @@ fn shot_graph_editor() {
                 .filter(|(_, k)| *k == kreate_ui::EditorId::TIMELINE)
                 .map(|(a, _)| a)
                 .collect();
-            assert!(!timelines.is_empty(), "Layout has a timeline");
+            assert!(!timelines.is_empty(), "Animation has a timeline");
             for area in timelines {
                 state
                     .screen_mut()
@@ -2653,9 +2656,13 @@ fn shot_animation_workspace() {
         if !graph {
             continue;
         }
-        // The graph editor in the Layout workspace's timeline area, where the
-        // switch is not deferred.
+        // Switch to the Animation workspace, which owns the timeline area, and
+        // show the graph editor in its place.
         let Some(shot) = composite_with(&doc, "ko-KR", false, |state| {
+            let anim_idx = state.workspaces.iter().position(|w| w.name == "Animation");
+            if let Some(idx) = anim_idx {
+                state.workspaces.switch_to(idx);
+            }
             let timelines: Vec<_> = state
                 .screen()
                 .areas()
