@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-21
+
 ### Changed
 
 - **Full UI Architecture Overhaul (P1–P6)**:
@@ -1915,7 +1917,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.10...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.27.0...HEAD
+[0.27.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.27.0
 [0.26.10]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.10
 [0.26.9]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.9
 [0.26.8]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.8
