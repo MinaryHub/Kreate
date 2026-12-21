@@ -10,6 +10,23 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.26.10] - 2026-12-21
+
+### Fixed
+
+- **Renderer, Denoiser & Lookdev (`viewport.rs`, `pathtrace.rs`, `shadow.rs`, `ssr.wgsl`, `denoise.wgsl`, `scenelights.rs`)**:
+  - Updated wireframe pass activation (`need_edges`) to check `edge_show(d) != EdgeShow::None` and preserved lighting hashes across frames with a persistent `LightingHashes` struct.
+  - Updated BLAS instancing tests for Phase 1 local-space caching, padded `sun_view_of` shadow bounds by 1 texel per side with `.round()` snapping, and added grazing-angle fallback guards in `ssr.wgsl`.
+  - Refined `denoise.wgsl` with unbiased variance estimation, `samples >= 16` measurement gating, and step-scaled `sigma` without neighbor variance bleeding so textures stay sharp while young means converge faster.
+  - Matched `Room::Studio` flat world radiance to `STUDIO_EXPOSURE = -3.2` for consistent material previews without an explicit lamp.
+  - Added `Viewport::target_size()` and used it in `rendered::read_frame()` so sub-region renders allocate color targets matching the depth attachment extent.
+- **Node Ops, Architecture & Cross-Platform Tests (`node.rs`, `brdf.rs`, `brdf.wgsl`, `studio.rs`, `exact.rs`, `shell.rs`, `navigation.rs`, `rendered.rs`, `korchestra.rs`)**:
+  - Added `"bevel"` to `AddNodeParams`, registered `"render.turntable"` in `APP_ACTIONS`, and enforced single-implementation sRGB conversions (`kreate_math::srgb_to_linear` / `linear_to_srgb` and `srgb-exempt` markers).
+  - Updated `rendered.rs` assertions for `GROUND_LAYER - 1` crowd bounds and AgX-aware RGB SSS checks.
+  - Looped HTTP reads in the `korchestra` sync test until full headers and `Content-Length` body arrive, preventing partial-read failures on Windows loopback sockets.
+- **Dependencies (`Cargo.lock`)**:
+  - Updated `owned_ttf_parser` (`0.25.3`), `ab_glyph` (`0.2.33`), `serde` (`1.0.230`), and `serde_json` (`1.0.157`) to resolve `cargo-deny` advisories and upstream compatibility.
+
 ## [0.26.9] - 2026-12-21
 
 ### Fixed
@@ -1889,7 +1906,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.9...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.10...HEAD
+[0.26.10]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.10
 [0.26.9]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.9
 [0.26.8]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.8
 [0.26.7]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.7
