@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.26.8] - 2026-12-21
+
 ### Changed
 
 - **Active Camera Discoverability & Switching (`outliner.rs`, `shell.rs`, `main.rs`, `en.ftl`, `ko.ftl`)**:
@@ -1878,7 +1880,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.7...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.26.8...HEAD
+[0.26.8]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.8
 [0.26.7]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.7
 [0.26.6]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.6
 [0.26.5]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.5
