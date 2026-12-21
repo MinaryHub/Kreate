@@ -166,6 +166,8 @@ fn blend(a: &Camera, b: &Camera, t: f64) -> Camera {
         a.distance + (b.distance - a.distance) * t
     };
     out.fov_y = a.fov_y + (b.fov_y - a.fov_y) * t;
+    out.shift_x = a.shift_x + (b.shift_x - a.shift_x) * t;
+    out.shift_y = a.shift_y + (b.shift_y - a.shift_y) * t;
     // Not interpolable: switching projection or orbit style mid-move should
     // take effect at once rather than passing through something in between.
     out.projection = b.projection;
@@ -482,5 +484,26 @@ mod tests {
         }
         motion.smoothing = 0.0;
         assert!(!motion.advance(&mut current, 1.0 / 60.0));
+    }
+
+    #[test]
+    fn timed_move_blends_lens_shift_smoothly() {
+        let mut current = Camera::default();
+        let mut destination = current;
+        destination.shift_x = 0.4;
+        destination.shift_y = -0.2;
+        let mut motion = CameraMotion::new(current);
+        motion.animate_to(current, destination, 0.2);
+
+        assert!(motion.advance(&mut current, 0.1));
+        assert!(
+            (current.shift_x - 0.2).abs() < 1e-6 && (current.shift_y + 0.1).abs() < 1e-6,
+            "expected midpoint shift (0.2, -0.1), got ({}, {})",
+            current.shift_x,
+            current.shift_y
+        );
+        while motion.advance(&mut current, 0.05) {}
+        assert_eq!(current.shift_x, destination.shift_x);
+        assert_eq!(current.shift_y, destination.shift_y);
     }
 }

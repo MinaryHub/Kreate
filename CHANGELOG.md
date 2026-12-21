@@ -10,6 +10,13 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Active Camera View Transition & Key Repeat (`main.rs`, `motion.rs`)**:
+  - Moved `self.redraw.clear()` before `self.render()` inside `WindowEvent::RedrawRequested` so `RedrawReason::CAMERA_MOVED` from `advance_camera()` (and follow-up redraws from `drain_ui_commands()` and other render-pass requests) are preserved instead of wiped, preventing `Numpad 0` camera transitions from stalling partway and toggling back on the next press.
+  - Passed `event.repeat` into `handle_key` and ignored OS key-repeat events for `F1` and toggle/camera-switch actions (`view.camera`, `view.camera_set_active`, `view.camera_align_to_view`, `view.local_view`, `view.toggle_projection`, etc.) so holding `Numpad 0` does not bounce straight back out of camera view.
+  - Blended `shift_x` and `shift_y` in `CameraMotion` timed transitions so tilt-shift cameras no longer snap at the end of a move.
+
 ## [0.26.8] - 2026-12-21
 
 ### Changed

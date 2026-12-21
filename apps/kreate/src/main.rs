@@ -18441,7 +18441,7 @@ impl App {
         }
     }
 
-    fn handle_key(&mut self, code: KeyCode, event_loop: &ActiveEventLoop) {
+    fn handle_key(&mut self, code: KeyCode, repeat: bool, event_loop: &ActiveEventLoop) {
         // A render takes Escape first: it is the one way out of a long one.
         if code == KeyCode::Escape && self.render_job.is_some() {
             self.finish_render_job("render stopped");
@@ -18601,8 +18601,10 @@ impl App {
                 return;
             }
             KeyCode::F1 => {
-                self.ui.shortcuts_open = !self.ui.shortcuts_open;
-                self.redraw.set(RedrawReason::UI);
+                if !repeat {
+                    self.ui.shortcuts_open = !self.ui.shortcuts_open;
+                    self.redraw.set(RedrawReason::UI);
+                }
                 return;
             }
             _ => {}
@@ -18658,6 +18660,9 @@ impl App {
         ) else {
             return;
         };
+        if repeat && is_non_repeating_action(&action.op_id) {
+            return;
+        }
         self.dispatching_key = Some(name);
         self.dispatch(&action);
         self.dispatching_key = None;
@@ -19787,6 +19792,26 @@ fn same_view(a: &kreate_render::Camera, b: &kreate_render::Camera) -> bool {
         && a.projection == b.projection
 }
 
+/// Toggle and camera-switch actions where an OS key-repeat event would bounce
+/// straight back out of the mode the initial press just entered.
+fn is_non_repeating_action(op_id: &str) -> bool {
+    matches!(
+        op_id,
+        "view.camera"
+            | "view.camera_set_active"
+            | "view.camera_align_to_view"
+            | "view.local_view"
+            | "view.toggle_projection"
+            | "view.toggle_sidebar"
+            | "view.toggle_edit_mode"
+            | "view.toggle_grid"
+            | "view.toggle_ground_shadow"
+            | "view.toggle_wireframe"
+            | "view.toggle_auto_depth"
+            | "app.preferences"
+    )
+}
+
 /// Below this many vertices a mesh is too coarse for a brush to shape
 /// visibly, and entering sculpt mode says so.
 const SCULPT_DENSE_ENOUGH: u32 = 1000;
@@ -20798,7 +20823,7 @@ impl ApplicationHandler for App {
                 }
                 if let PhysicalKey::Code(code) = event.physical_key {
                     self.input.note_event();
-                    self.handle_key(code, event_loop);
+                    self.handle_key(code, event.repeat, event_loop);
                 }
             }
 
@@ -20814,14 +20839,13 @@ impl ApplicationHandler for App {
                 self.run_drivers();
                 if self.redraw.any() {
                     self.restart_mean_if_changed();
-                    self.render();
-                    // Cleared before the render job steps, not after: the
-                    // step moves the clock on to the next frame, or the next
-                    // moment of a blurred one, and asks for that to be drawn.
-                    // Cleared after, the ask was wiped, and a render whose
-                    // last picture had all its samples waited for some other
-                    // event to wake it — a mouse move — between every frame.
+                    // Cleared before rendering and stepping the render job, not
+                    // after: `advance_camera`, UI commands, and the render job
+                    // all request follow-up frames during this pass. Clearing
+                    // afterwards wiped `CAMERA_MOVED` (stalling timed moves
+                    // like Numpad 0 partway) and dropped follow-up redraws.
                     self.redraw.clear();
+                    self.render();
                     self.advance_render_job();
                     self.denoise_still_view();
                     if self.render_job.is_some()
@@ -25270,6 +25294,42 @@ kreate.ops.object.add_primitive(size=2.0)" }),
             app.camera.eye(),
             theirs,
             "a view the user took was pulled back"
+        );
+    }
+
+    #[test]
+    fn camera_view_transition_keeps_redraw_alive_and_ignores_repeat_toggles() {
+        assert!(is_non_repeating_action("view.camera"));
+        assert!(is_non_repeating_action("view.camera_set_active"));
+        assert!(is_non_repeating_action("view.local_view"));
+        assert!(is_non_repeating_action("view.toggle_projection"));
+        assert!(!is_non_repeating_action("view.orbit"));
+
+        let mut app = app();
+        app.run_op("object.add_camera", PropertyMap::new());
+        let camera = app.doc.selection.active.expect("the camera is active");
+        let dest = app.view_through(camera);
+        app.toggle_camera_view();
+        assert!(app.redraw.any(), "entering camera view schedules a frame");
+
+        // Simulate RedrawRequested clearing flags before `render()` runs.
+        // While the timed move is in flight, `advance_camera()` must keep
+        // `CAMERA_MOVED` set so subsequent frames finish the transition.
+        let mut frames = 0;
+        while app.redraw.any() {
+            app.redraw.clear();
+            let _ = app.advance_camera();
+            app.follow_camera_view();
+            frames += 1;
+            assert!(frames < 120, "camera transition never settled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(frames >= 2, "transition ran across multiple frames");
+        assert!(app.camera_view.is_some(), "stayed in camera view");
+        assert_eq!(app.camera_view_object, Some(camera));
+        assert!(
+            same_view(&app.camera, &dest),
+            "landed on the active camera pose"
         );
     }
 
