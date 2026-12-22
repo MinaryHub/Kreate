@@ -14065,18 +14065,15 @@ fn draw_active_camera_picker(ui: &mut Ui, state: &mut ShellState, doc: &Document
                     } else {
                         name.clone()
                     };
-                    if kreate_ui::context_menu::menu_choice_row(
-                        ui,
-                        &display,
-                        is_current,
-                        state.touch,
-                    )
-                    .clicked()
-                        && doc.scene_camera != Some(*cam_id)
+                    if kreate_ui::context_menu::menu_choice_row(ui, &display, is_current, false)
+                        .clicked()
                     {
-                        let mut p = PropertyMap::new();
-                        p.set("camera", kreate_reflect::PropertyValue::Text(name.clone()));
-                        state.queue.run("scene.camera_set", p);
+                        if doc.scene_camera != Some(*cam_id) {
+                            let mut p = PropertyMap::new();
+                            p.set("camera", kreate_reflect::PropertyValue::Text(name.clone()));
+                            state.queue.run("scene.camera_set", p);
+                        }
+                        ui.close();
                     }
                 }
             })
@@ -14098,7 +14095,16 @@ fn draw_active_camera_picker(ui: &mut Ui, state: &mut ShellState, doc: &Document
         }
     });
     if marker_cam.is_some() && doc.scene_camera.is_some() && marker_cam != doc.scene_camera {
-        ui.weak(state.catalog.get("camera-marker-override-hint"));
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(state.catalog.get("camera-marker-override-hint"));
+            if ui
+                .button(state.catalog.get("op-marker-camera-clear"))
+                .on_hover_text(state.catalog.get("op-marker-camera-clear-desc"))
+                .clicked()
+            {
+                state.queue.run("marker.camera_clear", PropertyMap::new());
+            }
+        });
     }
 }
 
@@ -27652,5 +27658,137 @@ mod mobile_layout {
                 viewport.height()
             );
         }
+    }
+
+    #[test]
+    fn render_active_camera_picker_switches_camera_and_closes_popup() {
+        let ctx = egui::Context::default();
+        kreate_ui::install_fonts(&ctx);
+        kreate_ui::Theme::new(
+            kreate_ui::Appearance::default(),
+            kreate_ui::Density::default(),
+        )
+        .install(&ctx);
+        let mut state = ShellState::with_catalog(load_catalog("ko-KR"));
+        let mut doc = Document::new();
+        let cam_a_data = doc.add_camera(kreate_scene::camera::Camera::default());
+        let cam_a = doc.add_object(kreate_scene::document::Object::new(
+            "Cam_A",
+            ObjectData::Camera(cam_a_data),
+        ));
+        let cam_b_data = doc.add_camera(kreate_scene::camera::Camera::default());
+        let cam_b = doc.add_object(kreate_scene::document::Object::new(
+            "Cam_B",
+            ObjectData::Camera(cam_b_data),
+        ));
+        doc.scene_camera = Some(cam_a);
+
+        let click_at = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let step = |state: &mut ShellState, doc: &Document, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 320.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            input.viewport_id = egui::ViewportId::ROOT;
+            ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    draw_active_camera_picker(ui, state, doc, "render-active-camera");
+                });
+            })
+        };
+
+        // Frame 1: locate the ComboBox button showing Cam_A.
+        let out = step(&mut state, &doc, vec![]);
+        let combo_pos = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "Cam_A" => Some(t.pos),
+                _ => None,
+            })
+            .next()
+            .expect("combo box displays Cam_A")
+            + egui::vec2(12.0, 8.0);
+
+        // Frame 2: click the ComboBox to open its popup.
+        let _ = step(&mut state, &doc, click_at(combo_pos));
+        let out = step(&mut state, &doc, vec![]);
+        let cam_b_pos = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "Cam_B" => Some(t.pos),
+                _ => None,
+            })
+            .next()
+            .expect("popup displays Cam_B")
+            + egui::vec2(12.0, 8.0);
+
+        // Frame 3: click Cam_B row — must queue scene.camera_set("Cam_B") AND close popup.
+        let _ = step(&mut state, &doc, click_at(cam_b_pos));
+        let out = step(&mut state, &doc, vec![]);
+        let cmds = state.queue.drain();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::RunOperator { op_id, params }
+                    if op_id == "scene.camera_set"
+                        && params.get("camera")
+                            == Some(&kreate_reflect::PropertyValue::Text("Cam_B".into()))
+            )),
+            "expected scene.camera_set(Cam_B), got {cmds:?}"
+        );
+        let still_open = out.shapes.iter().any(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => t.galley.text() == "Cam_B",
+            _ => false,
+        });
+        assert!(!still_open, "ComboBox popup should close after selection");
+
+        // Now verify marker override shows the clear button and queues marker.camera_clear.
+        doc.scene_camera = Some(cam_b);
+        doc.set_marker(kreate_scene::animation::Marker {
+            frame: 1,
+            name: "Cut".into(),
+            camera: Some(cam_a),
+        });
+        let out = step(&mut state, &doc, vec![]);
+        let clear_label = state.catalog.get("op-marker-camera-clear");
+        let clear_pos = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == clear_label => Some(t.pos),
+                _ => None,
+            })
+            .next()
+            .expect("clear marker camera button is shown")
+            + egui::vec2(10.0, 8.0);
+        let _ = step(&mut state, &doc, click_at(clear_pos));
+        let cmds = state.queue.drain();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, Command::RunOperator { op_id, .. } if op_id == "marker.camera_clear")),
+            "expected marker.camera_clear command, got {cmds:?}"
+        );
     }
 }

@@ -1398,10 +1398,9 @@ impl Document {
             .is_some_and(|o| matches!(o.data, ObjectData::Camera(_)))
     }
 
-    /// The camera the markers cut to at `frame`: the last marker at or
-    /// before it that has a camera, or — before the first — the first, as
-    /// Blender has it. `None` when no marker has a camera.
-    pub fn marker_camera(&self, frame: f64) -> Option<ObjectId> {
+    /// The marker frame and camera that win at `frame`: the last bound marker
+    /// at or before it, or — before the first — the first, as Blender has it.
+    fn marker_camera_entry(&self, frame: f64) -> Option<(i32, ObjectId)> {
         // A frame a hair short of a whole one is that one: playback lands
         // between frames, and 11.9999 is frame 12 to the eye.
         let at = (frame + 1e-6).floor();
@@ -1416,7 +1415,18 @@ impl Document {
             .filter(|(f, _)| (*f as f64) <= at)
             .max_by_key(|(f, _)| *f)
             .or_else(|| bound().min_by_key(|(f, _)| *f))
-            .map(|(_, c)| c)
+    }
+
+    /// The frame of the marker whose camera binding currently wins at `frame`.
+    pub fn marker_camera_frame(&self, frame: f64) -> Option<i32> {
+        self.marker_camera_entry(frame).map(|(f, _)| f)
+    }
+
+    /// The camera the markers cut to at `frame`: the last marker at or
+    /// before it that has a camera, or — before the first — the first, as
+    /// Blender has it. `None` when no marker has a camera.
+    pub fn marker_camera(&self, frame: f64) -> Option<ObjectId> {
+        self.marker_camera_entry(frame).map(|(_, c)| c)
     }
 
     /// The camera the scene is seen through at `frame`: a marker's, else

@@ -10,6 +10,17 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Active Camera Switching & Timeline Marker Override (`shell.rs`, `main.rs`, `marker.rs`, `document.rs`, `en.ftl`, `ko.ftl`)**:
+  - Fixed the Render/View **Active Camera** dropdown staying open after choosing a camera (`ui.close()`) and corrected the `muted` argument passed to `menu_choice_row`.
+  - Added the undoable `marker.camera_clear` operator (with `Document::marker_camera_frame` shared lookup) and an inline **Clear Marker Camera** button next to the override hint so users can release a timeline camera marker overriding the active scene camera without deleting the marker.
+  - Updated `run_op` so clearing a marker camera switches camera view to the newly effective `scene_camera`, and auto-filled `frame` for `marker.camera_clear` in `AppParams::apply`.
+- **Numpad 0 Active Scene Camera Resolution (`main.rs`)**:
+  - Updated `toggle_camera_view` to resolve the effective scene camera via `self.scene_camera(None)` instead of preferring an unselected/selected camera object, and added regression tests.
+- **Selected Object Wireframe Leak (`viewport.rs`)**:
+  - Added `edge_selection_tint(show, selected)` so CAD feature edges (`EdgeShow::Features`) stay dark ink on selected objects when the Wireframe overlay is OFF, relying on `Outline Selected` for the orange highlight.
+
 ## [0.27.0] - 2026-12-21
 
 ### Changed

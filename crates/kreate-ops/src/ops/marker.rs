@@ -18,6 +18,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<AddMarker>();
     registry.register::<RemoveMarker>();
     registry.register::<BindCamera>();
+    registry.register::<ClearMarkerCamera>();
     registry.register::<MoveMarker>();
     registry.register::<RenameMarker>();
 }
@@ -218,6 +219,50 @@ impl Operator for BindCamera {
             name,
             camera: Some(camera),
         });
+        Ok(OpResult::Finished)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct ClearMarkerCameraParams {
+    /// Which frame to resolve the active camera marker at. The application
+    /// fills in the timeline's current frame when omitted.
+    pub frame: f64,
+}
+
+/// Unbinds the camera from the timeline marker currently overriding the active
+/// scene camera at `frame`, keeping the marker itself intact.
+pub struct ClearMarkerCamera;
+
+impl Operator for ClearMarkerCamera {
+    type Params = ClearMarkerCameraParams;
+    fn id() -> &'static str {
+        "marker.camera_clear"
+    }
+    fn label() -> &'static str {
+        "Clear Marker Camera"
+    }
+    fn poll(_ctx: &Context, doc: &Document) -> bool {
+        doc.markers.iter().any(|m| m.camera.is_some())
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let Some(frame) = whole(params.frame) else {
+            return Ok(OpResult::Cancelled);
+        };
+        let Some(target_frame) = doc.document().marker_camera_frame(frame as f64) else {
+            return Ok(OpResult::Cancelled);
+        };
+        let d = doc.document_mut();
+        let Some(marker) = d.markers.iter_mut().find(|m| m.frame == target_frame) else {
+            return Ok(OpResult::Cancelled);
+        };
+        if marker.camera.take().is_none() {
+            return Ok(OpResult::Cancelled);
+        }
         Ok(OpResult::Finished)
     }
 }
@@ -453,5 +498,30 @@ mod tests {
             "nothing active"
         );
         assert_eq!(doc.scene_camera, None);
+    }
+
+    #[test]
+    fn clear_marker_camera_unbinds_winning_marker_and_keeps_marker() {
+        let mut doc = Document::new();
+        let a = camera(&mut doc, "A");
+        let b = camera(&mut doc, "B");
+        run(&mut doc, "scene.camera_set", &[named("B")]).unwrap();
+        run(
+            &mut doc,
+            "marker.camera_bind",
+            &[("frame", V::Float(10.0)), named("A")],
+        )
+        .unwrap();
+        assert_eq!(doc.camera_at(1.0), Some(a));
+        assert_eq!(doc.marker_camera_frame(1.0), Some(10));
+
+        // Even before the first bound marker, clearing releases the winning
+        // binding while keeping the marker itself intact.
+        run(&mut doc, "marker.camera_clear", &[("frame", V::Float(1.0))]).unwrap();
+        assert_eq!(doc.markers.len(), 1);
+        assert_eq!(doc.markers[0].frame, 10);
+        assert_eq!(doc.markers[0].name, "A");
+        assert_eq!(doc.markers[0].camera, None);
+        assert_eq!(doc.camera_at(1.0), Some(b));
     }
 }

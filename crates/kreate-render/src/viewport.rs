@@ -3845,11 +3845,12 @@ impl Viewport {
                 );
             }
             if need_edges {
+                let show = self.edge_show(draw);
                 self.edge_objects.write_slot(
                     i,
                     &EdgeObject {
                         model: m.to_cols_array_2d(),
-                        base_color: if self.edge_show(draw) == EdgeShow::Features {
+                        base_color: if show == EdgeShow::Features {
                             FEATURE_INK
                         } else {
                             palette::display_rgba(palette::WIRE)
@@ -3861,12 +3862,12 @@ impl Viewport {
                             // shader keeps one alpha and not two to multiply.
                             0.55 * wire_alpha(self.shading, draw.wire_only, draw.detail),
                             1.0,
-                            f32::from(u8::from(draw.selected)),
+                            edge_selection_tint(show, draw.selected),
                             f32::from(u8::from(draw.preview)),
                         ],
                         show: [
-                            f32::from(u8::from(self.edge_show(draw) == EdgeShow::Selected)),
-                            f32::from(u8::from(self.edge_show(draw) == EdgeShow::Features)),
+                            f32::from(u8::from(show == EdgeShow::Selected)),
+                            f32::from(u8::from(show == EdgeShow::Features)),
                             0.0,
                             0.0,
                         ],
@@ -6544,6 +6545,16 @@ fn wire_alpha(shading: ShadingMode, wire_only: bool, detail: crate::lod::Detail)
     }
 }
 
+/// Whether object-mode selection recolours the edge pass orange.
+///
+/// Full wireframes recolour on selection so selected objects stand out in
+/// wireframe views. CAD feature edges (`EdgeShow::Features`) in Material
+/// preview stay dark ink — `Outline Selected` provides the orange silhouette,
+/// while individual selected edges in edit mode still colour via `FLAG_SELECTED`.
+fn edge_selection_tint(show: EdgeShow, selected: bool) -> f32 {
+    f32::from(u8::from(selected && show != EdgeShow::Features))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -6571,6 +6582,14 @@ mod tests {
         assert_eq!(wire_alpha(ShadingMode::Studio, false, far), 0.0);
         assert_eq!(wire_alpha(ShadingMode::Wireframe, false, far), 1.0);
         assert_eq!(wire_alpha(ShadingMode::Studio, true, far), 1.0);
+    }
+
+    #[test]
+    fn feature_edges_stay_dark_ink_on_selected_objects() {
+        assert_eq!(edge_selection_tint(EdgeShow::Features, true), 0.0);
+        assert_eq!(edge_selection_tint(EdgeShow::Features, false), 0.0);
+        assert_eq!(edge_selection_tint(EdgeShow::All, true), 1.0);
+        assert_eq!(edge_selection_tint(EdgeShow::All, false), 0.0);
     }
 
     #[test]

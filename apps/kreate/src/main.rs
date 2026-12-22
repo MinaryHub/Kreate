@@ -1616,24 +1616,26 @@ impl App {
                         self.spawn_korchestra_sync(Vec::new(), removed, "Deleted in Kreate");
                     }
                 }
-                if op_id == "scene.camera_set"
-                    && self.camera_view.is_some()
-                    && self.doc.marker_camera(self.doc.playback.frame).is_none()
-                {
-                    if let Some(cam_id) = self
-                        .doc
-                        .scene_camera
-                        .filter(|id| self.camera_view_object != Some(*id))
-                    {
-                        self.camera_view_object = Some(cam_id);
-                        let destination = self.view_through(cam_id);
-                        self.camera_view_pose = Some(destination);
-                        self.motion.animate_to(
-                            self.camera,
-                            destination,
-                            kreate_render::DEFAULT_TRANSITION,
-                        );
-                        self.redraw.set(RedrawReason::CAMERA_MOVED);
+                if op_id == "scene.camera_set" || op_id == "marker.camera_clear" {
+                    let marker_cam = self.doc.marker_camera(self.doc.playback.frame);
+                    if marker_cam.is_some() && marker_cam != self.doc.scene_camera {
+                        let msg = self.ui.catalog.get("camera-marker-override-hint");
+                        self.status(&msg);
+                    } else if self.camera_view.is_some() {
+                        if let Some(cam_id) = self
+                            .scene_camera(None)
+                            .filter(|id| self.camera_view_object != Some(*id))
+                        {
+                            self.camera_view_object = Some(cam_id);
+                            let destination = self.view_through(cam_id);
+                            self.camera_view_pose = Some(destination);
+                            self.motion.animate_to(
+                                self.camera,
+                                destination,
+                                kreate_render::DEFAULT_TRANSITION,
+                            );
+                            self.redraw.set(RedrawReason::CAMERA_MOVED);
+                        }
                     }
                 }
                 self.redraw.set(RedrawReason::SCENE_CHANGED);
@@ -4372,35 +4374,33 @@ impl App {
         self.redraw.set(RedrawReason::SCENE_CHANGED);
     }
 
-    /// Numpad 0: the view through the scene camera — the active object when
-    /// it is one, the first camera otherwise — and again, back.
+    /// Numpad 0: toggles the view through the active scene camera
+    /// (`marker_camera` or `scene_camera`, falling back to the active camera
+    /// object or the first camera when neither is set).
     fn toggle_camera_view(&mut self) {
-        // Already looking through one camera with another one active: go
-        // through that one, as Blender's Ctrl+Numpad 0 does, rather than out.
-        let other = self.doc.selection.active.filter(|a| {
-            Some(*a) != self.camera_view_object
-                && self.doc.object(*a).is_some_and(|o| {
-                    matches!(o.data, kreate_scene::document::ObjectData::Camera(_))
-                })
-        });
-        if let (Some(_), Some(object)) = (self.camera_view, other) {
-            self.camera_view_object = Some(object);
-            let destination = self.view_through(object);
-            self.camera_view_pose = Some(destination);
-            self.motion
-                .animate_to(self.camera, destination, kreate_render::DEFAULT_TRANSITION);
-            self.redraw.set(RedrawReason::CAMERA_MOVED);
+        let target = self.scene_camera(None);
+        if self.camera_view.is_some() {
+            // Already looking through a different camera than the active scene
+            // camera: jump to the active scene camera instead of leaving.
+            if let Some(object) = target.filter(|t| Some(*t) != self.camera_view_object) {
+                self.camera_view_object = Some(object);
+                let destination = self.view_through(object);
+                self.camera_view_pose = Some(destination);
+                self.motion
+                    .animate_to(self.camera, destination, kreate_render::DEFAULT_TRANSITION);
+                self.redraw.set(RedrawReason::CAMERA_MOVED);
+                return;
+            }
+            if let Some(before) = self.camera_view.take() {
+                self.camera_view_object = None;
+                self.camera_view_pose = None;
+                self.motion
+                    .animate_to(self.camera, before, kreate_render::DEFAULT_TRANSITION);
+                self.redraw.set(RedrawReason::CAMERA_MOVED);
+            }
             return;
         }
-        if let Some(before) = self.camera_view.take() {
-            self.camera_view_object = None;
-            self.camera_view_pose = None;
-            self.motion
-                .animate_to(self.camera, before, kreate_render::DEFAULT_TRANSITION);
-            self.redraw.set(RedrawReason::CAMERA_MOVED);
-            return;
-        }
-        let Some(object) = self.scene_camera(None) else {
+        let Some(object) = target else {
             self.status("the scene has no camera");
             return;
         };
@@ -19096,16 +19096,17 @@ impl App {
             // Ctrl+Numpad 0: the active camera becomes the scene's, and the
             // view goes through it.
             "view.camera_set_active" => {
-                let Some(active) = self.doc.selection.active.filter(|a| self.doc.is_camera(*a))
-                else {
+                let Some(_) = self.doc.selection.active.filter(|a| self.doc.is_camera(*a)) else {
                     let message = self.ui.catalog.get("camera-not-active");
                     self.status(&message);
                     return;
                 };
                 self.run_op("scene.camera_set", PropertyMap::new());
-                // Out of the camera view, toggling goes in through the scene
-                // camera; through another camera, it goes to the active one.
-                if self.camera_view_object != Some(active) {
+                // Enter the effective scene camera (or switch to it if looking
+                // through a different camera) without exiting when a marker
+                // overrides the newly assigned scene camera.
+                let target = self.scene_camera(None);
+                if target.is_some() && self.camera_view_object != target {
                     self.toggle_camera_view();
                 }
             }
@@ -22347,8 +22348,10 @@ impl AppParams {
             out.set("location", PropertyValue::Vec3(at.to_array()));
         }
         // A marker goes on the frame the timeline is on, unless one is named.
-        if matches!(op_id, "marker.add" | "marker.remove" | "marker.camera_bind")
-            && out.get("frame").is_none()
+        if matches!(
+            op_id,
+            "marker.add" | "marker.remove" | "marker.camera_bind" | "marker.camera_clear"
+        ) && out.get("frame").is_none()
         {
             out.set("frame", PropertyValue::Float(self.frame));
         }
@@ -25236,6 +25239,73 @@ kreate.ops.object.add_primitive(size=2.0)" }),
         assert_eq!(app.camera_view_object, Some(second), "the other camera's");
         app.toggle_camera_view();
         assert!(app.camera_view.is_none(), "the same camera again leaves");
+    }
+
+    #[test]
+    fn numpad_zero_prefers_scene_camera_over_selected_camera() {
+        let mut app = app();
+        app.run_op("object.add_camera", PropertyMap::new());
+        let first = app.doc.selection.active.unwrap();
+        app.run_op("object.add_camera", PropertyMap::new());
+        let second = app.doc.selection.active.unwrap();
+
+        // Explicitly make `second` the active scene camera, then select `first`
+        // (e.g. via the outliner) without changing the active scene camera.
+        app.doc.scene_camera = Some(second);
+        app.doc.selection.clear();
+        app.doc.selection.add(first);
+
+        // From free view, Numpad 0 enters the active scene camera (`second`).
+        app.toggle_camera_view();
+        assert!(app.camera_view.is_some());
+        assert_eq!(app.camera_view_object, Some(second));
+
+        // Pressing Numpad 0 again leaves camera view instead of jumping to
+        // the selected non-active camera (`first`).
+        app.toggle_camera_view();
+        assert!(app.camera_view.is_none());
+
+        // If looking through `first` while `second` is the active scene camera,
+        // Numpad 0 switches to `second`.
+        app.camera_view = Some(app.camera);
+        app.camera_view_object = Some(first);
+        app.camera_view_pose = Some(app.camera);
+        app.toggle_camera_view();
+        assert!(app.camera_view.is_some());
+        assert_eq!(app.camera_view_object, Some(second));
+    }
+
+    #[test]
+    fn clear_marker_camera_switches_camera_view_to_scene_camera() {
+        let mut app = app();
+        app.run_op("object.add_camera", PropertyMap::new());
+        let first = app.doc.selection.active.unwrap();
+        let first_name = app.doc.object(first).unwrap().name.clone();
+        app.run_op("object.add_camera", PropertyMap::new());
+        let second = app.doc.selection.active.unwrap();
+        let second_name = app.doc.object(second).unwrap().name.clone();
+
+        let mut bind = PropertyMap::new();
+        bind.set("camera", PropertyValue::Text(first_name));
+        app.run_op("marker.camera_bind", bind);
+
+        // Start in camera view through the marker camera (`first`).
+        app.toggle_camera_view();
+        assert_eq!(app.camera_view_object, Some(first));
+
+        // Choosing `second` sets doc.scene_camera, while the marker still wins.
+        let mut set = PropertyMap::new();
+        set.set("camera", PropertyValue::Text(second_name));
+        app.run_op("scene.camera_set", set);
+        assert_eq!(app.doc.scene_camera, Some(second));
+        assert_eq!(app.scene_camera(None), Some(first));
+        assert_eq!(app.camera_view_object, Some(first));
+
+        // Clearing the marker camera immediately activates `second` and moves
+        // the camera view to it.
+        app.run_op("marker.camera_clear", PropertyMap::new());
+        assert_eq!(app.scene_camera(None), Some(second));
+        assert_eq!(app.camera_view_object, Some(second));
     }
 
     #[test]
