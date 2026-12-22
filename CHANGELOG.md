@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-22
+
 ### Fixed
 
 - **Active Camera Switching & Timeline Marker Override (`shell.rs`, `main.rs`, `marker.rs`, `document.rs`, `en.ftl`, `ko.ftl`)**:
@@ -1928,7 +1930,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.27.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.27.1...HEAD
+[0.27.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.27.1
 [0.27.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.27.0
 [0.26.10]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.10
 [0.26.9]: https://github.com/MinaryHub/Kreate/releases/tag/v0.26.9
