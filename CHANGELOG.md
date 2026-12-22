@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.27.3] - 2026-12-22
+
 ### Fixed
 
 - **Relations `Clear Parent` Button (`shell.rs`)**:
@@ -1949,7 +1951,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.27.2...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.27.3...HEAD
+[0.27.3]: https://github.com/MinaryHub/Kreate/releases/tag/v0.27.3
 [0.27.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.27.2
 [0.27.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.27.1
 [0.27.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.27.0
