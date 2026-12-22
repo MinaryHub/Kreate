@@ -10,6 +10,14 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Relations `Clear Parent` Button (`shell.rs`)**:
+  - Replaced the unregistered `object.clear_parent` operator call with `object.parent` (`clear = true`), preserving world transform as the tooltip promises.
+- **Material `Quick Look` Presets (`shell.rs`)**:
+  - Fixed `material.use_nodes` passing the unknown key `"use_nodes"` instead of `"enabled": false` (which left/turned node graphs on instead of off).
+  - Replaced the unregistered `material.set` call with `material.set_properties` and fixed the mismatched parameter keys (`"base_color"` → `"color"`, `"emission_color"` → `"emission"`).
+
 ## [0.27.2] - 2026-12-22
 
 ### Fixed

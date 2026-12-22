@@ -16347,7 +16347,9 @@ fn draw_object_tab(
                             .on_hover_text(state.catalog.get("outliner-clear-parent"))
                             .clicked()
                         {
-                            state.queue.run("object.clear_parent", PropertyMap::new());
+                            let mut p = PropertyMap::new();
+                            p.set("clear", kreate_reflect::PropertyValue::Bool(true));
+                            state.queue.run("object.parent", p);
                         }
                     });
                     ui.end_row();
@@ -17524,16 +17526,16 @@ fn draw_physical_library(ui: &mut Ui, state: &mut ShellState, doc: &Document, sl
                     |state: &mut ShellState, color: [f64; 3], rough: f64, emission: f64| {
                         let mut u = PropertyMap::new();
                         u.set("slot", V::Int(slot as i64));
-                        u.set("use_nodes", V::Bool(false));
+                        u.set("enabled", V::Bool(false));
                         state.queue.run("material.use_nodes", u);
                         let mut m = PropertyMap::new();
                         m.set("slot", V::Int(slot as i64));
-                        m.set("base_color", V::Vec3(color));
+                        m.set("color", V::Vec3(color));
                         m.set("metallic", V::Float(0.0));
                         m.set("roughness", V::Float(rough));
-                        m.set("emission_color", V::Vec3(color));
+                        m.set("emission", V::Vec3(color));
                         m.set("emission_strength", V::Float(emission));
-                        state.queue.run("material.set", m);
+                        state.queue.run("material.set_properties", m);
                     };
                 let clay_label = state.catalog.get("material-preset-clay");
                 if kreate_ui::context_menu::menu_row(ui, &clay_label, "", true, true).clicked() {
