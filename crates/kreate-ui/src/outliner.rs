@@ -1081,6 +1081,7 @@ fn draw_object_row(
                             "camera",
                             kreate_reflect::PropertyValue::Text(row.name.clone()),
                         );
+                        params.set("clear_markers", kreate_reflect::PropertyValue::Bool(true));
                         queue.push(Command::RunOperator {
                             op_id: "scene.camera_set".into(),
                             params,

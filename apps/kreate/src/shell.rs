@@ -14075,9 +14075,12 @@ fn draw_active_camera_picker(ui: &mut Ui, state: &mut ShellState, doc: &Document
                     if kreate_ui::context_menu::menu_choice_row(ui, &display, is_current, false)
                         .clicked()
                     {
-                        if doc.scene_camera != Some(*cam_id) {
+                        if doc.scene_camera != Some(*cam_id) || marker_cam.is_some() {
                             let mut p = PropertyMap::new();
                             p.set("camera", kreate_reflect::PropertyValue::Text(name.clone()));
+                            if marker_cam.is_some() {
+                                p.set("clear_markers", kreate_reflect::PropertyValue::Bool(true));
+                            }
                             state.queue.run("scene.camera_set", p);
                         }
                         ui.close();
@@ -17156,13 +17159,16 @@ fn draw_camera_data(
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    !is_scene_cam,
+                    !is_effective,
                     egui::Button::new(state.catalog.get("view-camera-set-active")),
                 )
                 .clicked()
             {
                 let mut p = PropertyMap::new();
                 p.set("camera", kreate_reflect::PropertyValue::Text(obj_name));
+                if marker_cam.is_some() {
+                    p.set("clear_markers", kreate_reflect::PropertyValue::Bool(true));
+                }
                 state.queue.run("scene.camera_set", p);
             }
             if ui
@@ -17180,7 +17186,16 @@ fn draw_camera_data(
             }
         });
         if marker_cam.is_some() && marker_cam != Some(obj_id) && is_scene_cam {
-            ui.weak(state.catalog.get("camera-marker-override-hint"));
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(state.catalog.get("camera-marker-override-hint"));
+                if ui
+                    .button(state.catalog.get("op-marker-camera-clear"))
+                    .on_hover_text(state.catalog.get("op-marker-camera-clear-desc"))
+                    .clicked()
+                {
+                    state.queue.run("marker.camera_clear", PropertyMap::new());
+                }
+            });
         }
         ui.separator();
     }
@@ -27798,6 +27813,48 @@ mod mobile_layout {
             cmds.iter()
                 .any(|c| matches!(c, Command::RunOperator { op_id, .. } if op_id == "marker.camera_clear")),
             "expected marker.camera_clear command, got {cmds:?}"
+        );
+
+        // Picking Cam_B directly from the dropdown while Cam_A (Marker) overrides
+        // it must still queue scene.camera_set(Cam_B, clear_markers=true).
+        let marker_tag = state.catalog.get("camera-marker-tag");
+        let marker_label = format!("Cam_A ({marker_tag})");
+        let combo_pos = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == marker_label => Some(t.pos),
+                _ => None,
+            })
+            .next()
+            .expect("combo box displays Cam_A (Marker)")
+            + egui::vec2(12.0, 8.0);
+        let _ = step(&mut state, &doc, click_at(combo_pos));
+        let out = step(&mut state, &doc, vec![]);
+        let cam_b_pos = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == "Cam_B" => Some(t.pos),
+                _ => None,
+            })
+            .next()
+            .expect("popup displays Cam_B")
+            + egui::vec2(12.0, 8.0);
+        let _ = step(&mut state, &doc, click_at(cam_b_pos));
+        let _ = step(&mut state, &doc, vec![]);
+        let cmds = state.queue.drain();
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                Command::RunOperator { op_id, params }
+                    if op_id == "scene.camera_set"
+                        && params.get("camera")
+                            == Some(&kreate_reflect::PropertyValue::Text("Cam_B".into()))
+                        && params.get("clear_markers")
+                            == Some(&kreate_reflect::PropertyValue::Bool(true))
+            )),
+            "expected scene.camera_set(Cam_B, clear_markers=true), got {cmds:?}"
         );
     }
 }

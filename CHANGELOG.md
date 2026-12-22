@@ -10,6 +10,13 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Active Camera Switching While Timeline Marker Overrides (`marker.rs`, `shell.rs`, `outliner.rs`, `main.rs`)**:
+  - Added an optional `clear_markers` parameter (default `false`) to `scene.camera_set` so UI camera switches atomically unbind overriding timeline camera markers (keeping the markers themselves intact and undoable) and take effect immediately — even across multiple bound markers or when `doc.scene_camera` already matched the chosen camera.
+  - Updated the **Render / View Active Camera** dropdown, **Camera Data → Set Active Camera**, **Outliner → Set Active Camera**, and `view.camera_set_active` (`Ctrl+Numpad 0` / **Look Through**) to pass `clear_markers = true`.
+  - Enabled **Camera Data → Set Active Camera** whenever the camera is not the effective camera (even if it was already the overridden `scene_camera`) and added the inline **Clear Marker Camera** button next to its override hint.
+
 ## [0.27.3] - 2026-12-22
 
 ### Fixed

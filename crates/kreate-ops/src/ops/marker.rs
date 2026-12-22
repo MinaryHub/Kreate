@@ -45,6 +45,9 @@ fn whole(frame: f64) -> Option<i32> {
 pub struct SetSceneCameraParams {
     /// The camera's name; empty for the active object.
     pub camera: String,
+    /// When true, clear camera bindings on timeline markers so the chosen
+    /// camera takes effect immediately while keeping the markers themselves.
+    pub clear_markers: bool,
 }
 
 /// Ctrl+Numpad 0: the scene is seen and rendered through this camera.
@@ -73,10 +76,18 @@ impl Operator for SetSceneCamera {
                 format!("no camera called {:?}", params.camera)
             }));
         };
-        if doc.document().scene_camera == Some(camera) {
+        let has_bound_markers =
+            params.clear_markers && doc.document().markers.iter().any(|m| m.camera.is_some());
+        if doc.document().scene_camera == Some(camera) && !has_bound_markers {
             return Ok(OpResult::Cancelled);
         }
-        doc.document_mut().scene_camera = Some(camera);
+        let d = doc.document_mut();
+        d.scene_camera = Some(camera);
+        if has_bound_markers {
+            for marker in &mut d.markers {
+                marker.camera = None;
+            }
+        }
         Ok(OpResult::Finished)
     }
 }
@@ -523,5 +534,39 @@ mod tests {
         assert_eq!(doc.markers[0].name, "A");
         assert_eq!(doc.markers[0].camera, None);
         assert_eq!(doc.camera_at(1.0), Some(b));
+    }
+
+    #[test]
+    fn camera_set_with_clear_markers_unbinds_all_markers_and_keeps_them() {
+        let mut doc = Document::new();
+        let a = camera(&mut doc, "A");
+        let b = camera(&mut doc, "B");
+        run(&mut doc, "scene.camera_set", &[named("B")]).unwrap();
+        run(
+            &mut doc,
+            "marker.camera_bind",
+            &[("frame", V::Float(10.0)), named("A")],
+        )
+        .unwrap();
+        run(
+            &mut doc,
+            "marker.camera_bind",
+            &[("frame", V::Float(30.0)), named("A")],
+        )
+        .unwrap();
+        assert_eq!(doc.camera_at(1.0), Some(a));
+
+        // Even when doc.scene_camera is already B, clear_markers unbinds all
+        // marker camera overrides while keeping the markers themselves intact.
+        run(
+            &mut doc,
+            "scene.camera_set",
+            &[named("B"), ("clear_markers", V::Bool(true))],
+        )
+        .unwrap();
+        assert_eq!(doc.markers.len(), 2);
+        assert!(doc.markers.iter().all(|m| m.camera.is_none()));
+        assert_eq!(doc.camera_at(1.0), Some(b));
+        assert_eq!(doc.camera_at(30.0), Some(b));
     }
 }

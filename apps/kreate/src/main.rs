@@ -19115,10 +19115,9 @@ impl App {
                     self.status(&message);
                     return;
                 };
-                self.run_op("scene.camera_set", PropertyMap::new());
-                // Enter the effective scene camera (or switch to it if looking
-                // through a different camera) without exiting when a marker
-                // overrides the newly assigned scene camera.
+                let mut params = PropertyMap::new();
+                params.set("clear_markers", PropertyValue::Bool(true));
+                self.run_op("scene.camera_set", params);
                 let target = self.scene_camera(None);
                 if target.is_some() && self.camera_view_object != target {
                     self.toggle_camera_view();
