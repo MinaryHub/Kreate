@@ -4784,9 +4784,16 @@ fn draw_area(
                                         .stroke(egui::Stroke::new(1.0, theme.accent))
                                         .corner_radius(5);
                                         if ui.add(add_btn).clicked() {
-                                            state
-                                                .queue
-                                                .run("mesh.primitive_cube_add", PropertyMap::new());
+                                            let mut params = PropertyMap::new();
+                                            params.set(
+                                                "shape",
+                                                kreate_reflect::PropertyValue::Enum(1),
+                                            );
+                                            params.set(
+                                                "on_floor",
+                                                kreate_reflect::PropertyValue::Bool(true),
+                                            );
+                                            state.queue.run("object.add_primitive", params);
                                         }
                                         if ui.button(state.catalog.get("welcome-sample")).clicked()
                                         {

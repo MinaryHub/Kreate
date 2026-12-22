@@ -129,16 +129,6 @@ fn file_stem(started: &str) -> String {
     started.replace([' ', ':'], "-")
 }
 
-fn to_json(r: &Record) -> Value {
-    json!({
-        "started": r.started,
-        "assistant": r.assistant,
-        "document": r.document,
-        "session": r.session,
-        "messages": r.messages.iter().map(|(w, t)| json!([w, redact(t)])).collect::<Vec<_>>(),
-    })
-}
-
 fn from_json(v: &Value) -> Option<Record> {
     Some(Record {
         started: v.get("started")?.as_str()?.to_string(),
@@ -165,10 +155,25 @@ fn from_json(v: &Value) -> Option<Record> {
 /// Writes the conversation's page and, as the last one, its JSON; keeps the
 /// newest [`KEEP`] pages.
 pub fn save_in(dir: &Path, r: &Record) -> std::io::Result<PathBuf> {
+    // Redact each message once instead of twice (markdown + JSON).
+    let redacted = Record {
+        started: r.started.clone(),
+        assistant: r.assistant.clone(),
+        document: r.document.clone(),
+        session: r.session.clone(),
+        messages: r
+            .messages
+            .iter()
+            .map(|(w, t)| (w.clone(), redact(t)))
+            .collect(),
+    };
     std::fs::create_dir_all(dir)?;
-    let page = dir.join(format!("{}.md", file_stem(&r.started)));
-    std::fs::write(&page, markdown(r))?;
-    std::fs::write(dir.join("last.json"), to_json(r).to_string())?;
+    let page = dir.join(format!("{}.md", file_stem(&redacted.started)));
+    std::fs::write(&page, markdown_redacted(&redacted))?;
+    std::fs::write(
+        dir.join("last.json"),
+        to_json_redacted(&redacted).to_string(),
+    )?;
     let mut pages: Vec<PathBuf> = std::fs::read_dir(dir)?
         .flatten()
         .map(|e| e.path())
@@ -181,6 +186,123 @@ pub fn save_in(dir: &Path, r: &Record) -> std::io::Result<PathBuf> {
         }
     }
     Ok(page)
+}
+
+fn markdown_redacted(r: &Record) -> String {
+    let mut out = format!(
+        "# Kreate chat, {} UTC\n\n- Assistant: {}\n",
+        r.started, r.assistant
+    );
+    if let Some(d) = &r.document {
+        out.push_str(&format!("- Document: {d}\n"));
+    }
+    out.push('\n');
+    for (who, what) in &r.messages {
+        match who.as_str() {
+            "you" => out.push_str(&format!("**You:**\n\n{what}\n\n")),
+            "assistant" => out.push_str(&format!("**{}:**\n\n{what}\n\n", r.assistant)),
+            "tool" => out.push_str(&format!("> tool: {}\n\n", what.replace('\n', "\n> "))),
+            "error" => out.push_str(&format!("> **error:** {}\n\n", what.replace('\n', "\n> "))),
+            _ => out.push_str(&format!("*{what}*\n\n")),
+        }
+    }
+    out
+}
+
+fn to_json_redacted(r: &Record) -> Value {
+    json!({
+        "started": r.started,
+        "assistant": r.assistant,
+        "document": r.document,
+        "session": r.session,
+        "messages": r.messages.iter().map(|(w, t)| json!([w, t])).collect::<Vec<_>>(),
+    })
+}
+
+enum LogJob {
+    Save(PathBuf, Record),
+    Forget(PathBuf),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+fn log_tx(init: bool) -> Option<&'static std::sync::mpsc::Sender<LogJob>> {
+    use std::sync::{mpsc, OnceLock};
+    static TX: OnceLock<mpsc::Sender<LogJob>> = OnceLock::new();
+    if let Some(tx) = TX.get() {
+        return Some(tx);
+    }
+    if !init {
+        return None;
+    }
+    Some(TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<LogJob>();
+        let _ = std::thread::Builder::new()
+            .name("chatlog".into())
+            .spawn(move || {
+                let mut pending: Option<(PathBuf, Record)> = None;
+                let flush_pending = |pending: &mut Option<(PathBuf, Record)>| {
+                    if let Some((dir, record)) = pending.take() {
+                        if let Err(e) = save_in(&dir, &record) {
+                            tracing::warn!("cannot keep the conversation: {e}");
+                        }
+                    }
+                };
+                while let Ok(job) = rx.recv() {
+                    let mut next = Some(job);
+                    while let Some(current) = next.take() {
+                        match current {
+                            LogJob::Save(dir, record) => {
+                                if let Some((cur_dir, cur_rec)) = &pending {
+                                    if *cur_dir != dir || cur_rec.started != record.started {
+                                        flush_pending(&mut pending);
+                                    }
+                                }
+                                pending = Some((dir, record));
+                            }
+                            LogJob::Forget(dir) => {
+                                flush_pending(&mut pending);
+                                forget_last_in(&dir);
+                            }
+                            LogJob::Flush(done) => {
+                                flush_pending(&mut pending);
+                                let _ = done.send(());
+                            }
+                        }
+                        if let Ok(queued) = rx.try_recv() {
+                            next = Some(queued);
+                        }
+                    }
+                    flush_pending(&mut pending);
+                }
+            });
+        tx
+    }))
+}
+
+/// Persists `record` into `dir` on a single ordered background writer thread so
+/// long AI turns never block the UI thread on redaction, disk writes, or pruning.
+pub fn save_async(dir: PathBuf, record: Record) {
+    if let Some(tx) = log_tx(true) {
+        let _ = tx.send(LogJob::Save(dir, record));
+    }
+}
+
+/// Removes `last.json` on the same ordered background writer thread as
+/// [`save_async`], preventing a queued save from overwriting a New Chat clear.
+pub fn forget_last_in_async(dir: PathBuf) {
+    if let Some(tx) = log_tx(true) {
+        let _ = tx.send(LogJob::Forget(dir));
+    }
+}
+
+/// Waits until all queued background chat log writes and removals complete.
+pub fn flush() {
+    if let Some(tx) = log_tx(false) {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        if tx.send(LogJob::Flush(done_tx)).is_ok() {
+            let _ = done_rx.recv();
+        }
+    }
 }
 
 /// The last conversation, to show again.
@@ -276,5 +398,28 @@ mod tests {
             "the oldest went"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_async_coalesces_and_writes_latest_record() {
+        let d = dir("async");
+        let mut r = record();
+        for i in 0..5 {
+            r.messages.push(("tool".into(), format!("step {i}")));
+            save_async(d.clone(), r.clone());
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(loaded) = load_last_in(&d) {
+                if loaded.messages.last().is_some_and(|(_, t)| t == "step 4") {
+                    let _ = std::fs::remove_dir_all(&d);
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let loaded = load_last_in(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        panic!("expected step 4 to be persisted, got {loaded:?}");
     }
 }

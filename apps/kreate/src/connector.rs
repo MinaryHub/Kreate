@@ -5,6 +5,7 @@
 //! wire, and `kreate-mcp` for the tools these methods stand behind.
 
 use super::*;
+use kreate_math::DAffine3;
 
 impl App {
     /// Answers every request waiting since the last wake.
@@ -51,10 +52,133 @@ impl App {
             // What the person did since the assistant last heard, said with
             // this answer; then the mark moves past this call's own work.
             let since = self.user_changes_since_mark();
-            let mut result = self.bridge_call(&request.method, &request.params);
-            if let (Some(since), Ok(serde_json::Value::Object(o))) = (since, &mut result) {
-                o.insert("user_changes_since_your_last_call".into(), since);
+            if request.method == "render" {
+                let text = |name: &str| {
+                    request
+                        .params
+                        .get(name)
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                };
+                let Some(path) = text("path") else {
+                    finish_bridge_request(request, since, Err("`path` is required".into()));
+                    continue;
+                };
+                let number = |key: &str, default: u64| {
+                    request
+                        .params
+                        .get(key)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(default)
+                };
+                let size = (number("width", 1920) as u32, number("height", 1080) as u32);
+                let samples = number("samples", 128).clamp(1, 512) as u32;
+                let limit = std::time::Duration::from_secs(number("time_limit", 110).clamp(1, 110));
+                let camera = text("camera");
+                self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
+                self.start_bridge_render(
+                    request,
+                    since,
+                    camera.as_deref(),
+                    size,
+                    samples,
+                    std::path::PathBuf::from(path),
+                    limit,
+                );
+                continue;
             }
+            if request.method == "overlaps" {
+                match self.prepare_overlaps(&request.params) {
+                    Ok((tolerance, exact, scope, limit)) => {
+                        let doc = self.doc.clone();
+                        self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
+                        std::thread::spawn(move || {
+                            let out =
+                                overlaps_json_on(&doc, tolerance, exact, scope.as_deref(), limit);
+                            finish_bridge_request(request, since, Ok(out));
+                        });
+                    }
+                    Err(e) => finish_bridge_request(request, since, Err(e)),
+                }
+                continue;
+            }
+            if request.method == "add_asset" {
+                match self.prepare_add_asset(&request.params) {
+                    Ok((source, kind, id, resolution, location, height, waiting)) => {
+                        let folders = self.ui.asset_folders.clone();
+                        let tx = self.resolved_assets.0.clone();
+                        let wake = self.import_wake.clone();
+                        self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
+                        std::thread::spawn(move || {
+                            let entry = kreate::assets::find_now(source, kind, &folders, &id);
+                            let _ = tx.send(ResolvedAsset {
+                                request,
+                                since,
+                                resolution,
+                                location,
+                                height,
+                                waiting,
+                                entry,
+                            });
+                            if let Some(wake) = wake {
+                                wake();
+                            }
+                        });
+                    }
+                    Err(e) => finish_bridge_request(request, since, Err(e)),
+                }
+                continue;
+            }
+            if request.method == "silhouette" {
+                match self.prepare_silhouette(&request.params) {
+                    Ok((path, view, side, meshes)) => {
+                        self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
+                        std::thread::spawn(move || {
+                            let res = silhouette_json_from(&path, &view, side, meshes);
+                            finish_bridge_request(request, since, res);
+                        });
+                    }
+                    Err(e) => finish_bridge_request(request, since, Err(e)),
+                }
+                continue;
+            }
+            if request.method == "proportions" {
+                let meshes = self.collect_mesh_snapshot(&request.params);
+                self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
+                std::thread::spawn(move || {
+                    let res = proportions_json_from(meshes);
+                    finish_bridge_request(request, since, res);
+                });
+                continue;
+            }
+            if request.method == "analyze_mesh" {
+                match self.prepare_analyze_mesh(&request.params) {
+                    Ok((name, mesh, world)) => {
+                        self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
+                        std::thread::spawn(move || {
+                            let out = analyze_mesh_json_from(&name, &mesh, &world);
+                            finish_bridge_request(request, since, Ok(out));
+                        });
+                    }
+                    Err(e) => finish_bridge_request(request, since, Err(e)),
+                }
+                continue;
+            }
+            if request.method == "rig_check" {
+                match self.prepare_rig_check(&request.params) {
+                    Ok((rig, degrees)) => {
+                        let doc = self.doc.clone();
+                        self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
+                        std::thread::spawn(move || {
+                            let res = rig_check_json_from(&doc, rig, degrees);
+                            finish_bridge_request(request, since, res);
+                        });
+                    }
+                    Err(e) => finish_bridge_request(request, since, Err(e)),
+                }
+                continue;
+            }
+            let result = self.bridge_call(&request.method, &request.params);
             self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
             // An asset asked for with `wait` is answered when it has landed.
             let waiting = request.method == "add_asset"
@@ -64,10 +188,68 @@ impl App {
                     let id = value["id"].as_str().unwrap_or_default().to_string();
                     match self.asset_wishes.get_mut(&id) {
                         Some(wish) => wish.reply = Some(request),
-                        None => request.answer(result),
+                        None => finish_bridge_request(request, since, result),
                     }
                 }
-                _ => request.answer(result),
+                _ => finish_bridge_request(request, since, result),
+            }
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
+    /// Completes background HTTP lookups spawned for bridge `"add_asset"` calls.
+    pub(super) fn serve_resolved_assets(&mut self) {
+        let mut arrived = Vec::new();
+        while let Ok(item) = self.resolved_assets.1.try_recv() {
+            arrived.push(item);
+        }
+        if arrived.is_empty() {
+            return;
+        }
+        for item in arrived {
+            let entry = match item.entry {
+                Ok(entry) => entry,
+                Err(why) => {
+                    finish_bridge_request(item.request, item.since, Err(why));
+                    continue;
+                }
+            };
+            let Some(library) = self.assets.as_ref() else {
+                finish_bridge_request(
+                    item.request,
+                    item.since,
+                    Err("the asset library is not running".into()),
+                );
+                continue;
+            };
+            if item.waiting {
+                self.asset_wishes.insert(
+                    entry.id.clone(),
+                    ImportWish {
+                        location: item.location,
+                        height: item.height,
+                        reply: Some(item.request),
+                    },
+                );
+            } else {
+                self.asset_wishes.insert(
+                    entry.id.clone(),
+                    ImportWish {
+                        location: item.location,
+                        height: item.height,
+                        reply: None,
+                    },
+                );
+                let out = serde_json::json!({
+                    "id": entry.id,
+                    "message": format!("fetching {}; it is added when it arrives", entry.name),
+                });
+                finish_bridge_request(item.request, item.since, Ok(out));
+            }
+            if self.ui.asset_fetching.insert(entry.id.clone()) {
+                library.fetch(entry, item.resolution);
             }
         }
         if let Some(w) = &self.window {
@@ -180,72 +362,19 @@ impl App {
                     .clamp(1, 100_000) as usize;
                 self.mesh_json(&name, world, selected, faces, limit)
             }
-            "render" => {
-                let path = text("path").ok_or("`path` is required")?;
-                let number = |key: &str, default: u64| {
-                    params.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
-                };
-                let size = (number("width", 1920) as u32, number("height", 1080) as u32);
-                let samples = number("samples", 128).clamp(1, 512) as u32;
-                let limit = std::time::Duration::from_secs(number("time_limit", 110).clamp(1, 110));
-                self.render_still(
-                    text("camera").as_deref(),
-                    size,
-                    samples,
-                    std::path::Path::new(&path),
-                    limit,
-                )
-            }
+            "render" => Err(
+                "render runs asynchronously through the bridge socket; use serve_bridge or action=render.image"
+                    .into(),
+            ),
             "overlaps" => {
-                let tolerance = params
-                    .get("tolerance")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.001)
-                    .max(0.0);
-                let exact = params
-                    .get("exact")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                // Only some of the objects, when asked: a big assembly's
-                // every pair took longer than the bridge waits.
-                let named: Vec<String> = params
-                    .get("objects")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let selected = params
-                    .get("selected")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                let scope: Option<Vec<kreate_scene::ObjectId>> = if !named.is_empty() {
-                    let mut ids = Vec::new();
-                    for name in &named {
-                        let id = self
-                            .doc
-                            .objects()
-                            .find(|(_, o)| o.name == *name)
-                            .map(|(id, _)| id)
-                            .ok_or_else(|| format!("no object called {name:?}"))?;
-                        ids.push(id);
-                    }
-                    Some(ids)
-                } else if selected {
-                    Some(self.doc.selection.objects.to_vec())
-                } else {
-                    None
-                };
-                let limit = std::time::Duration::from_secs(
-                    params
-                        .get("time_limit")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(60)
-                        .clamp(1, 110),
-                );
-                Ok(self.overlaps_json(tolerance, exact, scope.as_deref(), limit))
+                let (tolerance, exact, scope, limit) = self.prepare_overlaps(params)?;
+                Ok(overlaps_json_on(
+                    &self.doc,
+                    tolerance,
+                    exact,
+                    scope.as_deref(),
+                    limit,
+                ))
             }
             "operators" => match text("search").filter(|w| !w.trim().is_empty()) {
                 Some(words) => Ok(self.operators_search(&words)),
@@ -488,228 +617,21 @@ impl App {
             }
             // The model's outline against a picture's, and where they differ.
             "silhouette" => {
-                use kreate::silhouette::{compare, outline, picture_outline, Side};
-                let path = text("reference").ok_or("`reference` is the picture's path")?;
-                let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
-                let view = text("view").unwrap_or_else(|| "front".into());
-                let side = Side::from_name(&view)
-                    .ok_or("`view` is front, back, left, right (or side) or top")?;
-                let names: Option<Vec<String>> =
-                    params.get("objects").and_then(|v| v.as_array()).map(|a| {
-                        a.iter()
-                            .filter_map(|n| n.as_str().map(str::to_string))
-                            .collect()
-                    });
-                self.evaluate_scene();
-                let mut triangles = Vec::new();
-                for (id, mesh) in &self.evaluated {
-                    let Some(o) = self.doc.object(*id) else {
-                        continue;
-                    };
-                    if names.as_ref().is_some_and(|n| !n.contains(&o.name)) {
-                        continue;
-                    }
-                    let world = self.doc.world_transform(*id);
-                    let p: Vec<DVec3> = mesh
-                        .positions()
-                        .iter()
-                        .map(|q| world.transform_point3(q.as_dvec3()))
-                        .collect();
-                    for f in 0..mesh.num_faces() {
-                        let ring = mesh.face_verts(f);
-                        for i in 1..ring.len().saturating_sub(1) {
-                            triangles.push([
-                                p[ring[0] as usize],
-                                p[ring[i] as usize],
-                                p[ring[i + 1] as usize],
-                            ]);
-                        }
-                    }
-                }
-                if triangles.is_empty() {
-                    return Err("no mesh to outline".into());
-                }
-                let (model, plane) = outline(&triangles, side).ok_or("the model has no extent")?;
-                // A difference is put at the model's middle depth.
-                let (lo, hi) = triangles.iter().flatten().fold(
-                    (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)),
-                    |(lo, hi), p| (lo.min(*p), hi.max(*p)),
-                );
-                let depth = ((lo + hi) * 0.5).dot(side.depth_axis());
-                let c = compare(&model, plane, &picture_outline(&bytes)?, side, depth)?;
-                let differences: Vec<serde_json::Value> = c
-                    .differences
-                    .iter()
-                    .map(|d| {
-                        json!({
-                            "model_has": if d.model_has_more { "more" } else { "less" },
-                            "at": d.at.map(|v| (v * 1000.0).round() / 1000.0),
-                            "share": (d.share * 1000.0).round() / 1000.0,
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "view": view,
-                    "agreement": (c.agreement * 1000.0).round() / 1000.0,
-                    "model_width_over_height": (c.model_aspect * 1000.0).round() / 1000.0,
-                    "picture_width_over_height": (c.picture_aspect * 1000.0).round() / 1000.0,
-                    "differences": differences,
-                    "png_base64": kreate::bridge::base64(&c.png),
-                }))
+                let (path, view, side, meshes) = self.prepare_silhouette(params)?;
+                silhouette_json_from(&path, &view, side, meshes)
             }
             // A standing figure against a realistic adult's proportions.
-            "proportions" => {
-                let names: Option<Vec<String>> =
-                    params.get("objects").and_then(|v| v.as_array()).map(|a| {
-                        a.iter()
-                            .filter_map(|n| n.as_str().map(str::to_string))
-                            .collect()
-                    });
-                self.evaluate_scene();
-                let mut points = Vec::new();
-                for (id, mesh) in &self.evaluated {
-                    let Some(o) = self.doc.object(*id) else {
-                        continue;
-                    };
-                    if names.as_ref().is_some_and(|n| !n.contains(&o.name)) {
-                        continue;
-                    }
-                    let world = self.doc.world_transform(*id);
-                    points.extend(
-                        mesh.positions()
-                            .iter()
-                            .map(|p| world.transform_point3(p.as_dvec3())),
-                    );
-                }
-                let measures = kreate::proportions::measure(&points);
-                if measures.is_empty() {
-                    return Err("no figure to measure".into());
-                }
-                let round = |v: f64| (v * 1000.0).round() / 1000.0;
-                Ok(json!({
-                    "standard": "a realistic adult; a stylised figure departs on purpose",
-                    "measures": measures
-                        .iter()
-                        .map(|m| json!({
-                            "name": m.name,
-                            "value": round(m.value),
-                            "usual": [m.usual.0, m.usual.1],
-                            "verdict": m.verdict(),
-                            "how": m.how,
-                        }))
-                        .collect::<Vec<_>>(),
-                }))
-            }
+            "proportions" => proportions_json_from(self.collect_mesh_snapshot(params)),
             // A mesh read for what a sculptor looks for, each with where.
             "analyze_mesh" => {
-                let id = match text("object") {
-                    Some(name) => self
-                        .doc
-                        .objects()
-                        .find(|(_, o)| o.name == name)
-                        .map(|(id, _)| id)
-                        .ok_or_else(|| format!("no object called `{name}`"))?,
-                    None => self.doc.selection.active.ok_or("nothing is active")?,
-                };
-                let object = self.doc.object(id).ok_or("no such object")?;
-                object
-                    .mesh()
-                    .ok_or_else(|| format!("`{}` is not a mesh", object.name))?;
-                let mesh = kreate_scene::modifier::shown_base(&self.doc, id)
-                    .ok_or_else(|| format!("`{}` is not a mesh", object.name))?;
-                let r = kreate::meshcheck::analyze(&mesh, &self.doc.world_transform(id));
-                let spots = |list: &[kreate::meshcheck::Spot]| -> Vec<serde_json::Value> {
-                    list.iter()
-                        .map(|s| {
-                            json!({
-                                "at": s.at,
-                                "count": s.count,
-                                "worst": (s.worst * 100.0).round() / 100.0,
-                            })
-                        })
-                        .collect()
-                };
-                Ok(json!({
-                    "object": object.name,
-                    "vertices": r.vertices,
-                    "faces": { "triangles": r.triangles, "quads": r.quads, "ngons": r.ngons },
-                    "typical_edge_m": r.edge_length,
-                    "open_edges": spots(&r.open_edges),
-                    "non_manifold_edges": spots(&r.non_manifold_edges),
-                    "degenerate_faces": r.degenerate_faces,
-                    "sliver_share": (r.sliver_share * 1000.0).round() / 1000.0,
-                    "bumpy_places": spots(&r.bumpy),
-                    "asymmetry": r.asymmetry.as_ref().map(|(mean, worst, places)| json!({
-                        "mean_edges": (mean * 100.0).round() / 100.0,
-                        "worst_edges": (worst * 100.0).round() / 100.0,
-                        "places": spots(places),
-                    })),
-                }))
+                let (name, mesh, world) = self.prepare_analyze_mesh(params)?;
+                Ok(analyze_mesh_json_from(&name, &mesh, &world))
             }
             // Every bone bent in turn and the skin measured: what is torn,
             // where, and what no bone holds.
             "rig_check" => {
-                let rig = match text("rig") {
-                    Some(name) => self
-                        .doc
-                        .objects()
-                        .find(|(_, o)| o.name == name)
-                        .map(|(id, _)| id)
-                        .ok_or_else(|| format!("no object called `{name}`"))?,
-                    None => self
-                        .doc
-                        .selection
-                        .active
-                        .filter(|id| {
-                            matches!(
-                                self.doc.object(*id).map(|o| &o.data),
-                                Some(kreate_scene::document::ObjectData::Armature(_))
-                            )
-                        })
-                        .or_else(|| {
-                            self.doc
-                                .objects()
-                                .find(|(_, o)| {
-                                    matches!(
-                                        o.data,
-                                        kreate_scene::document::ObjectData::Armature(_)
-                                    )
-                                })
-                                .map(|(id, _)| id)
-                        })
-                        .ok_or("the scene has no armature")?,
-                };
-                let degrees = params.get("angle").and_then(|v| v.as_f64()).unwrap_or(45.0);
-                let report = kreate::rigcheck::check(&self.doc, rig, degrees)?;
-                let bones: Vec<serde_json::Value> = report
-                    .bones
-                    .iter()
-                    .map(|b| {
-                        json!({
-                            "bone": b.bone,
-                            "moved_vertices": b.moved,
-                            "worst_edge_ratio": (b.worst_ratio * 1000.0).round() / 1000.0,
-                            "torn_edges": b.torn,
-                            "pinched_edges": b.pinched,
-                            "worst_at": b.worst_at,
-                        })
-                    })
-                    .collect();
-                let idle: Vec<&str> = report
-                    .bones
-                    .iter()
-                    .filter(|b| b.moved == 0)
-                    .map(|b| b.bone.as_str())
-                    .collect();
-                Ok(json!({
-                    "rig": report.rig,
-                    "meshes": report.meshes,
-                    "bent_by_degrees": degrees,
-                    "bones_worst_first": bones,
-                    "bones_moving_nothing": idle,
-                    "unweighted_vertices": report.unweighted,
-                    "unweighted_sample": report.unweighted_sample,
-                }))
+                let (rig, degrees) = self.prepare_rig_check(params)?;
+                rig_check_json_from(&self.doc, rig, degrees)
             }
             // A model made by AI, added when it arrives — as an asset is.
             "generate" => {
@@ -1503,6 +1425,235 @@ impl App {
     /// box overlap first, so what `limit` cuts off is the least of them —
     /// said as `unchecked_pairs`. Every pair of a large assembly took longer
     /// than the bridge waits, and the caller heard nothing at all.
+    fn prepare_overlaps(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<
+        (
+            f64,
+            bool,
+            Option<Vec<kreate_scene::ObjectId>>,
+            std::time::Duration,
+        ),
+        String,
+    > {
+        let tolerance = params
+            .get("tolerance")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.001)
+            .max(0.0);
+        let exact = params
+            .get("exact")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let named: Vec<String> = params
+            .get("objects")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let selected = params
+            .get("selected")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let scope: Option<Vec<kreate_scene::ObjectId>> = if !named.is_empty() {
+            let mut ids = Vec::new();
+            for name in &named {
+                let id = self
+                    .doc
+                    .objects()
+                    .find(|(_, o)| o.name == *name)
+                    .map(|(id, _)| id)
+                    .ok_or_else(|| format!("no object called {name:?}"))?;
+                ids.push(id);
+            }
+            Some(ids)
+        } else if selected {
+            Some(self.doc.selection.objects.to_vec())
+        } else {
+            None
+        };
+        let limit = std::time::Duration::from_secs(
+            params
+                .get("time_limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(60)
+                .clamp(1, 110),
+        );
+        Ok((tolerance, exact, scope, limit))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn prepare_add_asset(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<
+        (
+            kreate::assets::Source,
+            kreate::assets::Kind,
+            String,
+            &'static str,
+            Option<DVec3>,
+            Option<f64>,
+            bool,
+        ),
+        String,
+    > {
+        use kreate::assets::{Kind, Source};
+        let text = |name: &str| {
+            params
+                .get(name)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        let kind = text("kind")
+            .and_then(|k| Kind::from_tag(&k))
+            .ok_or("`kind` is model, material or hdri")?;
+        let source = Source::from_tag(&text("source").unwrap_or("polyhaven".into()))
+            .ok_or("`source` is polyhaven, ambientcg, objaverse, sketchfab, polypizza or local")?;
+        let id = text("id").ok_or("`id` is required")?;
+        let resolution = match text("resolution").as_deref() {
+            Some("2k") => "2k",
+            Some("4k") => "4k",
+            _ => "1k",
+        };
+        let point = |key: &str| -> Option<DVec3> {
+            let a = params.get(key)?.as_array()?;
+            Some(DVec3::new(
+                a.first()?.as_f64()?,
+                a.get(1)?.as_f64()?,
+                a.get(2)?.as_f64()?,
+            ))
+        };
+        let height = params
+            .get("height")
+            .and_then(|v| v.as_f64())
+            .filter(|h| *h > 0.0);
+        let waiting = params.get("wait").and_then(|v| v.as_bool()) == Some(true);
+        if self.assets.is_none() {
+            return Err("the asset library is not running".into());
+        }
+        Ok((
+            source,
+            kind,
+            id,
+            resolution,
+            point("location"),
+            height,
+            waiting,
+        ))
+    }
+
+    fn collect_mesh_snapshot(
+        &mut self,
+        params: &serde_json::Value,
+    ) -> Vec<(Arc<MeshData>, DAffine3)> {
+        let names: Option<Vec<String>> =
+            params.get("objects").and_then(|v| v.as_array()).map(|a| {
+                a.iter()
+                    .filter_map(|n| n.as_str().map(str::to_string))
+                    .collect()
+            });
+        self.evaluate_scene();
+        self.evaluated
+            .iter()
+            .filter_map(|(id, mesh)| {
+                let o = self.doc.object(*id)?;
+                if names.as_ref().is_some_and(|n| !n.contains(&o.name)) {
+                    return None;
+                }
+                Some((Arc::clone(mesh), self.doc.world_transform(*id)))
+            })
+            .collect()
+    }
+
+    fn prepare_silhouette(
+        &mut self,
+        params: &serde_json::Value,
+    ) -> Result<
+        (
+            String,
+            String,
+            kreate::silhouette::Side,
+            Vec<(Arc<MeshData>, DAffine3)>,
+        ),
+        String,
+    > {
+        use kreate::silhouette::Side;
+        let text = |name: &str| {
+            params
+                .get(name)
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        let path = text("reference").ok_or("`reference` is the picture's path")?;
+        let view = text("view").unwrap_or_else(|| "front".into());
+        let side =
+            Side::from_name(&view).ok_or("`view` is front, back, left, right (or side) or top")?;
+        let meshes = self.collect_mesh_snapshot(params);
+        Ok((path, view, side, meshes))
+    }
+
+    fn prepare_analyze_mesh(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<(String, Arc<MeshData>, DAffine3), String> {
+        let id = match params.get("object").and_then(|v| v.as_str()) {
+            Some(name) => self
+                .doc
+                .objects()
+                .find(|(_, o)| o.name == name)
+                .map(|(id, _)| id)
+                .ok_or_else(|| format!("no object called `{name}`"))?,
+            None => self.doc.selection.active.ok_or("nothing is active")?,
+        };
+        let object = self.doc.object(id).ok_or("no such object")?;
+        object
+            .mesh()
+            .ok_or_else(|| format!("`{}` is not a mesh", object.name))?;
+        let mesh = kreate_scene::modifier::shown_base(&self.doc, id)
+            .ok_or_else(|| format!("`{}` is not a mesh", object.name))?;
+        Ok((object.name.clone(), mesh, self.doc.world_transform(id)))
+    }
+
+    fn prepare_rig_check(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<(kreate_scene::ObjectId, f64), String> {
+        let rig = match params.get("rig").and_then(|v| v.as_str()) {
+            Some(name) => self
+                .doc
+                .objects()
+                .find(|(_, o)| o.name == name)
+                .map(|(id, _)| id)
+                .ok_or_else(|| format!("no object called `{name}`"))?,
+            None => self
+                .doc
+                .selection
+                .active
+                .filter(|id| {
+                    matches!(
+                        self.doc.object(*id).map(|o| &o.data),
+                        Some(kreate_scene::document::ObjectData::Armature(_))
+                    )
+                })
+                .or_else(|| {
+                    self.doc
+                        .objects()
+                        .find(|(_, o)| {
+                            matches!(o.data, kreate_scene::document::ObjectData::Armature(_))
+                        })
+                        .map(|(id, _)| id)
+                })
+                .ok_or("the scene has no armature")?,
+        };
+        let degrees = params.get("angle").and_then(|v| v.as_f64()).unwrap_or(45.0);
+        Ok((rig, degrees))
+    }
+
     pub(super) fn overlaps_json(
         &self,
         tolerance: f64,
@@ -1510,134 +1661,7 @@ impl App {
         scope: Option<&[kreate_scene::ObjectId]>,
         limit: std::time::Duration,
     ) -> serde_json::Value {
-        use serde_json::json;
-        let doc = &self.doc;
-        let started = std::time::Instant::now();
-        let boxes: Vec<_> = doc
-            .objects()
-            .filter(|(id, _)| doc.is_shown(*id) && scope.is_none_or(|s| s.contains(id)))
-            .filter_map(|(id, o)| Some((id, o.name.clone(), doc.object_world_bounds(id)?)))
-            .collect();
-        let related = |a, b| {
-            let mut up = doc.object(a).and_then(|o| o.parent);
-            while let Some(p) = up {
-                if p == b {
-                    return true;
-                }
-                up = doc.object(p).and_then(|o| o.parent);
-            }
-            false
-        };
-        let mut pairs = Vec::new();
-        let mut touching = Vec::new();
-        // The pairs whose boxes overlap, biggest overlap first.
-        let mut candidates: Vec<(usize, usize, kreate_math::DVec3)> = Vec::new();
-        for (i, (a, _, (alo, ahi))) in boxes.iter().enumerate() {
-            for (j, (b, _, (blo, bhi))) in boxes.iter().enumerate().skip(i + 1) {
-                let depth = ahi.min(*bhi) - alo.max(*blo);
-                if depth.min_element() > tolerance && !related(*a, *b) && !related(*b, *a) {
-                    candidates.push((i, j, depth));
-                }
-            }
-        }
-        candidates.sort_by(|x, y| {
-            let (vx, vy) = (x.2.element_product(), y.2.element_product());
-            vy.partial_cmp(&vx).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let mut unchecked = 0usize;
-        for (k, (i, j, depth)) in candidates.iter().enumerate() {
-            let (a, an, _) = &boxes[*i];
-            let (b, bn, _) = &boxes[*j];
-            let depth = *depth;
-            {
-                {
-                    if !exact {
-                        pairs.push(json!({ "a": an, "b": bn, "overlap": depth.to_array() }));
-                        continue;
-                    }
-                    if started.elapsed() > limit {
-                        unchecked = candidates.len() - k;
-                        break;
-                    }
-                    let mesh = |id| {
-                        doc.object(id).and_then(|o| o.mesh())?;
-                        kreate_scene::modifier::shown_base(doc, id)
-                    };
-                    let (Some(ma), Some(mb)) = (mesh(*a), mesh(*b)) else {
-                        continue;
-                    };
-                    let (ma, mb) = (&*ma, &*mb);
-                    let (wa, wb) = (doc.world_transform(*a), doc.world_transform(*b));
-                    let box_overlap = depth.to_array();
-                    // Closed parts: by the volume they share. Surfaces that
-                    // cross may only scrape — pressed together by a hair, an
-                    // import's rounding — and faces that lie in one plane fool
-                    // a surface test into calling a plain overlap one part
-                    // "inside" the other. Under a tenth of the tolerance deep
-                    // is touching; all of the smaller one shared is inside.
-                    if let Some((volume, deep)) =
-                        kreate_mesh::intersect::shared_volume(ma, wa, mb, wb)
-                    {
-                        if deep < tolerance * 0.1 {
-                            if volume > 0.0 {
-                                touching.push(json!({ "a": an, "b": bn, "depth": deep }));
-                            }
-                            continue;
-                        }
-                        let own = |m, w: kreate_math::DAffine3| {
-                            let det = w.matrix3.determinant().abs();
-                            kreate_mesh::measure::mass_properties(m, |p| p).volume.abs() * det
-                        };
-                        let (va, vb) = (own(ma, wa), own(mb, wb));
-                        let how = if volume >= va * 0.999 {
-                            format!("{an} inside {bn}")
-                        } else if volume >= vb * 0.999 {
-                            format!("{bn} inside {an}")
-                        } else {
-                            "crossing".to_string()
-                        };
-                        pairs.push(json!({
-                            "a": an, "b": bn, "contact": how,
-                            "volume": volume, "depth": deep, "box_overlap": box_overlap,
-                        }));
-                        continue;
-                    }
-                    // Open, or too big to measure: by the surfaces alone.
-                    let (ta, tb) = (
-                        kreate_mesh::intersect::world_triangles(ma, wa),
-                        kreate_mesh::intersect::world_triangles(mb, wb),
-                    );
-                    use kreate_mesh::intersect::Contact;
-                    let how = match kreate_mesh::intersect::contact(&ta, &tb) {
-                        Contact::Clear => continue,
-                        Contact::Crossing => "crossing".to_string(),
-                        Contact::Inside {
-                            first_in_second: true,
-                        } => format!("{an} inside {bn}"),
-                        Contact::Inside {
-                            first_in_second: false,
-                        } => format!("{bn} inside {an}"),
-                    };
-                    pairs.push(
-                        json!({ "a": an, "b": bn, "contact": how, "box_overlap": box_overlap }),
-                    );
-                }
-            }
-        }
-        let mut out = json!({
-            "checked": boxes.len(),
-            "pairs_tested": candidates.len() - unchecked,
-            "overlapping": pairs,
-            "touching": touching,
-        });
-        if unchecked > 0 {
-            out["unchecked_pairs"] = json!(unchecked);
-            out["note"] = json!(format!(
-                "the time limit ran out with {unchecked} pair(s) of overlapping boxes untested, the smallest overlaps; \
-                 ask again with objects=[...] or selected=true, a longer time_limit, or exact=false"
-            ));
-        }
-        out
+        overlaps_json_on(&self.doc, tolerance, exact, scope, limit)
     }
 
     /// A sketch read out: its plane, points, lines, constraints and regions,
@@ -2934,6 +2958,286 @@ pub(super) struct SceneFilter {
 impl SceneFilter {
     /// Past this many objects, an unfiltered listing is the short kind.
     pub const COMPACT_FROM: usize = 120;
+}
+
+fn overlaps_json_on(
+    doc: &Document,
+    tolerance: f64,
+    exact: bool,
+    scope: Option<&[kreate_scene::ObjectId]>,
+    limit: std::time::Duration,
+) -> serde_json::Value {
+    use serde_json::json;
+    let started = std::time::Instant::now();
+    let boxes: Vec<_> = doc
+        .objects()
+        .filter(|(id, _)| doc.is_shown(*id) && scope.is_none_or(|s| s.contains(id)))
+        .filter_map(|(id, o)| Some((id, o.name.clone(), doc.object_world_bounds(id)?)))
+        .collect();
+    let related = |a, b| {
+        let mut up = doc.object(a).and_then(|o| o.parent);
+        while let Some(p) = up {
+            if p == b {
+                return true;
+            }
+            up = doc.object(p).and_then(|o| o.parent);
+        }
+        false
+    };
+    let mut pairs = Vec::new();
+    let mut touching = Vec::new();
+    let mut candidates: Vec<(usize, usize, kreate_math::DVec3)> = Vec::new();
+    for (i, (a, _, (alo, ahi))) in boxes.iter().enumerate() {
+        for (j, (b, _, (blo, bhi))) in boxes.iter().enumerate().skip(i + 1) {
+            let depth = ahi.min(*bhi) - alo.max(*blo);
+            if depth.min_element() > tolerance && !related(*a, *b) && !related(*b, *a) {
+                candidates.push((i, j, depth));
+            }
+        }
+    }
+    candidates.sort_by(|x, y| {
+        let (vx, vy) = (x.2.element_product(), y.2.element_product());
+        vy.partial_cmp(&vx).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut unchecked = 0usize;
+    for (k, (i, j, depth)) in candidates.iter().enumerate() {
+        let (a, an, _) = &boxes[*i];
+        let (b, bn, _) = &boxes[*j];
+        let depth = *depth;
+        if !exact {
+            pairs.push(json!({ "a": an, "b": bn, "overlap": depth.to_array() }));
+            continue;
+        }
+        if started.elapsed() > limit {
+            unchecked = candidates.len() - k;
+            break;
+        }
+        let mesh = |id| {
+            doc.object(id).and_then(|o| o.mesh())?;
+            kreate_scene::modifier::shown_base(doc, id)
+        };
+        let (Some(ma), Some(mb)) = (mesh(*a), mesh(*b)) else {
+            continue;
+        };
+        let (ma, mb) = (&*ma, &*mb);
+        let (wa, wb) = (doc.world_transform(*a), doc.world_transform(*b));
+        let box_overlap = depth.to_array();
+        if let Some((volume, deep)) = kreate_mesh::intersect::shared_volume(ma, wa, mb, wb) {
+            if deep < tolerance * 0.1 {
+                if volume > 0.0 {
+                    touching.push(json!({ "a": an, "b": bn, "depth": deep }));
+                }
+                continue;
+            }
+            let own = |m, w: kreate_math::DAffine3| {
+                let det = w.matrix3.determinant().abs();
+                kreate_mesh::measure::mass_properties(m, |p| p).volume.abs() * det
+            };
+            let (va, vb) = (own(ma, wa), own(mb, wb));
+            let how = if volume >= va * 0.999 {
+                format!("{an} inside {bn}")
+            } else if volume >= vb * 0.999 {
+                format!("{bn} inside {an}")
+            } else {
+                "crossing".to_string()
+            };
+            pairs.push(json!({
+                "a": an, "b": bn, "contact": how,
+                "volume": volume, "depth": deep, "box_overlap": box_overlap,
+            }));
+            continue;
+        }
+        let (ta, tb) = (
+            kreate_mesh::intersect::world_triangles(ma, wa),
+            kreate_mesh::intersect::world_triangles(mb, wb),
+        );
+        use kreate_mesh::intersect::Contact;
+        let how = match kreate_mesh::intersect::contact(&ta, &tb) {
+            Contact::Clear => continue,
+            Contact::Crossing => "crossing".to_string(),
+            Contact::Inside {
+                first_in_second: true,
+            } => format!("{an} inside {bn}"),
+            Contact::Inside {
+                first_in_second: false,
+            } => format!("{bn} inside {an}"),
+        };
+        pairs.push(json!({ "a": an, "b": bn, "contact": how, "box_overlap": box_overlap }));
+    }
+    let mut out = json!({
+        "checked": boxes.len(),
+        "pairs_tested": candidates.len() - unchecked,
+        "overlapping": pairs,
+        "touching": touching,
+    });
+    if unchecked > 0 {
+        out["unchecked_pairs"] = json!(unchecked);
+        out["note"] = json!(format!(
+            "the time limit ran out with {unchecked} pair(s) of overlapping boxes untested, the smallest overlaps; \
+             ask again with objects=[...] or selected=true, a longer time_limit, or exact=false"
+        ));
+    }
+    out
+}
+
+fn silhouette_json_from(
+    path: &str,
+    view: &str,
+    side: kreate::silhouette::Side,
+    meshes: Vec<(Arc<MeshData>, DAffine3)>,
+) -> Result<serde_json::Value, String> {
+    use kreate::silhouette::{compare, outline, picture_outline};
+    use serde_json::json;
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let mut triangles = Vec::new();
+    for (mesh, world) in meshes {
+        let p: Vec<DVec3> = mesh
+            .positions()
+            .iter()
+            .map(|q| world.transform_point3(q.as_dvec3()))
+            .collect();
+        for f in 0..mesh.num_faces() {
+            let ring = mesh.face_verts(f);
+            for i in 1..ring.len().saturating_sub(1) {
+                triangles.push([
+                    p[ring[0] as usize],
+                    p[ring[i] as usize],
+                    p[ring[i + 1] as usize],
+                ]);
+            }
+        }
+    }
+    if triangles.is_empty() {
+        return Err("no mesh to outline".into());
+    }
+    let (model, plane) = outline(&triangles, side).ok_or("the model has no extent")?;
+    let (lo, hi) = triangles.iter().flatten().fold(
+        (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)),
+        |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+    );
+    let depth = ((lo + hi) * 0.5).dot(side.depth_axis());
+    let c = compare(&model, plane, &picture_outline(&bytes)?, side, depth)?;
+    let differences: Vec<serde_json::Value> = c
+        .differences
+        .iter()
+        .map(|d| {
+            json!({
+                "model_has": if d.model_has_more { "more" } else { "less" },
+                "at": d.at.map(|v| (v * 1000.0).round() / 1000.0),
+                "share": (d.share * 1000.0).round() / 1000.0,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "view": view,
+        "agreement": (c.agreement * 1000.0).round() / 1000.0,
+        "model_width_over_height": (c.model_aspect * 1000.0).round() / 1000.0,
+        "picture_width_over_height": (c.picture_aspect * 1000.0).round() / 1000.0,
+        "differences": differences,
+        "png_base64": kreate::bridge::base64(&c.png),
+    }))
+}
+
+fn proportions_json_from(
+    meshes: Vec<(Arc<MeshData>, DAffine3)>,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let mut points = Vec::new();
+    for (mesh, world) in meshes {
+        points.extend(
+            mesh.positions()
+                .iter()
+                .map(|p| world.transform_point3(p.as_dvec3())),
+        );
+    }
+    let measures = kreate::proportions::measure(&points);
+    if measures.is_empty() {
+        return Err("no figure to measure".into());
+    }
+    let round = |v: f64| (v * 1000.0).round() / 1000.0;
+    Ok(json!({
+        "standard": "a realistic adult; a stylised figure departs on purpose",
+        "measures": measures
+            .iter()
+            .map(|m| json!({
+                "name": m.name,
+                "value": round(m.value),
+                "usual": [m.usual.0, m.usual.1],
+                "verdict": m.verdict(),
+                "how": m.how,
+            }))
+            .collect::<Vec<_>>(),
+    }))
+}
+
+fn analyze_mesh_json_from(name: &str, mesh: &MeshData, world: &DAffine3) -> serde_json::Value {
+    use serde_json::json;
+    let r = kreate::meshcheck::analyze(mesh, world);
+    let spots = |list: &[kreate::meshcheck::Spot]| -> Vec<serde_json::Value> {
+        list.iter()
+            .map(|s| {
+                json!({
+                    "at": s.at,
+                    "count": s.count,
+                    "worst": (s.worst * 100.0).round() / 100.0,
+                })
+            })
+            .collect()
+    };
+    json!({
+        "object": name,
+        "vertices": r.vertices,
+        "faces": { "triangles": r.triangles, "quads": r.quads, "ngons": r.ngons },
+        "typical_edge_m": r.edge_length,
+        "open_edges": spots(&r.open_edges),
+        "non_manifold_edges": spots(&r.non_manifold_edges),
+        "degenerate_faces": r.degenerate_faces,
+        "sliver_share": (r.sliver_share * 1000.0).round() / 1000.0,
+        "bumpy_places": spots(&r.bumpy),
+        "asymmetry": r.asymmetry.as_ref().map(|(mean, worst, places)| json!({
+            "mean_edges": (mean * 100.0).round() / 100.0,
+            "worst_edges": (worst * 100.0).round() / 100.0,
+            "places": spots(places),
+        })),
+    })
+}
+
+fn rig_check_json_from(
+    doc: &Document,
+    rig: kreate_scene::ObjectId,
+    degrees: f64,
+) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let report = kreate::rigcheck::check(doc, rig, degrees)?;
+    let bones: Vec<serde_json::Value> = report
+        .bones
+        .iter()
+        .map(|b| {
+            json!({
+                "bone": b.bone,
+                "moved_vertices": b.moved,
+                "worst_edge_ratio": (b.worst_ratio * 1000.0).round() / 1000.0,
+                "torn_edges": b.torn,
+                "pinched_edges": b.pinched,
+                "worst_at": b.worst_at,
+            })
+        })
+        .collect();
+    let idle: Vec<&str> = report
+        .bones
+        .iter()
+        .filter(|b| b.moved == 0)
+        .map(|b| b.bone.as_str())
+        .collect();
+    Ok(json!({
+        "rig": report.rig,
+        "meshes": report.meshes,
+        "bent_by_degrees": degrees,
+        "bones_worst_first": bones,
+        "bones_moving_nothing": idle,
+        "unweighted_vertices": report.unweighted,
+        "unweighted_sample": report.unweighted_sample,
+    }))
 }
 
 #[cfg(test)]

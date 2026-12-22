@@ -10,6 +10,15 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **UI Freezes During Long AI Tasks (`render_jobs.rs`, `connector.rs`, `chatlog.rs`, `panels.rs`, `main.rs`)**:
+  - Replaced the synchronous bridge `render` loop (previously blocking the main thread up to 110 s plus synchronous OIDN denoising and PNG/thumbnail encoding) with frame-stepped `start_bridge_render` / `advance_bridge_render` / `finish_bridge_render`, offloading OIDN denoising and file output to background threads (`Esc` cancels cleanly).
+  - Moved slow bridge requests (`overlaps`, `add_asset` HTTP lookup via `serve_resolved_assets`, `silhouette`, `proportions`, `analyze_mesh`, and `rig_check`) off the UI thread onto background workers after snapshotting only the needed scene/mesh data.
+  - Added an ordered background `"chatlog"` writer thread (`save_async`, `forget_last_in_async`, and `flush`) with snapshot coalescing, New Chat ordering protection, and flush-on-quit, and skipped redundant saves/redraws in `serve_chat` when polling returns nothing or only non-log events.
+- **Outliner Empty-State `+ Add Cube` Error (`shell.rs`)**:
+  - Replaced the unregistered `mesh.primitive_cube_add` operator call with `object.add_primitive` (`shape = 1`, `on_floor = true`), matching the Add menu.
+
 ## [0.27.1] - 2026-12-22
 
 ### Fixed

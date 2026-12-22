@@ -1041,6 +1041,14 @@ struct App {
     rendering_still: bool,
     /// The render under way, F12's or Ctrl+F12's. See `RenderJob`.
     render_job: Option<RenderJob>,
+    /// A bridge `"render"` call stepped one batch per frame so the UI stays
+    /// responsive instead of blocking inside `user_event`.
+    bridge_render: Option<BridgeRender>,
+    /// Asset lookups kicked off off-thread by bridge `"add_asset"` calls.
+    resolved_assets: (
+        std::sync::mpsc::Sender<ResolvedAsset>,
+        std::sync::mpsc::Receiver<ResolvedAsset>,
+    ),
     /// The last render's picture, for View Render.
     last_render: Option<(u32, u32, Vec<u8>, String)>,
     /// The files the last render wrote, in order.
@@ -1431,6 +1439,8 @@ impl App {
             wanted_viewport: (0, 0),
             rendering_still: false,
             render_job: None,
+            bridge_render: None,
+            resolved_assets: std::sync::mpsc::channel(),
             last_render: None,
             last_render_files: Vec::new(),
             last_render_passes: None,
@@ -4021,9 +4031,7 @@ impl App {
         record.messages = messages;
         record.session = session;
         record.assistant = assistant;
-        if let Err(e) = kreate::chatlog::save_in(&dir, record) {
-            tracing::warn!("cannot keep the conversation: {e}");
-        }
+        kreate::chatlog::save_async(dir, record.clone());
     }
 
     /// The last conversation, shown again at start and carried on with the
@@ -7145,6 +7153,7 @@ impl App {
             return;
         }
         self.serve_bridge();
+        self.serve_resolved_assets();
         self.serve_assets();
         self.serve_imports();
     }
@@ -10541,7 +10550,7 @@ impl App {
                     // after a restart.
                     self.chat_record = None;
                     if let Some(dir) = kreate::chatlog::chat_dir() {
-                        kreate::chatlog::forget_last_in(&dir);
+                        kreate::chatlog::forget_last_in_async(dir);
                     }
                 }
                 Command::ChatHistory => {
@@ -11130,6 +11139,7 @@ impl App {
         // Out of a shared session first, so the others see the leaving now
         // rather than when the connection times out.
         self.collab_leave_quietly();
+        kreate::chatlog::flush();
         self.file.end_cleanly();
         event_loop.exit();
     }
@@ -18477,6 +18487,10 @@ impl App {
             self.finish_render_job("render stopped");
             return;
         }
+        if code == KeyCode::Escape && self.bridge_render.is_some() {
+            self.finish_bridge_render();
+            return;
+        }
         // The modal stack, first. §2.1 puts it at the top of the pipeline and
         // this is why: while a transform runs, `X` means "constrain to X" and
         // `Escape` means "cancel the transform" — not "delete" and not "quit".
@@ -20878,8 +20892,10 @@ impl ApplicationHandler for App {
                     self.redraw.clear();
                     self.render();
                     self.advance_render_job();
+                    self.advance_bridge_render();
                     self.denoise_still_view();
                     if self.render_job.is_some()
+                        || self.bridge_render.is_some()
                         || self
                             .gfx
                             .as_ref()
@@ -21378,6 +21394,49 @@ struct SavedView {
         bool,
     ),
     frame: f64,
+}
+
+type DenoiseOutcome = Result<(kreate_render::pathtrace::Gathered, Vec<[f32; 3]>), String>;
+
+/// An in-flight bridge `"render"` request stepped one batch per frame so the
+/// main window stays responsive.
+struct BridgeRender {
+    request: kreate::bridge::Request,
+    since: Option<serde_json::Value>,
+    object: ObjectId,
+    size: (u32, u32),
+    path: std::path::PathBuf,
+    limit: std::time::Duration,
+    started: Instant,
+    drawn: u32,
+    saved: SavedView,
+    own_filter: bool,
+    denoise_rx: Option<std::sync::mpsc::Receiver<DenoiseOutcome>>,
+    denoise_done: bool,
+    summed: u32,
+    finished: bool,
+}
+
+/// Completed background HTTP lookup for a bridge `"add_asset"` call.
+struct ResolvedAsset {
+    request: kreate::bridge::Request,
+    since: Option<serde_json::Value>,
+    resolution: &'static str,
+    location: Option<DVec3>,
+    height: Option<f64>,
+    waiting: bool,
+    entry: Result<kreate::assets::Entry, String>,
+}
+
+fn finish_bridge_request(
+    request: kreate::bridge::Request,
+    since: Option<serde_json::Value>,
+    mut result: Result<serde_json::Value, String>,
+) {
+    if let (Some(since), Ok(serde_json::Value::Object(o))) = (since, &mut result) {
+        o.insert("user_changes_since_your_last_call".into(), since);
+    }
+    request.answer(result);
 }
 
 /// How far the start-up has come, shared between the thread doing it and the
@@ -25562,6 +25621,7 @@ kreate.ops.object.add_primitive(size=2.0)" }),
             },
         ];
         first.save_chat();
+        kreate::chatlog::flush();
         let page = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -25583,6 +25643,7 @@ kreate.ops.object.add_primitive(size=2.0)" }),
 
         again.ui.queue.push(kreate_ui::Command::ChatNew);
         again.drain_ui_commands();
+        kreate::chatlog::flush();
         let mut third = app();
         third.chat = Some(kreate::claude::Chat::new(|| {}));
         third.restore_chat();

@@ -604,7 +604,12 @@ impl App {
         let mut answered = false;
         let mut failed = false;
         let provider = chat.provider();
-        for event in chat.poll() {
+        let events = chat.poll();
+        if events.is_empty() {
+            return;
+        }
+        let mut log_dirty = false;
+        for event in events {
             answered |= matches!(event, Event::Done(_));
             failed |= matches!(event, Event::Done(Some(_)));
             let (role, text) = match event {
@@ -616,8 +621,14 @@ impl App {
                     self.chat_usage = Some((input, output, cost));
                     continue;
                 }
-                Event::Session(_) | Event::Done(None) => {
+                Event::Session(_) => {
                     self.chat_streaming = false;
+                    log_dirty = true;
+                    continue;
+                }
+                Event::Done(None) => {
+                    self.chat_streaming = false;
+                    log_dirty = true;
                     continue;
                 }
                 // A streamed reply: onto the end of what it is saying, while
@@ -633,6 +644,7 @@ impl App {
                         }),
                     }
                     self.chat_streaming = true;
+                    log_dirty = true;
                     continue;
                 }
                 Event::Account(account) => {
@@ -691,16 +703,33 @@ impl App {
                 }
                 Event::SignedIn(Some(why)) => {
                     self.ui.chat_account = kreate_ui::chat::ChatAccount::Checking;
+                    log_dirty = true;
                     (ChatRole::Error, why)
                 }
-                Event::Text(text) => (ChatRole::Claude, text),
-                Event::Tool { name, detail } if detail.is_empty() => (ChatRole::Tool, name),
-                Event::Tool { name, detail } => (ChatRole::Tool, format!("{name}: {detail}")),
-                Event::ToolError(text) => (ChatRole::Error, text),
+                Event::Text(text) => {
+                    log_dirty = true;
+                    (ChatRole::Claude, text)
+                }
+                Event::Tool { name, detail } if detail.is_empty() => {
+                    log_dirty = true;
+                    (ChatRole::Tool, name)
+                }
+                Event::Tool { name, detail } => {
+                    log_dirty = true;
+                    (ChatRole::Tool, format!("{name}: {detail}"))
+                }
+                Event::ToolError(text) => {
+                    log_dirty = true;
+                    (ChatRole::Error, text)
+                }
                 Event::Done(Some(why)) if why == "stopped" => {
+                    log_dirty = true;
                     (ChatRole::Note, self.ui.catalog.get("chat-stopped"))
                 }
-                Event::Done(Some(why)) => (ChatRole::Error, why),
+                Event::Done(Some(why)) => {
+                    log_dirty = true;
+                    (ChatRole::Error, why)
+                }
             };
             self.ui.chat_log.push(ChatMessage { role, text });
             self.chat_streaming = false;
@@ -713,9 +742,10 @@ impl App {
                 .is_some_and(|s| kreate::ai_keys::key(s).is_some());
             self.note_chat_usage(failed, keyed);
         }
-        // Kept as it goes, so a crash mid-answer loses nothing said. A
-        // streamed answer is written when it settles, not each fragment.
-        if !self.chat_streaming || answered {
+        // Kept as it goes, so a crash mid-answer loses nothing said. Written
+        // off-thread and only when the log actually changed (and never on
+        // every streamed fragment).
+        if answered || (log_dirty && !self.chat_streaming) {
             self.save_chat();
         }
         if let Some(w) = &self.window {

@@ -1193,60 +1193,69 @@ impl App {
         self.redraw.set(RedrawReason::UI);
     }
 
-    /// Renders the scene through a camera at a size of its own: the rendered
-    /// shading, path traced to `samples`, with no overlays — and writes it to
-    /// `path` as a PNG. The window's own view is put back afterwards.
-    ///
-    /// The viewport is the renderer, so for the length of the render it draws
-    /// the shot at the shot's size; the panel shows it stretched meanwhile.
-    pub(super) fn render_still(
+    /// Starts a bridge `"render"` job stepped one batch per redraw so the UI
+    /// stays responsive instead of blocking the main thread for up to 110 s.
+    pub(super) fn start_bridge_render(
         &mut self,
+        request: kreate::bridge::Request,
+        since: Option<serde_json::Value>,
         camera: Option<&str>,
         (width, height): (u32, u32),
         samples: u32,
-        path: &std::path::Path,
+        path: std::path::PathBuf,
         limit: std::time::Duration,
-    ) -> Result<serde_json::Value, String> {
+    ) {
         if self.gfx.is_none() {
-            return Err("the window is not open yet".into());
+            finish_bridge_request(request, since, Err("the window is not open yet".into()));
+            return;
         }
-        let object = self
-            .scene_camera(camera)
-            .or_else(|| {
-                if camera.is_none() {
-                    self.align_or_create_camera_to_view()
-                } else {
-                    None
-                }
-            })
-            .ok_or(match camera {
+        if self.render_job.is_some() || self.bridge_render.is_some() {
+            finish_bridge_request(
+                request,
+                since,
+                Err("a render is already running; wait for it to finish".into()),
+            );
+            return;
+        }
+        let Some(object) = self.scene_camera(camera).or_else(|| {
+            if camera.is_none() {
+                self.align_or_create_camera_to_view()
+            } else {
+                None
+            }
+        }) else {
+            let err = match camera {
                 Some(n) => format!("no camera called {n:?}"),
                 None => "the scene has no camera; add one with object.add_camera".to_string(),
-            })?;
-        let size = (width.clamp(16, 8192), height.clamp(16, 8192));
-
-        // Everything this changes, to put back.
-        let view = (
-            self.camera,
-            self.motion,
-            self.camera_view,
-            self.camera_view_object,
-            self.wanted_viewport,
-        );
-        let gfx = self.gfx.as_mut().expect("checked");
-        let look = {
-            let v = &gfx.viewport;
-            (
-                v.shading,
-                v.path_trace,
-                v.show_grid,
-                v.show_wireframe,
-                v.show_outline,
-                v.xray,
-                v.face_orientation,
-                v.sample_cap,
-            )
+            };
+            finish_bridge_request(request, since, Err(err));
+            return;
         };
+        let size = (width.clamp(16, 8192), height.clamp(16, 8192));
+        let gfx = self.gfx.as_mut().expect("checked");
+        let saved = SavedView {
+            camera: self.camera,
+            motion: self.motion,
+            camera_view: self.camera_view,
+            camera_view_object: self.camera_view_object,
+            wanted_viewport: self.wanted_viewport,
+            look: {
+                let v = &gfx.viewport;
+                (
+                    v.shading,
+                    v.path_trace,
+                    v.show_grid,
+                    v.show_wireframe,
+                    v.show_outline,
+                    v.xray,
+                    v.face_orientation,
+                    v.sample_cap,
+                    v.path_trace_denoise,
+                )
+            },
+            frame: self.doc.playback.frame,
+        };
+        let own_filter = gfx.viewport.path_trace_denoise;
         {
             let v = &mut gfx.viewport;
             v.shading = kreate_render::ShadingMode::Rendered;
@@ -1261,92 +1270,146 @@ impl App {
         }
         self.rendering_still = true;
         self.capturing = true;
-
-        // One frame at the shot's size first: the lens is fitted to the
-        // aspect the target has, which is the new one only once it is there.
         self.wanted_viewport = size;
-        self.render();
-        self.motion.interrupt(&self.camera);
-        self.camera = self.view_through(object);
-        self.motion.target = self.camera;
-        self.camera_view = Some(view.0);
-        self.camera_view_object = Some(object);
+        self.bridge_render = Some(BridgeRender {
+            request,
+            since,
+            object,
+            size,
+            path,
+            limit,
+            started: Instant::now(),
+            drawn: 0,
+            saved,
+            own_filter,
+            denoise_rx: None,
+            denoise_done: false,
+            summed: 0,
+            finished: false,
+        });
+        self.redraw.set(RedrawReason::SCENE_CHANGED);
+    }
 
-        // Until the path tracer has summed the samples. It has to have the
-        // scene first, which takes a frame or a few to build; until then the
-        // view is not path traced and "not accumulating" means nothing. If it
-        // never gets one — a device without the capability — the raster
-        // picture is what there is, after a grace period.
-        let started = Instant::now();
-        let grace = std::time::Duration::from_secs(5).min(limit);
-        let mut finished = false;
-        while started.elapsed() < limit {
-            self.wanted_viewport = size;
-            self.restart_mean_if_changed();
-            self.render();
-            self.redraw.clear();
-            let Some(v) = self.gfx.as_ref().map(|g| &g.viewport) else {
-                break;
-            };
-            let traced = v.path_tracing();
-            if (traced && v.path_trace_samples() > 0 && !v.accumulating())
-                || (!traced && started.elapsed() >= grace && !v.accumulating())
-            {
-                finished = true;
-                break;
-            }
+    /// Advances an active bridge `"render"` job by one frame inside
+    /// `RedrawRequested`, offloading OIDN denoising and PNG writing to
+    /// background threads.
+    pub(super) fn advance_bridge_render(&mut self) {
+        let Some(job) = self.bridge_render.as_mut() else {
+            return;
+        };
+        job.drawn += 1;
+        // Frame 1 resizes the offscreen target; aim through the camera once the
+        // target aspect matches the requested shot size.
+        if job.drawn == 1 {
+            let object = job.object;
+            let saved_cam = job.saved.camera;
+            self.wanted_viewport = job.size;
+            self.motion.interrupt(&self.camera);
+            self.camera = self.view_through(object);
+            self.motion.target = self.camera;
+            self.camera_view = Some(saved_cam);
+            self.camera_view_object = Some(object);
+            self.redraw.set(RedrawReason::ACCUMULATE);
+            return;
         }
-        let summed = self
-            .gfx
-            .as_ref()
-            .map(|g| g.viewport.path_trace_samples())
-            .unwrap_or(0);
-        // The summed picture through Open Image Denoise, where it is
-        // installed, as a render from the Render menu goes: the view's own
-        // filter leaves most of the grain in a picture of a few hundred
-        // samples, and this is a picture someone keeps.
-        let own_filter = self
-            .gfx
-            .as_ref()
-            .is_some_and(|g| g.viewport.path_trace_denoise);
-        if summed > 0 && own_filter && kreate_render::oidn::available() {
-            let cleaned = self.gfx.as_mut().is_some_and(|gfx| {
-                let clean = gfx
-                    .viewport
-                    .read_traced(&gfx.gpu.device, &gfx.gpu.queue)
-                    .and_then(|gathered| {
-                        let clean = kreate_render::oidn::denoise(&kreate_render::oidn::Noisy {
-                            width: gathered.width as usize,
-                            height: gathered.height as usize,
-                            color: &gathered.color,
-                            albedo: &gathered.albedo,
-                            normal: &gathered.normal,
-                        })?;
-                        Ok((gathered, clean))
-                    });
-                match clean {
-                    Ok((gathered, clean)) => {
-                        gfx.viewport.path_trace_denoise = false;
-                        gfx.viewport
-                            .show_traced_mean(&gfx.gpu.queue, &gathered, &clean);
-                        true
-                    }
-                    Err(e) => {
-                        tracing::warn!("Open Image Denoise: {e}; the view's own filter is kept");
-                        false
+        if job.drawn <= 3 {
+            self.wanted_viewport = job.size;
+            self.redraw.set(RedrawReason::ACCUMULATE);
+            return;
+        }
+
+        // If background OIDN denoising is in flight, poll without blocking.
+        if let Some(rx) = job.denoise_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    job.denoise_rx = None;
+                    job.denoise_done = true;
+                    match result {
+                        Ok((gathered, clean)) => {
+                            if let Some(gfx) = self.gfx.as_mut() {
+                                gfx.viewport.path_trace_denoise = false;
+                                gfx.viewport
+                                    .show_traced_mean(&gfx.gpu.queue, &gathered, &clean);
+                            }
+                            self.wanted_viewport = job.size;
+                            self.redraw.set(RedrawReason::ACCUMULATE);
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Open Image Denoise: {e}; the view's own filter is kept"
+                            );
+                        }
                     }
                 }
-            });
-            if cleaned {
-                // A frame for the cleaned picture to be shown in.
-                self.wanted_viewport = size;
-                self.render();
-                self.redraw.clear();
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.redraw.set(RedrawReason::ACCUMULATE);
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    job.denoise_rx = None;
+                    job.denoise_done = true;
+                }
             }
         }
-        let shot = self.read_target_png();
 
-        // Back as it was, whatever happened.
+        if job.denoise_done {
+            self.finish_bridge_render();
+            return;
+        }
+
+        let grace = std::time::Duration::from_secs(5).min(job.limit);
+        let timed_out = job.started.elapsed() >= job.limit;
+        let Some(v) = self.gfx.as_ref().map(|g| &g.viewport) else {
+            self.finish_bridge_render();
+            return;
+        };
+        let traced = v.path_tracing();
+        let summed = v.path_trace_samples();
+        let settled = (traced && summed > 0 && !v.accumulating())
+            || (!traced && job.started.elapsed() >= grace && !v.accumulating());
+        if !settled && !timed_out {
+            self.wanted_viewport = job.size;
+            self.redraw.set(RedrawReason::ACCUMULATE);
+            return;
+        }
+
+        job.summed = summed;
+        job.finished = settled;
+        if summed > 0 && job.own_filter && kreate_render::oidn::available() {
+            let gathered = self
+                .gfx
+                .as_ref()
+                .map(|gfx| gfx.viewport.read_traced(&gfx.gpu.device, &gfx.gpu.queue));
+            if let Some(Ok(gathered)) = gathered {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let wake = self.import_wake.clone();
+                std::thread::spawn(move || {
+                    let clean = kreate_render::oidn::denoise(&kreate_render::oidn::Noisy {
+                        width: gathered.width as usize,
+                        height: gathered.height as usize,
+                        color: &gathered.color,
+                        albedo: &gathered.albedo,
+                        normal: &gathered.normal,
+                    });
+                    let _ = tx.send(clean.map(|c| (gathered, c)));
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                });
+                job.denoise_rx = Some(rx);
+                self.redraw.set(RedrawReason::ACCUMULATE);
+                return;
+            }
+        }
+        self.finish_bridge_render();
+    }
+
+    pub(super) fn finish_bridge_render(&mut self) {
+        let Some(job) = self.bridge_render.take() else {
+            return;
+        };
+        let shot = self.read_target_png();
         self.rendering_still = false;
         self.capturing = false;
         if let Some(gfx) = self.gfx.as_mut() {
@@ -1360,39 +1423,50 @@ impl App {
                 v.xray,
                 v.face_orientation,
                 v.sample_cap,
-            ) = look;
-            v.path_trace_denoise = own_filter;
+                v.path_trace_denoise,
+            ) = job.saved.look;
             v.path_trace_noise_threshold = quiet_enough(0);
         }
-        (
-            self.camera,
-            self.motion,
-            self.camera_view,
-            self.camera_view_object,
-            self.wanted_viewport,
-        ) = view;
+        self.camera = job.saved.camera;
+        self.motion = job.saved.motion;
+        self.camera_view = job.saved.camera_view;
+        self.camera_view_object = job.saved.camera_view_object;
+        self.wanted_viewport = job.saved.wanted_viewport;
         self.redraw.set(RedrawReason::CAMERA_MOVED);
 
-        let (w, h, png) = shot?;
-        std::fs::write(path, &png).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        // A small copy to look at: the file is the render, this is for checking it.
-        let preview = image::load_from_memory(&png)
-            .map(|i| i.thumbnail(800, 800))
-            .map_err(|e| e.to_string())
-            .and_then(|i| {
-                let mut out = Vec::new();
-                i.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        let BridgeRender {
+            request,
+            since,
+            path,
+            summed,
+            finished,
+            ..
+        } = job;
+        std::thread::spawn(move || {
+            let result = (|| -> Result<serde_json::Value, String> {
+                let (w, h, png) = shot?;
+                std::fs::write(&path, &png)
+                    .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                let preview = image::load_from_memory(&png)
+                    .map(|i| i.thumbnail(800, 800))
                     .map_err(|e| e.to_string())
-                    .map(|_| out)
-            })?;
-        Ok(serde_json::json!({
-            "path": path.display().to_string(),
-            "width": w,
-            "height": h,
-            "samples": summed,
-            "finished": finished,
-            "png_base64": kreate::bridge::base64(&preview),
-        }))
+                    .and_then(|i| {
+                        let mut out = Vec::new();
+                        i.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                            .map_err(|e| e.to_string())
+                            .map(|_| out)
+                    })?;
+                Ok(serde_json::json!({
+                    "path": path.display().to_string(),
+                    "width": w,
+                    "height": h,
+                    "samples": summed,
+                    "finished": finished,
+                    "png_base64": kreate::bridge::base64(&preview),
+                }))
+            })();
+            finish_bridge_request(request, since, result);
+        });
     }
 
     /// The viewport as a PNG, once the still view has settled.
