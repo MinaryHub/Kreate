@@ -53,6 +53,34 @@ pub enum LibraryError {
     NoSuchObject { library: String, name: String },
     #[error("{name} in {library} has no mesh to link")]
     NotGeometry { library: String, name: String },
+    #[error(
+        "{path} is on another computer, and was not read again. \
+         To read links from it, add {host} to {LINK_HOSTS}"
+    )]
+    AnotherComputer { path: String, host: String },
+}
+
+/// The environment variable that names the computers whose libraries may be
+/// read when a document opens, separated by commas or semicolons.
+pub const LINK_HOSTS: &str = "KREATE_LINK_HOSTS";
+
+/// The computer a stored reference would have this one sign in to, unless the
+/// user has said it may (`allowed`, as in [`LINK_HOSTS`]).
+///
+/// Opening a document reads its links, and Windows gives the user's
+/// credentials to whichever computer a network path names: a document from a
+/// stranger could collect them by linking to its own. A library on the share
+/// the document itself is on, or on a drive letter the user mapped, is one
+/// they already reach.
+fn stranger(document_dir: &Path, library: &str, allowed: &str) -> Option<String> {
+    let host = crate::scene_file::elsewhere(document_dir, library)?;
+    let known = !host.is_empty()
+        && allowed.split([',', ';']).any(|h| {
+            h.trim()
+                .trim_matches(['\\', '/'])
+                .eq_ignore_ascii_case(&host)
+        });
+    (!known).then_some(host)
 }
 
 /// What a link asks for.
@@ -442,6 +470,9 @@ pub fn link_all(
 /// about the link, and a shot file that will not open because a prop moved on the
 /// server is a shot file nobody can rescue. The stale geometry stays, and the
 /// caller reports what could not be refreshed.
+///
+/// A library on a computer the user has not allowed is one of those, and is
+/// not so much as looked for: see [`LINK_HOSTS`].
 pub fn refresh_links(document: &mut Document, document_dir: &Path) -> Vec<LibraryError> {
     let mut problems = Vec::new();
 
@@ -473,8 +504,18 @@ pub fn refresh_links(document: &mut Document, document_dir: &Path) -> Vec<Librar
     // Libraries already reported as unreadable.
     let mut reported_libraries: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
+    let allowed = std::env::var(LINK_HOSTS).unwrap_or_default();
 
     for (id, reference) in linked {
+        if let Some(host) = stranger(document_dir, &reference.library, &allowed) {
+            if reported_libraries.insert(reference.library.clone()) {
+                problems.push(LibraryError::AnotherComputer {
+                    path: reference.library,
+                    host,
+                });
+            }
+            continue;
+        }
         let library = cache.entry(reference.library.clone()).or_insert_with(|| {
             let path = resolve_path(document_dir, &reference.library);
             std::fs::File::open(&path)
@@ -554,4 +595,23 @@ pub fn refresh_links(document: &mut Document, document_dir: &Path) -> Vec<Librar
         }
     }
     problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_computer_the_user_allowed_is_asked_for_a_library() {
+        let here = Path::new("C:/shots");
+        let on_nas = r"\\NAS\props\bolt.kreate";
+        assert_eq!(stranger(here, "props/bolt.kreate", ""), None);
+        assert_eq!(stranger(here, r"\\?\C:\props\bolt.kreate", ""), None);
+        assert_eq!(stranger(here, on_nas, "").as_deref(), Some("nas"));
+        assert_eq!(stranger(here, on_nas, "nasty").as_deref(), Some("nas"));
+        assert_eq!(stranger(here, on_nas, r"studio, \\nas"), None);
+        assert_eq!(stranger(Path::new(r"\\nas\shots"), on_nas, ""), None);
+        // One that cannot be told is not let in by an empty entry.
+        assert!(stranger(here, r"\\?\GLOBALROOT\x", ",").is_some());
+    }
 }

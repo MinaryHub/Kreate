@@ -195,7 +195,8 @@ impl Assets {
     /// `name` relative to `base`, as a path with its `.` and `..` resolved.
     fn join(base: &str, name: &str) -> String {
         let name = name.replace('\\', "/");
-        if name.contains(":/") {
+        // A drive's own path. Not a share's with a colon further in.
+        if name.contains(":/") && !name.starts_with('/') {
             return name;
         }
         // A scene on a network share is found from its two slashes; a name
@@ -3172,6 +3173,9 @@ def SkelRoot "Root"
             "//studio/tex/a.png"
         );
         assert_eq!(Assets::join(share, "//else/tex/a.png"), "/else/tex/a.png");
+        assert_eq!(Assets::join("a", "C:/tex/a.png"), "C:/tex/a.png");
+        // Nor by a drive's colon further along the name.
+        assert_eq!(Assets::join("a", "//else/c:/a.png"), "/else/c:/a.png");
         assert_eq!(Assets::join("C:/x", "//else/a.png"), "/else/a.png");
         assert_eq!(absolute("../Looks/M", "/World/Mesh"), "/World/Looks/M");
     }

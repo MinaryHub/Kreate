@@ -93,6 +93,8 @@ pub struct DocumentFile {
     replies: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     /// Last autosave failure message to surface in the UI banner.
     last_autosave_error: Option<String>,
+    /// What the links could not be read again from when it was opened.
+    link_problems: Vec<String>,
     session: Option<Session>,
     /// How long after the last change an autosave is written.
     ///
@@ -119,6 +121,7 @@ impl DocumentFile {
             autosaved_version: 0,
             replies: None,
             last_autosave_error: None,
+            link_problems: Vec::new(),
             session: Session::acquire(),
             idle_after: AUTOSAVE_IDLE,
             at_least_every: AUTOSAVE_MAX_INTERVAL,
@@ -200,8 +203,10 @@ impl DocumentFile {
         // geometry stays and the problem is reported.
         let mut document = loaded.document;
         let directory = path.parent().unwrap_or(Path::new("."));
+        let mut link_problems = Vec::new();
         for problem in kreate_io::library::refresh_links(&mut document, directory) {
             tracing::warn!(error = %problem, "a link could not be refreshed");
+            link_problems.push(problem.to_string());
         }
 
         // Read *after* refreshing, so a document whose links resolved to the
@@ -219,11 +224,18 @@ impl DocumentFile {
                 autosaved_version: version,
                 replies: None,
                 last_autosave_error: None,
+                link_problems,
                 session: Session::acquire(),
                 idle_after: AUTOSAVE_IDLE,
                 at_least_every: AUTOSAVE_MAX_INTERVAL,
             },
         ))
+    }
+
+    /// The links that show what they held when the document was last saved,
+    /// each with why.
+    pub fn link_problems(&self) -> &[String] {
+        &self.link_problems
     }
 
     /// Writes the document to `path` and adopts it as the document's home.

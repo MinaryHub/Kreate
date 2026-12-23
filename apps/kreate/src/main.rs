@@ -11276,7 +11276,14 @@ impl App {
                 }
                 self.file = file;
                 self.remember_recent(path);
-                self.status(&format!("opened {}", path.display()));
+                let opened = format!("opened {}", path.display());
+                self.status(&match self.file.link_problems() {
+                    [] => opened,
+                    [one] => format!("{opened}; {one}"),
+                    [first, rest @ ..] => {
+                        format!("{opened}; {first} (and {} more links)", rest.len())
+                    }
+                });
                 // Features a newer Kreate made, which this one keeps but
                 // cannot build: said, so a body missing a step is explained.
                 let foreign: usize = self

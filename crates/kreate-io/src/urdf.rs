@@ -425,6 +425,13 @@ pub fn resolve(filename: &str, base: &Path) -> Option<PathBuf> {
     }
     if let Some(rest) = filename.strip_prefix("package://") {
         let (package, inside) = rest.split_once('/')?;
+        // Each is joined to a folder below, which a share's path replaces.
+        if ![package, inside]
+            .iter()
+            .all(|part| crate::scene_file::stays_here(base, part))
+        {
+            return None;
+        }
         let mut roots: Vec<PathBuf> = base.ancestors().map(Path::to_path_buf).collect();
         if let Some(paths) = std::env::var_os("ROS_PACKAGE_PATH") {
             roots.extend(std::env::split_paths(&paths));
@@ -1520,5 +1527,24 @@ mod tests {
             written.files.iter().any(|(p, _)| p.ends_with(".stl")),
             "expected STL collision mesh"
         );
+    }
+
+    /// A package's path is joined to a folder, and one that begins with two
+    /// slashes takes the folder's place: the way out to another computer.
+    #[test]
+    fn a_package_does_not_lead_to_another_computer() {
+        let dir = std::env::temp_dir().join(format!("kreate-urdf-away-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("arm")).unwrap();
+        std::fs::write(dir.join("arm/link.stl"), b"solid").unwrap();
+        assert!(resolve("package://arm/link.stl", &dir).is_some());
+        // Where two slashes are one, this names the file that is there.
+        let there = dir.join("arm/link.stl").display().to_string();
+        let there = there.trim_start_matches('/');
+        assert_eq!(resolve(&format!("package://arm///{there}"), &dir), None);
+        assert_eq!(
+            resolve(r"package://arm/\\stranger.invalid\s\a.stl", &dir),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

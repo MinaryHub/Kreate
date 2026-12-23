@@ -291,18 +291,46 @@ pub(crate) fn read_beside(dir: &Path, named: &str) -> Option<Vec<u8>> {
 /// Whether a file named by a model in `dir` is on this computer, or on the
 /// computer the model is on. See [`read_beside`].
 pub(crate) fn stays_here(dir: &Path, named: &str) -> bool {
-    let host = |path: &str| -> Option<String> {
-        let path = path.replace('\\', "/");
-        let rest = path.strip_prefix("//")?;
-        Some(rest.split('/').next().unwrap_or("").to_lowercase())
-    };
-    match host(named) {
-        None => true,
-        Some(there) => {
-            !matches!(there.as_str(), "" | "?" | ".")
-                && host(&dir.to_string_lossy()).is_some_and(|here| here == there)
+    elsewhere(dir, named).is_none()
+}
+
+/// The computer a file named by something in `dir` is on, when that is
+/// neither this one nor the one `dir` is on. Empty when it cannot be told.
+pub(crate) fn elsewhere(dir: &Path, named: &str) -> Option<String> {
+    let there = host_of(named)?;
+    let known = !matches!(there.as_str(), "" | "?" | ".");
+    let same = known && host_of(&dir.to_string_lossy()).is_some_and(|here| here == there);
+    (!same).then_some(there)
+}
+
+/// The computer a path names, in any of the ways Windows takes one, and
+/// `None` for a path on this computer. `\\?\C:\a` is only a longer way to
+/// write `C:\a`, and is how Windows gives back a path it was asked to resolve;
+/// `\\?\UNC\host\a` is one for `\\host\a`.
+fn host_of(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let device = ["//?/", "//./", "/??/"]
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix));
+    let rest = match device {
+        Some(rest) => {
+            let drive = rest.as_bytes();
+            if drive.len() >= 2
+                && drive[0].is_ascii_alphabetic()
+                && drive[1] == b':'
+                && matches!(drive.get(2), None | Some(b'/'))
+            {
+                return None;
+            }
+            match rest.get(..4) {
+                Some(unc) if unc.eq_ignore_ascii_case("unc/") => &rest[4..],
+                // A device by some other name, which may lead anywhere.
+                _ => return Some(String::new()),
+            }
         }
-    }
+        None => path.strip_prefix("//")?,
+    };
+    Some(rest.split('/').next().unwrap_or("").to_lowercase())
 }
 
 /// A mesh file a robot description names, in Kreate's axes and metres. ROS
@@ -599,5 +627,22 @@ mod robots_and_stages {
         let share = Path::new(r"\\Studio\show");
         assert!(stays_here(share, r"\\studio\tex\a.png"));
         assert!(!stays_here(share, r"\\evil\tex\a.png"));
+        // The long way to write a path is the same path.
+        assert!(stays_here(here, r"\\?\C:\tex\a.png"));
+        assert!(stays_here(share, r"\\?\UNC\studio\tex\a.png"));
+        assert!(stays_here(
+            Path::new(r"\\?\UNC\studio\show"),
+            r"\\Studio\tex\a.png"
+        ));
+        for sly in [
+            r"\\.\UNC\evil\share\a.png",
+            r"\??\UNC\evil\share\a.png",
+            r"/\evil/share/a.png",
+            r"\\?\unc\evil\share\a.png",
+            r"\\?\GLOBALROOT\Device\Mup\evil\share\a.png",
+            r"\\?\C:evil",
+        ] {
+            assert!(!stays_here(here, sly), "{sly}");
+        }
     }
 }

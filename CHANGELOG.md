@@ -23,9 +23,11 @@ use; `scripts/release.sh` turns that section into the next release.
 - **A script line that sets one setting leaves the others as they are**, for render settings, curves, poses, constraints, drivers, NLA strips and dimensions, as `object.set_transform` already did.
 - **Command-line conversion** (`kreatec`) writes every format as the scene looks: modifiers applied, hidden objects left out and said so. A format it cannot write is refused rather than guessed.
 - **Bevel and Fillet** keep their full width on inward corners, round rims and plates with holes. A round that used to be refused, or came out thinner, is now made; a design that has one will rebuild with it.
+- **Links to a library on another computer** (`\\server\share`) are no longer read when a document opens, unless the document is on that computer too: the parts stay as they were saved, and the status line says so. List the computers you trust in `KREATE_LINK_HOSTS` to read them as before. Drive letters are not affected.
 
 ### Fixed
 
+- **Security**: opening a document, robot or USD scene somebody sent could make Windows sign in to a computer of their choosing, giving away the user's credentials.
 - **Saving**: an assembly's mates, grounded parts and exploded view are kept in the file. They were lost on save. What a newer Kreate wrote and this one does not know is put back too.
 - **Linked files** no longer grow each time a document with links is opened and saved, and pictures inside node groups survive linking, pasting and import.
 - **AI preview**: editing, saving, undoing or autosaving while a proposal was shown worked on the proposal instead of the document. Any of them now puts the document back first. A proposal that fails when applied says so.

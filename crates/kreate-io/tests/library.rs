@@ -351,6 +351,32 @@ fn two_missing_libraries_are_reported_separately() {
 }
 
 #[test]
+fn a_library_on_another_computer_is_not_asked_for_on_open() {
+    // Windows signs in to whichever computer a path names, so a document from
+    // a stranger must not have this one ask.
+    let dir = scratch("refresh_elsewhere");
+    let mut document = Document::new();
+    let mesh = document.add_mesh(triangle(1.0));
+    for name in ["bolt", "nut"] {
+        let mut object = Object::new(name, ObjectData::Mesh(mesh));
+        object.linkage = Linkage::Linked {
+            library: r"\\stranger.invalid\share\prop.kreate".to_string(),
+            name: name.to_string(),
+        };
+        document.add_object(object);
+    }
+    let problems = library::refresh_links(&mut document, &dir);
+    assert!(
+        matches!(
+            problems.as_slice(),
+            [library::LibraryError::AnotherComputer { host, .. }] if host == "stranger.invalid"
+        ),
+        "{problems:?}"
+    );
+    assert!(document.objects().all(|(_, o)| o.mesh() == Some(mesh)));
+}
+
+#[test]
 fn two_missing_objects_in_one_library_are_reported_separately() {
     // A missing *object* is per-object: each one is a different thing to fix,
     // and the library itself is fine.
