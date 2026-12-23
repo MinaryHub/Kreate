@@ -194,7 +194,8 @@ pub struct Assets {
 impl Assets {
     /// `name` relative to `base`, as a path with its `.` and `..` resolved.
     fn join(base: &str, name: &str) -> String {
-        let name = name.replace('\\', "/");
+        let base = &crate::scene_file::plain_path(base);
+        let name = crate::scene_file::plain_path(name);
         // A drive's own path. Not a share's with a colon further in.
         if name.contains(":/") && !name.starts_with('/') {
             return name;
@@ -259,6 +260,10 @@ impl Assets {
             // Pictures are often named from the archive's root.
             let bare = Self::join("", name);
             return zip.get(&bare).map(|b| (b.clone(), folder));
+        }
+        // Asked of the path as it came out, which is what is opened.
+        if !crate::scene_file::stays_here(std::path::Path::new(base), &path) {
+            return None;
         }
         std::fs::read(&path).ok().map(|b| (b, folder))
     }
@@ -3174,6 +3179,14 @@ def SkelRoot "Root"
         );
         assert_eq!(Assets::join(share, "//else/tex/a.png"), "/else/tex/a.png");
         assert_eq!(Assets::join("a", "C:/tex/a.png"), "C:/tex/a.png");
+        // A share written the long way is the same share, no further to climb.
+        let long = "//?/UNC/studio/show/car";
+        assert_eq!(Assets::join(long, "../a.png"), "//studio/show/a.png");
+        assert_eq!(
+            Assets::join(long, "../../../../evil/share/a.png"),
+            "//studio/show/evil/share/a.png"
+        );
+        assert_eq!(Assets::join("//?/C:/show/car", "../a.png"), "C:/show/a.png");
         // Nor by a drive's colon further along the name.
         assert_eq!(Assets::join("a", "//else/c:/a.png"), "/else/c:/a.png");
         assert_eq!(Assets::join("C:/x", "//else/a.png"), "/else/a.png");

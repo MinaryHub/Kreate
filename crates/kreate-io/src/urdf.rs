@@ -445,7 +445,8 @@ pub fn resolve(filename: &str, base: &Path) -> Option<PathBuf> {
                     .map(|_| root.join(inside))
                     .unwrap_or_default(),
             ];
-            if let Some(found) = candidates.into_iter().find(|c| c.is_file()) {
+            let here = |c: &Path| crate::scene_file::stays_here(&root, &c.to_string_lossy());
+            if let Some(found) = candidates.into_iter().find(|c| here(c) && c.is_file()) {
                 return Some(found);
             }
         }

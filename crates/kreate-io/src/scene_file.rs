@@ -297,40 +297,70 @@ pub(crate) fn stays_here(dir: &Path, named: &str) -> bool {
 /// The computer a file named by something in `dir` is on, when that is
 /// neither this one nor the one `dir` is on. Empty when it cannot be told.
 pub(crate) fn elsewhere(dir: &Path, named: &str) -> Option<String> {
+    let dir = dir.to_string_lossy();
+    // Steps up from a device path are taken by Windows, past the drive too.
+    // Not from `\\?\` itself: joining to that resolves them first.
+    let climbs = named.split(['/', '\\']).any(is_dots);
+    if climbs && is_device(&dir) && !dir.starts_with(r"\\?\") {
+        return Some(String::new());
+    }
     let there = host_of(named)?;
-    let known = !matches!(there.as_str(), "" | "?" | ".");
-    let same = known && host_of(&dir.to_string_lossy()).is_some_and(|here| here == there);
+    let same = !there.is_empty() && host_of(&dir).is_some_and(|here| here == there);
     (!same).then_some(there)
 }
 
-/// The computer a path names, in any of the ways Windows takes one, and
-/// `None` for a path on this computer. `\\?\C:\a` is only a longer way to
-/// write `C:\a`, and is how Windows gives back a path it was asked to resolve;
-/// `\\?\UNC\host\a` is one for `\\host\a`.
-fn host_of(path: &str) -> Option<String> {
+/// A path as it is written without `\\?\`, which is only a longer way to say
+/// it and is how Windows gives back a path it was asked to resolve:
+/// `C:/a` for `\\?\C:\a`, and `//host/a` for `\\?\UNC\host\a`. With forward
+/// slashes. Anything else is as it was.
+pub(crate) fn plain_path(path: &str) -> String {
     let path = path.replace('\\', "/");
-    let device = ["//?/", "//./", "/??/"]
-        .iter()
-        .find_map(|prefix| path.strip_prefix(prefix));
-    let rest = match device {
-        Some(rest) => {
-            let drive = rest.as_bytes();
-            if drive.len() >= 2
-                && drive[0].is_ascii_alphabetic()
-                && drive[1] == b':'
-                && matches!(drive.get(2), None | Some(b'/'))
-            {
-                return None;
-            }
-            match rest.get(..4) {
-                Some(unc) if unc.eq_ignore_ascii_case("unc/") => &rest[4..],
-                // A device by some other name, which may lead anywhere.
-                _ => return Some(String::new()),
-            }
-        }
-        None => path.strip_prefix("//")?,
+    let Some(rest) = path.strip_prefix("//?/") else {
+        return path;
     };
-    Some(rest.split('/').next().unwrap_or("").to_lowercase())
+    // `..` there may be a step out of the drive or the share.
+    if rest.split('/').any(is_dots) {
+        return path;
+    }
+    let drive = rest.as_bytes();
+    if drive.len() >= 2
+        && drive[0].is_ascii_alphabetic()
+        && drive[1] == b':'
+        && matches!(drive.get(2), None | Some(b'/'))
+    {
+        return rest.to_string();
+    }
+    match rest.get(..4) {
+        Some(unc) if unc.eq_ignore_ascii_case("unc/") => format!("//{}", &rest[4..]),
+        _ => path,
+    }
+}
+
+/// `.`, `..`, and what Windows may take for them once it has trimmed a name.
+fn is_dots(part: &str) -> bool {
+    part.starts_with('.') && part.chars().all(|c| c == '.' || c == ' ')
+}
+
+/// Whether a path names a device, which any other computer can be reached
+/// through.
+fn is_device(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    ["//?/", "//./", "/??/"].iter().any(|p| path.starts_with(p))
+}
+
+/// The computer a path names, in any of the ways Windows takes one: `None`
+/// for a path on this one, and empty for one that cannot be told.
+fn host_of(path: &str) -> Option<String> {
+    let path = plain_path(path);
+    if is_device(&path) {
+        return Some(String::new());
+    }
+    let mut parts = path.strip_prefix("//")?.split('/');
+    let host = parts.next().unwrap_or("");
+    if [host, parts.next().unwrap_or("")].into_iter().any(is_dots) {
+        return Some(String::new());
+    }
+    Some(host.to_lowercase())
 }
 
 /// A mesh file a robot description names, in Kreate's axes and metres. ROS
@@ -641,8 +671,23 @@ mod robots_and_stages {
             r"\\?\unc\evil\share\a.png",
             r"\\?\GLOBALROOT\Device\Mup\evil\share\a.png",
             r"\\?\C:evil",
+            r"\\.\C:\..\UNC\evil\share\a.png",
+            r"//?/C:/../UNC/evil/share/a.png",
+            r"//?/C:/.. /UNC/evil/share/a.png",
         ] {
             assert!(!stays_here(here, sly), "{sly}");
         }
+        // Nor from the share's own name up to another's.
+        for sly in [
+            r"\\.\UNC\studio\..\evil\share\a.png",
+            r"//?/UNC/studio/../evil/share/a.png",
+            r"\\studio\..\evil\share\a.png",
+        ] {
+            assert!(!stays_here(share, sly), "{sly}");
+        }
+        let up = "../../UNC/evil/share/a.png";
+        assert!(stays_here(here, up));
+        assert!(!stays_here(Path::new(r"\\.\C:\models"), up));
+        assert!(!stays_here(Path::new("//?/C:/models"), up));
     }
 }
