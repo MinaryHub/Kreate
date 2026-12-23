@@ -49,6 +49,9 @@ pub struct ModalSession {
     payload: UndoPayload,
     /// Hidden parameters at their defaults. See `HistoryEntry::quiet`.
     quiet: Vec<&'static str>,
+    /// Whether the document holds `params` now: not when the latest value was
+    /// declined or failed, which leaves the document at the original.
+    applied: bool,
 }
 
 impl ModalSession {
@@ -432,6 +435,7 @@ impl History {
                 quiet: quiet_names(info, &full),
                 params: full,
                 payload,
+                applied: true,
             })),
             Ok(_) => {
                 // Back to where it was, then say so. Same reasoning as
@@ -470,6 +474,7 @@ impl History {
         params: &PropertyMap,
     ) -> Result<(), OpError> {
         modal.before.restore(doc);
+        modal.applied = false;
         if let (Some(live), Some(saved)) = (sessions.as_deref_mut(), &modal.sessions_before) {
             for mesh_id in saved.meshes() {
                 let stale = live
@@ -506,6 +511,7 @@ impl History {
                 modal.quiet = quiet_names(info, &full);
                 modal.params = full;
                 modal.payload = payload;
+                modal.applied = true;
                 Ok(())
             }
             Ok(_) => {
@@ -529,7 +535,15 @@ impl History {
     /// One entry for the whole gesture, carrying the final parameters. A drag
     /// across two hundred frames has to undo in one step, and has to read in the
     /// history as the single thing the user did.
+    ///
+    /// No entry when the gesture ended on a value the operator turned down:
+    /// the document is at the original then, and an entry holding the last
+    /// value that worked would undo to nothing and redo into an edit the user
+    /// never kept.
     pub fn commit_modal(&mut self, modal: ModalSession) {
+        if !modal.applied {
+            return;
+        }
         self.entries.truncate(self.cursor);
         self.entries.push(HistoryEntry {
             op_id: modal.op_id,
@@ -1535,6 +1549,41 @@ mod tests {
         history.commit_modal(modal);
         assert!(history.undo(&mut doc));
         assert_eq!(doc.mesh(mesh_id).unwrap().num_faces(), 6);
+    }
+
+    #[test]
+    fn a_gesture_ending_on_a_declined_value_leaves_no_entry() {
+        let mut reg = OperatorRegistry::new();
+        crate::register_builtin(&mut reg);
+        let mut doc = Document::new();
+        let obj = doc.add_mesh_object("Cube", kreate_mesh::primitives::cube(2.0));
+        doc.selection.add(obj);
+        let mesh_id = doc.object(obj).unwrap().mesh().unwrap();
+        for e in 0..doc.mesh(mesh_id).unwrap().num_edges() {
+            kreate_mesh::selection::set_selected(
+                doc.mesh_mut(mesh_id).unwrap(),
+                kreate_mesh::Domain::Edge,
+                e,
+                true,
+            );
+        }
+        let ctx = Context {
+            mode: crate::mode::Mode::EditMesh,
+        };
+        let mut history = History::new();
+        let mut p = PropertyMap::new();
+        p.set("width", PropertyValue::Float(0.2));
+        let mut modal = history
+            .begin_modal(&reg, &mut doc, None, &ctx, "mesh.bevel", &p)
+            .unwrap()
+            .expect("bevel began");
+        // Dragged back to no bevel at all, and confirmed there.
+        p.set("width", PropertyValue::Float(0.0));
+        let _ = history.update_modal(&reg, &mut doc, None, &ctx, &mut modal, &p);
+        assert_eq!(doc.mesh(mesh_id).unwrap().num_faces(), 6);
+        history.commit_modal(modal);
+        assert_eq!(history.cursor(), 0, "nothing happened, so no step");
+        assert!(!history.undo(&mut doc));
     }
 
     #[test]

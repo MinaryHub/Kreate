@@ -117,6 +117,32 @@ fn local_for(doc: &Document, id: ObjectId, world: DAffine3) -> DTransform {
     DTransform::from_affine(above.inverse() * world)
 }
 
+/// Puts the rigid bodies the last bake plays back where it found them: a
+/// body with no keys is wherever playback last left it, and a bake begun with
+/// the playhead at the end would start with everything already on the floor.
+/// One that is not where playback put it was moved since, and starts there.
+fn to_first_frames(scene: &mut Document) {
+    let cache = scene.physics_cache.clone();
+    let frame = scene.playback.frame;
+    for track in &cache.rigid {
+        let (Some(id), Some(at), Some(first)) = (
+            scene.object_by_uid(track.object),
+            cache.index(frame, track.frames.len()),
+            track.frames.first(),
+        ) else {
+            continue;
+        };
+        if scene
+            .object(id)
+            .is_some_and(|o| o.transform == track.frames[at])
+        {
+            if let Some(o) = scene.object_untouched_mut(id) {
+                o.transform = *first;
+            }
+        }
+    }
+}
+
 /// Which simulations a bake runs: all of them, or one kind — the rest of
 /// the cache kept as it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -254,6 +280,7 @@ pub fn bake_with(
     let soft_iterations = (settings.iterations / 5).clamp(1, 20);
 
     let mut scene = doc.clone();
+    to_first_frames(&mut scene);
     scene.physics_cache = Arc::new(PhysicsCache::default());
     scene.animate(start as f64);
     let mut eval = ModifierCache::new();
@@ -513,12 +540,32 @@ pub fn bake_with(
         });
     }
 
+    // Parents before children: a body hanging from another is written back
+    // through where the simulation has that one now, since that is what it
+    // will be drawn under.
+    let depth = |mut id: ObjectId| {
+        let mut n = 0;
+        while let Some(p) = scene.object(id).and_then(|o| o.parent) {
+            (id, n) = (p, n + 1);
+        }
+        n
+    };
+    let mut order: Vec<usize> = (0..tracked.len()).collect();
+    order.sort_by_key(|i| depth(tracked[*i].object));
+
     let total = (end - start) as usize;
     for frame in start + 1..=end {
         if !progress((frame - start - 1) as usize, total) {
             return None;
         }
         scene.animate(frame as f64);
+        // A simulated body's keys are not where it is: what hangs from it
+        // hangs from where the simulation left it.
+        for t in &tracked {
+            if let (Some(o), Some(last)) = (scene.object_untouched_mut(t.object), t.frames.last()) {
+                o.transform = *last;
+            }
+        }
         // Passive bodies where their objects' keys put them, moving at the
         // speed that took them there, so what they push is pushed.
         for k in &kinematic {
@@ -543,13 +590,18 @@ pub fn bake_with(
         }
         if !tracked.is_empty() {
             world.advance(dt, substeps);
-            for t in tracked.iter_mut() {
+            for i in &order {
+                let t = &mut tracked[*i];
                 let b = &world.bodies[t.body];
                 let moved = DAffine3::from_rotation_translation(b.rot * t.turn.inverse(), b.pos)
                     * DAffine3::from_translation(-t.centre)
                     * t.world;
                 t.now = moved;
-                t.frames.push(local_for(&scene, t.object, moved));
+                let local = local_for(&scene, t.object, moved);
+                t.frames.push(local);
+                if let Some(o) = scene.object_untouched_mut(t.object) {
+                    o.transform = local;
+                }
             }
         }
         // Colliders where they are this frame: a collider that is also a
@@ -926,6 +978,78 @@ mod tests {
             (at.z - 0.5).abs() < 0.05 && (at.x - 5.0).abs() < 0.05,
             "{at:?}"
         );
+    }
+
+    #[test]
+    fn a_body_hung_from_a_falling_body_falls_as_far_and_no_further() {
+        let mut doc = Document::new();
+        short(&mut doc, 24);
+        // The child first, so its parent comes after it in the document.
+        let child = add(
+            &mut doc,
+            "Child",
+            kreate_mesh::primitives::cube(1.0),
+            DVec3::new(4.0, 0.0, 10.0),
+        );
+        let parent = add(
+            &mut doc,
+            "Parent",
+            kreate_mesh::primitives::cube(1.0),
+            DVec3::new(0.0, 0.0, 10.0),
+        );
+        let rider = add(
+            &mut doc,
+            "Rider",
+            kreate_mesh::primitives::plane(1.0),
+            DVec3::new(0.0, 0.0, 11.0),
+        );
+        doc.set_parent(child, Some(parent)).unwrap();
+        doc.set_parent(rider, Some(parent)).unwrap();
+        for id in [child, parent] {
+            doc.object_mut(id).unwrap().physics.rigid = Some(RigidBody {
+                shape: CollisionShape::Box,
+                ..RigidBody::default()
+            });
+        }
+        // What only rides on a body goes with it in the bake too: this one
+        // is let go of as it falls, so it is born where the body has got to.
+        let mut spray = crate::physics::ParticleSettings::new("Spray", ParticleKind::Emitter);
+        (spray.count, spray.frame_start, spray.frame_end) = (1, 24, 24);
+        (spray.normal_speed, spray.random_speed) = (0.0, 0.0);
+        doc.object_mut(rider).unwrap().physics.particles = vec![spray];
+        doc.physics_cache = Arc::new(bake(&doc).0);
+        doc.animate(24.0);
+        let (a, b) = (
+            doc.world_transform(parent).translation,
+            doc.world_transform(child).translation,
+        );
+        assert!(a.z < 7.0, "the parent did not fall: {a:?}");
+        assert!((a.z - b.z).abs() < 0.01, "side by side: {a:?} {b:?}");
+        let born = doc.physics_cache.particles[0].frames[23][0].position;
+        assert!(born.z.abs() < 0.2, "on its emitter: {born:?}");
+    }
+
+    #[test]
+    fn a_second_bake_starts_where_the_first_did() {
+        let mut doc = Document::new();
+        short(&mut doc, 24);
+        let cube = add(
+            &mut doc,
+            "Cube",
+            kreate_mesh::primitives::cube(1.0),
+            DVec3::new(0.0, 0.0, 10.0),
+        );
+        doc.object_mut(cube).unwrap().physics.rigid = Some(RigidBody::default());
+        let first = bake(&doc).0;
+        doc.physics_cache = Arc::new(first.clone());
+        doc.animate(24.0);
+        assert!(doc.object(cube).unwrap().transform.translation.z < 8.0);
+        assert_eq!(bake(&doc).0.rigid, first.rigid, "the playhead moved it");
+        let rigid = bake_only_with(&doc, BakeOnly::Rigid, |_, _| true).unwrap();
+        assert_eq!(rigid.0.rigid, first.rigid, "nor one kind at a time");
+        // Moved by hand since, it falls from there.
+        doc.object_mut(cube).unwrap().transform.translation.z = 20.0;
+        assert_eq!(bake(&doc).0.rigid[0].frames[0].translation.z, 20.0);
     }
 
     #[test]

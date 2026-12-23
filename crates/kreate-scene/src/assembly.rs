@@ -7,6 +7,7 @@ use kreate_math::{DAffine3, DQuat, DVec3};
 use kreate_reflect::Uid;
 
 use crate::document::{Document, ObjectId};
+use crate::modifier::{EvalCtx, ModifierCache};
 
 /// Geometric constraint between two assembly parts (`body_a` and `body_b`).
 #[derive(Clone, Debug, PartialEq)]
@@ -182,13 +183,15 @@ fn solve_linear(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
         a.swap(col, pivot);
         b.swap(col, pivot);
         let diag = a[col][col];
-        for row in (col + 1)..n {
-            let f = a[row][col] / diag;
+        let (above, below) = a.split_at_mut(col + 1);
+        let pivoted = &above[col];
+        for (row, rvec) in below.iter_mut().enumerate().map(|(i, r)| (col + 1 + i, r)) {
+            let f = rvec[col] / diag;
             if f.abs() < 1e-18 {
                 continue;
             }
-            for k in col..n {
-                a[row][k] -= f * a[col][k];
+            for (x, p) in rvec.iter_mut().zip(pivoted).skip(col) {
+                *x -= f * p;
             }
             b[row] -= f * b[col];
         }
@@ -250,8 +253,7 @@ pub fn solve_assembly(
                 converged: true,
             };
         }
-        let m = r.len();
-        // Numerical Jacobian J (m x n_vars), stored column-major for fast J^T J.
+        // Numerical Jacobian J (residuals x n_vars), stored column-major for fast J^T J.
         let mut cols: Vec<Vec<f64>> = Vec::with_capacity(n_vars);
         for &uid in &free_bodies {
             let base = poses[&uid];
@@ -273,14 +275,14 @@ pub fn solve_assembly(
         let mut jtr = vec![0.0; n_vars];
         for i in 0..n_vars {
             let mut rhs = 0.0;
-            for k in 0..m {
-                rhs -= cols[i][k] * r[k];
+            for (c, r) in cols[i].iter().zip(&r) {
+                rhs -= c * r;
             }
             jtr[i] = rhs;
             for j in i..n_vars {
                 let mut dot = 0.0;
-                for k in 0..m {
-                    dot += cols[i][k] * cols[j][k];
+                for (a, b) in cols[i].iter().zip(&cols[j]) {
+                    dot += a * b;
                 }
                 jtj[i][j] = dot;
                 jtj[j][i] = dot;
@@ -396,14 +398,16 @@ impl ExplodedState {
 /// (holding `doc.design.grounded` fixed) and writes the converged world poses
 /// back into each moving object's local transform.
 pub fn solve_document_assembly(doc: &mut Document) -> SolveReport {
-    let mates = doc.design.assembly_mates.clone();
+    let mut mates = doc.design.assembly_mates.clone();
     let grounded = doc.design.grounded.clone();
     let mut initial: HashMap<Uid, RigidPose> = HashMap::new();
+    let mut worlds: HashMap<Uid, DAffine3> = HashMap::new();
     for m in &mates {
         for uid in [m.body_a, m.body_b] {
             if let Some(id) = doc.object_by_uid(uid) {
                 initial.entry(uid).or_insert_with(|| {
                     let w = doc.world_transform(id);
+                    worlds.insert(uid, w);
                     let (_, r, t) = w.to_scale_rotation_translation();
                     RigidPose {
                         translation: t,
@@ -413,28 +417,54 @@ pub fn solve_document_assembly(doc: &mut Document) -> SolveReport {
             }
         }
     }
+    // A mate keeps its faces in each part's own space, before the part is
+    // sized; the solver only turns and moves. Each face where the part's size
+    // puts it, or a part scaled to twice its size was mated at half of it.
+    for m in &mut mates {
+        for (uid, anchor, axis) in [
+            (m.body_a, &mut m.anchor_a, &mut m.axis_a),
+            (m.body_b, &mut m.anchor_b, &mut m.axis_b),
+        ] {
+            if let (Some(w), Some(pose)) = (worlds.get(&uid), initial.get(&uid)) {
+                let back = pose.rotation.inverse();
+                *anchor = back * (w.transform_point3(*anchor) - pose.translation);
+                *axis = back * w.transform_vector3(*axis).normalize_or_zero();
+            }
+        }
+    }
     let report = solve_assembly(&initial, &grounded, &mates, 60);
-    // Apply solved world poses back into each free object's local transform.
-    for (&uid, &pose) in &report.poses {
-        if grounded.contains(&uid) {
+    // Apply solved world poses back into each object's local transform,
+    // parents before what hangs from them: mating hangs one part from the
+    // other, and a child written first was carried off with its parent after.
+    // The grounded ones too, for one hanging from a part that moved.
+    let mut order: Vec<(usize, u64, ObjectId, DAffine3)> = report
+        .poses
+        .iter()
+        .filter_map(|(uid, pose)| {
+            let id = doc.object_by_uid(*uid)?;
+            let (from, world) = (initial.get(uid)?, worlds.get(uid)?);
+            // The turn and the move alone, over the part as it was: its
+            // size, and any skew its parents give it, stay.
+            let moved = DAffine3::from_rotation_translation(pose.rotation, pose.translation)
+                * DAffine3::from_rotation_translation(from.rotation, from.translation).inverse()
+                * *world;
+            let mut depth = 0;
+            let mut above = doc.object(id)?.parent;
+            while let Some(p) = above {
+                depth += 1;
+                above = doc.object(p).and_then(|o| o.parent);
+            }
+            Some((depth, uid.raw(), id, moved))
+        })
+        .collect();
+    order.sort_by_key(|(depth, uid, _, _)| (*depth, *uid));
+    for (_, _, id, target_world) in order {
+        if doc.world_transform(id).abs_diff_eq(target_world, 1e-12) {
             continue;
         }
-        let Some(id) = doc.object_by_uid(uid) else {
-            continue;
-        };
-        let Some(obj) = doc.object(id) else {
-            continue;
-        };
-        let scale = obj.transform.scale;
-        let above = doc.world_transform(id) * obj.transform.to_affine().inverse();
-        let target_world = DAffine3::from_scale_rotation_translation(
-            scale,
-            pose.rotation.normalize(),
-            pose.translation,
-        );
-        let local = above.inverse() * target_world;
+        let local = doc.above(id).inverse() * target_world;
         let (ls, lr, lt) = local.to_scale_rotation_translation();
-        if lt.is_finite() && lr.is_finite() {
+        if lt.is_finite() && lr.is_finite() && ls.is_finite() {
             if let Some(o) = doc.object_mut(id) {
                 o.transform.translation = lt;
                 o.transform.rotation = lr.normalize();
@@ -454,11 +484,14 @@ pub struct BomRow {
     pub name: String,
     pub quantity: u32,
     pub material: String,
-    /// Bounding box dimensions `[dx, dy, dz]` in millimetres.
+    /// Bounding box dimensions `[dx, dy, dz]` in millimetres, along the
+    /// part's own axes at the size it is in the scene.
     pub size_mm: [f64; 3],
-    /// Estimated single-part volume in cubic centimetres.
+    /// Estimated single-part volume in cubic centimetres. A part with others
+    /// hanging from it is an assembly, and this is all of them and itself.
     pub volume_cm3: f64,
-    /// Estimated single-part mass in kilograms (using `doc.design.density`).
+    /// Estimated single-part mass in kilograms (using `doc.design.density`),
+    /// likewise.
     pub mass_kg: f64,
 }
 
@@ -492,6 +525,30 @@ fn has_bom_content(doc: &Document, id: ObjectId) -> bool {
         .any(|(cid, _)| has_bom_content(doc, cid))
 }
 
+/// One part's size in millimetres and volume in cubic centimetres, as the
+/// scene shows it: what its features and modifiers make, at its scale. The
+/// mesh it holds would not do — a body made from sketches holds an empty one.
+fn measured(doc: &Document, id: ObjectId, eval: &mut ModifierCache) -> ([f64; 3], f64) {
+    let Some(mesh) = eval.evaluated(doc, id, &EvalCtx::still()) else {
+        return ([0.0; 3], 0.0);
+    };
+    let b = mesh.bounds();
+    if b.is_empty() {
+        return ([0.0; 3], 0.0);
+    }
+    let w = doc.world_transform(id).matrix3;
+    let scale = DVec3::new(w.x_axis.length(), w.y_axis.length(), w.z_axis.length());
+    let size = (b.max - b.min).as_dvec3() * scale * 1000.0;
+    let volume = kreate_mesh::measure::mass_properties(&mesh, |p| p).volume * w.determinant();
+    (size.to_array(), volume.abs() * 1e6)
+}
+
+/// Whether two measured numbers are one part's, given how they were rounded
+/// on the way: a turned copy measures the same but for the last digits.
+fn same_size(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1e-3)
+}
+
 /// Builds an indented hierarchical Bill of Materials from the visible scene tree,
 /// excluding cameras, lights, sketches, and empty helper nodes.
 pub fn build_bom(doc: &Document) -> Vec<BomRow> {
@@ -500,11 +557,13 @@ pub fn build_bom(doc: &Document) -> Vec<BomRow> {
         children: &[ObjectId],
         prefix: &str,
         depth: usize,
+        eval: &mut ModifierCache,
         out: &mut Vec<BomRow>,
     ) {
-        // Group sibling leaf parts that share the same mesh and material.
+        // Group sibling leaf parts that share the same mesh and material, and
+        // are the same size: a linked copy scaled up is another part to make.
         let mut idx = 0u32;
-        let mut emitted_mesh: HashMap<(Option<Uid>, String), usize> = HashMap::new();
+        let mut emitted_mesh: Vec<(Uid, usize)> = Vec::new();
         for &id in children {
             if !has_bom_content(doc, id) {
                 continue;
@@ -523,13 +582,26 @@ pub fn build_bom(doc: &Document) -> Vec<BomRow> {
                 .map(|m| m.name.clone())
                 .unwrap_or_default();
 
+            // What this object is itself: nothing, for an empty that groups.
+            let (size_mm, volume_cm3) = if is_bom_part(doc, id) {
+                measured(doc, id, eval)
+            } else {
+                ([0.0; 3], 0.0)
+            };
+            let mass_kg = volume_cm3 * 1e-6 * doc.density_of(id).max(0.0);
+
             if kids.is_empty() {
                 let mesh_uid = obj.mesh().and_then(|m| doc.mesh_uid(m));
-                if let Some(muid) = mesh_uid {
-                    if let Some(&row_idx) = emitted_mesh.get(&(Some(muid), mat_name.clone())) {
-                        out[row_idx].quantity += 1;
-                        continue;
-                    }
+                let same = emitted_mesh.iter().find(|(uid, row)| {
+                    let row = &out[*row];
+                    Some(*uid) == mesh_uid
+                        && row.material == mat_name
+                        && same_size(row.volume_cm3, volume_cm3)
+                        && (0..3).all(|k| same_size(row.size_mm[k], size_mm[k]))
+                });
+                if let Some(&(_, row_idx)) = same {
+                    out[row_idx].quantity += 1;
+                    continue;
                 }
                 idx += 1;
                 let item_no = if prefix.is_empty() {
@@ -537,32 +609,19 @@ pub fn build_bom(doc: &Document) -> Vec<BomRow> {
                 } else {
                     format!("{prefix}.{idx}")
                 };
-                let (size_mm, volume_cm3) = obj
-                    .mesh()
-                    .and_then(|m| doc.mesh(m))
-                    .map(|mesh| {
-                        let b = mesh.bounds();
-                        let s = (b.max - b.min) * 1000.0;
-                        let vol_m3 = kreate_mesh::measure::mass_properties(mesh, |p| p)
-                            .volume
-                            .abs();
-                        ([s.x as f64, s.y as f64, s.z as f64], vol_m3 * 1e6)
-                    })
-                    .unwrap_or(([0.0; 3], 0.0));
-                let mass_kg = volume_cm3 * 1e-6 * doc.density_of(id).max(0.0);
                 let row_idx = out.len();
                 out.push(BomRow {
                     item_no,
                     depth,
                     name: obj.name.clone(),
                     quantity: 1,
-                    material: mat_name.clone(),
+                    material: mat_name,
                     size_mm,
                     volume_cm3,
                     mass_kg,
                 });
                 if let Some(muid) = mesh_uid {
-                    emitted_mesh.insert((Some(muid), mat_name), row_idx);
+                    emitted_mesh.push((muid, row_idx));
                 }
             } else {
                 idx += 1;
@@ -578,14 +637,16 @@ pub fn build_bom(doc: &Document) -> Vec<BomRow> {
                     name: obj.name.clone(),
                     quantity: 1,
                     material: mat_name,
-                    size_mm: [0.0; 3],
+                    size_mm,
                     volume_cm3: 0.0,
                     mass_kg: 0.0,
                 });
-                visit(doc, &kids, &item_no, depth + 1, out);
-                // Roll up descendant volume and mass onto the sub-assembly row.
-                let mut sub_vol = 0.0;
-                let mut sub_mass = 0.0;
+                visit(doc, &kids, &item_no, depth + 1, eval, out);
+                // Roll up descendant volume and mass onto the sub-assembly
+                // row, over its own: a plate with bolts mated to it weighs
+                // what the plate does too.
+                let mut sub_vol = volume_cm3;
+                let mut sub_mass = mass_kg;
                 for child_row in &out[sub_row_idx + 1..] {
                     if child_row.depth == depth + 1 {
                         sub_vol += child_row.volume_cm3 * child_row.quantity as f64;
@@ -604,7 +665,7 @@ pub fn build_bom(doc: &Document) -> Vec<BomRow> {
         .map(|(id, _)| id)
         .collect();
     let mut rows = Vec::new();
-    visit(doc, &roots, "", 0, &mut rows);
+    visit(doc, &roots, "", 0, &mut ModifierCache::new(), &mut rows);
     rows
 }
 
@@ -786,6 +847,141 @@ mod tests {
         assert!(
             csv.starts_with("Item,Name,Qty,Material,SizeX_mm,SizeY_mm,SizeZ_mm,Volume_cm3,Mass_kg")
         );
+    }
+
+    #[test]
+    fn a_bom_measures_what_is_shown_at_its_size_and_a_parent_weighs_itself_too() {
+        let mut doc = Document::new();
+        doc.design.density = 1000.0;
+        let m = doc.add_mesh(kreate_mesh::primitives::cube(0.1));
+        let plate = doc.add_object(crate::Object::new("Plate", crate::ObjectData::Mesh(m)));
+        doc.object_mut(plate).unwrap().transform.scale = DVec3::new(2.0, 1.0, 1.0);
+        // Two the same, one of them turned, and a linked copy half as big.
+        for (name, scale, turn) in [("Pin", 1.0, 0.0), ("Pin", 1.0, 0.7), ("Stud", 0.5, 0.0)] {
+            let id = doc.add_object(crate::Object::new(name, crate::ObjectData::Mesh(m)));
+            let o = doc.object_mut(id).unwrap();
+            o.transform.scale = DVec3::splat(scale);
+            o.transform.rotation = DQuat::from_rotation_x(turn);
+            doc.set_parent(id, Some(plate)).unwrap();
+        }
+        // A body made from features holds an empty mesh, as the operators
+        // that start one leave it.
+        let empty = doc.add_mesh(kreate_mesh::MeshData::empty());
+        let hollow = doc.add_object(crate::Object::new("Body", crate::ObjectData::Mesh(empty)));
+        doc.set_parent(hollow, Some(plate)).unwrap();
+        let bom = build_bom(&doc);
+        let names: Vec<(&str, u32)> = bom.iter().map(|r| (&*r.name, r.quantity)).collect();
+        assert_eq!(names, [("Plate", 1), ("Pin", 2), ("Stud", 1), ("Body", 1)]);
+        assert!((bom[0].size_mm[0] - 200.0).abs() < 1e-3, "{:?}", bom[0]);
+        assert!((bom[2].size_mm[0] - 50.0).abs() < 1e-3, "{:?}", bom[2]);
+        // 2 kg of plate, two pins of one, and an eighth.
+        assert!((bom[0].mass_kg - 4.125).abs() < 1e-3, "{:?}", bom[0]);
+        assert_eq!(bom[3].size_mm, [0.0; 3], "nothing, not minus infinity");
+    }
+
+    #[test]
+    fn a_bom_measures_the_body_a_sketch_makes() {
+        let mut doc = Document::new();
+        doc.design.density = 1000.0;
+        let corners = [(0.0, 0.0), (0.1, 0.0), (0.1, 0.1), (0.0, 0.1)]
+            .map(|(x, y)| kreate_math::Vec3::new(x, y, 0.0));
+        let square = kreate_mesh::MeshData::from_faces(corners.to_vec(), &[]);
+        let sketch = doc.add_mesh_object("Sketch", square);
+        doc.object_mut(sketch).unwrap().sketch_lines = vec![[0, 1], [1, 2], [2, 3], [3, 0]];
+        let held = doc.add_mesh(kreate_mesh::MeshData::empty());
+        let body = doc.add_object(crate::Object::new("Body", crate::ObjectData::Mesh(held)));
+        doc.object_mut(body).unwrap().features = vec![crate::feature::Feature {
+            sketch: doc.object_uid(sketch).unwrap(),
+            shape: crate::feature::Shape::Extrude {
+                distance: 0.2,
+                symmetric: false,
+                more: Default::default(),
+            },
+            seeds: vec![[0.05, 0.05]],
+            operation: crate::feature::Operation::Join,
+            order: 1,
+            suppressed: false,
+            name: String::new(),
+        }];
+        let bom = build_bom(&doc);
+        assert_eq!(bom.len(), 1, "{bom:?}");
+        assert!((bom[0].mass_kg - 2.0).abs() < 1e-3, "{:?}", bom[0]);
+        assert!((bom[0].size_mm[2] - 200.0).abs() < 1e-3, "{:?}", bom[0]);
+    }
+
+    /// A face-to-face mate of `a`'s bottom onto `b`'s top, cubes of side one
+    /// before they are scaled, and one that keeps their middles in line.
+    fn stacked(a: Uid, b: Uid) -> [AssemblyMate; 2] {
+        let mate = |anchor: f64, axis_a, kind| AssemblyMate {
+            body_a: a,
+            anchor_a: DVec3::new(0.0, 0.0, -anchor),
+            axis_a,
+            body_b: b,
+            anchor_b: DVec3::new(0.0, 0.0, anchor),
+            axis_b: DVec3::Z,
+            kind,
+        };
+        let planar = AssemblyMateKind::Planar {
+            offset: 0.0,
+            flip: true,
+        };
+        let inline = AssemblyMateKind::Concentric { axial_offset: None };
+        [mate(0.5, -DVec3::Z, planar), mate(0.0, DVec3::Z, inline)]
+    }
+
+    #[test]
+    fn scaled_parts_are_mated_at_the_size_they_are() {
+        let mut doc = Document::new();
+        let base = doc.add_mesh_object("Base", kreate_mesh::primitives::cube(1.0));
+        let part = doc.add_mesh_object("Part", kreate_mesh::primitives::cube(1.0));
+        doc.object_mut(base).unwrap().transform.scale = DVec3::new(1.0, 1.0, 3.0);
+        let o = doc.object_mut(part).unwrap();
+        o.transform.scale = DVec3::splat(2.0);
+        o.transform.translation = DVec3::new(0.3, -0.2, 4.0);
+        let (b, p) = (doc.object_uid(base).unwrap(), doc.object_uid(part).unwrap());
+        doc.design.grounded = vec![b];
+        doc.design.assembly_mates = stacked(p, b).to_vec();
+        let report = solve_document_assembly(&mut doc);
+        assert!(report.converged, "residual={}", report.max_residual);
+        // Half the base's three and half the part's two.
+        let t = doc.object(part).unwrap().transform;
+        assert!(
+            t.translation.distance(DVec3::new(0.0, 0.0, 2.5)) < 1e-4,
+            "{t:?}"
+        );
+        assert!(t.scale.distance(DVec3::splat(2.0)) < 1e-6, "{t:?}");
+    }
+
+    #[test]
+    fn a_tower_of_parts_hung_from_each_other_lands_where_it_was_solved() {
+        // Each part hung from the one below, as mating them leaves it, and
+        // several of them so that no order but the right one works out.
+        let mut doc = Document::new();
+        let ids: Vec<ObjectId> = (0..6)
+            .map(|i| {
+                let id = doc.add_mesh_object("Part", kreate_mesh::primitives::cube(1.0));
+                let at = DVec3::new(0.1 * i as f64, 0.0, 1.3 * i as f64);
+                doc.object_mut(id).unwrap().transform.translation = at;
+                id
+            })
+            .collect();
+        let uids: Vec<Uid> = ids.iter().map(|i| doc.object_uid(*i).unwrap()).collect();
+        doc.design.grounded = vec![uids[0]];
+        for i in 1..6 {
+            doc.set_parent(ids[i], Some(ids[i - 1])).unwrap();
+            doc.design
+                .assembly_mates
+                .extend(stacked(uids[i], uids[i - 1]));
+        }
+        let report = solve_document_assembly(&mut doc);
+        assert!(report.converged, "residual={}", report.max_residual);
+        for (i, id) in ids.iter().enumerate() {
+            let at = doc.world_transform(*id).translation;
+            assert!(
+                at.distance(DVec3::new(0.0, 0.0, i as f64)) < 1e-3,
+                "part {i} is at {at:?}"
+            );
+        }
     }
 
     #[test]

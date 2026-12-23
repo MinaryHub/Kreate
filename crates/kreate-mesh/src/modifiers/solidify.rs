@@ -117,6 +117,28 @@ pub fn solidify(input: &MeshData, params: &SolidifyParams) -> MeshData {
     let point_order: Vec<u32> = (0..n as u32).chain(0..n as u32).collect();
     super::carry_attributes(&mut out, input, &point_order, &corner_order, &face_order);
     super::gather_edges_by_pair(&mut out, input, &point_order);
+    // The inner skin faces the other way, and the rim neither: its normals are
+    // its own quads', not the sheet's.
+    let skin = input.num_corners() as usize;
+    let rim: Vec<Vec3> = (input.num_faces() * 2..out.num_faces())
+        .map(|f| {
+            let p: Vec<Vec3> = out
+                .face_verts(f)
+                .iter()
+                .map(|v| out.positions()[*v as usize])
+                .collect();
+            (p[2] - p[0]).cross(p[3] - p[1]).normalize_or_zero()
+        })
+        .collect();
+    super::turn_corner_normals(&mut out, |c, n| {
+        if c < skin {
+            n
+        } else if c < skin * 2 {
+            -n
+        } else {
+            rim[(c - skin * 2) / 4]
+        }
+    });
     out
 }
 
@@ -167,5 +189,37 @@ mod tests {
             shell.bounds().max.x > 1.05,
             "offset 1 did not grow outwards"
         );
+    }
+
+    #[test]
+    fn authored_normals_face_out_of_both_skins_and_the_rim() {
+        let mut sheet = crate::primitives::plane(2.0);
+        let corners = sheet.num_corners() as usize;
+        sheet.attributes_mut().insert(
+            crate::attribute::names::CUSTOM_NORMAL,
+            crate::attribute::Domain::Corner,
+            crate::attribute::AttrData::F32x3(std::sync::Arc::new(vec![Vec3::Z; corners])),
+        );
+        let out = solidify(&sheet, &SolidifyParams::default());
+        let normals = out
+            .attributes()
+            .get_f32x3(crate::attribute::names::CUSTOM_NORMAL)
+            .unwrap();
+        let middle = out.positions().iter().sum::<Vec3>() / out.num_verts() as f32;
+        for f in 0..out.num_faces() {
+            let ring = out.face_verts(f);
+            let centre = ring
+                .iter()
+                .map(|v| out.positions()[*v as usize])
+                .sum::<Vec3>()
+                / ring.len() as f32;
+            for c in out.face_corner_range(f) {
+                assert!(
+                    normals[c].dot(centre - middle) > 0.0,
+                    "face {f}: {:?} at {centre:?}",
+                    normals[c]
+                );
+            }
+        }
     }
 }

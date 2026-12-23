@@ -972,6 +972,31 @@ pub struct ExportTrack {
     pub scale: bool,
 }
 
+impl ExportTrack {
+    /// How long before a held key's end the key that keeps it still sits.
+    /// Well under a frame of any rate, so a player that looks at whole frames
+    /// never lands between the two.
+    const HELD_EDGE: f32 = 1e-3;
+
+    /// Its keys for a format that only draws straight lines between them: a
+    /// held one is said twice, the second time just before the next takes
+    /// over.
+    pub fn held(&self) -> Vec<(f32, kreate_math::DTransform)> {
+        let mut out = Vec::with_capacity(self.times.len() * 2);
+        for (k, (&t, &at)) in self.times.iter().zip(&self.transforms).enumerate() {
+            if self.step && k > 0 {
+                let before = self.times[k - 1];
+                let edge = t - ((t - before) * 0.5).min(Self::HELD_EDGE);
+                if edge > before && edge < t {
+                    out.push((edge, self.transforms[k - 1]));
+                }
+            }
+            out.push((t, at));
+        }
+        out
+    }
+}
+
 /// One clip on the way out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExportAnimation {
@@ -1023,6 +1048,9 @@ pub struct ExportScene<'a> {
     /// cloth baked — as their points at each frame. For a format that can
     /// say "these points, at this time" and has no rig of its own to carry.
     pub point_samples: Vec<PointSamples>,
+    /// Frames a second the scene plays at, for a format that says it beside
+    /// times in seconds. `None` for a bare mesh list.
+    pub frame_rate: Option<f64>,
 }
 
 /// One mesh node's points over time, in its own space.
@@ -1050,6 +1078,7 @@ impl<'a> ExportScene<'a> {
             skins: Vec::new(),
             morph_targets: Vec::new(),
             point_samples: Vec::new(),
+            frame_rate: None,
         }
     }
 

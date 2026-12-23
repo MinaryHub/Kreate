@@ -8,8 +8,9 @@
 //! # The rules for merging layers
 //!
 //! - A layer present in any part is present in the result. Parts that lack it
-//!   contribute the type's default rather than being dropped, because dropping
-//!   a UV set because one of five objects had none is a silent loss of work.
+//!   contribute what having none means — smooth shading, a white colour, the
+//!   type's default otherwise — rather than being dropped, because dropping a
+//!   UV set because one of five objects had none is a silent loss of work.
 //! - A layer whose *type* or *domain* disagrees between parts cannot be merged.
 //!   It is reported rather than quietly discarded — §5.6's rule that an
 //!   importer never silently drops data applies just as much here, where the
@@ -21,7 +22,17 @@
 //!   the groups would invent an equality nobody asked for.
 //! - A custom split normal is a direction, not a position: it is transformed by
 //!   the inverse-transpose, or a non-uniformly scaled join comes out shaded
-//!   wrong in a way that looks like a lighting bug.
+//!   wrong in a way that looks like a lighting bug. A shape key's offset is a
+//!   distance: it is transformed as the vertices are, less the translation,
+//!   and keeps its length.
+//! - Edge layers (creases, seams, sharp edges) go by the pair of vertices an
+//!   edge joins: the joined mesh numbers its edges afresh, so there is no
+//!   offset to place them by.
+//!
+//! A part whose transform mirrors it has its faces turned round, so that what
+//! was its outside still is.
+
+use std::collections::HashMap;
 
 use glam::{DAffine3, Mat3, Vec3};
 
@@ -72,6 +83,9 @@ pub fn join(parts: &[Part<'_>]) -> (MeshData, Report) {
     let mut face_base: Vec<usize> = Vec::with_capacity(parts.len());
     let mut corner_base: Vec<usize> = Vec::with_capacity(parts.len());
     let mut corners = 0usize;
+    // For a mirrored part, whose faces are turned round: where each of its
+    // corners is, counted from the part's first.
+    let mut turned: Vec<Option<Vec<usize>>> = Vec::with_capacity(parts.len());
 
     for part in parts {
         vert_base.push(positions.len());
@@ -85,11 +99,20 @@ pub fn join(parts: &[Part<'_>]) -> (MeshData, Report) {
                 .transform_point3(glam::DVec3::new(p.x as f64, p.y as f64, p.z as f64));
             positions.push(Vec3::new(world.x as f32, world.y as f32, world.z as f32));
         }
+        let mirrors = part.transform.matrix3.determinant() < 0.0;
+        let mut corner_at = Vec::new();
         for f in 0..part.mesh.num_faces() {
-            let ring: Vec<u32> = part.mesh.face_verts(f).iter().map(|v| v + offset).collect();
+            let mut ring: Vec<u32> = part.mesh.face_verts(f).iter().map(|v| v + offset).collect();
+            if mirrors && !ring.is_empty() {
+                // About its first corner, which stays the first.
+                let (first, n) = (corner_at.len(), ring.len());
+                ring[1..].reverse();
+                corner_at.extend((0..n).map(|i| first + (n - i) % n));
+            }
             corners += ring.len();
             faces.push(ring);
         }
+        turned.push(mirrors.then_some(corner_at));
     }
 
     let mut out = MeshData::from_faces(positions, &faces);
@@ -104,6 +127,18 @@ pub fn join(parts: &[Part<'_>]) -> (MeshData, Report) {
         }
     }
     names_seen.sort_unstable();
+    // Which edge of the result joins a pair of vertices, asked only when some
+    // part has an edge layer.
+    let pair = |a: u32, b: u32| (a.min(b), a.max(b));
+    let has_edge_layers = parts
+        .iter()
+        .any(|p| p.mesh.attributes().iter_domain(Domain::Edge).count() > 0);
+    let edge_of: HashMap<(u32, u32), usize> = if has_edge_layers {
+        let edges = out.edges().iter().enumerate();
+        edges.map(|(i, [a, b])| (pair(*a, *b), i)).collect()
+    } else {
+        HashMap::new()
+    };
 
     for name in names_seen {
         if name == names::POSITION {
@@ -115,47 +150,55 @@ pub fn join(parts: &[Part<'_>]) -> (MeshData, Report) {
         };
         let (domain, ty) = spec;
         let len = domain_len(&out, domain);
-        let mut data = AttrData::zeroed(ty, len);
+        let mut data = AttrData::absent(name, ty, len);
         let mut material_offset = 0i32;
 
         for (index, part) in parts.iter().enumerate() {
-            let base = match domain {
-                Domain::Point => vert_base[index],
-                Domain::Face => face_base[index],
-                Domain::Corner => corner_base[index],
-                // Edges are derived by `from_faces`, and their order is not the
-                // concatenation of the parts' edge orders — so an edge layer
-                // cannot be placed by an offset. Reported rather than written
-                // wrong: a seam or a crease landing on the wrong edge is worse
-                // than one that is missing and said so.
-                Domain::Edge => {
-                    if !report.conflicted.iter().any(|n| n == name) {
-                        report.conflicted.push(name.to_string());
+            // Where the part's element `i` is in the result.
+            let at = |i: usize| -> Option<usize> {
+                match domain {
+                    Domain::Point => Some(vert_base[index] + i),
+                    Domain::Face => Some(face_base[index] + i),
+                    Domain::Corner => {
+                        let i = match &turned[index] {
+                            Some(at) => *at.get(i)?,
+                            None => i,
+                        };
+                        Some(corner_base[index] + i)
                     }
-                    break;
+                    Domain::Edge => {
+                        let base = vert_base[index] as u32;
+                        let [a, b] = *part.mesh.edges().get(i)?;
+                        edge_of.get(&pair(a + base, b + base)).copied()
+                    }
                 }
             };
             let source = part.mesh.attributes().get(name);
-            let count = part_len(part.mesh, domain);
+            let count = domain_len(part.mesh, domain);
             match source {
                 Some(layer) => {
-                    place(&mut data, base, &layer.data, count, material_offset, part);
+                    place(
+                        &mut data,
+                        name,
+                        at,
+                        &layer.data,
+                        count,
+                        material_offset,
+                        part,
+                    );
                     if name == names::MATERIAL_INDEX {
                         material_offset += highest_material(&layer.data) + 1;
                     }
                 }
                 None => {
-                    // Left at the type's default. Deliberate: a mesh with no
-                    // UVs joined to one with UVs keeps the UVs and reads as
+                    // Left as the layer means where there is none. A mesh with
+                    // no UVs joined to one with UVs keeps the UVs and reads as
                     // unwrapped-at-the-origin, which is visible and fixable.
                     // Dropping the layer would lose the other mesh's work.
                 }
             }
         }
 
-        if report.conflicted.iter().any(|n| n == name) {
-            continue;
-        }
         out.attributes_mut().insert(name, domain, data);
     }
 
@@ -193,10 +236,6 @@ fn domain_len(mesh: &MeshData, domain: Domain) -> usize {
     }
 }
 
-fn part_len(mesh: &MeshData, domain: Domain) -> usize {
-    domain_len(mesh, domain)
-}
-
 /// The largest material index in a layer, or `-1` when there is none.
 fn highest_material(data: &AttrData) -> i32 {
     match data {
@@ -205,10 +244,12 @@ fn highest_material(data: &AttrData) -> i32 {
     }
 }
 
-/// Copies one part's values into the joined layer at `base`.
+/// Copies one part's values into the joined layer `name`, element `i` to
+/// `at(i)`.
 fn place(
     dst: &mut AttrData,
-    base: usize,
+    name: &str,
+    at: impl Fn(usize) -> Option<usize>,
     src: &AttrData,
     count: usize,
     material_offset: i32,
@@ -219,7 +260,7 @@ fn place(
             if let (AttrData::$variant(d), AttrData::$variant(s)) = (&mut *dst, src) {
                 let target = std::sync::Arc::make_mut(d);
                 for i in 0..count.min(s.len()) {
-                    if let Some(slot) = target.get_mut(base + i) {
+                    if let Some(slot) = at(i).and_then(|i| target.get_mut(i)) {
                         *slot = s[i];
                     }
                 }
@@ -237,27 +278,40 @@ fn place(
             if let AttrData::I32(d) = dst {
                 let target = std::sync::Arc::make_mut(d);
                 for i in 0..count.min(s.len()) {
-                    if let Some(slot) = target.get_mut(base + i) {
+                    if let Some(slot) = at(i).and_then(|i| target.get_mut(i)) {
                         *slot = s[i] + material_offset;
                     }
                 }
             }
         }
-        AttrData::F32x3(s) => {
+        // A custom split normal is a direction: the inverse-transpose, not
+        // the transform. Under a non-uniform scale the two differ, and using
+        // the wrong one comes out as shading that looks like a lighting bug
+        // rather than like bad data.
+        AttrData::F32x3(s) if name == names::CUSTOM_NORMAL => {
             if let AttrData::F32x3(d) = dst {
-                // A custom split normal is a direction: the inverse-transpose,
-                // not the transform. Under a non-uniform scale the two differ,
-                // and using the wrong one comes out as shading that looks like
-                // a lighting bug rather than like bad data.
                 let normal_matrix = normal_matrix(&part.transform);
                 let target = std::sync::Arc::make_mut(d);
                 for i in 0..count.min(s.len()) {
-                    if let Some(slot) = target.get_mut(base + i) {
+                    if let Some(slot) = at(i).and_then(|i| target.get_mut(i)) {
                         *slot = (normal_matrix * s[i]).normalize_or_zero();
                     }
                 }
             }
         }
+        // How far a vertex moves in a shape: it goes with the vertices.
+        AttrData::F32x3(s) if names::is_shape(name) => {
+            if let AttrData::F32x3(d) = dst {
+                let target = std::sync::Arc::make_mut(d);
+                for i in 0..count.min(s.len()) {
+                    if let Some(slot) = at(i).and_then(|i| target.get_mut(i)) {
+                        *slot = part.transform.transform_vector3(s[i].as_dvec3()).as_vec3();
+                    }
+                }
+            }
+        }
+        // Any other three numbers mean whatever whoever made them says.
+        AttrData::F32x3(_) => copy!(F32x3),
     }
 }
 
@@ -352,10 +406,10 @@ fn subset(whole: &MeshData, slots: &[u32], mesh: &BMesh) -> MeshData {
 
     let mut out = MeshData::from_faces(positions, &faces);
 
-    // Attributes, gathered by the index lists just built. Edge layers are
-    // dropped for the same reason a join cannot merge them: the new mesh's
-    // edges are derived by `from_faces` and are not a subset of the old ones
-    // in any order an index list can express.
+    // Attributes, gathered by the index lists just built. Edge layers by the
+    // vertices each edge joins: the new mesh's edges are derived by
+    // `from_faces` and are not a subset of the old ones in any order an index
+    // list can express.
     let vert_of: Vec<u32> = {
         let mut v = vec![0u32; positions_len(&out)];
         for (old, new) in remap.iter().enumerate() {
@@ -365,6 +419,8 @@ fn subset(whole: &MeshData, slots: &[u32], mesh: &BMesh) -> MeshData {
         }
         v
     };
+
+    crate::modifiers::gather_edges_by_pair(&mut out, whole, &vert_of);
 
     let layers: Vec<Layer> = whole.attributes().iter().cloned().collect();
     for layer in layers {
@@ -573,20 +629,153 @@ mod tests {
     }
 
     #[test]
-    fn an_edge_layer_is_reported_rather_than_placed_wrong() {
+    fn an_edge_layer_lands_on_the_edge_it_was_on() {
         // The joined mesh's edges are derived from its faces, and their order
         // is not the concatenation of the parts' edge orders — so an edge
-        // layer cannot be placed by an offset. A crease landing on the wrong
-        // edge is worse than one that is missing and said so.
+        // layer cannot be placed by an offset. A crease on the wrong edge is
+        // what that would give; this asks for the very edge, in both parts.
         let mut a = primitives::cube(2.0);
-        let edges = a.num_edges() as usize;
-        a.attributes_mut()
-            .ensure(names::CREASE, Domain::Edge, AttrType::F32, edges);
-        let b = primitives::cube(2.0);
+        let mut b = primitives::uv_sphere(1.0, 8, 4);
+        for (mesh, edge) in [(&mut a, 7usize), (&mut b, 5)] {
+            let edges = mesh.num_edges() as usize;
+            let mut crease = vec![0.0; edges];
+            crease[edge] = 0.75;
+            mesh.attributes_mut().insert(
+                names::CREASE,
+                Domain::Edge,
+                AttrData::F32(std::sync::Arc::new(crease)),
+            );
+        }
+        let shift = DAffine3::from_translation(glam::DVec3::new(5.0, 0.0, 0.0));
+        let (out, report) = join(&[part(&a, DAffine3::IDENTITY), part(&b, shift)]);
+        assert_eq!(report, Report::default());
 
-        let (out, report) = join(&[part(&a, DAffine3::IDENTITY), part(&b, DAffine3::IDENTITY)]);
-        assert_eq!(report.conflicted, vec![names::CREASE.to_string()]);
-        assert!(out.attributes().get(names::CREASE).is_none());
+        let creased: Vec<[u32; 2]> = out
+            .attributes()
+            .get_f32(names::CREASE)
+            .expect("the creases came along")
+            .iter()
+            .zip(out.edges())
+            .filter(|(c, _)| **c == 0.75)
+            .map(|(_, e)| *e)
+            .collect();
+        let sorted = |[a, b]: [u32; 2]| [a.min(b), a.max(b)];
+        let mut want = vec![
+            sorted(a.edges()[7]),
+            sorted(b.edges()[5].map(|v| v + a.num_verts())),
+        ];
+        let mut got: Vec<[u32; 2]> = creased.into_iter().map(sorted).collect();
+        want.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn separating_keeps_the_creases_of_what_is_taken() {
+        let mut mesh = primitives::cube(2.0);
+        let edges = mesh.num_edges() as usize;
+        mesh.attributes_mut().insert(
+            names::CREASE,
+            Domain::Edge,
+            AttrData::F32(std::sync::Arc::new(vec![0.5; edges])),
+        );
+        let mut bm = BMesh::from_mesh_data(&mesh);
+        let f = bm.face_ids().next().unwrap();
+        bm.set_face_selected(f, true);
+        let taken = separate_selected(&mut bm).unwrap();
+        assert_eq!(
+            taken.attributes().get_f32(names::CREASE),
+            Some(&[0.5; 4][..])
+        );
+    }
+
+    #[test]
+    fn a_shape_keys_offsets_keep_their_length_and_go_with_the_part() {
+        // Every three-number layer was taken for a normal, and a shape's
+        // offsets came out one unit long.
+        let mut b = primitives::cube(2.0);
+        let n = b.num_verts() as usize;
+        b.attributes_mut().insert(
+            "shape:Tall",
+            Domain::Point,
+            AttrData::F32x3(std::sync::Arc::new(vec![Vec3::new(0.0, 0.0, 0.25); n])),
+        );
+        let a = primitives::cube(2.0);
+        let turned = DAffine3::from_scale_rotation_translation(
+            glam::DVec3::splat(2.0),
+            glam::DQuat::from_rotation_x(-std::f64::consts::FRAC_PI_2),
+            glam::DVec3::new(5.0, 0.0, 0.0),
+        );
+        let (out, _) = join(&[part(&a, DAffine3::IDENTITY), part(&b, turned)]);
+        let offsets = out.attributes().get_f32x3("shape:Tall").unwrap();
+        assert_eq!(offsets[0], Vec3::ZERO, "the part without the key stays put");
+        let got = offsets[a.num_verts() as usize];
+        assert!(
+            (got - Vec3::new(0.0, 0.5, 0.0)).length() < 1e-6,
+            "twice as far, and turned with the part: {got:?}"
+        );
+    }
+
+    #[test]
+    fn a_part_without_smoothing_or_colour_stays_smooth_and_uncoloured() {
+        // No layer draws smooth and white; the type's zero is flat and black.
+        let a = primitives::uv_sphere(1.0, 8, 4);
+        let mut a = MeshData::from_faces(
+            a.positions().to_vec(),
+            &(0..a.num_faces())
+                .map(|f| a.face_verts(f).to_vec())
+                .collect::<Vec<_>>(),
+        );
+        a.attributes_mut().remove(names::SHADE_SMOOTH);
+        let mut b = primitives::cube(2.0);
+        let (faces, corners) = (b.num_faces() as usize, b.num_corners() as usize);
+        b.attributes_mut()
+            .insert(names::SHADE_SMOOTH, Domain::Face, {
+                AttrData::zeroed(AttrType::Bool, faces)
+            });
+        b.attributes_mut().insert(names::COLOR, Domain::Corner, {
+            AttrData::zeroed(AttrType::F32x4, corners)
+        });
+        let (out, _) = join(&[part(&a, DAffine3::IDENTITY), part(&b, DAffine3::IDENTITY)]);
+        let smooth = out.attributes().get_bool(names::SHADE_SMOOTH).unwrap();
+        let colour = out.attributes().get_f32x4(names::COLOR).unwrap();
+        assert!(smooth[0], "the part with no layer went flat");
+        assert!(!smooth[a.num_faces() as usize], "the flat one stays flat");
+        assert_eq!(colour[0], glam::Vec4::ONE, "it went black");
+        assert_eq!(colour[a.num_corners() as usize], glam::Vec4::ZERO);
+    }
+
+    #[test]
+    fn a_mirrored_part_keeps_its_outside_out_and_its_corners_their_own() {
+        let mut b = primitives::cube(2.0);
+        let uv: Vec<Vec2> = b
+            .corner_verts()
+            .iter()
+            .map(|v| b.positions()[*v as usize].truncate())
+            .collect();
+        b.attributes_mut().insert(
+            names::UV,
+            Domain::Corner,
+            AttrData::F32x2(std::sync::Arc::new(uv)),
+        );
+        let a = primitives::cube(2.0);
+        let mirror = DAffine3::from_scale_rotation_translation(
+            glam::DVec3::new(-1.0, 1.0, 1.0),
+            glam::DQuat::IDENTITY,
+            glam::DVec3::new(10.0, 0.0, 0.0),
+        );
+        let (out, _) = join(&[part(&a, DAffine3::IDENTITY), part(&b, mirror)]);
+        let volume = crate::measure::mass_properties(&out, |p| p).volume;
+        assert!(
+            (volume - 16.0).abs() < 1e-4,
+            "one cancels the other: {volume}"
+        );
+        let uv = out.attributes().get_f32x2(names::UV).unwrap();
+        let corners = out.corner_verts().iter().zip(uv);
+        for (v, uv) in corners.skip(a.num_corners() as usize) {
+            let p = out.positions()[*v as usize];
+            assert_eq!(*uv, Vec2::new(10.0 - p.x, p.y), "the corner at {p:?}");
+        }
     }
 
     #[test]

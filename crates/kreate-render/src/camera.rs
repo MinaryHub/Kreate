@@ -142,6 +142,10 @@ impl Camera {
     /// near plane collapse, and a UI drag can reach it.
     const MIN_DISTANCE: f64 = 1e-4;
 
+    /// How far an orthographic view reaches in front of the eye and behind
+    /// it, in orbit distances.
+    const ORTHO_DEPTH: f64 = 10.0;
+
     /// Eye position in world space.
     #[inline]
     pub fn eye(&self) -> DVec3 {
@@ -413,8 +417,8 @@ impl Camera {
             Projection::Orthographic => {
                 let h = self.ortho_height() * 0.5;
                 let w = h * aspect;
-                let near = -self.distance * 10.0;
-                let far = self.distance * 10.0;
+                let near = -self.distance * Self::ORTHO_DEPTH;
+                let far = self.distance * Self::ORTHO_DEPTH;
                 let d = far - near;
                 DMat4::from_cols(
                     glam::DVec4::new(1.0 / w, 0.0, 0.0, 0.0),
@@ -432,10 +436,27 @@ impl Camera {
         self.projection_matrix(aspect) * self.view_rotation()
     }
 
+    /// How far the lens shift moves the picture, in normalised device
+    /// coordinates.
+    ///
+    /// What [`Camera::projection_matrix`] slides the image by. Anything that
+    /// goes back from the screen to the world adds it to its `ndc` first, or
+    /// it answers for a point beside the one asked about.
+    #[inline]
+    pub fn ndc_shift(&self) -> glam::DVec2 {
+        glam::DVec2::new(self.shift_x * 2.0, self.shift_y * 2.0)
+    }
+
     /// A world-space ray through a viewport pixel, expressed relative to the eye.
     ///
     /// `ndc` is in `[-1, 1]` with +Y up.
+    ///
+    /// The perspective ray whatever the projection, which is the direction a
+    /// zoom toward the pointer wants. To find what is *under* the pointer use
+    /// [`Camera::ray`]: in an orthographic view this one only meets it on the
+    /// plane through the pivot.
     pub fn ray_direction(&self, ndc: glam::Vec2, aspect: f64) -> Vec3 {
+        let ndc = ndc + self.ndc_shift().as_vec2();
         let t = (self.fov_y * 0.5).tan() as f32;
         let dir_camera = Vec3::new(ndc.x * t * aspect as f32, ndc.y * t, -1.0);
         let rot = glam::Quat::from_xyzw(
@@ -445,6 +466,30 @@ impl Camera {
             self.rotation.w as f32,
         );
         (rot * dir_camera).normalize()
+    }
+
+    /// The world-space ray of everything drawn at a viewport pixel: where it
+    /// starts, and its unit direction.
+    ///
+    /// `ndc` is in `[-1, 1]` with +Y up. From the eye in perspective. In an
+    /// orthographic view every ray runs straight ahead, each from its own
+    /// place across the view, and starts at the near plane — which is behind
+    /// the eye, because an orthographic view draws what is behind it too.
+    pub fn ray(&self, ndc: glam::Vec2, aspect: f64) -> (DVec3, DVec3) {
+        match self.projection {
+            Projection::Perspective => (
+                self.eye(),
+                self.ray_direction(ndc, aspect).as_dvec3().normalize(),
+            ),
+            Projection::Orthographic => {
+                let at = ndc.as_dvec2() + self.ndc_shift();
+                let h = self.ortho_height() * 0.5;
+                let origin =
+                    self.eye() + self.right() * (at.x * h * aspect) + self.up() * (at.y * h)
+                        - self.forward() * (self.distance * Self::ORTHO_DEPTH);
+                (origin, self.forward())
+            }
+        }
     }
 }
 
@@ -766,6 +811,49 @@ mod tests {
         let c = Camera::default();
         let r = c.ray_direction(glam::Vec2::ZERO, 1.6);
         assert!((r - c.forward().as_vec3()).length() < 1e-6);
+    }
+
+    /// A point anywhere in the view, on or off the pivot's plane, lies on
+    /// the ray through the pixel it is drawn at — in either projection, and
+    /// with the lens shifted.
+    #[test]
+    fn the_ray_through_a_pixel_meets_what_is_drawn_there() {
+        let aspect = 1.6;
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            for (shift_x, shift_y) in [(0.0, 0.0), (0.2, -0.1)] {
+                let c = Camera {
+                    projection,
+                    shift_x,
+                    shift_y,
+                    ..Camera::default()
+                };
+                for depth in [-3.0, 0.0, 2.5] {
+                    let point = c.pivot + c.right() * 1.3 + c.up() * 0.7 + c.forward() * depth;
+                    let clip = c.view_projection(aspect) * (point - c.eye()).as_vec3().extend(1.0);
+                    let ndc = glam::Vec2::new(clip.x, clip.y) / clip.w;
+                    let (origin, dir) = c.ray(ndc, aspect);
+                    let along = (point - origin).dot(dir);
+                    let miss = (origin + dir * along - point).length();
+                    assert!(
+                        miss < 1e-4 && along > 0.0,
+                        "{projection:?} shifted {shift_x},{shift_y} at {depth}: missed by {miss}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An orthographic view draws what is behind the eye, so its rays have
+    /// to start behind it as well.
+    #[test]
+    fn an_orthographic_ray_starts_where_the_view_does() {
+        let c = Camera {
+            projection: Projection::Orthographic,
+            ..Camera::default()
+        };
+        let behind = c.eye() - c.forward() * 5.0;
+        let (origin, dir) = c.ray(glam::Vec2::ZERO, 1.0);
+        assert!((behind - origin).dot(dir) > 0.0);
     }
 
     #[test]

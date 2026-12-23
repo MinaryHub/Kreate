@@ -1200,8 +1200,7 @@ impl App {
         request: kreate::bridge::Request,
         since: Option<serde_json::Value>,
         camera: Option<&str>,
-        (width, height): (u32, u32),
-        samples: u32,
+        ((width, height), samples): ((u32, u32), u32),
         path: std::path::PathBuf,
         limit: std::time::Duration,
     ) {

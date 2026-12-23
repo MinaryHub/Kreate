@@ -672,6 +672,31 @@ impl Operator for SetIk {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         posed_object(doc).is_some()
     }
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let object = posed_object(doc)?;
+        let bone = given
+            .get("bone")
+            .and_then(|v| v.as_text())
+            .unwrap_or_default();
+        let bone = bone_or_active(doc, object, bone)?;
+        let ik = doc
+            .object(object)?
+            .pose
+            .ik
+            .iter()
+            .find(|c| c.bone == bone)?;
+        Some(IkParams {
+            bone,
+            target: ik.target.clone(),
+            chain: ik.chain,
+            enabled: ik.enabled,
+            pole: ik.pole.clone(),
+        })
+    }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,
@@ -917,6 +942,25 @@ impl Operator for SetConstraint {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         posed_object(doc).is_some()
     }
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let index = given.get("index").and_then(|v| v.as_int()).unwrap_or(0) as usize;
+        let o = doc.object(posed_object(doc)?)?;
+        let c = o.pose.constraints.get(index)?;
+        let mut now = constraint_params(index, c);
+        // Another kind has its own limits, and these are not in its units.
+        if given
+            .get("kind")
+            .and_then(|v| v.as_int())
+            .is_some_and(|k| k != now.kind as i64)
+        {
+            (now.min, now.max) = ([-180.0; 3], [180.0; 3]);
+        }
+        Some(now)
+    }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,
@@ -1007,6 +1051,15 @@ impl Operator for SetPoseBone {
     }
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         posed_object(doc).is_some()
+    }
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let bone = given.get("bone")?.as_text()?;
+        let o = doc.object(posed_object(doc)?)?;
+        Some(pose_bone_params(&o.pose, bone))
     }
     fn execute(
         params: &Self::Params,

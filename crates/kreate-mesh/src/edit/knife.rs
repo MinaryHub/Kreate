@@ -23,7 +23,9 @@
 //! first or last point not on an edge — leaves that last piece uncut: a face
 //! cannot be split by a line that stops in its middle.
 
-use kreate_math::Vec3;
+use std::collections::{HashMap, HashSet};
+
+use kreate_math::{Vec2, Vec3};
 
 use crate::arena::{EdgeId, FaceId, VertId};
 use crate::attribute::ElementValues;
@@ -73,6 +75,19 @@ pub fn knife(mesh: &mut BMesh, path: &[Vec3], view: Vec3) -> Result<Knife, BmErr
         return Ok(out);
     }
 
+    // What a bend inside a face takes from it, read before the faces are
+    // rebuilt around their new edge vertices.
+    let mut bends: Vec<(Vec3, ElementValues)> = Vec::new();
+    for (_, a, b) in &steps {
+        for p in [a, b] {
+            if let Loc::Face(f) = p.loc {
+                if !bends.iter().any(|(q, _)| q.distance(p.at) < near) {
+                    bends.push((p.at, super::vert_values_inside(mesh, f, p.at)));
+                }
+            }
+        }
+    }
+
     // --- write: vertices on the crossed edges ---------------------------------
     // Grouped per edge, so an edge crossed twice is split once into three.
     let mut on_edges: Vec<(EdgeId, Vec<Vec3>)> = Vec::new();
@@ -107,6 +122,9 @@ pub fn knife(mesh: &mut BMesh, path: &[Vec3], view: Vec3) -> Result<Knife, BmErr
                 Some((_, v)) => *v,
                 None => {
                     let v = mesh.add_vert(p.at);
+                    if let Some((_, values)) = bends.iter().find(|(q, _)| q.distance(p.at) < near) {
+                        mesh.set_vert_values(v, values);
+                    }
                     interior.push((p.at, v));
                     v
                 }
@@ -208,6 +226,7 @@ pub fn bisect(
     // 1. Split every edge strictly crossing the plane.
     let edges: Vec<EdgeId> = mesh.edge_ids().collect();
     let mut cut_verts: Vec<VertId> = Vec::new();
+    let mut known: HashSet<VertId> = HashSet::new();
     for e in edges {
         let Some([a, b]) = mesh.edge_verts(e) else {
             continue;
@@ -222,13 +241,14 @@ pub fn bisect(
             let hit = pa.lerp(pb, t);
             for (_, v) in split_edge(mesh, e, &[hit])? {
                 cut_verts.push(v);
+                known.insert(v);
             }
         }
     }
     // Include pre-existing vertices that already lie on the plane.
     for v in mesh.vert_ids() {
         if let Some(p) = mesh.position(v) {
-            if signed_dist(p).abs() <= eps && !cut_verts.contains(&v) {
+            if signed_dist(p).abs() <= eps && known.insert(v) {
                 cut_verts.push(v);
             }
         }
@@ -304,62 +324,92 @@ pub fn bisect(
         }
     }
 
-    // 5. Optionally cap closed boundary loops lying on the cut plane.
+    // 5. Optionally cap closed boundary loops lying on the cut plane: a face
+    // over each outline, or the triangles between an outline and the holes in
+    // it — a tube cut across is closed with a ring, not with two discs.
     if fill && (clear_inner ^ clear_outer) {
         let boundary: Vec<EdgeId> = cut_edges
             .iter()
             .copied()
             .filter(|&e| mesh.edge_face_count(e) == 1)
             .collect();
+        let mut at: HashMap<VertId, Vec<usize>> = HashMap::new();
+        for (i, &e) in boundary.iter().enumerate() {
+            for v in mesh.edge_verts(e).into_iter().flatten() {
+                at.entry(v).or_default().push(i);
+            }
+        }
+        // Each vertex on the cut by a number of its own, for the filling.
+        let mut verts: Vec<VertId> = Vec::new();
+        let mut loops: Vec<Vec<u32>> = Vec::new();
         let mut used = vec![false; boundary.len()];
         for start_i in 0..boundary.len() {
-            if used[start_i] {
-                continue;
-            }
-            let Some([v0, v1]) = mesh.edge_verts(boundary[start_i]) else {
+            let Some([start, second]) = mesh.edge_verts(boundary[start_i]) else {
                 continue;
             };
-            used[start_i] = true;
-            let mut loop_verts = vec![v0, v1];
-            loop {
-                let tail = *loop_verts.last().unwrap();
-                if tail == v0 {
-                    loop_verts.pop();
-                    break;
+            if std::mem::replace(&mut used[start_i], true) {
+                continue;
+            }
+            let mut chain = vec![start];
+            let mut tail = second;
+            let closed = loop {
+                if tail == start {
+                    break true;
                 }
-                let next = boundary.iter().enumerate().find(|(j, &e)| {
-                    !used[*j]
-                        && mesh
-                            .edge_verts(e)
-                            .is_some_and(|[a, b]| a == tail || b == tail)
-                });
-                let Some((j, &e)) = next else {
-                    break;
+                chain.push(tail);
+                let next = at.get(&tail).and_then(|l| l.iter().find(|i| !used[**i]));
+                let Some(&i) = next else { break false };
+                used[i] = true;
+                let Some(other) = mesh.edge_other_vert(boundary[i], tail) else {
+                    break false;
                 };
-                used[j] = true;
-                let [a, b] = mesh.edge_verts(e).unwrap();
-                let other = if a == tail { b } else { a };
-                loop_verts.push(other);
+                tail = other;
+            };
+            if closed && chain.len() >= 3 {
+                let first = verts.len() as u32;
+                loops.push((first..first + chain.len() as u32).collect());
+                verts.extend(chain);
             }
-            if loop_verts.len() >= 3 && mesh.edge_between(*loop_verts.last().unwrap(), v0).is_some()
-            {
-                // Orient cap outward toward the cleared half.
-                let want_normal = if clear_outer { n } else { -n };
-                let mut fn_newell = Vec3::ZERO;
-                for i in 0..loop_verts.len() {
-                    let pa = mesh.position(loop_verts[i]).unwrap_or(Vec3::ZERO);
-                    let pb = mesh
-                        .position(loop_verts[(i + 1) % loop_verts.len()])
-                        .unwrap_or(Vec3::ZERO);
-                    fn_newell += pa.cross(pb);
-                }
-                if fn_newell.dot(want_normal) < 0.0 {
-                    loop_verts.reverse();
-                }
-                if let Ok(cap) = mesh.add_face(&loop_verts) {
-                    out.capped_faces.push(cap);
+        }
+        // Seen from the cleared half, which the caps face.
+        let up = if clear_outer { n } else { -n };
+        let across = up.any_orthonormal_vector();
+        let along = up.cross(across);
+        let points: Vec<Vec2> = verts
+            .iter()
+            .map(|v| mesh.position(*v).unwrap_or(Vec3::ZERO) - plane_origin)
+            .map(|p| Vec2::new(p.dot(across), p.dot(along)))
+            .collect();
+        let flat = |i: u32| points[i as usize];
+        for region in crate::section::nest_loops(loops, &flat) {
+            let rings: Vec<Vec<u32>> = if region.len() == 1 {
+                region
+            } else {
+                let triangles = crate::section::fill_loops(region, &flat);
+                triangles.into_iter().map(|t| t.to_vec()).collect()
+            };
+            // The caps take after the faces they close; one in the middle,
+            // which touches none of them, after the caps beside it.
+            let mut made: Vec<FaceId> = Vec::with_capacity(rings.len());
+            for ring in rings {
+                let ring: Vec<VertId> = ring.iter().map(|i| verts[*i as usize]).collect();
+                made.extend(mesh.add_face(&ring));
+            }
+            let beside = made.iter().find_map(|f| {
+                let edges = mesh.face_loops(*f).into_iter();
+                edges
+                    .filter_map(|l| mesh.loop_edge(l))
+                    .flat_map(|e| mesh.edge_faces(e))
+                    .find(|g| !made.contains(g))
+            });
+            for f in &made {
+                mesh.carry_from_neighbours(*f, &made);
+                if let Some(g) = beside {
+                    let values = mesh.face_values(g);
+                    mesh.set_face_values(*f, &values);
                 }
             }
+            out.capped_faces.extend(made);
         }
     }
 
@@ -384,6 +434,8 @@ pub fn knife_cut_through(mesh: &mut BMesh, path: &[Vec3], view: Vec3) -> Result<
         return Ok(out);
     }
     let eps = extent(mesh).max(1e-6) * 1e-4;
+    // What is in `out.verts`.
+    let mut known: HashSet<VertId> = HashSet::new();
 
     for pair in path.windows(2) {
         let a = pair[0];
@@ -405,7 +457,6 @@ pub fn knife_cut_through(mesh: &mut BMesh, path: &[Vec3], view: Vec3) -> Result<
         let slab_t = |p: Vec3| (p - a).dot(seg_u);
 
         let edges: Vec<EdgeId> = mesh.edge_ids().collect();
-        let mut seg_verts: Vec<VertId> = Vec::new();
         for e in edges {
             let Some([v0, v1]) = mesh.edge_verts(e) else {
                 continue;
@@ -421,8 +472,7 @@ pub fn knife_cut_through(mesh: &mut BMesh, path: &[Vec3], view: Vec3) -> Result<
                 let st = slab_t(hit);
                 if st >= -eps && st <= seg_len + eps {
                     for (_, v) in split_edge(mesh, e, &[hit])? {
-                        seg_verts.push(v);
-                        if !out.verts.contains(&v) {
+                        if known.insert(v) {
                             out.verts.push(v);
                         }
                     }
@@ -432,13 +482,8 @@ pub fn knife_cut_through(mesh: &mut BMesh, path: &[Vec3], view: Vec3) -> Result<
         for v in mesh.vert_ids() {
             if let Some(p) = mesh.position(v) {
                 let st = slab_t(p);
-                if plane_d(p).abs() <= eps && st >= -eps && st <= seg_len + eps {
-                    if !seg_verts.contains(&v) {
-                        seg_verts.push(v);
-                    }
-                    if !out.verts.contains(&v) {
-                        out.verts.push(v);
-                    }
+                if plane_d(p).abs() <= eps && st >= -eps && st <= seg_len + eps && known.insert(v) {
+                    out.verts.push(v);
                 }
             }
         }
@@ -482,14 +527,15 @@ pub fn knife_cut_through(mesh: &mut BMesh, path: &[Vec3], view: Vec3) -> Result<
 
     out.faces.retain(|f| mesh.face(*f).is_some());
     mesh.select_none();
-    for &va in &out.verts {
-        for &vb in &out.verts {
-            if va < vb {
-                if let Some(e) = mesh.edge_between(va, vb) {
-                    mesh.set_edge_selected(e, true);
-                }
-            }
-        }
+    let cut: Vec<EdgeId> = mesh
+        .edge_ids()
+        .filter(|e| {
+            mesh.edge_verts(*e)
+                .is_some_and(|ends| ends.iter().all(|v| known.contains(v)))
+        })
+        .collect();
+    for e in cut {
+        mesh.set_edge_selected(e, true);
     }
     mesh.flush_selection(SelectMode::Edge);
     Ok(out)
@@ -713,8 +759,17 @@ fn split_edge(
     for f in &faces {
         mesh.remove_face(*f);
     }
+    let edge_values = mesh.edge_values(e);
+    let end = mesh.position(q).unwrap_or(pp);
+    let length = pp.distance(end).max(f32::MIN_POSITIVE);
     mesh.remove_edge(e);
-    let new: Vec<VertId> = sorted.iter().map(|at| mesh.add_vert(*at)).collect();
+    let new: Vec<VertId> = sorted
+        .iter()
+        .map(|at| {
+            let t = (at.distance(pp) / length).clamp(0.0, 1.0);
+            mesh.add_vert_from(*at, &[(p, 1.0 - t), (q, t)])
+        })
+        .collect();
     for (ring, values, mut corners) in rings {
         let n = ring.len();
         let mut patched = Vec::with_capacity(n + new.len());
@@ -755,6 +810,11 @@ fn split_edge(
             prev = v;
         }
     }
+    // The pieces are the edge still: a crease or a seam runs on through them.
+    let mut chain = vec![p];
+    chain.extend(&new);
+    chain.push(q);
+    mesh.set_chain_values(&chain, &edge_values);
     Ok(sorted.into_iter().zip(new).collect())
 }
 
@@ -1013,5 +1073,47 @@ mod tests {
             m.num_faces()
         );
         assert!(res.verts.len() >= 4);
+    }
+
+    #[test]
+    fn a_tube_cut_across_is_closed_with_a_ring() {
+        // Its bore to one side, so the wall is thick here and thin there.
+        let n = 16u32;
+        let round = |r: f32, x: f32, z: f32| {
+            (0..n).map(move |i| {
+                let a = i as f32 * std::f32::consts::TAU / n as f32;
+                Vec3::new(x + r * a.cos(), r * a.sin(), z)
+            })
+        };
+        let points: Vec<Vec3> = round(1.0, 0.0, -1.0)
+            .chain(round(1.0, 0.0, 1.0))
+            .chain(round(0.4, 0.5, -1.0))
+            .chain(round(0.4, 0.5, 1.0))
+            .collect();
+        let mut faces = Vec::new();
+        for i in 0..n {
+            let j = (i + 1) % n;
+            faces.push(vec![i, j, j + n, i + n]);
+            faces.push(vec![j + 2 * n, i + 2 * n, i + 3 * n, j + 3 * n]);
+            faces.push(vec![i + n, j + n, j + 3 * n, i + 3 * n]);
+            faces.push(vec![j, i, i + 2 * n, j + 2 * n]);
+        }
+        let tube = crate::MeshData::from_faces(points, &faces);
+        let volume = |m: &crate::MeshData| crate::measure::mass_properties(m, |p| p).volume;
+        assert!(crate::measure::is_closed(&tube));
+        let whole = volume(&tube);
+        assert!(whole > 0.0);
+        for clear_inner in [false, true] {
+            let mut m = BMesh::from_mesh_data(&tube);
+            bisect(&mut m, Vec3::ZERO, Vec3::Z, clear_inner, !clear_inner, true).unwrap();
+            m.assert_valid();
+            let half = m.to_mesh_data();
+            assert!(crate::measure::is_closed(&half));
+            let got = volume(&half);
+            assert!(
+                (got - whole * 0.5).abs() < 1e-4,
+                "{got}, not half of {whole}"
+            );
+        }
     }
 }

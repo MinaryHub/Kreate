@@ -79,6 +79,12 @@ impl App {
         if self.session.is_none() {
             return;
         }
+        // A proposal on show is nobody's edit: it is not sent, and what
+        // others do waits until the document is back.
+        if self.ai_preview_shown() {
+            return;
+        }
+        let busy = self.mid_gesture();
         let aspect = self.viewport_aspect_of();
         let look = Some(presence(
             &self.doc,
@@ -89,6 +95,7 @@ impl App {
         let Some(session) = &mut self.session else {
             return;
         };
+        session.hold(busy);
         let events = session.tick(&mut self.doc, look);
         let live = session.is_live();
         let closed = session.is_closed();
@@ -111,6 +118,22 @@ impl App {
                     self.file = DocumentFile::new();
                     let message = self.ui.catalog.get("collab-replaced");
                     self.status(&message);
+                }
+                SessionEvent::Resynced => {
+                    // The same scene caught up after a gap, so the file and
+                    // the view stay; the steps before it do not fit it.
+                    let (camera, motion) = (self.camera, self.motion);
+                    let (view, object, pose) = (
+                        self.camera_view,
+                        self.camera_view_object,
+                        self.camera_view_pose,
+                    );
+                    let doc = std::mem::take(&mut self.doc);
+                    self.adopt(doc);
+                    (self.camera, self.motion) = (camera, motion);
+                    self.camera_view = view;
+                    self.camera_view_object = object;
+                    self.camera_view_pose = pose;
                 }
                 SessionEvent::Changed(changes) => {
                     // Before the drivers run: a rigged joint someone else
@@ -195,6 +218,17 @@ impl App {
         if !session.looks.is_empty() {
             self.redraw.set(RedrawReason::UI);
         }
+    }
+
+    /// Whether something interactive holds the document as it was when it
+    /// began, to put back on its next move.
+    pub(super) fn mid_gesture(&self) -> bool {
+        self.gesture.is_some()
+            || self.uv_gesture.is_some()
+            || self.sketch_drag_session.is_some()
+            || self.curve_drag.is_some()
+            || self.paint_stroke.is_some()
+            || self.sculpt_stroke.is_some()
     }
 
     fn viewport_aspect_of(&self) -> f64 {
@@ -290,7 +324,11 @@ fn presence(
 
 /// The others, for the viewport: each one's view as a small frustum where
 /// they stand, and a box round what they have selected, in their colour.
-pub(super) fn peer_lines(session: Option<&Session>, doc: &Document) -> Vec<OverlayLine> {
+pub(super) fn peer_lines(
+    session: Option<&Session>,
+    doc: &Document,
+    evaluated: &[(ObjectId, Arc<MeshData>)],
+) -> Vec<OverlayLine> {
     let mut lines = Vec::new();
     let Some(session) = session else {
         return lines;
@@ -343,9 +381,20 @@ pub(super) fn peer_lines(session: Option<&Session>, doc: &Document) -> Vec<Overl
             let Some(id) = doc.object_by_uid(kreate_scene::Uid::from_raw(*uid)) else {
                 continue;
             };
-            let Some((lo, hi)) = doc.object_world_bounds(id) else {
+            // From what is drawn: this is every frame, and a body asked of the
+            // document is built afresh.
+            let Some((_, mesh)) = evaluated.iter().find(|(shown, _)| *shown == id) else {
                 continue;
             };
+            let world = doc.world_transform(id);
+            let mut points = mesh
+                .positions()
+                .iter()
+                .map(|p| world.transform_point3(p.as_dvec3()));
+            let Some(first) = points.next() else {
+                continue;
+            };
+            let (lo, hi) = points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p)));
             let p = |x: bool, y: bool, z: bool| {
                 DVec3::new(
                     if x { hi.x } else { lo.x },

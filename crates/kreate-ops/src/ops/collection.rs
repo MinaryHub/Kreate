@@ -14,6 +14,7 @@ use crate::OpParams;
 
 pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<MoveToCollection>();
+    registry.register::<AddCollection>();
     registry.register::<SetCollectionVisible>();
     registry.register::<RemoveCollection>();
     registry.register::<RenameCollection>();
@@ -102,6 +103,37 @@ impl Operator for MoveToCollection {
         for object in selected {
             d.move_to_collection(object, target);
         }
+        Ok(OpResult::Finished)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct AddCollectionParams {
+    /// What to call it, numbered if taken; empty for "Collection".
+    pub name: String,
+}
+
+/// Makes an empty collection, to drag objects into — the outliner's `+`.
+pub struct AddCollection;
+
+impl Operator for AddCollection {
+    type Params = AddCollectionParams;
+    fn id() -> &'static str {
+        "collection.add"
+    }
+    fn label() -> &'static str {
+        "New Collection"
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let name = unique(doc.document(), &params.name);
+        doc.document_mut().add_collection(Collection {
+            name,
+            ..Default::default()
+        });
         Ok(OpResult::Finished)
     }
 }
@@ -287,6 +319,29 @@ mod tests {
             "object.move_to_collection",
             &[("collection", text(""))]
         ));
+    }
+
+    #[test]
+    fn a_new_collection_is_empty_numbered_and_undone() {
+        let mut r = OperatorRegistry::new();
+        crate::ops::register_builtin(&mut r);
+        let mut doc = Document::default();
+        let mut h = History::new();
+        for _ in 0..2 {
+            h.dispatch(
+                &r,
+                &mut doc,
+                &Context::default(),
+                "collection.add",
+                &PropertyMap::new(),
+            )
+            .expect("ran");
+        }
+        assert!(doc.find_collection("Collection").is_some());
+        assert!(doc.find_collection("Collection.001").is_some());
+        assert!(h.undo(&mut doc));
+        assert!(doc.find_collection("Collection.001").is_none());
+        assert!(doc.find_collection("Collection").is_some());
     }
 
     #[test]

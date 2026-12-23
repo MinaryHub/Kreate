@@ -574,3 +574,128 @@ fn linking_evaluates_modifiers_and_curves_on_library_objects() {
         shot.mesh(mid).unwrap().num_faces()
     );
 }
+
+/// A library of two props painted with one material, its picture inside a
+/// node group.
+fn write_painted_library(path: &Path, roughness: f32) {
+    let mut lib = Document::new();
+    let image = lib.add_image(kreate_scene::Image::new(
+        "Grain",
+        4,
+        4,
+        kreate_scene::PixelFormat::Rgba8,
+    ));
+    let mut wood = kreate_scene::Material {
+        name: "Wood".to_string(),
+        base_color_image: Some(image),
+        roughness,
+        ..Default::default()
+    };
+    let mut graph = wood.shading_graph();
+    let all: Vec<usize> = (0..graph.nodes.len()).collect();
+    graph.group(&all, "Inside").expect("grouped");
+    wood.graph = Some(graph);
+    let wood = lib.add_material(wood);
+    for name in ["Chair", "Table"] {
+        let id = lib.add_mesh_object(name, triangle(1.0));
+        let mesh = lib.object(id).unwrap().mesh().unwrap();
+        lib.set_mesh_slots(mesh, vec![Some(wood)]);
+    }
+    std::fs::write(
+        path,
+        container::write(&lib, &Manifest::default(), &[]).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_picture_inside_a_node_group_is_linked_with_its_material() {
+    let dir = scratch("link-group-image");
+    let library = dir.join("wood.kreate");
+    write_painted_library(&library, 0.5);
+
+    // Pictures of its own, so that an id left pointing into the library would
+    // name one of these.
+    let mut shot = Document::new();
+    for name in ["Sky", "Floor"] {
+        shot.add_image(kreate_scene::Image::new(
+            name,
+            4,
+            4,
+            kreate_scene::PixelFormat::Rgba8,
+        ));
+    }
+    let linked = library::link_all(&mut shot, &dir, &library.display().to_string()).unwrap();
+    let wood = shot.material_at(linked[0], 0).expect("a material");
+    let images = wood.graph.as_ref().expect("a graph").images();
+    assert!(!images.is_empty());
+    for image in images {
+        assert_eq!(shot.image(image).map(|i| i.name.as_str()), Some("Grain"));
+    }
+}
+
+#[test]
+fn opening_a_file_with_links_again_and_again_does_not_grow_it() {
+    let dir = scratch("link-no-growth");
+    let library = dir.join("wood.kreate");
+    write_painted_library(&library, 0.5);
+
+    let mut shot = Document::new();
+    let linked = library::link_all(&mut shot, &dir, &library.display().to_string()).unwrap();
+    // What is this document's own, and what nobody uses, is left as it is.
+    shot.add_mesh_object("Local", triangle(3.0));
+    shot.add_material(kreate_scene::Material {
+        name: "Kept for later".to_string(),
+        ..Default::default()
+    });
+    let uid = shot.object(linked[0]).unwrap().uid;
+
+    let count = |d: &Document| (d.mesh_count(), d.material_count(), d.image_count());
+    let first = count(&shot);
+    let mut bytes = container::write(&shot, &Manifest::default(), &[]).unwrap();
+    for round in 0..3 {
+        // Changed between two of them, so it is read again and not skipped.
+        write_painted_library(&library, 0.1 * (round + 1) as f32);
+        let mut document = container::read(std::io::Cursor::new(bytes))
+            .unwrap()
+            .document;
+        assert!(library::refresh_links(&mut document, &dir).is_empty());
+        assert_eq!(
+            count(&document),
+            first,
+            "open {round} left something behind"
+        );
+        let (id, _) = document.objects().find(|(_, o)| o.uid == uid).unwrap();
+        let wood = document.material_at(id, 0).expect("still painted");
+        assert!((wood.roughness - 0.1 * (round + 1) as f32).abs() < 1e-6);
+        bytes = container::write(&document, &Manifest::default(), &[]).unwrap();
+    }
+}
+
+#[test]
+fn a_refresh_leaves_what_this_document_also_uses() {
+    let dir = scratch("link-shared");
+    let library = dir.join("wood.kreate");
+    write_painted_library(&library, 0.5);
+
+    let mut shot = Document::new();
+    let linked = library::link_all(&mut shot, &dir, &library.display().to_string()).unwrap();
+    // A local object sharing the linked mesh, and one painted with the linked
+    // material: both are this document's to keep as they are.
+    let mesh = shot.object(linked[0]).unwrap().mesh().unwrap();
+    let wood = shot.mesh_slots(mesh)[0].unwrap();
+    let sharing = shot.add_object(Object::new("Sharing", ObjectData::Mesh(mesh)));
+    let painted = shot.add_mesh_object("Painted", triangle(2.0));
+    let painted_mesh = shot.object(painted).unwrap().mesh().unwrap();
+    shot.set_mesh_slots(painted_mesh, vec![Some(wood)]);
+
+    write_painted_library(&library, 0.9);
+    assert!(library::refresh_links(&mut shot, &dir).is_empty());
+    assert_eq!(shot.object(sharing).unwrap().mesh(), Some(mesh));
+    for id in [sharing, painted] {
+        let wood = shot.material_at(id, 0).expect("still painted");
+        assert!((wood.roughness - 0.5).abs() < 1e-6, "a local one changed");
+    }
+    let wood = shot.material_at(linked[0], 0).expect("still painted");
+    assert!((wood.roughness - 0.9).abs() < 1e-6);
+}

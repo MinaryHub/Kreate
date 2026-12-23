@@ -186,11 +186,15 @@ pub fn rails(mesh: &BMesh) -> Vec<Rail> {
 
 /// Slides the selected edges by `factor`: one is all the way to the plus
 /// side's far vertices, minus one to the other side's, zero where they are.
-/// Returns how many vertices moved.
+/// Returns how many vertices moved — at zero, how many would: a drag starts
+/// at zero, and an answer of none there says there is nothing to slide.
 pub fn edge_slide(mesh: &mut BMesh, factor: f32) -> usize {
     let factor = factor.clamp(-1.0, 1.0);
     if factor == 0.0 {
-        return 0;
+        return rails(mesh)
+            .iter()
+            .filter(|r| r.plus.is_some() || r.minus.is_some())
+            .count();
     }
     let mut moved = 0;
     for rail in rails(mesh) {
@@ -314,6 +318,16 @@ mod tests {
         let mut bm = BMesh::from_mesh_data(&primitives::grid(2.0, 2, 2));
         assert!(rails(&bm).is_empty());
         assert_eq!(edge_slide(&mut bm, 0.5), 0);
+        assert_eq!(edge_slide(&mut bm, 0.0), 0);
+    }
+
+    #[test]
+    fn at_zero_it_counts_what_would_slide_and_moves_nothing() {
+        let (mut bm, row) = grid_with_middle_row();
+        let before: Vec<Vec3> = row.iter().map(|v| bm.position(*v).unwrap()).collect();
+        assert_eq!(edge_slide(&mut bm, 0.0), 5);
+        let after: Vec<Vec3> = row.iter().map(|v| bm.position(*v).unwrap()).collect();
+        assert_eq!(before, after);
     }
 
     #[test]

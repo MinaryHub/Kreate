@@ -1562,19 +1562,15 @@ fn edit_mode_shows_element_selection_instead_of_the_object_outline() {
         orange(&edit_all)
     );
 
-    // And the *viewport's header* grew: Mesh, Edge and Face and the three
-    // element buttons appear, which no object-mode frame has.
+    // And the *ribbon* grew: Mesh, Edge and Face and the three element
+    // buttons appear, which no object-mode frame has.
     //
-    // The viewport's header and not the top bar. The top bar used to carry
-    // the mode's tools and this measured it there; since the editors took
-    // their menus into their own headers — Blender's arrangement — the top bar
-    // is the same in both modes by design, and a test that wanted it to
-    // change would be asking for the old layout back.
+    // The ribbon and not the viewport's header under it, which is the same in
+    // both modes since the mode's tools moved out of it.
     let header_width = |c: &Composited| {
-        let top = c.viewport_rect.top() as u32;
-        let band = top.saturating_sub(28)..top;
-        let right = c.viewport_rect.right() as u32;
-        (0..right.min(W))
+        let header = c.viewport_rect.top() as u32 - 32;
+        let band = header.saturating_sub(26)..header;
+        (0..W)
             .filter(|x| {
                 band.clone().any(|y| {
                     let p = c.pixels[(y * W + x) as usize];
@@ -1585,7 +1581,7 @@ fn edit_mode_shows_element_selection_instead_of_the_object_outline() {
     };
     assert!(
         header_width(&edit_all) > header_width(&object_mode),
-        "the edit-mode viewport header should be wider than the object-mode one: {} vs {}",
+        "the edit-mode ribbon should be wider than the object-mode one: {} vs {}",
         header_width(&edit_all),
         header_width(&object_mode)
     );

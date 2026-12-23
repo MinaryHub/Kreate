@@ -249,7 +249,10 @@ pub fn loop_cut(
         let (Some(a), Some(b)) = (mesh.position(from), mesh.position(to)) else {
             return Vec::new();
         };
-        let verts: Vec<VertId> = ts.iter().map(|t| mesh.add_vert(a.lerp(b, *t))).collect();
+        let verts: Vec<VertId> = ts
+            .iter()
+            .map(|t| mesh.add_vert_from(a.lerp(b, *t), &[(from, 1.0 - t), (to, *t)]))
+            .collect();
         splits[slot] = Some(Splits {
             from,
             verts: verts.clone(),
@@ -292,15 +295,13 @@ pub fn loop_cut(
         .copied()
         .filter(|e| splits[e.index() as usize].is_some())
         .collect();
-    let mut neighbours: Vec<FaceId> = Vec::new();
-    for &e in &split_edges {
-        for f in mesh.edge_faces(e) {
-            if !in_loop[f.index() as usize] && !neighbours.contains(&f) {
-                neighbours.push(f);
-            }
-        }
-    }
+    let mut neighbours: Vec<FaceId> = split_edges
+        .iter()
+        .flat_map(|e| mesh.edge_faces(*e))
+        .filter(|f| !in_loop[f.index() as usize])
+        .collect();
     neighbours.sort_unstable_by_key(|f| f.index());
+    neighbours.dedup();
     type NeighbourRing = (Vec<(VertId, EdgeId, ElementValues)>, ElementValues);
     let neighbour_rings: Vec<NeighbourRing> = neighbours
         .iter()
@@ -311,6 +312,19 @@ pub fn loop_cut(
                 .filter_map(|l| Some((mesh.loop_vert(l)?, mesh.loop_edge(l)?, mesh.loop_values(l))))
                 .collect();
             (ring, mesh.face_values(f))
+        })
+        .collect();
+
+    // Each ring edge's run of pieces, with what the whole one carried: the
+    // pieces are new edges, and a crease or a seam would stop at the cut.
+    let chains: Vec<(Vec<VertId>, ElementValues)> = split_edges
+        .iter()
+        .filter_map(|&e| {
+            let s = splits[e.index() as usize].as_ref()?;
+            let mut chain = vec![s.from];
+            chain.extend(&s.verts);
+            chain.push(mesh.edge_other_vert(e, s.from)?);
+            Some((chain, mesh.edge_values(e)))
         })
         .collect();
 
@@ -396,6 +410,9 @@ pub fn loop_cut(
             mesh.set_face_corner_values(f, &corners);
             out.patched_neighbours += 1;
         }
+    }
+    for (chain, values) in &chains {
+        mesh.set_chain_values(chain, values);
     }
 
     mesh.select_none();

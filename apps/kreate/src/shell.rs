@@ -327,7 +327,7 @@ pub struct ShellState {
     /// The right-click menu: what it offers and whether it is open.
     pub context_menu: ContextMenu,
     /// F2's field: where it opened and the name typed so far.
-    pub rename: Option<(egui::Pos2, String)>,
+    pub rename: Option<(egui::Pos2, kreate_scene::Uid, String)>,
     /// What the viewport is currently doing, for the header to report.
     ///
     /// Pushed in by the application each frame rather than read out of the
@@ -638,7 +638,7 @@ pub struct ShellState {
     /// Cross-department digital-twin state pushed via `notifications/twin_patch`, keyed by `entity_uid`.
     pub twin_states: std::collections::BTreeMap<String, crate::korchestra::TwinEntityState>,
     /// Local editing buffers for the active object's engineering metadata in the Object Inspector.
-    eng_edit_object_uid: Option<u64>,
+    eng_edit_seen: Option<EngineeringSeen>,
     eng_edit_entity_uid: String,
     eng_edit_kind: String,
     eng_edit_stroke_mm: String,
@@ -1326,7 +1326,7 @@ impl Default for ShellState {
             korchestra_project_id_buf: String::new(),
             korchestra_status: None,
             twin_states: std::collections::BTreeMap::new(),
-            eng_edit_object_uid: None,
+            eng_edit_seen: None,
             eng_edit_entity_uid: String::new(),
             eng_edit_kind: String::new(),
             eng_edit_stroke_mm: String::new(),
@@ -8107,7 +8107,7 @@ fn draw_imports(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
 /// F2, Blender's: the active object's name in a field under the pointer.
 /// Enter or a click away keeps it, Escape leaves it as it was.
 fn draw_rename(ui: &mut egui::Ui, state: &mut ShellState) {
-    let Some((at, text)) = state.rename.as_mut() else {
+    let Some((at, uid, text)) = state.rename.as_mut() else {
         return;
     };
     let bounds = ui.ctx().content_rect();
@@ -8149,6 +8149,12 @@ fn draw_rename(ui: &mut egui::Ui, state: &mut ShellState) {
             if !clean.is_empty() {
                 let mut params = PropertyMap::new();
                 params.set("name", kreate_reflect::PropertyValue::Text(clean));
+                // Named: the click away that ends the typing may have been on
+                // another object, and is taken before this is.
+                params.set(
+                    "uid",
+                    kreate_reflect::PropertyValue::Text(uid.raw().to_string()),
+                );
                 state.queue.run("object.rename", params);
             }
         }
@@ -16412,6 +16418,14 @@ fn draw_inspect_tab(
     draw_korchestra_panel(ui, state, object, active);
 }
 
+/// What the engineering fields were last filled from: the object, and its tags.
+type EngineeringSeen = (
+    kreate_scene::Uid,
+    Option<String>,
+    Option<String>,
+    kreate_scene::document::EngineeringProps,
+);
+
 /// Engineering metadata (`engineering_kind`, `entity_uid`, `engineering_props`)
 /// and live cross-department KOrchestra digital-twin overlays (`cae`, `elec`,
 /// `sim`, `ctrl`, `doc`) pushed via `notifications/twin_patch`.
@@ -16421,9 +16435,16 @@ fn draw_korchestra_panel(
     object: ObjectId,
     active: &kreate_scene::document::Object,
 ) {
-    let uid_raw = active.uid.raw();
-    if state.eng_edit_object_uid != Some(uid_raw) {
-        state.eng_edit_object_uid = Some(uid_raw);
+    // Read again when the object's own change, too: an undo of a tag left the
+    // field as it was, and the next commit put it back.
+    let seen = (
+        active.uid,
+        active.entity_uid.clone(),
+        active.engineering_kind.clone(),
+        active.engineering_props.clone(),
+    );
+    if state.eng_edit_seen.as_ref() != Some(&seen) {
+        state.eng_edit_seen = Some(seen);
         state.eng_edit_entity_uid = active.entity_uid.clone().unwrap_or_default();
         state.eng_edit_kind = active.engineering_kind.clone().unwrap_or_default();
         state.eng_edit_stroke_mm = active
@@ -16489,7 +16510,7 @@ fn draw_korchestra_panel(
                 ui.label(state.catalog.get("korchestra-entity-uid"));
                 let placeholder = active
                     .resolved_entity_uid()
-                    .unwrap_or_else(|| format!("ent:part_{uid_raw:x}"));
+                    .unwrap_or_else(|| format!("ent:part_{:x}", active.uid.raw()));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut state.eng_edit_entity_uid)
                         .hint_text(placeholder)
@@ -21519,6 +21540,8 @@ fn draw_app_bar_right(
         if dismiss.clicked() {
             state.recovery_banner_dismissed = true;
         }
+        // Small, as the one beside it: its outline made the bar a point
+        // taller, and everything below moved when it came and went.
         let restore = ui
             .add(
                 egui::Button::new(
@@ -21526,6 +21549,7 @@ fn draw_app_bar_right(
                         .color(theme.accent)
                         .strong(),
                 )
+                .small()
                 .stroke(egui::Stroke::new(1.0, theme.accent)),
             )
             .on_hover_text(prompt);
@@ -21545,6 +21569,7 @@ fn draw_app_bar_right(
                         .color(warn)
                         .strong(),
                 )
+                .small()
                 .stroke(egui::Stroke::new(1.0, warn)),
             )
             .on_hover_text(err);
@@ -27652,7 +27677,6 @@ mod mobile_layout {
                     "{w}x{h}: viewport jittered while typing: base={base_viewport:?}, now={viewport:?}"
                 );
             }
-            drop(step);
             assert_eq!(
                 state.chat_input, "한자",
                 "{w}x{h}: IME preedit/commit/backspace did not land in chat_input"

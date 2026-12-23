@@ -269,6 +269,40 @@ impl Operator for SetDriverVariable {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         any_object(doc)
     }
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let target = given.get("target")?.as_text()?;
+        let variable = given.get("variable").and_then(|v| v.as_int()).unwrap_or(0) as u32;
+        let (object, _, _, at) = find(doc, target)?;
+        let v = doc
+            .object(object)?
+            .drivers
+            .get(at?)?
+            .variables
+            .get(variable as usize)?;
+        let listed = DRIVABLE.iter().position(|p| **p == *v.property);
+        // A line that names one of the listed properties means it, and not
+        // the path the variable has now.
+        let path = match listed.is_some() || given.get("property").is_some() {
+            true => String::new(),
+            false => v.property.to_string(),
+        };
+        Some(VariableParams {
+            target: target.to_string(),
+            variable,
+            name: v.name.clone(),
+            object: match v.target {
+                Uid::NONE => String::new(),
+                uid => uid.raw().to_string(),
+            },
+            property: listed.unwrap_or(0) as u32,
+            path,
+            index: v.index as u32,
+        })
+    }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,

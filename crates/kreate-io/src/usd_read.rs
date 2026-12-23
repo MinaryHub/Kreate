@@ -198,29 +198,39 @@ impl Assets {
         if name.contains(":/") {
             return name;
         }
-        let (absolute, mut parts): (bool, Vec<&str>) = if name.starts_with('/') {
-            (true, Vec::new())
-        } else {
-            (
-                base.starts_with('/'),
-                base.split('/').filter(|p| !p.is_empty()).collect(),
-            )
-        };
+        // A scene on a network share is found from its two slashes; a name
+        // that has them only when it is the same computer's (`stays_here`).
+        let shared = |path: &str| path.starts_with("//");
+        let (root, mut parts): (&str, Vec<&str>) =
+            if shared(&name) && crate::scene_file::stays_here(std::path::Path::new(base), &name) {
+                ("//", Vec::new())
+            } else if name.starts_with('/') {
+                ("/", Vec::new())
+            } else {
+                (
+                    match base {
+                        b if shared(b) => "//",
+                        b if b.starts_with('/') => "/",
+                        _ => "",
+                    },
+                    base.split('/').filter(|p| !p.is_empty()).collect(),
+                )
+            };
+        // Up from a share's own folder is still that share: a computer's
+        // name is not a folder to step out of.
+        let floor = if root == "//" { 2 } else { 0 };
         for part in name.split('/') {
             match part {
                 "" | "." => {}
                 ".." => {
-                    parts.pop();
+                    if parts.len() > floor {
+                        parts.pop();
+                    }
                 }
                 p => parts.push(p),
             }
         }
-        let joined = parts.join("/");
-        if absolute {
-            format!("/{joined}")
-        } else {
-            joined
-        }
+        format!("{root}{}", parts.join("/"))
     }
 
     /// A file's bytes, and the folder it is in (the base its own references
@@ -264,6 +274,16 @@ pub fn layer_from_bytes(bytes: &[u8]) -> Result<Layer, UsdError> {
 }
 
 // --- composition --------------------------------------------------------------
+
+/// Which of a picture's channels a texture's output names (`outputs:g`).
+fn channel(output: &str) -> usize {
+    match output.rsplit(':').next() {
+        Some("g") => 1,
+        Some("b") => 2,
+        Some("a") => 3,
+        _ => 0,
+    }
+}
 
 fn set_base(prim: &mut Prim, base: &str) {
     if prim.base.is_empty() {
@@ -1753,7 +1773,9 @@ impl<'a> Reader<'a> {
             ));
         }
         // An input's value, or the picture connected to it.
-        let input = |me: &mut Self, name: &str| -> (Option<Vec<f64>>, Option<(usize, String)>) {
+        // The third of a connected picture is what it is multiplied by.
+        type Picture = (usize, String, [f32; 4]);
+        let input = |me: &mut Self, name: &str| -> (Option<Vec<f64>>, Option<Picture>) {
             let Some(p) = shader.property(&format!("inputs:{name}")) else {
                 return (None, None);
             };
@@ -1765,7 +1787,14 @@ impl<'a> Reader<'a> {
                         return None;
                     }
                     let image = me.image(&tex.base, &file, &tex_path)?;
-                    Some((image, output))
+                    let mut scale = [1.0f32; 4];
+                    let given = tex.property("inputs:scale").and_then(|s| s.nums());
+                    for (to, from) in scale.iter_mut().zip(given.unwrap_or(&[])) {
+                        if from.is_finite() {
+                            *to = *from as f32;
+                        }
+                    }
+                    Some((image, output, scale))
                 });
             (p.nums().map(<[f64]>::to_vec), texture)
         };
@@ -1773,13 +1802,26 @@ impl<'a> Reader<'a> {
         if let Some(c) = diffuse.filter(|c| c.len() >= 3) {
             out.base_color = [c[0] as f32, c[1] as f32, c[2] as f32, 1.0];
         }
-        if let Some((t, _)) = diffuse_tex {
+        if let Some((t, _, [r, g, b, _])) = diffuse_tex {
             out.base_color_texture = Some(t);
-            out.base_color = [1.0, 1.0, 1.0, out.base_color[3]];
+            out.base_color = [r, g, b, out.base_color[3]];
         }
-        let (opacity, _) = input(self, "opacity");
+        let (opacity, opacity_tex) = input(self, "opacity");
         if let Some(o) = opacity.and_then(|o| o.first().copied()) {
             out.base_color[3] = o as f32;
+        }
+        match opacity_tex {
+            // The colour picture's own alpha, which is where it is kept.
+            Some((t, output, scale))
+                if out.base_color_texture == Some(t) && output.ends_with(":a") =>
+            {
+                out.base_color[3] = scale[3];
+            }
+            Some(_) => self.say(format!(
+                "material `{}` takes its opacity from a picture of its own, which is not read",
+                material.name
+            )),
+            None => {}
         }
         if let Some(t) = shader.num("inputs:opacityThreshold").filter(|t| *t > 0.0) {
             out.alpha_clip = Some(t as f32);
@@ -1795,18 +1837,24 @@ impl<'a> Reader<'a> {
         // One picture for both, as glTF packs them — roughness in green,
         // metal in blue — or two made into one.
         match (metallic_tex, roughness_tex) {
-            (Some((m, mo)), Some((r, ro)))
+            (Some((m, mo, scale)), Some((r, ro, _)))
                 if m == r && mo.ends_with(":b") && ro.ends_with(":g") =>
             {
                 out.metallic_roughness_texture = Some(m);
-                out.metallic = 1.0;
-                out.roughness = 1.0;
+                out.metallic = scale[2];
+                out.roughness = scale[1];
             }
             (m, r) if m.is_some() || r.is_some() => {
-                if let Some(packed) = self.pack(m, r) {
+                let by = |t: &Option<Picture>| {
+                    t.as_ref()
+                        .map_or(1.0, |(_, output, scale)| scale[channel(output)])
+                };
+                let (metallic, roughness) = (by(&m), by(&r));
+                let bare = |t: Option<Picture>| t.map(|(i, output, _)| (i, output));
+                if let Some(packed) = self.pack(bare(m), bare(r)) {
                     out.metallic_roughness_texture = Some(packed);
-                    out.metallic = 1.0;
-                    out.roughness = 1.0;
+                    out.metallic = metallic;
+                    out.roughness = roughness;
                 }
             }
             _ => {}
@@ -1815,16 +1863,25 @@ impl<'a> Reader<'a> {
         if let Some(e) = emissive.filter(|e| e.len() >= 3) {
             out.emissive = Vec3::new(e[0] as f32, e[1] as f32, e[2] as f32);
         }
-        if let Some((t, _)) = emissive_tex {
+        if let Some((t, _, [r, g, b, _])) = emissive_tex {
             out.emissive_texture = Some(t);
-            if out.emissive == Vec3::ZERO {
-                out.emissive = Vec3::ONE;
-            }
+            // Past one is brightness, which is kept beside the colour.
+            let glow = Vec3::new(r, g, b);
+            let strength = glow.max_element().max(1.0);
+            out.emissive = glow / strength;
+            out.emissive_strength = strength;
         }
         let (_, normal_tex) = input(self, "normal");
-        out.normal_texture = normal_tex.map(|(t, _)| t);
+        if let Some((t, _, scale)) = normal_tex {
+            out.normal_texture = Some(t);
+            // Twice for the colour made a direction, and the rest is how far
+            // it leans. A file that says no scale at all means no less.
+            if scale != [1.0; 4] && scale[0] >= 0.0 {
+                out.normal_scale = scale[0] / 2.0;
+            }
+        }
         let (_, occlusion_tex) = input(self, "occlusion");
-        out.occlusion_texture = occlusion_tex.map(|(t, _)| t);
+        out.occlusion_texture = occlusion_tex.map(|(t, _, _)| t);
         if let Some(ior) = shader.num("inputs:ior") {
             out.ior = ior as f32;
         }
@@ -1839,12 +1896,6 @@ impl<'a> Reader<'a> {
         metal: Option<(usize, String)>,
         rough: Option<(usize, String)>,
     ) -> Option<usize> {
-        let channel = |o: &str| match o.rsplit(':').next() {
-            Some("g") => 1,
-            Some("b") => 2,
-            Some("a") => 3,
-            _ => 0,
-        };
         let size = metal
             .as_ref()
             .or(rough.as_ref())
@@ -3107,6 +3158,21 @@ def SkelRoot "Root"
     fn paths_join_as_files_do() {
         assert_eq!(Assets::join("a/b", "../c.png"), "a/c.png");
         assert_eq!(Assets::join("/x/y", "./z.usda"), "/x/y/z.usda");
+        // A scene on a network share finds what is beside it, and never
+        // asks another computer.
+        let share = "//studio/show/car";
+        assert_eq!(Assets::join(share, "a.png"), "//studio/show/car/a.png");
+        assert_eq!(Assets::join(share, "../a.png"), "//studio/show/a.png");
+        assert_eq!(
+            Assets::join(share, "../../../../else/a.png"),
+            "//studio/show/else/a.png"
+        );
+        assert_eq!(
+            Assets::join(share, "//studio/tex/a.png"),
+            "//studio/tex/a.png"
+        );
+        assert_eq!(Assets::join(share, "//else/tex/a.png"), "/else/tex/a.png");
+        assert_eq!(Assets::join("C:/x", "//else/a.png"), "/else/a.png");
         assert_eq!(absolute("../Looks/M", "/World/Mesh"), "/World/Looks/M");
     }
 }

@@ -56,7 +56,9 @@ pub use triangulate::triangulate;
 pub use weighted_normal::{weighted_normal, WeightedNormalParams};
 pub use weld::{weld, WeldParams};
 
-use crate::attribute::{AttributeStore, Domain};
+use kreate_math::Vec3;
+
+use crate::attribute::{names, AttributeStore, Domain};
 use crate::MeshData;
 
 /// Copies edge layers from `source` onto `output`, matching edges by the
@@ -127,6 +129,42 @@ pub fn gather_edges_by_pair(output: &mut MeshData, source: &MeshData, out_to_sou
             .attributes_mut()
             .insert(&layer.name, Domain::Edge, gathered);
     }
+}
+
+/// Rewrites the authored normals, corner by corner, for a modifier that turns
+/// faces: a normal is a direction, and one carried across as it was lights the
+/// turned face from where its source stood.
+pub(crate) fn turn_corner_normals(output: &mut MeshData, turn: impl Fn(usize, Vec3) -> Vec3) {
+    if let Some(normals) = output.attributes_mut().make_mut_f32x3(names::CUSTOM_NORMAL) {
+        for (corner, n) in normals.iter_mut().enumerate() {
+            *n = turn(corner, *n);
+        }
+    }
+}
+
+/// Rewrites every shape key's offsets, vertex by vertex: directions too, and
+/// turned with the geometry like the normals.
+pub(crate) fn turn_shape_offsets(output: &mut MeshData, turn: impl Fn(usize, Vec3) -> Vec3) {
+    let shapes: Vec<_> = output
+        .attributes()
+        .iter_domain(Domain::Point)
+        .filter(|l| l.name.starts_with("shape:"))
+        .map(|l| l.name.clone())
+        .collect();
+    for name in shapes {
+        if let Some(offsets) = output.attributes_mut().make_mut_f32x3(&name) {
+            for (v, o) in offsets.iter_mut().enumerate() {
+                *o = turn(v, *o);
+            }
+        }
+    }
+}
+
+/// Drops the authored normals, for a modifier that bends the surface: they are
+/// of the shape it had, and a twisted part lit by them keeps the shading of the
+/// straight one. Without them the normals are worked out from what is there.
+pub(crate) fn drop_corner_normals(output: &mut MeshData) {
+    output.attributes_mut().remove(names::CUSTOM_NORMAL);
 }
 
 /// Copies the layers of one domain through an index map.

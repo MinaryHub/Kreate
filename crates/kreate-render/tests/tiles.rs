@@ -7,7 +7,7 @@
 
 use kreate_render::lights::{Falloff, Lights, PlacedLight};
 use kreate_render::tiles::{Tiles, MAX_LIGHTS_PER_TILE, TILE_SIZE};
-use kreate_render::{Camera, GpuOptions};
+use kreate_render::{Camera, GpuOptions, Projection};
 
 struct Gpu {
     device: wgpu::Device,
@@ -164,6 +164,32 @@ fn a_small_lamp_reaches_some_tiles_and_not_others() {
         "{with} of {} tiles kept a lamp reaching one metre",
         lists.len()
     );
+}
+
+/// A shifted lens slides the picture, and the lists have to slide with it:
+/// the lamp's own pixel has to be in a tile that knows about the lamp.
+#[test]
+fn a_shifted_lens_keeps_a_lamp_in_the_tiles_it_is_drawn_in() {
+    let gpu = gpu_or_skip!(gpu());
+    let at = glam::DVec3::new(0.5, 0.0, 0.5);
+    for projection in [Projection::Perspective, Projection::Orthographic] {
+        let camera = Camera {
+            distance: 20.0,
+            projection,
+            shift_x: 0.3,
+            shift_y: -0.2,
+            ..Camera::default()
+        };
+        let clip = camera.view_projection(1.0) * (at - camera.eye()).as_vec3().extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        let tile = |v: f32| ((v * 0.5 + 0.5) * WIDTH as f32) as usize / TILE_SIZE as usize;
+        let (across, _) = Tiles::grid(WIDTH, HEIGHT);
+        let mine = tile(-ndc.y) * across as usize + tile(ndc.x);
+
+        let lists = cull(&gpu, &[lamp(at, 0.5)], &camera);
+        assert_eq!(lists[mine], [0], "{projection:?}: the lamp went dark");
+        assert!(lists.iter().any(|t| t.is_empty()));
+    }
 }
 
 #[test]

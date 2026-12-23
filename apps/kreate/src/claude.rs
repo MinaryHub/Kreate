@@ -1088,7 +1088,15 @@ impl Chat {
                 || std::env::var_os("KREATE_USE_CLI").is_none()
                 || find_cli(provider).is_none()
             {
-                return self.send_direct_api(provider, api_key, words);
+                // The pictures and PDFs along with the words, each provider's way.
+                let said = match provider {
+                    Provider::Claude if has_pictures || has_pdfs => {
+                        claude_user_message(text, attachments)["message"]["content"].take()
+                    }
+                    Provider::ChatGpt => crate::ai_api::openai_content(words, attachments),
+                    _ => words.into(),
+                };
+                return self.send_direct_api(provider, api_key, said);
             }
         } else if provider == Provider::Exaone {
             return Err(provider.not_installed());
@@ -1159,7 +1167,7 @@ impl Chat {
                     .map_err(|e| format!("cannot set up Antigravity's folder: {e}"))?;
                 command
                     .arg("-p")
-                    .arg(&words)
+                    .arg(as_argument(&words, &tool))
                     .args(["--output-format", "stream-json"]);
                 if let Some(model) = &self.cli_model {
                     command.arg("--model").arg(model);
@@ -1180,7 +1188,7 @@ impl Chat {
                     .map_err(|e| format!("cannot set up Gemini's folder: {e}"))?;
                 command
                     .arg("-p")
-                    .arg(&words)
+                    .arg(as_argument(&words, &tool))
                     .args(["--output-format", "stream-json"])
                     .args(["--allowed-mcp-server-names", "kreate"]);
                 if skip_trust {
@@ -1246,7 +1254,11 @@ impl Chat {
                 if let Some(thread) = &self.session {
                     command.args(["resume", thread]);
                 }
-                command.arg(&words);
+                // On its input, as Claude Code's: npm installs Codex as a
+                // `.cmd`, which Windows does not let be given an argument
+                // of more than one line.
+                command.arg("-");
+                stdin_turn = Some(words.clone());
                 parse_codex_line
             }
         };
@@ -1356,7 +1368,7 @@ impl Chat {
         &mut self,
         provider: Provider,
         api_key: String,
-        words: String,
+        said: serde_json::Value,
     ) -> Result<(), String> {
         let connector = find_connector().ok_or(
             "kreate-mcp was not found next to Kreate. Build it with `cargo build -p kreate-mcp`.",
@@ -1377,7 +1389,7 @@ impl Chat {
                 model,
                 effort,
                 history,
-                words,
+                said,
                 connector,
                 SYSTEM_PROMPT,
                 halt,
@@ -1413,9 +1425,9 @@ impl Chat {
     pub fn reset(&mut self) {
         self.stop();
         self.session = None;
-        if let Ok(mut local) = self.local.lock() {
-            local.clear();
-        }
+        // Another one, not the same one emptied: a turn just stopped still
+        // holds the old, and writes its last answer there.
+        self.local = Arc::default();
     }
 
     /// Everything that has happened since the last call.
@@ -1750,6 +1762,22 @@ fn base64url(text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// `words` as an argument `tool` can be started with.
+///
+/// npm installs a tool as a `.cmd`, and Windows refuses to start a batch file
+/// with an argument of more than one line: a message with Shift+Enter in it,
+/// or a file attached, was answered with "batch file arguments are invalid".
+fn as_argument(words: &str, tool: &Path) -> String {
+    let batch = tool
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if batch {
+        words.lines().collect::<Vec<_>>().join(" ")
+    } else {
+        words.to_string()
+    }
 }
 
 /// A string as TOML writes it, for a `-c key=value` override.
@@ -3078,6 +3106,16 @@ mod tests {
             parse_gemini_line(r#"{"type":"result","status":"success","stats":{}}"#),
             vec![Event::Done(None)]
         );
+    }
+
+    #[test]
+    fn a_message_of_several_lines_reaches_a_batch_file_on_one() {
+        let words = "make a cup\r\nwith a handle\n";
+        assert_eq!(
+            as_argument(words, Path::new("gemini.cmd")),
+            "make a cup with a handle"
+        );
+        assert_eq!(as_argument(words, Path::new("agy.exe")), words);
     }
 
     #[test]

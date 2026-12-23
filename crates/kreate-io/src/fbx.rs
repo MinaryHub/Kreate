@@ -169,11 +169,12 @@ pub fn parse_tree(bytes: &[u8]) -> Result<Vec<Node>, FbxError> {
     if bytes.starts_with(MAGIC) {
         parse_binary(bytes)
     } else {
-        let text = std::str::from_utf8(bytes).map_err(|_| FbxError::NotFbx)?;
+        // In whatever code page: only what its parts are called is in it.
+        let text = crate::scene_file::text_of(bytes, &mut false);
         if !text.trim_start().starts_with(';') && !text.contains("FBXHeaderExtension") {
             return Err(FbxError::NotFbx);
         }
-        parse_ascii(text)
+        parse_ascii(&text)
     }
 }
 
@@ -564,6 +565,9 @@ fn clean_name(raw: &str) -> String {
 
 /// Euler angles in degrees, in FBX's rotation order (`0` is XYZ: X turns
 /// first), as one rotation.
+///
+/// The order is `Lcl Rotation`'s alone: a model's `PreRotation` and
+/// `PostRotation` turn XYZ whatever it says.
 fn euler(degrees: Vec3, order: i64) -> Quat {
     let r = degrees * (std::f32::consts::PI / 180.0);
     let (x, y, z) = (
@@ -830,8 +834,11 @@ pub fn parse_fbx(
             .property_f64("Opacity")
             .or_else(|| m.property_f64("TransparencyFactor").map(|t| 1.0 - t))
             .unwrap_or(1.0) as f32;
-        let emissive = m.property_vec3("EmissiveColor").unwrap_or(Vec3::ZERO)
+        let glow = m.property_vec3("EmissiveColor").unwrap_or(Vec3::ZERO)
             * m.property_f64("EmissiveFactor").unwrap_or(1.0) as f32;
+        // Past one is brightness, which is kept beside the colour.
+        let emissive_strength = glow.max_element().max(1.0);
+        let emissive = glow / emissive_strength;
         // Blender's reading of a Phong exponent as a roughness.
         let roughness =
             m.property_f64("ShininessExponent")
@@ -854,6 +861,7 @@ pub fn parse_fbx(
             base_color: [base.x, base.y, base.z, opacity.clamp(0.0, 1.0)],
             roughness: roughness.clamp(0.0, 1.0),
             emissive,
+            emissive_strength,
             base_color_texture: texture,
             ..Default::default()
         });
@@ -975,17 +983,12 @@ pub fn parse_fbx(
     for model in &models {
         let Some(id) = id_of(model) else { continue };
         let order = model.property_f64("RotationOrder").unwrap_or(0.0) as i64;
-        let rotation = euler(
-            model.property_vec3("PreRotation").unwrap_or(Vec3::ZERO),
-            order,
-        ) * euler(
-            model.property_vec3("Lcl Rotation").unwrap_or(Vec3::ZERO),
-            order,
-        ) * euler(
-            model.property_vec3("PostRotation").unwrap_or(Vec3::ZERO),
-            order,
-        )
-        .inverse();
+        let rotation = euler(model.property_vec3("PreRotation").unwrap_or(Vec3::ZERO), 0)
+            * euler(
+                model.property_vec3("Lcl Rotation").unwrap_or(Vec3::ZERO),
+                order,
+            )
+            * euler(model.property_vec3("PostRotation").unwrap_or(Vec3::ZERO), 0).inverse();
         let mut node = ImportNode::new(clean_name(
             model.value(1).and_then(Value::as_str).unwrap_or("Model"),
         ));
@@ -1698,14 +1701,8 @@ fn read_takes(
             times.sort_by(f64::total_cmp);
             times.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
             let order = model.property_f64("RotationOrder").unwrap_or(0.0) as i64;
-            let pre = euler(
-                model.property_vec3("PreRotation").unwrap_or(Vec3::ZERO),
-                order,
-            );
-            let post = euler(
-                model.property_vec3("PostRotation").unwrap_or(Vec3::ZERO),
-                order,
-            );
+            let pre = euler(model.property_vec3("PreRotation").unwrap_or(Vec3::ZERO), 0);
+            let post = euler(model.property_vec3("PostRotation").unwrap_or(Vec3::ZERO), 0);
             // A camera or light was turned to face the IR's way; its
             // keys are turned the same.
             let turn = match scene.nodes[node].data {
@@ -2397,5 +2394,36 @@ Connections:  {
         bad.extend(record);
         assert!(parse_fbx(&bad, &none).is_err());
         assert!(matches!(parse_fbx(b"hello", &none), Err(FbxError::NotFbx)));
+    }
+
+    #[test]
+    fn a_rotation_order_is_the_animated_turn_s_alone() {
+        let scene = parse_fbx(
+            br#"; FBX 7.4.0 project file
+GlobalSettings:  {
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",2
+		P: "UnitScaleFactor", "double", "Number", "",100
+	}
+}
+Objects:  {
+	Model: 150, "Model::Hip", "Null" {
+		Properties70:  {
+			P: "RotationOrder", "enum", "", "",5
+			P: "PreRotation", "Vector3D", "Vector", "",90,0,90
+		}
+	}
+}
+Connections:  {
+	C: "OO",150,0
+}
+"#,
+            &|_| None,
+        )
+        .expect("reads");
+        let hip = scene.nodes.iter().find(|n| n.name == "Hip").expect("there");
+        // X first, then Z: the joint's own Y ends up pointing up.
+        let y = hip.transform.rotation * Vec3::Y;
+        assert!((y - Vec3::Z).length() < 1e-5, "{y}");
     }
 }

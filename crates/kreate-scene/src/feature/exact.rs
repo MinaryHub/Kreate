@@ -216,7 +216,15 @@ fn exact_hole_cutter(
         return None;
     }
     let above = (r * 0.5).max(0.0005);
-    let depth = depth.max(1e-5);
+    // The head's radius and depth, when it is wider than the hole. A hole
+    // shallower than its head is as deep as the head, as the mesh kernel's.
+    let head = match hole_kind {
+        HoleKind::Counterbore => Some((size.cbore_d * 0.5 * mm, size.cbore_depth * mm)),
+        HoleKind::Countersink => Some((size.csink_d * 0.5 * mm, size.csink_d * 0.5 * mm - r)),
+        _ => None,
+    }
+    .filter(|(cr, cd)| *cr > r + 1e-6 && *cd > 1e-6);
+    let depth = depth.max(head.map_or(1e-5, |(_, cd)| cd));
 
     // 2D axial half-section in XY plane (X = radius >= 0, Y = axial Z), revolved
     // 2*pi around the Y axis, then rotated +90 deg around X so Y -> +Z.
@@ -228,28 +236,19 @@ fn exact_hole_cutter(
         pts.push([0.0, -depth - tip]);
     }
     pts.push([r, -depth]);
-    match hole_kind {
-        HoleKind::Counterbore => {
-            let (cr, cd) = (size.cbore_d * 0.5 * mm, size.cbore_depth * mm);
-            if cr > r + 1e-6 && cd > 1e-6 && cd < depth {
-                pts.push([r, -cd]);
-                pts.push([cr, -cd]);
-                pts.push([cr, above]);
-            } else {
-                pts.push([r, above]);
-            }
+    if let Some((cr, cd)) = head {
+        if depth > cd + 1e-6 {
+            pts.push([r, -cd]);
         }
-        HoleKind::Countersink => {
-            let cr = size.csink_d * 0.5 * mm;
-            if cr > r + 1e-6 {
-                pts.push([r, -(cr - r)]);
-                pts.push([cr, 0.0]);
-                pts.push([cr + above, above]);
-            } else {
-                pts.push([r, above]);
-            }
+        if matches!(hole_kind, HoleKind::Counterbore) {
+            pts.push([cr, -cd]);
+            pts.push([cr, above]);
+        } else {
+            pts.push([cr, 0.0]);
+            pts.push([cr + above, above]);
         }
-        _ => pts.push([r, above]),
+    } else {
+        pts.push([r, above]);
     }
     let top = pts.last().map(|p| p[1]).unwrap_or(above);
     pts.push([0.0, top]);
@@ -728,12 +727,7 @@ pub fn world_solid(doc: &Document, id: crate::document::ObjectId) -> Option<Soli
     if o.features.is_empty() || o.modifiers.iter().any(|m| m.enabled) {
         return None;
     }
-    let active: Vec<Feature> = o
-        .features
-        .iter()
-        .filter(|f| !f.suppressed && doc.design.rollback.is_none_or(|r| f.order <= r))
-        .cloned()
-        .collect();
+    let active = super::active_features(doc, &o.features);
     if active.is_empty() {
         return None;
     }

@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use kreate_math::{Vec2, Vec3};
+use kreate_math::{DVec2, Vec2, Vec3};
 
 use crate::MeshData;
 
@@ -202,37 +202,77 @@ fn cap_faces(points: &[Vec3], segments: &[(u32, u32)], normal: Vec3, faces: &mut
 /// counter-clockwise (as `flat` sees them) are outlines, the others holes,
 /// each hole in the smallest outline around it.
 pub(crate) fn fill_loops(loops: Vec<Vec<u32>>, flat: &impl Fn(u32) -> Vec2) -> Vec<[u32; 3]> {
-    let area = |l: &[u32]| -> f32 {
-        (0..l.len())
-            .map(|i| {
-                let (a, b) = (flat(l[i]), flat(l[(i + 1) % l.len()]));
-                a.x * b.y - b.x * a.y
-            })
-            .sum::<f32>()
-            * 0.5
-    };
-    let (outlines, holes): (Vec<_>, Vec<_>) = loops.into_iter().partition(|l| area(l) > 0.0);
-    let mut groups: Vec<(Vec<u32>, Vec<Vec<u32>>)> =
-        outlines.into_iter().map(|o| (o, Vec::new())).collect();
-    for hole in holes {
-        let probe = flat(hole[0]);
-        let home = groups
-            .iter_mut()
-            .filter(|(o, _)| contains(&o.iter().map(|i| flat(*i)).collect::<Vec<_>>(), probe))
-            .min_by(|a, b| area(&a.0).total_cmp(&area(&b.0)));
-        if let Some((_, hs)) = home {
-            hs.push(hole);
-        }
-    }
     let mut out = Vec::new();
-    for (outline, holes) in groups {
-        let polygon = bridge(outline, holes, flat);
-        let flat_points: Vec<Vec2> = polygon.iter().map(|i| flat(*i)).collect();
-        for [a, b, c] in ear_clip(&flat_points) {
-            out.push([polygon[a], polygon[b], polygon[c]]);
+    for rings in group_loops(loops, flat) {
+        let points: Vec<Vec<DVec2>> = rings
+            .iter()
+            .map(|r| r.iter().map(|i| flat(*i).as_dvec2()).collect())
+            .collect();
+        let index: Vec<u32> = rings.concat();
+        for t in crate::earcut::triangulate(&points) {
+            out.push(t.map(|i| index[i]));
         }
     }
     out
+}
+
+/// Twice a loop's area, positive when it runs counter-clockwise.
+fn twice_area(points: &[Vec2]) -> f32 {
+    (0..points.len())
+        .map(|i| points[i].perp_dot(points[(i + 1) % points.len()]))
+        .sum()
+}
+
+/// Closed loops in a plane sorted into regions: each an outline, which runs
+/// counter-clockwise, followed by the holes in it, which run the other way.
+/// A hole no outline is around is left out.
+fn group_loops(loops: Vec<Vec<u32>>, flat: &impl Fn(u32) -> Vec2) -> Vec<Vec<Vec<u32>>> {
+    let shape = |l: &[u32]| l.iter().map(|i| flat(*i)).collect::<Vec<Vec2>>();
+    let mut outlines: Vec<(Vec<Vec2>, f32)> = Vec::new();
+    let mut groups: Vec<Vec<Vec<u32>>> = Vec::new();
+    let mut holes: Vec<(Vec<u32>, Vec2)> = Vec::new();
+    for l in loops.into_iter().filter(|l| l.len() >= 3) {
+        let points = shape(&l);
+        let area = twice_area(&points);
+        if area > 0.0 {
+            outlines.push((points, area));
+            groups.push(vec![l]);
+        } else {
+            holes.push((l, points[0]));
+        }
+    }
+    for (hole, probe) in holes {
+        let home = (0..groups.len())
+            .filter(|i| contains(&outlines[*i].0, probe))
+            .min_by(|a, b| outlines[*a].1.total_cmp(&outlines[*b].1));
+        if let Some(i) = home {
+            groups[i].push(hole);
+        }
+    }
+    groups
+}
+
+/// Closed loops in a plane that run either way, sorted into regions as
+/// [`group_loops`] does: which are holes is told by nesting — a loop inside
+/// an odd number of others — and each is turned to run as its part wants.
+pub(crate) fn nest_loops(
+    mut loops: Vec<Vec<u32>>,
+    flat: &impl Fn(u32) -> Vec2,
+) -> Vec<Vec<Vec<u32>>> {
+    loops.retain(|l| l.len() >= 3);
+    let shapes: Vec<Vec<Vec2>> = loops
+        .iter()
+        .map(|l| l.iter().map(|i| flat(*i)).collect())
+        .collect();
+    for (i, l) in loops.iter_mut().enumerate() {
+        let around = (0..shapes.len())
+            .filter(|j| *j != i && contains(&shapes[*j], shapes[i][0]))
+            .count();
+        if (twice_area(&shapes[i]) > 0.0) != around.is_multiple_of(2) {
+            l.reverse();
+        }
+    }
+    group_loops(loops, flat)
 }
 
 /// Even-odd containment.
@@ -247,116 +287,6 @@ fn contains(polygon: &[Vec2], p: Vec2) -> bool {
         j = i;
     }
     inside
-}
-
-/// One polygon from an outline and its holes: each hole joined to the
-/// outline by a pair of edges from its rightmost point to the nearest outline
-/// point it can see — the keyhole, which an ear clipper then fills.
-fn bridge(outline: Vec<u32>, mut holes: Vec<Vec<u32>>, flat: &impl Fn(u32) -> Vec2) -> Vec<u32> {
-    let mut polygon = outline;
-    // Rightmost holes first, so a later bridge never crosses an earlier one.
-    holes.sort_by(|a, b| {
-        let ra = a.iter().map(|i| flat(*i).x).fold(f32::MIN, f32::max);
-        let rb = b.iter().map(|i| flat(*i).x).fold(f32::MIN, f32::max);
-        rb.total_cmp(&ra)
-    });
-    for hole in holes {
-        let (hi, _) = hole
-            .iter()
-            .enumerate()
-            .max_by(|a, b| flat(*a.1).x.total_cmp(&flat(*b.1).x))
-            .expect("a hole has points");
-        let h = flat(hole[hi]);
-        // The nearest outline point to the right that no edge blocks; failing
-        // that, simply the nearest.
-        let blocked = |p: Vec2, polygon: &[u32]| {
-            (0..polygon.len()).any(|k| {
-                let (a, b) = (flat(polygon[k]), flat(polygon[(k + 1) % polygon.len()]));
-                segments_cross(h, p, a, b)
-            })
-        };
-        let candidates: Vec<usize> = (0..polygon.len()).collect();
-        let best = candidates
-            .iter()
-            .copied()
-            .filter(|k| !blocked(flat(polygon[*k]), &polygon))
-            .min_by(|a, b| {
-                flat(polygon[*a])
-                    .distance_squared(h)
-                    .total_cmp(&flat(polygon[*b]).distance_squared(h))
-            })
-            .or_else(|| {
-                candidates.iter().copied().min_by(|a, b| {
-                    flat(polygon[*a])
-                        .distance_squared(h)
-                        .total_cmp(&flat(polygon[*b]).distance_squared(h))
-                })
-            })
-            .expect("an outline has points");
-        // outline .. best, hole from hi round to hi, best again, outline on.
-        let mut joined = polygon[..=best].to_vec();
-        for k in 0..=hole.len() {
-            joined.push(hole[(hi + k) % hole.len()]);
-        }
-        joined.extend_from_slice(&polygon[best..]);
-        polygon = joined;
-    }
-    polygon
-}
-
-/// Whether segments pq and ab cross at a point inside both (touching at an
-/// end does not count).
-fn segments_cross(p: Vec2, q: Vec2, a: Vec2, b: Vec2) -> bool {
-    let d = |o: Vec2, x: Vec2, y: Vec2| (x - o).perp_dot(y - o);
-    let (d1, d2) = (d(p, q, a), d(p, q, b));
-    let (d3, d4) = (d(a, b, p), d(a, b, q));
-    d1 * d2 < 0.0 && d3 * d4 < 0.0
-}
-
-/// Ear clipping for a counter-clockwise polygon that may visit a point twice
-/// (a keyhole's bridge): a point that coincides with an ear's corner does not
-/// block it.
-fn ear_clip(points: &[Vec2]) -> Vec<[usize; 3]> {
-    let mut idx: Vec<usize> = (0..points.len()).collect();
-    let mut out = Vec::new();
-    let cross = |o: Vec2, a: Vec2, b: Vec2| (a - o).perp_dot(b - o);
-    let mut guard = idx.len() * idx.len() + 8;
-    while idx.len() > 3 && guard > 0 {
-        guard -= 1;
-        let m = idx.len();
-        let mut clipped = false;
-        for i in 0..m {
-            let (ia, ib, ic) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
-            let (a, b, c) = (points[ia], points[ib], points[ic]);
-            if cross(a, b, c) <= 0.0 {
-                continue;
-            }
-            let blocks = idx.iter().any(|&k| {
-                let p = points[k];
-                if p == a || p == b || p == c {
-                    return false;
-                }
-                cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0
-            });
-            if blocks {
-                continue;
-            }
-            out.push([ia, ib, ic]);
-            idx.remove(i);
-            clipped = true;
-            break;
-        }
-        if !clipped {
-            break;
-        }
-    }
-    if idx.len() == 3 {
-        let (a, b, c) = (points[idx[0]], points[idx[1]], points[idx[2]]);
-        if cross(a, b, c) > 0.0 {
-            out.push([idx[0], idx[1], idx[2]]);
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -428,5 +358,72 @@ mod tests {
             c.z.abs() < 1e-4 && (c.x * c.x + c.y * c.y).sqrt() < 0.6
         });
         assert!(!covered_hole, "a triangle of the cap lies over the hole");
+    }
+
+    /// Plates with round holes away from the middle: what is filled is the
+    /// plate less its holes, however long the plate and wherever they are.
+    #[test]
+    fn a_plate_is_filled_right_up_to_its_holes() {
+        // Width, height, and each hole's radius and centre.
+        type Plate = (f32, f32, &'static [(f32, f32, f32)]);
+        let plates: [Plate; 4] = [
+            (10.0, 1.0, &[(0.4, 3.0, 0.5)]),
+            (4.0, 1.0, &[(0.25, 1.0, 0.5)]),
+            (4.0, 4.0, &[(0.5, 1.0, 1.0)]),
+            (4.0, 1.0, &[(0.25, 1.0, 0.5), (0.25, 3.0, 0.5)]),
+        ];
+        for (w, h, holes) in plates {
+            let mut points = vec![
+                Vec2::ZERO,
+                Vec2::new(w, 0.0),
+                Vec2::new(w, h),
+                Vec2::new(0.0, h),
+            ];
+            let mut loops = vec![vec![0u32, 1, 2, 3]];
+            let mut want = w * h;
+            for (r, x, y) in holes {
+                let start = points.len() as u32;
+                let n = 32;
+                // Clockwise, as a hole runs.
+                points.extend((0..n).map(|i| {
+                    let a = -std::f32::consts::TAU * i as f32 / n as f32;
+                    Vec2::new(x + r * a.cos(), y + r * a.sin())
+                }));
+                loops.push((start..start + n).collect());
+                want -= 0.5 * n as f32 * r * r * (std::f32::consts::TAU / n as f32).sin();
+            }
+            let tris = fill_loops(loops, &|i| points[i as usize]);
+            let got: f32 = tris
+                .iter()
+                .map(|t| twice_area(&t.map(|i| points[i as usize])) * 0.5)
+                .sum();
+            assert!(
+                (got - want).abs() < 1e-3,
+                "{w} x {h} with {holes:?}: {got}, not {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_bar_with_an_off_centre_bore_is_capped_when_cut_across_it() {
+        // Cut across the bore, which is not in the middle of the bar: the
+        // cap over the cut is where the filling went wrong.
+        let mut bar = primitives::cube(1.0);
+        for p in bar.positions_mut() {
+            p.x *= 10.0;
+        }
+        let mut bore = primitives::cylinder(0.3, 2.0, 32);
+        for p in bore.positions_mut() {
+            p.x -= 2.0;
+        }
+        let bored = crate::modifiers::boolean(&bar, &bore, crate::modifiers::BooleanOp::Difference);
+        let half = section(&bored, Vec3::ZERO, Vec3::Z, true);
+        assert!(crate::measure::is_closed(&half), "the cap has gaps");
+        assert!(
+            (volume(&half) - volume(&bored) * 0.5).abs() < 1e-3,
+            "{} of {}",
+            volume(&half),
+            volume(&bored)
+        );
     }
 }

@@ -610,6 +610,7 @@ fn is_identity(stack: &[ModifierInstance]) -> bool {
 /// A mesh with its shape keys mixed in, and what it was mixed from.
 #[derive(Clone, Debug)]
 struct ShapeEntry {
+    object: kreate_reflect::Uid,
     input: Arc<MeshData>,
     keys: Vec<crate::shape::ShapeKey>,
     output: Arc<MeshData>,
@@ -619,6 +620,7 @@ struct ShapeEntry {
 /// A geometry graph's result, and the input and graph it was made from.
 #[derive(Clone, Debug)]
 struct GeoEntry {
+    object: kreate_reflect::Uid,
     input: Arc<MeshData>,
     graph: crate::geonodes::GeoGraph,
     output: Arc<MeshData>,
@@ -648,9 +650,10 @@ struct SimEntry {
     /// hair at rest, which is the same at every frame.
     frame: Option<i64>,
     physics: crate::physics::ObjectPhysics,
-    /// The instance objects' meshes, by address, and how each is turned
-    /// and sized: a changed one is new particles.
-    instances: Vec<Option<(usize, kreate_math::DTransform)>>,
+    /// The instance objects' meshes, and how each is turned and sized: a
+    /// changed one is new particles. Held, so that a new mesh cannot be
+    /// taken for an old one by landing at its address.
+    instances: Vec<Option<(Arc<MeshData>, kreate_math::DTransform)>>,
     /// Where each instance's slots were numbered from: a material slot
     /// added to the emitter or an instance moves them.
     bases: Vec<Option<usize>>,
@@ -661,6 +664,7 @@ struct SimEntry {
 /// A skinned mesh, and the input and bone matrices it was made from.
 #[derive(Clone, Debug)]
 struct SkinEntry {
+    object: kreate_reflect::Uid,
     input: Arc<MeshData>,
     matrices: Vec<kreate_math::DAffine3>,
     preserve_volume: bool,
@@ -718,11 +722,11 @@ pub struct ModifierCache {
     /// kept so tweaking a tail modifier (e.g. Bevel width) reuses the evaluated
     /// upstream stack (e.g. Boolean + Subdivide) without recomputing it.
     prefixes: Vec<Entry>,
-    /// Skinned meshes, one per bound input: see `ModifierCache::skinned`.
+    /// Skinned meshes, one per object and input: see `ModifierCache::skinned`.
     skins: Vec<SkinEntry>,
-    /// Shape-key mixes, one per input and set of values.
+    /// Shape-key mixes, one per object and input.
     shapes: Vec<ShapeEntry>,
-    /// Geometry node results, one per input.
+    /// Geometry node results, one per object and input.
     geo: Vec<GeoEntry>,
     /// Simulation results laid on, one per object.
     sims: Vec<SimEntry>,
@@ -794,7 +798,7 @@ impl ModifierCache {
         // stack — and not while edit mode has a key traded into the mesh.
         let shaped =
             if object.editing_shape.is_none() && object.shape_keys.iter().any(|k| k.value != 0.0) {
-                self.shaped(stored, &object.shape_keys)
+                self.shaped(object.uid, stored, &object.shape_keys)
             } else {
                 stored.clone()
             };
@@ -804,7 +808,8 @@ impl ModifierCache {
         // what the bones made of it.
         let skinned = match doc.skin_matrices(id) {
             Some((armature, matrices)) => {
-                self.skinned(doc, input, armature, matrices, object.preserve_volume)
+                let bones = (armature, matrices);
+                self.skinned(doc, object.uid, input, bones, object.preserve_volume)
             }
             None => input.clone(),
         };
@@ -833,7 +838,7 @@ impl ModifierCache {
         }
         // Geometry nodes, after the stack, as Blender's modifier sits last.
         Some(match &object.geometry_nodes {
-            Some(graph) => self.noded(&stacked, graph),
+            Some(graph) => self.noded(object.uid, &stacked, graph),
             None => stacked,
         })
     }
@@ -873,7 +878,7 @@ impl ModifierCache {
         });
         let stacked = self.evaluate_with(base, &object.modifiers, ctx, &operands);
         Some(match &object.geometry_nodes {
-            Some(graph) => self.noded(&stacked, graph),
+            Some(graph) => self.noded(object.uid, &stacked, graph),
             None => stacked,
         })
     }
@@ -905,16 +910,30 @@ impl ModifierCache {
         let uid = object.uid;
         let baked = cache.soft_of(uid).is_some() || cache.particles.iter().any(|t| t.object == uid);
         let frame = baked.then(|| doc.playback.frame.round() as i64);
-        let instance_of = |s: &crate::physics::ParticleSettings| {
-            let o = doc.object(doc.object_by_uid(s.instance?)?)?;
-            Some((doc.mesh_arc(o.mesh()?)?.clone(), o.transform))
+        // A body or a curve is scattered as what it shows, as an operand is
+        // read: a body made from sketches holds an empty mesh.
+        let mut instance_of = |s: &crate::physics::ParticleSettings| {
+            let other = doc.object_by_uid(s.instance?)?;
+            let o = doc.object(other)?;
+            let stored = doc.mesh_arc(o.mesh()?)?;
+            let mesh = if let Some(curve) = &o.curve {
+                self.curve_mesh(o.uid, curve)
+            } else if !o.features.is_empty() {
+                self.body(doc, other)
+            } else {
+                stored.clone()
+            };
+            Some((mesh, o.transform))
         };
         let instances: Vec<Option<(Arc<MeshData>, kreate_math::DTransform)>> =
-            physics.particles.iter().map(instance_of).collect();
-        let instance_keys: Vec<Option<(usize, kreate_math::DTransform)>> = instances
-            .iter()
-            .map(|i| i.as_ref().map(|(m, t)| (Arc::as_ptr(m) as usize, *t)))
-            .collect();
+            physics.particles.iter().map(&mut instance_of).collect();
+        let same_instances = |held: &[Option<(Arc<MeshData>, kreate_math::DTransform)>]| {
+            held.len() == instances.len()
+                && held.iter().zip(&instances).all(|(a, b)| match (a, b) {
+                    (Some((a, at)), Some((b, bt))) => Arc::ptr_eq(a, b) && at == bt,
+                    (a, b) => a.is_none() && b.is_none(),
+                })
+        };
         let cache_key = Arc::as_ptr(cache) as usize;
         let bases = doc.particle_slot_bases(id);
         if let Some(entry) = self.sims.iter_mut().find(|e| {
@@ -923,7 +942,7 @@ impl ModifierCache {
                 && e.cache == cache_key
                 && e.frame == frame
                 && e.physics == *physics
-                && e.instances == instance_keys
+                && same_instances(&e.instances)
                 && e.bases == bases
         }) {
             entry.used = self.generation;
@@ -1016,7 +1035,7 @@ impl ModifierCache {
             cache: cache_key,
             frame,
             physics: physics.clone(),
-            instances: instance_keys,
+            instances,
             bases,
             output: output.clone(),
             used: self.generation,
@@ -1025,7 +1044,12 @@ impl ModifierCache {
     }
 
     /// The graph's result for `input`, from the cache while both are the same.
-    fn noded(&mut self, input: &Arc<MeshData>, graph: &crate::geonodes::GeoGraph) -> Arc<MeshData> {
+    fn noded(
+        &mut self,
+        object: kreate_reflect::Uid,
+        input: &Arc<MeshData>,
+        graph: &crate::geonodes::GeoGraph,
+    ) -> Arc<MeshData> {
         if let Some(entry) = self
             .geo
             .iter_mut()
@@ -1038,8 +1062,10 @@ impl ModifierCache {
             .evaluate(input)
             .map(Arc::new)
             .unwrap_or_else(|| Arc::new(MeshData::empty()));
-        self.geo.retain(|e| !Arc::ptr_eq(&e.input, input));
+        self.geo
+            .retain(|e| e.object != object || !Arc::ptr_eq(&e.input, input));
         self.geo.push(GeoEntry {
+            object,
             input: input.clone(),
             graph: graph.clone(),
             output: output.clone(),
@@ -1049,8 +1075,15 @@ impl ModifierCache {
     }
 
     /// The mesh with its keys mixed in, from the cache while the input and the
-    /// values are the same. A new mix of one input replaces the old.
-    fn shaped(&mut self, input: &Arc<MeshData>, keys: &[crate::shape::ShapeKey]) -> Arc<MeshData> {
+    /// values are the same. An object's new mix replaces its old one, and no
+    /// other object's: two that share a mesh each have an expression of their
+    /// own, and throwing each other's out made both again every frame.
+    fn shaped(
+        &mut self,
+        object: kreate_reflect::Uid,
+        input: &Arc<MeshData>,
+        keys: &[crate::shape::ShapeKey],
+    ) -> Arc<MeshData> {
         if let Some(entry) = self
             .shapes
             .iter_mut()
@@ -1062,8 +1095,10 @@ impl ModifierCache {
         let output = crate::shape::mix(input, keys)
             .map(Arc::new)
             .unwrap_or_else(|| input.clone());
-        self.shapes.retain(|e| !Arc::ptr_eq(&e.input, input));
+        self.shapes
+            .retain(|e| e.object != object || !Arc::ptr_eq(&e.input, input));
         self.shapes.push(ShapeEntry {
+            object,
             input: input.clone(),
             keys: keys.to_vec(),
             output: output.clone(),
@@ -1073,14 +1108,15 @@ impl ModifierCache {
     }
 
     /// The skinned mesh, from the cache while the input and the bones' matrices
-    /// are the same ones. One entry per input: a new pose replaces the old,
-    /// for the memory reason a time-dependent stack gives.
+    /// are the same ones. One entry per object and input: a new pose replaces
+    /// the old, for the memory reason a time-dependent stack gives, and leaves
+    /// that of another object sharing the mesh alone, as `shaped` does.
     fn skinned(
         &mut self,
         doc: &Document,
+        object: kreate_reflect::Uid,
         input: &Arc<MeshData>,
-        armature: crate::document::ArmatureId,
-        matrices: Vec<kreate_math::DAffine3>,
+        (armature, matrices): (crate::document::ArmatureId, Vec<kreate_math::DAffine3>),
         preserve_volume: bool,
     ) -> Arc<MeshData> {
         if let Some(entry) = self.skins.iter_mut().find(|e| {
@@ -1096,8 +1132,10 @@ impl ModifierCache {
             .and_then(|a| crate::skin::skin_with(input, a, &matrices, preserve_volume))
             .map(Arc::new)
             .unwrap_or_else(|| input.clone());
-        self.skins.retain(|e| !Arc::ptr_eq(&e.input, input));
+        self.skins
+            .retain(|e| e.object != object || !Arc::ptr_eq(&e.input, input));
         self.skins.push(SkinEntry {
+            object,
             input: input.clone(),
             matrices,
             preserve_volume,
@@ -2143,6 +2181,99 @@ mod time_tests {
         doc.object_mut(target).unwrap().modifiers[0].enabled = true;
         doc.object_mut(target).unwrap().visible = false;
         assert!(boolean_cutters(&doc).is_empty());
+    }
+
+    #[test]
+    fn linked_duplicates_each_keep_their_own_expression_and_pose() {
+        let mut doc = Document::new();
+        let mut mesh = kreate_mesh::primitives::cube(2.0);
+        crate::shape::add_layer(&mut mesh, "Up", &[]);
+        crate::shape::trade_in(&mut mesh, "Up");
+        mesh.positions_mut().iter_mut().for_each(|p| p.z += 1.0);
+        crate::shape::trade_out(&mut mesh, "Up");
+        let a = doc.add_mesh_object("A", mesh);
+        let shared = doc.object(a).unwrap().mesh().unwrap();
+        let b = doc.add_object(Object::new("B", ObjectData::Mesh(shared)));
+        for (id, value) in [(a, 0.25), (b, 0.75)] {
+            let o = doc.object_mut(id).unwrap();
+            o.shape_keys = vec![crate::shape::ShapeKey {
+                name: "Up".into(),
+                value,
+            }];
+            o.geometry_nodes = Some(crate::geonodes::GeoGraph::passthrough());
+        }
+        doc.object_mut(b)
+            .unwrap()
+            .geometry_nodes
+            .as_mut()
+            .unwrap()
+            .nodes[0]
+            .name = "In".into();
+        let mut cache = ModifierCache::new();
+        let ctx = EvalCtx::still();
+        let first = cache.evaluate_scene(&doc, &ctx);
+        cache.sweep();
+        let again = cache.evaluate_scene(&doc, &ctx);
+        assert!((first[0].1.bounds().max.z - 1.25).abs() < 1e-6);
+        assert!((first[1].1.bounds().max.z - 1.75).abs() < 1e-6);
+        for (before, after) in first.iter().zip(&again) {
+            assert!(Arc::ptr_eq(&before.1, &after.1), "made again");
+        }
+        // One turned up is one more mix, not one kept for every value.
+        for value in [0.1, 0.2, 0.3] {
+            doc.object_mut(a).unwrap().shape_keys[0].value = value;
+            cache.evaluated(&doc, a, &ctx).unwrap();
+        }
+        assert_eq!(cache.shapes.len(), 2);
+    }
+
+    #[test]
+    fn a_body_scattered_by_particles_is_what_its_features_make() {
+        use crate::physics::{Particle, ParticleKind, ParticleSettings, ParticleTrack};
+        let mut doc = Document::new();
+        // A curve object holds what its last build left, a body made from
+        // sketches nothing at all: neither is what it shows.
+        let line = [kreate_math::DVec3::ZERO, kreate_math::DVec3::X];
+        let mut rope = crate::curve::Curve::poly(&line, false);
+        (rope.bevel_depth, rope.bevel_resolution) = (0.1, 4);
+        let shown = rope.to_mesh().num_faces();
+        let leaf = doc.add_mesh_object("Rope", MeshData::empty());
+        doc.object_mut(leaf).unwrap().curve = Some(rope);
+        let emitter = doc.add_mesh_object("Emitter", kreate_mesh::primitives::plane(1.0));
+        let mut spray = ParticleSettings::new("Spray", ParticleKind::Emitter);
+        spray.instance = doc.object_uid(leaf);
+        doc.object_mut(emitter).unwrap().physics.particles = vec![spray];
+        let one = Particle {
+            position: kreate_math::Vec3::ZERO,
+            heading: kreate_math::Vec3::Z,
+            id: 0,
+        };
+        doc.physics_cache = Arc::new(crate::physics::PhysicsCache {
+            start: 0,
+            particles: vec![ParticleTrack {
+                object: doc.object_uid(emitter).unwrap(),
+                system: 0,
+                frames: vec![vec![one].into()],
+            }],
+            ..Default::default()
+        });
+        let mut cache = ModifierCache::new();
+        let ctx = EvalCtx::still();
+        let made = cache.evaluated(&doc, emitter, &ctx).unwrap();
+        assert_eq!(made.num_faces(), 1 + shown);
+        let again = cache.evaluated(&doc, emitter, &ctx).unwrap();
+        assert!(
+            Arc::ptr_eq(&made, &again),
+            "the same rope, the same scatter"
+        );
+        doc.object_mut(leaf)
+            .unwrap()
+            .curve
+            .as_mut()
+            .unwrap()
+            .bevel_resolution = 6;
+        let thicker = cache.evaluated(&doc, emitter, &ctx).unwrap();
+        assert!(thicker.num_faces() > made.num_faces(), "it follows an edit");
     }
 
     #[test]

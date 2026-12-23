@@ -3849,6 +3849,181 @@ fn glowing_panel_patch_sided(
     values
 }
 
+/// A path-traced view drawing a small panel at the origin, black behind it.
+fn traced_panel(gpu: &Gpu) -> (Viewport, kreate_render::GpuMesh) {
+    let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
+    viewport.shading = ShadingMode::Rendered;
+    viewport.path_trace = true;
+    viewport.path_trace_denoise = false;
+    viewport.show_bloom = false;
+    viewport.show_reflections = false;
+    viewport.show_grid = false;
+    viewport.show_ground_shadow = false;
+    viewport.show_wireframe = false;
+    viewport.set_display(&gpu.queue, FRAMED);
+    viewport.set_world([0.0; 3]);
+    one_material(gpu, &mut viewport, grey());
+    let cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(1.0, 1, 1));
+    let mesh =
+        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let positions: Vec<[f32; 3]> = cpu.positions.iter().map(|p| p.0).collect();
+    let normals: Vec<glam::Vec3> = cpu
+        .normals
+        .iter()
+        .map(|n| kreate_render::mesh_gpu::oct_decode(*n))
+        .collect();
+    viewport.set_path_trace_scene(
+        &gpu.device,
+        &gpu.queue,
+        &[kreate_render::pathtrace::PtMesh {
+            positions: &positions,
+            uvs: &cpu.uvs,
+            normals: &normals,
+            colors: &[],
+            indices: &cpu.indices,
+            transform: glam::DAffine3::IDENTITY,
+            surface: 0,
+            runs: &[],
+        }],
+        &[Default::default()],
+        &[],
+        &Default::default(),
+    );
+    (viewport, mesh)
+}
+
+/// Smoke aims at the sun wherever it turns the light, so a path that leaves
+/// it toward the sun's disc has had that light already: however wide the
+/// sun, the smoke is as bright. It came out up to twice as bright.
+#[test]
+fn a_wide_sun_lights_smoke_as_much_as_a_point_of_one() {
+    let gpu = traced_gpu_or_skip!(gpu());
+    let cells = [16u32; 3];
+    let count = 16 * 16 * 16;
+    let smoke: std::sync::Arc<[u8]> = vec![40u8; count].into();
+    let flame = vec![0u8; count];
+    let brightness = |angular_radius: f32| {
+        let (mut viewport, mesh) = traced_panel(&gpu);
+        // The panel is out of sight, under the smoke's box and behind it.
+        let aside = glam::DAffine3::from_translation(glam::DVec3::new(0.0, 0.0, -50.0));
+        let camera = Camera {
+            pivot: glam::DVec3::new(0.0, 0.0, 3.0),
+            distance: 4.0,
+            rotation: glam::DQuat::from_rotation_x(std::f64::consts::FRAC_PI_2),
+            ..Camera::default()
+        };
+        let sun = PlacedLight {
+            falloff: Falloff::Parallel,
+            direction: glam::Vec3::new(0.8, 0.3, -0.5).normalize(),
+            amount: [40_000.0; 3],
+            angular_radius,
+            ..PlacedLight::default()
+        };
+        let mut draws = vec![Draw::new(&mesh, aside)];
+        for _ in 0..96 {
+            viewport.set_lights(&gpu.device, &gpu.queue, camera.eye(), &[sun]);
+            viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+            viewport.set_volumes(
+                &gpu.device,
+                &gpu.queue,
+                &camera,
+                &[kreate_render::volume::VolumeData {
+                    cells,
+                    smoke: &smoke,
+                    flame: &flame,
+                    min: glam::DVec3::new(-1.0, -1.0, 2.0),
+                    max: glam::DVec3::new(1.0, 1.0, 4.0),
+                    smoke_color: [0.9; 3],
+                    detail: 0.0,
+                    time: 0.0,
+                }],
+            );
+            let _ = read_frame(&gpu, &mut viewport, &draws);
+        }
+        // What was uploaded is held by what it was uploaded to, so its
+        // address cannot come to be another frame's.
+        assert!(std::sync::Arc::strong_count(&smoke) > 1);
+        let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
+        let passes = viewport
+            .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+            .expect("passes");
+        let (w, h) = (passes.width as usize, passes.height as usize);
+        let mut sum = 0.0;
+        for y in h / 3..h * 2 / 3 {
+            for x in w / 3..w * 2 / 3 {
+                sum += passes.combined[y * w + x][1];
+            }
+        }
+        sum / ((h * 2 / 3 - h / 3) * (w * 2 / 3 - w / 3)) as f32
+    };
+    let (point, wide) = (brightness(0.0), brightness(0.5));
+    assert!(point > 0.0, "the smoke is lit");
+    assert!(
+        (wide / point - 1.0).abs() < 0.12,
+        "a wide sun lights the smoke {wide}, a point {point}"
+    );
+}
+
+/// The id pass has the traced picture's depth to test against, with nothing
+/// selected and no floor drawn: the panel hidden behind another does not
+/// answer for it.
+#[test]
+fn a_click_in_a_path_traced_view_takes_the_front_object() {
+    use kreate_render::picking::{PickDomain, PickTarget};
+    let gpu = traced_gpu_or_skip!(gpu());
+    let (mut viewport, mesh) = traced_panel(&gpu);
+    // From above, at a panel and one two metres under it. The hidden one is
+    // drawn last, so without a depth its id is the one left.
+    let camera = Camera {
+        pivot: glam::DVec3::ZERO,
+        distance: 3.0,
+        rotation: glam::DQuat::IDENTITY,
+        ..Camera::default()
+    };
+    let under = glam::DAffine3::from_scale_rotation_translation(
+        glam::DVec3::splat(4.0),
+        glam::DQuat::IDENTITY,
+        glam::DVec3::new(0.0, 0.0, -2.0),
+    );
+    let mut draws = vec![
+        Draw::new(&mesh, glam::DAffine3::IDENTITY).object_id(1),
+        Draw::new(&mesh, under).object_id(2),
+    ];
+    let mut picked = |needs: bool| {
+        viewport.needs_pick_depth = needs;
+        viewport.restart_accumulation();
+        let mut target = PickTarget::new(&gpu.device, SIZE, SIZE);
+        let cursor = (SIZE as i32 / 2, SIZE as i32 / 2);
+        viewport.set_lights(&gpu.device, &gpu.queue, camera.eye(), &[]);
+        viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+        let _ = read_frame(&gpu, &mut viewport, &draws);
+        viewport.prepare_ids(&gpu.device, &gpu.queue, &camera, &draws, PickDomain::Object);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        viewport.render_ids(
+            &mut encoder,
+            target.view(),
+            &draws,
+            PickDomain::Object,
+            false,
+        );
+        target.capture(&mut encoder, cursor, PickDomain::Object);
+        gpu.queue.submit(Some(encoder.finish()));
+        target.after_submit();
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        target.poll(&gpu.device);
+        let region = target.latest().expect("a region came back");
+        region.nearest(cursor).map(|hit| hit.object)
+    };
+    // What an offline render does: no depth of this picture is drawn.
+    let without = picked(false);
+    assert_ne!(without, Some(1), "nothing drew a depth, and it was read");
+    assert_eq!(picked(true), Some(1), "the front panel");
+}
+
 /// Under a big panel — 2 m square, 1 m up — paths bounce into the glow as
 /// often as they aim at it, so counting both whole would show: the floor
 /// below its middle is exactly what the rectangle's form factor says.

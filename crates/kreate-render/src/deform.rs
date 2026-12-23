@@ -333,6 +333,8 @@ impl Deformer {
 
 /// One mesh's drag, held for as long as the pointer is down.
 pub struct Deform {
+    /// The mesh written into, told when it is.
+    stamp: crate::viewport::Stamp,
     live: wgpu::BindGroup,
     topology: wgpu::BindGroup,
     uniform: wgpu::Buffer,
@@ -413,6 +415,7 @@ impl Deform {
         let topology = topology_group(device, deformer, cpu);
 
         Some(Self {
+            stamp: mesh.stamp.clone(),
             live,
             topology,
             uniform,
@@ -463,6 +466,7 @@ impl Deform {
     /// passes the device tests — the separate passes are the explicit form of
     /// the dependency, and they give each stage its own name in a capture.
     pub fn dispatch(&self, encoder: &mut wgpu::CommandEncoder, deformer: &Deformer) {
+        self.stamp.touch();
         for (label, pipeline, items) in [
             ("deform positions", &deformer.positions, self.render_verts),
             ("deform face normals", &deformer.face_normals, self.faces),

@@ -489,6 +489,20 @@ fn mated(doc: &Document, uid: &str) -> Option<kreate_scene::document::ObjectId> 
     doc.object(id)?.mate.map(|_| id)
 }
 
+/// The solver's own record of `id`'s mate, which `object.mate` left beside
+/// the one on the part: what changes the one has to change the other, or the
+/// next solve puts the part back by the mate as it was.
+fn solver_mate(doc: &Document, id: kreate_scene::document::ObjectId) -> Option<usize> {
+    let part = doc.object_uid(id)?;
+    let mate = doc.object(id)?.mate?;
+    doc.design.assembly_mates.iter().rposition(|m| {
+        m.body_a == part
+            && m.body_b == mate.target
+            && m.anchor_a.abs_diff_eq(mate.from, 1e-9)
+            && m.anchor_b.abs_diff_eq(mate.to, 1e-9)
+    })
+}
+
 /// Changes a mate's gap or its turn, the part put again by it: the two
 /// faces stay face to face. Fusion's Edit Joint, for a planar one.
 pub struct MateSet;
@@ -531,8 +545,13 @@ impl Operator for MateSet {
         let id =
             mated(d, &params.uid).ok_or_else(|| OpError::Failed("this part has no mate".into()))?;
         let mate = d.object(id).and_then(|o| o.mate).expect("mated");
+        let solved = solver_mate(d, id);
         if params.remove {
-            doc.document_mut().object_mut(id).expect("found").mate = None;
+            let d = doc.document_mut();
+            if let Some(at) = solved {
+                d.design.assembly_mates.remove(at);
+            }
+            d.object_mut(id).expect("found").mate = None;
             return Ok(OpResult::Finished);
         }
         if !params.offset.is_finite() || !params.angle.is_finite() {
@@ -590,6 +609,12 @@ impl Operator for MateSet {
         if same {
             o.transform = before.0;
             return Ok(OpResult::Cancelled);
+        }
+        if let Some(kreate_scene::assembly::AssemblyMateKind::Planar { offset, .. }) = solved
+            .and_then(|at| doc.document_mut().design.assembly_mates.get_mut(at))
+            .map(|m| &mut m.kind)
+        {
+            *offset = params.offset;
         }
         Ok(OpResult::Finished)
     }
@@ -650,6 +675,13 @@ impl Operator for SectionSet {
     }
     fn poll(_ctx: &Context, _doc: &Document) -> bool {
         true
+    }
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        _given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        Some(section_params(doc))
     }
     fn execute(
         params: &Self::Params,

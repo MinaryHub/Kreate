@@ -86,6 +86,21 @@ pub(crate) fn along(
     ((px - pa).dot(d) / len2).clamp(0.0, 1.0)
 }
 
+/// What a vertex put at `p` in face `f` carries: the weights and colour of the
+/// face's own vertices, blended to where it lies.
+pub(crate) fn vert_values_inside(
+    mesh: &crate::BMesh,
+    f: crate::FaceId,
+    p: kreate_math::Vec3,
+) -> crate::ElementValues {
+    let placed: Vec<(kreate_math::Vec3, crate::ElementValues)> = mesh
+        .face_verts(f)
+        .into_iter()
+        .filter_map(|v| Some((mesh.position(v)?, mesh.vert_values(v))))
+        .collect();
+    values_inside(&placed, mesh.face_normal(f).normalize_or_zero(), p)
+}
+
 /// A face's corner values blended to a point inside it: the barycentric blend
 /// in the fan triangle around the first corner that holds the point (or comes
 /// nearest to), in the face's plane. Exact for anything that varies linearly
@@ -197,5 +212,215 @@ pub(crate) mod carried {
                 assert!(u != Vec2::ZERO, "a corner of face {i} lost its UV");
             }
         }
+    }
+}
+
+/// That what is on the points and the edges — bone weights, creases, seams —
+/// goes onto the ones an operator makes of them.
+#[cfg(test)]
+mod point_and_edge_layers {
+    use super::*;
+    use crate::arena::{ArenaIndex, EdgeId, FaceId, VertId};
+    use crate::attribute::{names, AttrType, Domain};
+    use crate::{primitives, BMesh};
+    use kreate_math::Vec3;
+
+    const WEIGHT: &str = "weight:Bone";
+
+    fn weight_at(p: Vec3) -> f32 {
+        0.5 + 0.1 * p.x + 0.05 * p.y
+    }
+
+    /// A flat grid, four squares each way over -2 to 2: a weight that follows
+    /// the position, and the row of edges along y = 0 creased and a seam.
+    fn grid() -> BMesh {
+        let mut m = BMesh::from_mesh_data(&primitives::grid(4.0, 4, 4));
+        let points = m.slot_count(Domain::Point);
+        let edges = m.slot_count(Domain::Edge);
+        let weights: Vec<(usize, f32)> = m
+            .verts()
+            .map(|(v, at)| (v.index() as usize, weight_at(at.co)))
+            .collect();
+        let row: Vec<usize> = m
+            .edge_ids()
+            .filter(|e| in_row(&m, *e))
+            .map(|e| e.index() as usize)
+            .collect();
+        let a = m.attributes_mut();
+        a.ensure(WEIGHT, Domain::Point, AttrType::F32, points);
+        a.ensure(names::CREASE, Domain::Edge, AttrType::F32, edges);
+        a.ensure(names::SEAM, Domain::Edge, AttrType::Bool, edges);
+        for (i, w) in weights {
+            a.make_mut_f32(WEIGHT).unwrap()[i] = w;
+        }
+        for i in row {
+            a.make_mut_f32(names::CREASE).unwrap()[i] = 0.8;
+            a.make_mut_bool(names::SEAM).unwrap()[i] = true;
+        }
+        m
+    }
+
+    fn in_row(m: &BMesh, e: EdgeId) -> bool {
+        let [a, b] = m.edge_verts(e).unwrap().map(|v| m.position(v).unwrap());
+        a.y.abs() < 1e-5 && b.y.abs() < 1e-5 && (a.z - b.z).abs() < 1e-5
+    }
+
+    fn weight(m: &BMesh, v: VertId) -> f32 {
+        m.attributes().get_f32(WEIGHT).unwrap()[v.index() as usize]
+    }
+
+    /// Every weight is still the position's, and the row, and only the row,
+    /// still creased and a seam.
+    fn assert_as_painted(m: &BMesh, what: &str) {
+        m.assert_valid();
+        for (v, at) in m.verts() {
+            let (got, want) = (weight(m, v), weight_at(at.co));
+            assert!((got - want).abs() < 1e-4, "{what}: {got} at {}", at.co);
+        }
+        assert_row(m, what);
+    }
+
+    fn assert_row(m: &BMesh, what: &str) {
+        let crease = m.attributes().get_f32(names::CREASE).unwrap();
+        let seam = m.attributes().get_bool(names::SEAM).unwrap();
+        let mut row = 0;
+        for e in m.edge_ids() {
+            let i = e.index() as usize;
+            let on = in_row(m, e);
+            row += on as usize;
+            assert_eq!(crease[i], if on { 0.8 } else { 0.0 }, "{what}");
+            assert_eq!(seam[i], on, "{what}");
+        }
+        assert!(row >= 4, "{what}: {row} edges left in the row");
+    }
+
+    fn vert_at(m: &BMesh, x: f32, y: f32) -> VertId {
+        m.verts()
+            .find(|(_, v)| (v.co - Vec3::new(x, y, 0.0)).length() < 1e-4)
+            .unwrap()
+            .0
+    }
+
+    fn above(m: &BMesh) -> Vec<FaceId> {
+        m.face_ids()
+            .filter(|f| {
+                m.face_verts(*f)
+                    .iter()
+                    .all(|v| m.position(*v).unwrap().y > -1e-4)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_cut_carries_them() {
+        // Across the row, so its own edges are the ones cut in two.
+        let mut m = grid();
+        let (a, b) = (vert_at(&m, 0.0, 0.0), vert_at(&m, 1.0, 0.0));
+        let seed = m.edge_between(a, b).unwrap();
+        loop_cut(&mut m, seed, 2, 0.3).unwrap();
+        assert_as_painted(&m, "loop cut");
+
+        let mut m = grid();
+        let all: Vec<FaceId> = m.face_ids().collect();
+        subdivide_faces(&mut m, &all).unwrap();
+        assert_as_painted(&m, "subdivide");
+
+        // With a bend inside a face.
+        let mut m = grid();
+        knife::knife(
+            &mut m,
+            &[
+                Vec3::new(-1.4, -2.0, 0.0),
+                Vec3::new(-0.6, 0.4, 0.0),
+                Vec3::new(1.3, 2.0, 0.0),
+            ],
+            Vec3::NEG_Z,
+        )
+        .unwrap();
+        assert!(m.num_verts() > 25);
+        assert_as_painted(&m, "knife");
+    }
+
+    #[test]
+    fn a_bevel_beside_the_row_carries_them() {
+        let mut m = grid();
+        let (a, b) = (vert_at(&m, 0.0, 1.0), vert_at(&m, 0.0, 0.0));
+        let e = m.edge_between(a, b).unwrap();
+        let out = bevel::bevel_edges(&mut m, &[e], 0.2).unwrap();
+        assert_eq!(out.faces.len(), 1);
+        m.assert_valid();
+        for (v, at) in m.verts() {
+            let (got, want) = (weight(&m, v), weight_at(at.co));
+            assert!((got - want).abs() < 1e-4, "{got} at {}", at.co);
+        }
+    }
+
+    #[test]
+    fn a_split_and_a_merge_carry_them() {
+        let mut m = grid();
+        let part = above(&m);
+        split::split_region(&mut m, &part).unwrap();
+        assert_eq!(m.num_verts(), 30, "the row is there twice");
+        assert_as_painted(&m, "split");
+        merge::weld_all(&mut m, 1e-4).unwrap();
+        assert_eq!(m.num_verts(), 25);
+        assert_as_painted(&m, "weld");
+    }
+
+    #[test]
+    fn a_grid_fill_carries_them() {
+        let mut m = grid();
+        let centre = vert_at(&m, 0.0, 0.0);
+        m.remove_vert(centre);
+        let ring: Vec<VertId> = [
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+        ]
+        .map(|(x, y)| vert_at(&m, x, y))
+        .to_vec();
+        fill::grid_fill(&mut m, &ring, 2).unwrap();
+        m.assert_valid();
+        let v = vert_at(&m, 0.0, 0.0);
+        assert!((weight(&m, v) - 0.5).abs() < 1e-4, "{}", weight(&m, v));
+    }
+
+    #[test]
+    fn what_an_extrude_or_an_inset_lifts_keeps_them() {
+        let mut m = grid();
+        let part = above(&m);
+        let out = extrude::extrude_faces(&mut m, &part, Vec3::Z).unwrap();
+        for v in &out.new_verts {
+            let p = m.position(*v).unwrap();
+            assert!((weight(&m, *v) - weight_at(p)).abs() < 1e-4);
+        }
+        // The row is the lifted region's edge: creased where it was, and
+        // along the top of the wall that stands on it.
+        assert_row(&m, "extrude");
+
+        let mut m = grid();
+        let part = above(&m);
+        let out = inset::inset_region(&mut m, &part, 0.2, 0.1).unwrap();
+        assert!(!out.inner_verts.is_empty());
+        for v in &out.inner_verts {
+            assert!(weight(&m, *v) > 0.2, "{}", weight(&m, *v));
+        }
+        for f in m.face_ids().collect::<Vec<_>>() {
+            let out = inset::inset_individual(&mut m, &[f], 0.05, 0.0).unwrap();
+            assert!(out.inner_verts.iter().all(|v| weight(&m, *v) > 0.2));
+        }
+
+        let mut m = grid();
+        m.select_none();
+        let v = vert_at(&m, 2.0, 2.0);
+        m.set_vert_selected(v, true);
+        let out = extrude::extrude_edges_and_verts(&mut m).unwrap();
+        assert_eq!(out.new_verts.len(), 1);
+        assert!((weight(&m, out.new_verts[0]) - 0.8).abs() < 1e-4);
     }
 }

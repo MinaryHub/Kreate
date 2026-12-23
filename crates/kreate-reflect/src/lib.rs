@@ -382,7 +382,13 @@ impl PropertyDesc {
         let hi = self.max.unwrap_or(f64::INFINITY);
         match value {
             PropertyValue::Float(v) => PropertyValue::Float(v.clamp(lo, hi)),
-            PropertyValue::Int(v) => PropertyValue::Int((v as f64).clamp(lo, hi) as i64),
+            // A plain number for an enum is held to the variants like one.
+            PropertyValue::Int(v) => match self.kind {
+                PropertyKind::Enum { variants } => {
+                    PropertyValue::Int(v.clamp(0, variants.len().saturating_sub(1) as i64))
+                }
+                _ => PropertyValue::Int((v as f64).clamp(lo, hi) as i64),
+            },
             PropertyValue::Vec3(v) => {
                 PropertyValue::Vec3([v[0].clamp(lo, hi), v[1].clamp(lo, hi), v[2].clamp(lo, hi)])
             }

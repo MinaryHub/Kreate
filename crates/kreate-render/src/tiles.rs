@@ -50,6 +50,8 @@ struct TileParams {
     view: [[f32; 4]; 4],
     counts: [u32; 4],
     lens: [f32; 4],
+    /// Half the view's width and height, orthographic, and how far a shifted
+    /// lens slides the picture, in NDC.
     ortho: [f32; 4],
 }
 
@@ -220,7 +222,12 @@ impl Tiles {
                 camera.near() as f32,
                 if orthographic { 1.0 } else { 0.0 },
             ],
-            ortho: [half_height * aspect, half_height, 0.0, 0.0],
+            ortho: [
+                half_height * aspect,
+                half_height,
+                camera.ndc_shift().x as f32,
+                camera.ndc_shift().y as f32,
+            ],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 

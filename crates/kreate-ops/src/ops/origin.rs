@@ -17,7 +17,8 @@
 //! the object (its children) is held where it was, and so is every other
 //! object using the same mesh.
 
-use kreate_math::{DAffine3, DQuat, DTransform, DVec3};
+use kreate_math::{DAffine3, DMat3, DQuat, DTransform, DVec3};
+use kreate_scene::curve::Curve;
 use kreate_scene::document::ObjectId;
 use kreate_scene::{DocMut, Document, MeshId};
 
@@ -108,6 +109,108 @@ fn selected_meshes(doc: &Document) -> Vec<(ObjectId, MeshId)> {
     out
 }
 
+/// Why `object`'s shape cannot be moved within its own space, when it cannot:
+/// what it shows is worked out from something this does not reach, so only
+/// its transform would change and the picture would jump.
+fn not_reachable(doc: &Document, object: ObjectId) -> Option<&'static str> {
+    let o = doc.object(object)?;
+    if !o.features.is_empty() {
+        Some("a body is built from its features: convert it to a mesh first (feature.to_mesh)")
+    } else if o.drawing.is_some() {
+        Some("a drawing's place is its plane: edit the drawing instead")
+    } else {
+        None
+    }
+}
+
+/// Moves what `mesh` holds through `change`: the vertices, and what is
+/// measured from them — a shape key's offsets, authored normals — with the
+/// faces turned over when the change mirrors them, so that outside stays out.
+fn move_mesh(mesh: &mut kreate_mesh::MeshData, change: DAffine3) {
+    use kreate_mesh::attribute::{names, AttrData};
+    for p in mesh.positions_mut() {
+        *p = change.transform_point3(p.as_dvec3()).as_vec3();
+    }
+    let linear = change.matrix3;
+    if linear == DMat3::IDENTITY {
+        return;
+    }
+    // Offsets go with the vertices; a normal by the inverse transpose, which
+    // is not the same thing under an uneven scale.
+    let across = linear.inverse().transpose();
+    let moved: Vec<_> = mesh
+        .attributes()
+        .iter()
+        .filter_map(|layer| {
+            let normal = &*layer.name == names::CUSTOM_NORMAL;
+            let AttrData::F32x3(values) = &layer.data else {
+                return None;
+            };
+            if !normal && !layer.name.starts_with("shape:") {
+                return None;
+            }
+            let values = values
+                .iter()
+                .map(|v| match normal {
+                    true => (across * v.as_dvec3()).normalize_or_zero().as_vec3(),
+                    false => (linear * v.as_dvec3()).as_vec3(),
+                })
+                .collect();
+            Some((
+                layer.name.to_string(),
+                layer.domain,
+                AttrData::F32x3(std::sync::Arc::new(values)),
+            ))
+        })
+        .collect();
+    for (name, domain, data) in moved {
+        mesh.attributes_mut().insert(&name, domain, data);
+    }
+    if linear.determinant() < 0.0 {
+        let mut bm = kreate_mesh::BMesh::from_mesh_data(mesh);
+        let faces: Vec<_> = bm.face_ids().collect();
+        for f in faces {
+            bm.reverse_face(f);
+        }
+        *mesh = bm.to_mesh_data();
+    }
+}
+
+/// Whether `curve` can go through `change` and look the same, and if not why.
+/// The run itself always can. What is swept along it is round, or stands up
+/// from the ground, and has one size: it takes an even scale, and a ribbon
+/// only a turn about the vertical.
+fn curve_takes(curve: &Curve, change: DAffine3) -> Result<(), &'static str> {
+    let wire = curve.bevel_depth <= 0.0 && curve.extrude <= 0.0 && !curve.fill;
+    let linear = change.matrix3;
+    if wire || linear == DMat3::IDENTITY {
+        return Ok(());
+    }
+    let scale = linear.determinant().cbrt();
+    let turn = linear * scale.recip();
+    if !scale.is_finite()
+        || scale <= 0.0
+        || !(turn.transpose() * turn).abs_diff_eq(DMat3::IDENTITY, 1e-6)
+    {
+        return Err("a curve with a thickness takes only an even scale: convert it to a mesh first (curve.to_mesh)");
+    }
+    if curve.extrude > 0.0 && !(turn * DVec3::Z).abs_diff_eq(DVec3::Z, 1e-6) {
+        return Err("a ribbon would twist when its turn is applied: convert it to a mesh first (curve.to_mesh)");
+    }
+    Ok(())
+}
+
+fn move_curve(curve: &mut Curve, change: DAffine3) {
+    for p in curve.splines.iter_mut().flat_map(|s| &mut s.points) {
+        p.position = change.transform_point3(p.position);
+        p.left = change.transform_point3(p.left);
+        p.right = change.transform_point3(p.right);
+    }
+    let scale = change.matrix3.determinant().abs().cbrt();
+    curve.bevel_depth *= scale;
+    curve.extrude *= scale;
+}
+
 /// Replaces `mesh`'s vertices `v` with `change(v)`, and every object using it
 /// with a transform that puts the result where the old vertices were, whose
 /// children stay put too.
@@ -124,9 +227,7 @@ fn rebase(
     keep: impl Fn(&DTransform) -> DTransform,
 ) {
     if let Some(m) = doc.mesh_mut(mesh) {
-        for p in m.positions_mut() {
-            *p = change.transform_point3(p.as_dvec3()).as_vec3();
-        }
+        move_mesh(m, change);
     }
     let users: Vec<ObjectId> = doc
         .objects()
@@ -152,6 +253,10 @@ fn rebase(
         }
         if let Some(o) = doc.object_mut(id) {
             o.transform = new;
+            // A curve object shows its curve and not the mesh.
+            if let Some(curve) = &mut o.curve {
+                move_curve(curve, change);
+            }
         }
     }
 }
@@ -193,9 +298,16 @@ impl Operator for OriginSet {
     ) -> Result<OpResult, OpError> {
         let targets = selected_meshes(doc.document());
         let mut changed = false;
+        let mut refused = None;
         for (object, mesh) in targets {
             let d = doc.document();
-            let Some(data) = d.mesh(mesh) else { continue };
+            if let Some(why) = not_reachable(d, object) {
+                refused = Some(why);
+                continue;
+            }
+            let Some(data) = kreate_scene::modifier::shown_base(d, object) else {
+                continue;
+            };
             if data.num_verts() == 0 {
                 continue;
             }
@@ -235,9 +347,10 @@ impl Operator for OriginSet {
                 // The geometry comes to the origin: the objects stay, and so
                 // the drawing moves. Nothing to compensate.
                 if let Some(m) = d.mesh_mut(mesh) {
-                    for p in m.positions_mut() {
-                        *p = (p.as_dvec3() - target).as_vec3();
-                    }
+                    move_mesh(m, change);
+                }
+                if let Some(curve) = d.object_mut(object).and_then(|o| o.curve.as_mut()) {
+                    move_curve(curve, change);
                 }
             } else {
                 rebase(d, mesh, change, |t| {
@@ -250,11 +363,22 @@ impl Operator for OriginSet {
             }
             changed = true;
         }
-        Ok(if changed {
-            OpResult::Finished
-        } else {
-            OpResult::Cancelled
-        })
+        finish(changed, refused)
+    }
+}
+
+/// How it ended: an error when nothing was changed because it could not be,
+/// and a word about what was left out when only some of it was.
+fn finish(changed: bool, refused: Option<&'static str>) -> Result<OpResult, OpError> {
+    match (changed, refused) {
+        (false, Some(why)) => Err(OpError::Failed(why.into())),
+        (false, None) => Ok(OpResult::Cancelled),
+        (true, why) => {
+            if let Some(why) = why {
+                crate::report::say(format!("some objects were left as they were: {why}"));
+            }
+            Ok(OpResult::Finished)
+        }
     }
 }
 
@@ -304,11 +428,16 @@ impl Operator for TransformApply {
     ) -> Result<OpResult, OpError> {
         let targets = selected_meshes(doc.document());
         let mut changed = false;
-        let mut shared = 0;
+        let mut refused = None;
         for (object, mesh) in targets {
             let d = doc.document();
+            if let Some(why) = not_reachable(d, object) {
+                refused = Some(why);
+                continue;
+            }
             if d.mesh_users(mesh) > 1 {
-                shared += 1;
+                refused =
+                    Some("a mesh used by more than one object cannot have its transform applied");
                 continue;
             }
             let Some(old) = d.object(object).map(|o| o.transform) else {
@@ -339,19 +468,18 @@ impl Operator for TransformApply {
             // with a scale that is not the same on every axis, bakes a shear
             // into the mesh — the only way the picture can stay the same.
             let change = inverse * old.to_affine();
+            if let Some(Err(why)) = d
+                .object(object)
+                .and_then(|o| o.curve.as_ref())
+                .map(|c| curve_takes(c, change))
+            {
+                refused = Some(why);
+                continue;
+            }
             rebase(doc.document_mut(), mesh, change, |_| keep);
             changed = true;
         }
-        if !changed && shared > 0 {
-            return Err(OpError::Failed(
-                "a mesh used by more than one object cannot have its transform applied".into(),
-            ));
-        }
-        Ok(if changed {
-            OpResult::Finished
-        } else {
-            OpResult::Cancelled
-        })
+        finish(changed, refused)
     }
 }
 
@@ -546,5 +674,122 @@ mod tests {
         )
         .unwrap();
         assert!(same(&before, &drawn(&doc, cube)));
+    }
+
+    #[test]
+    fn applying_a_mirror_keeps_the_outside_out() {
+        let (mut doc, cube, _) = scene();
+        doc.object_mut(cube).unwrap().transform.scale = DVec3::new(-1.0, 1.0, 1.0);
+        let mesh = doc.object(cube).unwrap().mesh().unwrap();
+        let volume = |doc: &Document| -> f64 {
+            let m = doc.mesh(mesh).unwrap();
+            let at = |v: u32| m.positions()[v as usize].as_dvec3();
+            (0..m.num_faces())
+                .flat_map(|f| {
+                    let r = m.face_verts(f).to_vec();
+                    (1..r.len() - 1).map(move |i| (r[0], r[i], r[i + 1]))
+                })
+                .map(|(a, b, c)| at(a).dot(at(b).cross(at(c))) / 6.0)
+                .sum()
+        };
+        assert!(volume(&doc) > 7.9);
+        let before = drawn(&doc, cube);
+        run(&mut doc, "object.transform_apply", &[]).unwrap();
+        assert!(same(&before, &drawn(&doc, cube)));
+        assert!(volume(&doc) > 7.9, "inside out: {}", volume(&doc));
+    }
+
+    #[test]
+    fn applying_carries_a_shape_key_with_the_mesh() {
+        let (mut doc, cube, _) = scene();
+        let mesh = doc.object(cube).unwrap().mesh().unwrap();
+        run(&mut doc, "object.shape_key_add", &[]).unwrap();
+        run(&mut doc, "object.shape_key_add", &[]).unwrap();
+        let key = doc.object(cube).unwrap().shape_keys.last().unwrap().clone();
+        let layer = kreate_scene::shape::layer(&key.name);
+        let n = doc.mesh(mesh).unwrap().num_verts() as usize;
+        let pushed = kreate_mesh::attribute::AttrData::F32x3(std::sync::Arc::new(vec![
+            kreate_math::Vec3::X;
+            n
+        ]));
+        doc.mesh_mut(mesh).unwrap().attributes_mut().insert(
+            &layer,
+            kreate_mesh::attribute::Domain::Point,
+            pushed,
+        );
+        let mixed = |doc: &Document| -> Vec<DVec3> {
+            let key = kreate_scene::shape::ShapeKey {
+                name: key.name.clone(),
+                value: 1.0,
+            };
+            let m = kreate_scene::shape::mix(doc.mesh(mesh).unwrap(), &[key]).unwrap();
+            let world = doc.world_transform(cube);
+            m.positions()
+                .iter()
+                .map(|p| world.transform_point3(p.as_dvec3()))
+                .collect()
+        };
+        let before = mixed(&doc);
+        run(&mut doc, "object.transform_apply", &[]).unwrap();
+        assert!(same(&before, &mixed(&doc)), "the key pushes another way");
+    }
+
+    #[test]
+    fn a_curve_is_applied_through_its_points_and_a_body_is_refused() {
+        let mut doc = Document::new();
+        run(&mut doc, "object.add_curve", &[]).unwrap();
+        let id = doc.selection.active.unwrap();
+        let shown = |doc: &Document| -> Vec<DVec3> {
+            let world = doc.world_transform(id);
+            let curve = doc.object(id).unwrap().curve.clone().unwrap();
+            curve
+                .sampled()
+                .iter()
+                .flat_map(|(p, _)| p.iter().map(|p| world.transform_point3(p.position)))
+                .collect()
+        };
+        doc.object_mut(id).unwrap().transform.scale = DVec3::splat(2.0);
+        doc.object_mut(id)
+            .unwrap()
+            .curve
+            .as_mut()
+            .unwrap()
+            .bevel_depth = 0.1;
+        let before = shown(&doc);
+        run(&mut doc, "object.transform_apply", &[]).unwrap();
+        assert_eq!(doc.object(id).unwrap().transform.scale, DVec3::ONE);
+        assert!(same(&before, &shown(&doc)), "the curve jumped");
+        assert!((doc.object(id).unwrap().curve.as_ref().unwrap().bevel_depth - 0.2).abs() < 1e-9);
+        // Its origin on the cursor, and the curve where it was.
+        doc.cursor = DVec3::new(3.0, 1.0, 0.0);
+        run(
+            &mut doc,
+            "object.origin_set",
+            &[("kind", PropertyValue::Enum(1))],
+        )
+        .unwrap();
+        assert!(same(&before, &shown(&doc)));
+        assert!((doc.world_transform(id).translation - doc.cursor).length() < 1e-9);
+        // A round tube squashed one way is not a round tube.
+        doc.object_mut(id).unwrap().transform.scale = DVec3::new(1.0, 1.0, 3.0);
+        assert!(run(&mut doc, "object.transform_apply", &[]).is_err());
+
+        let body = &mut doc.object_mut(id).unwrap();
+        body.curve = None;
+        body.features = vec![kreate_scene::feature::Feature {
+            shape: kreate_scene::feature::Shape::Shell {
+                thickness: 0.1,
+                open: 0,
+                open_faces: Vec::new(),
+            },
+            sketch: kreate_reflect::Uid::NONE,
+            seeds: Vec::new(),
+            operation: kreate_scene::feature::Operation::Join,
+            order: 0,
+            suppressed: false,
+            name: String::new(),
+        }];
+        let why = run(&mut doc, "object.transform_apply", &[]).unwrap_err();
+        assert!(why.to_string().contains("feature.to_mesh"), "{why}");
     }
 }

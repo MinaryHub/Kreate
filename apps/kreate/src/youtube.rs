@@ -257,7 +257,7 @@ fn unescape(s: &str) -> String {
         while let Some(at) = rest.find('&') {
             out.push_str(&rest[..at]);
             rest = &rest[at..];
-            let Some(semi) = rest[..rest.len().min(10)].find(';') else {
+            let Some(semi) = rest.bytes().take(10).position(|b| b == b';') else {
                 out.push('&');
                 rest = &rest[1..];
                 continue;
@@ -437,6 +437,13 @@ mod tests {
         assert!(d.contains("Length: 3:33"), "{d}");
         assert!(d.contains("[1:05] hello"), "{d}");
         assert!(d.contains("automatic captions"), "{d}");
+    }
+
+    #[test]
+    fn an_entity_beside_korean_text_is_read() {
+        assert_eq!(unescape("&#39;한국어&#39;"), "'한국어'");
+        assert_eq!(unescape("&amp;quot;안녕&amp;quot;"), "\"안녕\"");
+        assert_eq!(unescape("한국 & 어"), "한국 & 어");
     }
 
     /// Against YouTube itself: needs the network, so run by hand.

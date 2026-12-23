@@ -280,10 +280,13 @@ pub fn timeline(
                             }
                         }
                         crate::context_menu::menu_separator(ui);
-                        if ui
-                            .add(egui::DragValue::new(&mut fps).range(1.0..=240.0).speed(0.5))
-                            .changed()
-                        {
+                        let drag = egui::DragValue::new(&mut fps).range(1.0..=240.0).speed(0.5);
+                        let drag = crate::property_editor::read_typed(
+                            ui,
+                            drag,
+                            crate::property_editor::parse_plain,
+                        );
+                        if ui.add(drag).changed() {
                             out.push(TimelineEdit::SetFps(fps));
                         }
                     });

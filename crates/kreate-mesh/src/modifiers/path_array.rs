@@ -223,6 +223,14 @@ pub fn path_array(
     let mut out = MeshData::from_faces(positions, &faces);
     super::carry_attributes(&mut out, input, &point_order, &corner_order, &face_order);
     super::gather_edges_by_pair(&mut out, input, &point_order);
+    // Turned with their copy, as its points were.
+    let turned = |copy: usize, v: Vec3| {
+        let [x, y, z] = places[copy].1;
+        x * v.x + y * v.y + z * v.z
+    };
+    let corners = (input.num_corners() as usize).max(1);
+    super::turn_corner_normals(&mut out, |c, n| turned(c / corners, n));
+    super::turn_shape_offsets(&mut out, |v, o| turned(v / source_verts.max(1), o));
     out
 }
 
@@ -382,5 +390,29 @@ mod tests {
         let w = second.iter().cloned().fold(f32::MIN, f32::max)
             - second.iter().cloned().fold(f32::MAX, f32::min);
         assert!((w - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn authored_normals_turn_with_their_copy() {
+        let mut part = crate::primitives::cube(0.1);
+        let corners = part.num_corners() as usize;
+        part.attributes_mut().insert(
+            crate::attribute::names::CUSTOM_NORMAL,
+            crate::attribute::Domain::Corner,
+            crate::attribute::AttrData::F32x3(std::sync::Arc::new(vec![Vec3::X; corners])),
+        );
+        // A path running along Y: each copy's X points up it.
+        let path = [Vec3::ZERO, Vec3::Y * 2.0];
+        let params = PathArrayParams {
+            count: 2,
+            ..Default::default()
+        };
+        let out = path_array(&part, &path, false, &params);
+        let normals = out
+            .attributes()
+            .get_f32x3(crate::attribute::names::CUSTOM_NORMAL)
+            .unwrap();
+        assert_eq!(normals.len(), corners * 2);
+        assert!(normals.iter().all(|n| (*n - Vec3::Y).length() < 1e-5));
     }
 }

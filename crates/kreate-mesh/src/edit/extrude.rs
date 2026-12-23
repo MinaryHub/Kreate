@@ -19,9 +19,11 @@
 //! moment the faces are removed — so removal happens last, after the new shell
 //! is already built.
 
+use std::collections::HashMap;
+
 use kreate_math::Vec3;
 
-use crate::arena::{ArenaIndex, FaceId, VertId};
+use crate::arena::{ArenaIndex, EdgeId, FaceId, VertId};
 use crate::attribute::ElementValues;
 use crate::bmesh::{BMesh, BmError, SelectMode};
 
@@ -85,6 +87,10 @@ pub fn extrude_faces(
     let mut ring_values: Vec<(ElementValues, Vec<(VertId, ElementValues)>)> =
         Vec::with_capacity(faces.len());
     let mut boundary: Vec<Wall> = Vec::new();
+    // Every edge of the region with what it carries, for its lifted copy: the
+    // edges inside the region go with its faces, and a seam or a crease across
+    // it would go with them.
+    let mut edges: Vec<(EdgeId, [VertId; 2])> = Vec::new();
     for &f in &faces {
         let loops = mesh.face_loops(f);
         let mut ring = Vec::with_capacity(loops.len());
@@ -94,6 +100,7 @@ pub fn extrude_faces(
             ring.push(v);
 
             let Some(e) = mesh.loop_edge(l) else { continue };
+            edges.extend(mesh.edge_verts(e).map(|ends| (e, ends)));
             let inside = mesh
                 .edge_faces(e)
                 .into_iter()
@@ -122,6 +129,12 @@ pub fn extrude_faces(
         ring_values.push((face_values, mesh.face_corner_values(f)));
         rings.push(ring);
     }
+    edges.sort_unstable_by_key(|(e, _)| e.index());
+    edges.dedup_by_key(|(e, _)| *e);
+    let edges: Vec<([VertId; 2], ElementValues)> = edges
+        .into_iter()
+        .map(|(e, ends)| (ends, mesh.edge_values(e)))
+        .collect();
 
     // --- write --------------------------------------------------------------
     let mut originals: Vec<VertId> = rings.iter().flatten().copied().collect();
@@ -132,7 +145,7 @@ pub fn extrude_faces(
     let mut new_verts = Vec::with_capacity(originals.len());
     for &v in &originals {
         let Some(p) = mesh.position(v) else { continue };
-        let n = mesh.add_vert(p + offset);
+        let n = mesh.add_vert_from(p + offset, &[(v, 1.0)]);
         // `add_vert` can grow the point domain, so the table is sized after.
         if copy_of.len() <= v.index() as usize {
             copy_of.resize(v.index() as usize + 1, None);
@@ -155,6 +168,11 @@ pub fn extrude_faces(
                 .collect();
             mesh.set_face_corner_values(f, &corners);
             new_faces.push(f);
+        }
+    }
+    for ([a, b], values) in &edges {
+        if let (Some(a), Some(b)) = (copied(*a), copied(*b)) {
+            mesh.set_chain_values(&[a, b], values);
         }
     }
 
@@ -291,24 +309,23 @@ fn cut_through(mesh: &BMesh, faces: &[FaceId], offset: Vec3) -> Option<BMesh> {
     // touches it where it starts.
     let tri = solid.triangulate();
     let positions = solid.positions();
-    let region: Vec<[Vec3; 3]> = rings
-        .iter()
-        .flat_map(|r| (1..r.len() - 1).map(|i| [r[0], r[i], r[i + 1]]))
-        .map(|t| t.map(|v| points[v as usize]))
+    // The solid's faces are the mesh's, in the same order.
+    let mut in_region = vec![false; mesh.slot_count(crate::Domain::Face)];
+    for f in faces {
+        in_region[f.index() as usize] = mesh.face(*f).is_some();
+    }
+    let region: Vec<bool> = mesh
+        .face_ids()
+        .map(|f| in_region[f.index() as usize])
         .collect();
-    let is_region = |a: Vec3, b: Vec3, c: Vec3| {
-        let mid = (a + b + c) / 3.0;
-        region.iter().any(|[p, q, r]| {
-            let n = (*q - *p).cross(*r - *p);
-            let area = n.length();
-            // On the region's plane and inside one of its triangles.
-            area > 0.0
-                && (mid - *p).dot(n / area).abs() <= size * 1e-5
-                && [(*p, *q), (*q, *r), (*r, *p)]
-                    .iter()
-                    .all(|(u, v)| (*v - *u).cross(mid - *u).dot(n) >= -area * size * 1e-5)
-        })
-    };
+    let (tris, _) = tri.indices.as_chunks::<3>();
+    let beyond: Vec<[u32; 3]> = tris
+        .iter()
+        .zip(&tri.tri_to_face)
+        .filter(|(_, f)| !region[**f as usize])
+        .map(|(t, _)| *t)
+        .collect();
+    let tree = kreate_math::Bvh::build(positions, &beyond);
     let near = size * 1e-4;
     let mut starts: Vec<Vec3> = rings
         .iter()
@@ -318,67 +335,20 @@ fn cut_through(mesh: &BMesh, faces: &[FaceId], offset: Vec3) -> Option<BMesh> {
     // the corners themselves lie on — are not what is met.
     let middle = points.iter().sum::<Vec3>() / points.len() as f32;
     starts.extend(points.iter().map(|p| *p + (middle - *p) * 0.02));
-    let (tris, _) = tri.indices.as_chunks::<3>();
+    let met = |origin: &Vec3, from: f32, to: f32| {
+        let ray = kreate_math::Ray::new(*origin + dir * from, dir);
+        tree.raycast(positions, &beyond, &ray, to - from).is_some()
+    };
+    let meets = starts.iter().any(|o| met(o, near, depth - near));
     // Whether the push ends in a face of the solid — pushed exactly as far
     // as the wall is thick: a hole through, whose cutter must go a hair
     // past, or its end lies in that face and nothing is cut there.
-    let exits = std::cell::Cell::new(false);
-    let meets = starts.iter().any(|origin| {
-        tris.iter().any(|t| {
-            let [a, b, c] = t.map(|v| positions[v as usize]);
-            if is_region(a, b, c) {
-                return false;
-            }
-            // Möller–Trumbore.
-            let (e1, e2) = (b - a, c - a);
-            let h = dir.cross(e2);
-            let det = e1.dot(h);
-            if det.abs() < 1e-12 {
-                return false;
-            }
-            let s = *origin - a;
-            let u = s.dot(h) / det;
-            let q = s.cross(e1);
-            let v = dir.dot(q) / det;
-            let t = e2.dot(q) / det;
-            let inside = u >= 0.0 && v >= 0.0 && u + v <= 1.0;
-            if inside && (t - depth).abs() <= near {
-                exits.set(true);
-            }
-            inside && t > near && t < depth - near
-        })
-    });
-    // Every ray looked at, when none met anything on the way: the far face
-    // may still be exactly where the push ends.
-    if !meets {
-        for origin in &starts {
-            for t in tris {
-                let [a, b, c] = t.map(|v| positions[v as usize]);
-                if is_region(a, b, c) {
-                    continue;
-                }
-                let (e1, e2) = (b - a, c - a);
-                let h = dir.cross(e2);
-                let det = e1.dot(h);
-                if det.abs() < 1e-12 {
-                    continue;
-                }
-                let s = *origin - a;
-                let u = s.dot(h) / det;
-                let q = s.cross(e1);
-                let v = dir.dot(q) / det;
-                let t = e2.dot(q) / det;
-                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (t - depth).abs() <= near {
-                    exits.set(true);
-                }
-            }
-        }
-    }
-    if !meets && !exits.get() {
+    let exits = starts.iter().any(|o| met(o, depth - near, depth + near));
+    if !meets && !exits {
         return None;
     }
     // Through: a hair past the far face.
-    let offset = if exits.get() {
+    let offset = if exits {
         offset + dir * (size * 1e-3)
     } else {
         offset
@@ -488,104 +458,77 @@ pub fn push_faces(mesh: &mut BMesh, faces: &[FaceId], offset: Vec3) -> Result<Ex
     let inside = |f: FaceId| in_region.get(f.index() as usize).copied().unwrap_or(false);
     // The region's vertices that slide: on its edge, and every face beyond
     // runs along the push.
-    let mut sliding: Vec<VertId> = Vec::new();
-    for f in faces {
-        for v in mesh.face_verts(*f) {
-            if sliding.contains(&v) {
-                continue;
-            }
+    let mut region_points: Vec<VertId> = faces.iter().flat_map(|f| mesh.face_verts(*f)).collect();
+    region_points.sort_unstable_by_key(|v| v.index());
+    region_points.dedup();
+    let mut sliding: Vec<VertId> = region_points
+        .iter()
+        .copied()
+        .filter(|v| {
             let outside: Vec<FaceId> = mesh
-                .vert_faces(v)
+                .vert_faces(*v)
                 .into_iter()
                 .filter(|g| !inside(*g))
                 .collect();
-            if !outside.is_empty()
+            !outside.is_empty()
                 && outside.iter().all(|g| {
                     let n = mesh.face_normal(*g).normalize_or_zero();
                     n != Vec3::ZERO && n.dot(dir).abs() < 0.02
                 })
-            {
-                sliding.push(v);
-            }
-        }
+        })
+        .collect();
+    // By slot: which are on the region, and which of those still slide.
+    let mut on_region = vec![false; mesh.slot_count(crate::Domain::Point)];
+    for v in &region_points {
+        on_region[v.index() as usize] = true;
+    }
+    let mut slides = vec![false; on_region.len()];
+    for v in &sliding {
+        slides[v.index() as usize] = true;
     }
     // A face beyond follows the push only whole: every corner of it that
     // is on the region must slide, or the one that does drags the face
     // askew — a top quarter pulled in at one corner and not the other. Such
     // a corner stands instead, and its wall cuts a notch in the face.
-    let mut region_points: Vec<VertId> = faces.iter().flat_map(|f| mesh.face_verts(*f)).collect();
-    region_points.sort_unstable_by_key(|v| v.index());
-    region_points.dedup();
     loop {
-        let before = sliding.len();
-        let snapshot = sliding.clone();
-        sliding.retain(|v| {
-            mesh.vert_faces(*v)
+        let (stay, go): (Vec<VertId>, Vec<VertId>) = sliding.iter().partition(|v| {
+            mesh.vert_faces(**v)
                 .into_iter()
                 .filter(|g| !inside(*g))
                 .all(|g| {
                     mesh.face_verts(g)
                         .iter()
-                        .filter(|u| {
-                            region_points
-                                .binary_search_by_key(&u.index(), |r| r.index())
-                                .is_ok()
-                        })
-                        .all(|u| snapshot.contains(u))
+                        .map(|u| u.index() as usize)
+                        .all(|u| !on_region[u] || slides[u])
                 })
         });
-        if sliding.len() == before {
+        sliding = stay;
+        if go.is_empty() {
             break;
         }
-    }
-    let positions: Vec<(VertId, Vec3)> = sliding
-        .iter()
-        .filter_map(|v| Some((*v, mesh.position(*v)?)))
-        .collect();
-    // Every region vertex and where it was, to find its copy afterwards.
-    let mut region_verts: Vec<(VertId, Vec3)> = Vec::new();
-    for f in faces {
-        for v in mesh.face_verts(*f) {
-            if !region_verts.iter().any(|(u, _)| *u == v) {
-                if let Some(p) = mesh.position(v) {
-                    region_verts.push((v, p));
-                }
-            }
+        for v in go {
+            slides[v.index() as usize] = false;
         }
     }
     let out = extrude_faces(mesh, faces, offset)?;
-    // Each sliding vertex's copy: the new vertex where it was, moved.
+    // Each vertex of the region with its copy: an extrude copies them in the
+    // order `region_points` has them. A sliding one goes to where its copy is;
+    // the ones that stay and their copies are what the walls run between.
+    debug_assert_eq!(region_points.len(), out.new_verts.len());
     let mut groups: Vec<Vec<VertId>> = Vec::new();
-    for (v, p) in &positions {
-        let target = *p + offset;
-        if let Some(copy) = out
-            .new_verts
-            .iter()
-            .copied()
-            .find(|n| mesh.position(*n).is_some_and(|q| q.distance(target) < 1e-7))
-        {
+    let mut standing: HashMap<VertId, VertId> = HashMap::new();
+    for (v, copy) in region_points.iter().zip(&out.new_verts) {
+        if !slides[v.index() as usize] {
+            standing.insert(*v, *copy);
+        } else if let Some(target) = mesh.position(*copy) {
             mesh.set_position(*v, target);
-            groups.push(vec![*v, copy]);
+            groups.push(vec![*v, *copy]);
         }
     }
     // The vertices the pushed faces stand on now, to find them again: the
     // merge builds every face it touches anew.
     let mut lifted: Vec<VertId> = out.new_verts.clone();
     lifted.extend(groups.iter().map(|g| g[0]));
-    // The vertices that stay and their copies: what the walls run between.
-    let standing: Vec<(VertId, VertId)> = region_verts
-        .iter()
-        .filter(|(v, _)| !sliding.contains(v))
-        .filter_map(|(v, p)| {
-            let target = *p + offset;
-            let copy = out
-                .new_verts
-                .iter()
-                .copied()
-                .find(|n| mesh.position(*n).is_some_and(|q| q.distance(target) < 1e-7))?;
-            Some((*v, copy))
-        })
-        .collect();
     crate::edit::merge::merge_groups(mesh, &groups, crate::edit::merge::MergeTarget::First)?;
     let lifted: Vec<VertId> = lifted
         .into_iter()
@@ -595,7 +538,7 @@ pub fn push_faces(mesh: &mut BMesh, faces: &[FaceId], offset: Vec3) -> Result<Ex
     for v in &lifted {
         on[v.index() as usize] = true;
     }
-    let new_faces: Vec<FaceId> = mesh
+    let mut new_faces: Vec<FaceId> = mesh
         .face_ids()
         .filter(|f| {
             let ring = mesh.face_verts(*f);
@@ -605,22 +548,26 @@ pub fn push_faces(mesh: &mut BMesh, faces: &[FaceId], offset: Vec3) -> Result<Ex
                     .all(|v| on.get(v.index() as usize).copied().unwrap_or(false))
         })
         .collect();
-    let mut new_faces = new_faces;
-    let is_new = |f: FaceId, new_faces: &[FaceId]| new_faces.contains(&f);
+    // The faces no wall is merged into: the pushed ones, and the walls.
+    let mut taken = vec![false; mesh.slot_count(crate::Domain::Face)];
+    for f in &new_faces {
+        taken[f.index() as usize] = true;
+    }
     // The walls left: faces with an edge from a standing vertex to its copy.
     let walls: Vec<FaceId> = mesh
         .face_ids()
-        .filter(|f| !is_new(*f, &new_faces))
+        .filter(|f| !taken[f.index() as usize])
         .filter(|f| {
             let ring = mesh.face_verts(*f);
             (0..ring.len()).any(|i| {
                 let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-                standing
-                    .iter()
-                    .any(|(v, c)| (a == *v && b == *c) || (a == *c && b == *v))
+                standing.get(&a) == Some(&b) || standing.get(&b) == Some(&a)
             })
         })
         .collect();
+    for f in &walls {
+        taken[f.index() as usize] = true;
+    }
     // Each wall lying in the plane of a face beyond it, with that face. The
     // wall faces the other way and covers part of that face: merged across
     // their shared edge — whose two sides run opposite ways, as any edge's
@@ -635,7 +582,7 @@ pub fn push_faces(mesh: &mut BMesh, faces: &[FaceId], offset: Vec3) -> Result<Ex
         for l in mesh.face_loops(*w) {
             let Some(e) = mesh.loop_edge(l) else { continue };
             for g in mesh.edge_faces(e) {
-                if g == *w || walls.contains(&g) || is_new(g, &new_faces) {
+                if taken[g.index() as usize] {
                     continue;
                 }
                 if mesh.face_normal(g).normalize_or_zero().dot(nw).abs() > 0.9999 {
@@ -886,12 +833,17 @@ pub fn extrude_edges_and_verts(mesh: &mut BMesh) -> Result<WireExtrusion, BmErro
     let mut out = WireExtrusion::default();
     let edges = mesh.selected_edges();
     let mut verts: Vec<VertId> = mesh.selected_verts();
+    // By slot: what is in `verts`, and what has a selected edge on it.
+    let mut listed = vec![false; mesh.slot_count(crate::Domain::Point)];
+    let mut on_edge = listed.clone();
+    for v in &verts {
+        listed[v.index() as usize] = true;
+    }
     for e in &edges {
-        if let Some([a, b]) = mesh.edge_verts(*e) {
-            for v in [a, b] {
-                if !verts.contains(&v) {
-                    verts.push(v);
-                }
+        for v in mesh.edge_verts(*e).into_iter().flatten() {
+            on_edge[v.index() as usize] = true;
+            if !std::mem::replace(&mut listed[v.index() as usize], true) {
+                verts.push(v);
             }
         }
     }
@@ -929,13 +881,15 @@ pub fn extrude_edges_and_verts(mesh: &mut BMesh) -> Result<WireExtrusion, BmErro
         })
         .collect();
     let mut copy: Vec<(VertId, VertId)> = Vec::with_capacity(verts.len());
+    let mut copy_at: Vec<Option<VertId>> = vec![None; listed.len()];
     for v in &verts {
         let Some(p) = mesh.position(*v) else { continue };
-        let n = mesh.add_vert(p);
+        let n = mesh.add_vert_from(p, &[(*v, 1.0)]);
         copy.push((*v, n));
+        copy_at[v.index() as usize] = Some(n);
         out.new_verts.push(n);
     }
-    let copy_of = |v: VertId| copy.iter().find(|(o, _)| *o == v).map(|(_, n)| *n);
+    let copy_of = |v: VertId| copy_at.get(v.index() as usize).copied().flatten();
     for (a, b, inherit) in walls {
         let (Some(na), Some(nb)) = (copy_of(a), copy_of(b)) else {
             continue;
@@ -955,11 +909,7 @@ pub fn extrude_edges_and_verts(mesh: &mut BMesh) -> Result<WireExtrusion, BmErro
     }
     // A vertex on no selected edge: an edge out of it.
     for (v, n) in &copy {
-        if mesh.edge_between(*v, *n).is_none()
-            && !edges
-                .iter()
-                .any(|e| mesh.edge_verts(*e).is_some_and(|ends| ends.contains(v)))
-        {
+        if !on_edge[v.index() as usize] && mesh.edge_between(*v, *n).is_none() {
             mesh.add_edge(*v, *n)?;
         }
     }

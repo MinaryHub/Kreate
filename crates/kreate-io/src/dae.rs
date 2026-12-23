@@ -55,12 +55,7 @@ pub fn parse_dae_file(path: &Path) -> Result<ImportScene, DaeError> {
     parse_dae(&String::from_utf8_lossy(&text), &|name: &str| {
         let name = name.strip_prefix("file://").unwrap_or(name);
         let name = percent_decode(name);
-        let p = base.join(&name);
-        std::fs::read(&p).ok().or_else(|| {
-            // Only the name, beside the file: what a copy that moved keeps.
-            let bare = Path::new(&name).file_name()?;
-            std::fs::read(base.join(bare)).ok()
-        })
+        crate::scene_file::read_beside(&base, &name)
     })
 }
 

@@ -7,6 +7,24 @@
 use super::*;
 use kreate_math::DAffine3;
 
+/// How near counts as touching, whether to measure it exactly, the objects
+/// asked about — all of them when not named — and how long it may take.
+type OverlapCheck = (
+    f64,
+    bool,
+    Option<Vec<kreate_scene::ObjectId>>,
+    std::time::Duration,
+);
+
+/// The reference picture, the view it is of, which side that is, and the
+/// meshes to draw the outline of.
+type SilhouetteCheck = (
+    String,
+    String,
+    kreate::silhouette::Side,
+    Vec<(Arc<MeshData>, DAffine3)>,
+);
+
 impl App {
     /// Answers every request waiting since the last wake.
     pub(super) fn serve_bridge(&mut self) {
@@ -14,6 +32,7 @@ impl App {
             return;
         };
         for request in bridge.pending() {
+            self.leave_ai_preview();
             // A search may wait on a slow source and on pictures: answered
             // from a thread of its own, the window going on meanwhile.
             // A height map takes Z-Image some seconds: answered from a
@@ -80,8 +99,7 @@ impl App {
                     request,
                     since,
                     camera.as_deref(),
-                    size,
-                    samples,
+                    (size, samples),
                     std::path::PathBuf::from(path),
                     limit,
                 );
@@ -269,6 +287,8 @@ impl App {
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
         };
+        // Every answer is about the document, and every edit goes to it.
+        self.leave_ai_preview();
         match method {
             "scene" => {
                 let names = |key: &str| -> Vec<String> {
@@ -411,12 +431,7 @@ impl App {
                 // shown in the chat with Apply and Discard, and made only
                 // when applied (which runs them again with `approved`).
                 if self.ui.chat_approve && !dry_run && !flag("approved") {
-                    if let Some((before, _, shown)) = self.ai_preview_docs.take() {
-                        if shown {
-                            self.doc = before;
-                        }
-                    }
-                    let before_doc = self.doc.clone();
+                    self.ai_preview_docs = None;
                     let mut tried = params.clone();
                     tried["dry_run"] = json!(true);
                     let mut out = self.bridge_call("run", &tried)?;
@@ -425,7 +440,7 @@ impl App {
                     }
                     let summary = self.change_summary(&out["changes"]);
                     if let Some(after_doc) = self.ai_trial_after.take() {
-                        self.ai_preview_docs = Some((before_doc, after_doc, false));
+                        self.ai_preview_docs = Some((self.doc.clone(), after_doc, false));
                     }
                     self.ui.ai_pending = Some(kreate::shell::AiPending {
                         script: script.clone(),
@@ -1425,18 +1440,7 @@ impl App {
     /// box overlap first, so what `limit` cuts off is the least of them —
     /// said as `unchecked_pairs`. Every pair of a large assembly took longer
     /// than the bridge waits, and the caller heard nothing at all.
-    fn prepare_overlaps(
-        &self,
-        params: &serde_json::Value,
-    ) -> Result<
-        (
-            f64,
-            bool,
-            Option<Vec<kreate_scene::ObjectId>>,
-            std::time::Duration,
-        ),
-        String,
-    > {
+    fn prepare_overlaps(&self, params: &serde_json::Value) -> Result<OverlapCheck, String> {
         let tolerance = params
             .get("tolerance")
             .and_then(|v| v.as_f64())
@@ -1573,15 +1577,7 @@ impl App {
     fn prepare_silhouette(
         &mut self,
         params: &serde_json::Value,
-    ) -> Result<
-        (
-            String,
-            String,
-            kreate::silhouette::Side,
-            Vec<(Arc<MeshData>, DAffine3)>,
-        ),
-        String,
-    > {
+    ) -> Result<SilhouetteCheck, String> {
         use kreate::silhouette::Side;
         let text = |name: &str| {
             params
@@ -1654,6 +1650,7 @@ impl App {
         Ok((rig, degrees))
     }
 
+    #[cfg(test)]
     pub(super) fn overlaps_json(
         &self,
         tolerance: f64,
@@ -2577,17 +2574,78 @@ impl App {
         Some(v)
     }
 
+    /// Whether the viewport shows a proposal rather than the document.
+    pub(super) fn ai_preview_shown(&self) -> bool {
+        self.ai_preview_docs.as_ref().is_some_and(|d| d.2)
+    }
+
+    /// Puts the document back if a proposal is being shown in its place.
+    ///
+    /// Called before anything that edits, saves or answers for the document:
+    /// an edit made to the picture went into the history as a step of a
+    /// document that never was, and was lost when the preview ended.
+    pub(super) fn leave_ai_preview(&mut self) {
+        let Some((before, _, shown)) = &mut self.ai_preview_docs else {
+            return;
+        };
+        if !std::mem::take(shown) {
+            return;
+        }
+        // Adopted, not assigned: a version that goes back leaves the caches
+        // showing the proposal.
+        self.doc.adopt(before.clone());
+        *before = self.doc.clone();
+        self.edit.clear();
+        if let Some(pending) = &mut self.ui.ai_pending {
+            pending.previewing = false;
+        }
+        self.redraw.set(RedrawReason::SCENE_CHANGED);
+    }
+
+    /// Shows the proposal in the viewport, tried again first if the document
+    /// has changed since it was made.
+    fn show_ai_preview(&mut self) {
+        let Some((before, _, _)) = &self.ai_preview_docs else {
+            return;
+        };
+        if before.version() != self.doc.version() {
+            let Some(pending) = &self.ui.ai_pending else {
+                return;
+            };
+            let again = serde_json::json!({
+                "script": pending.script,
+                "atomic": pending.atomic,
+                "dry_run": true,
+            });
+            let tried = self.bridge_call("run", &again);
+            let after = self.ai_trial_after.take();
+            let (Ok(_), Some(after)) = (tried, after) else {
+                if let Some(pending) = &mut self.ui.ai_pending {
+                    pending.previewing = false;
+                }
+                return;
+            };
+            self.ai_preview_docs = Some((self.doc.clone(), after, false));
+        }
+        if let Some((_, after, shown)) = &mut self.ai_preview_docs {
+            *shown = true;
+            self.doc.adopt(after.clone());
+            self.edit.clear();
+            self.redraw.set(RedrawReason::SCENE_CHANGED);
+        }
+    }
+
     /// The assistant's change waiting in the chat: syncs live 3D Before/After
     /// viewport preview, and applies or discards the proposal when decided.
     pub(super) fn settle_ai_pending(&mut self) {
         use kreate_ui::chat::{ChatMessage, ChatRole};
         if self.ui.ai_pending_decision.is_none() {
             let want = self.ui.ai_pending.as_ref().is_some_and(|p| p.previewing);
-            if let Some((before, after, shown)) = &mut self.ai_preview_docs {
-                if want != *shown {
-                    *shown = want;
-                    self.doc = if want { after.clone() } else { before.clone() };
-                    self.redraw.set(RedrawReason::SCENE_CHANGED);
+            if want != self.ai_preview_shown() {
+                if want {
+                    self.show_ai_preview();
+                } else {
+                    self.leave_ai_preview();
                 }
             }
             return;
@@ -2595,16 +2653,13 @@ impl App {
         let Some(apply) = self.ui.ai_pending_decision.take() else {
             return;
         };
-        if let Some((before, _, shown)) = self.ai_preview_docs.take() {
-            if shown {
-                self.doc = before;
-            }
-        }
+        self.leave_ai_preview();
+        self.ai_preview_docs = None;
         let Some(pending) = self.ui.ai_pending.take() else {
             return;
         };
-        let said = if apply {
-            let _ = self.bridge_call(
+        let text = if apply {
+            let done = self.bridge_call(
                 "run",
                 &serde_json::json!({
                     "script": pending.script,
@@ -2612,13 +2667,22 @@ impl App {
                     "approved": true,
                 }),
             );
-            "chat-applied"
+            // The scene may have moved on since it was tried: what failed is
+            // said, not covered with "applied".
+            let failed = match done {
+                Err(why) => Some(why),
+                Ok(out) => out["lines"].as_array().and_then(|lines| {
+                    let line = lines.iter().find(|l| l["ok"] == false)?;
+                    Some(line["error"].as_str().unwrap_or_default().to_string())
+                }),
+            };
+            failed.unwrap_or_else(|| self.ui.catalog.get("chat-applied"))
         } else {
-            "chat-discarded"
+            self.ui.catalog.get("chat-discarded")
         };
         self.ui.chat_log.push(ChatMessage {
             role: ChatRole::Note,
-            text: self.ui.catalog.get(said),
+            text,
         });
         self.redraw.set(RedrawReason::SCENE_CHANGED);
     }

@@ -195,7 +195,18 @@ pub fn hole_cutter(
                 .unwrap_or(size.clearance),
         };
     let above = (r * 0.5).max(0.0005);
-    let depth = depth.max(1e-5);
+    // The head's radius and how far down it goes. A hole drilled wider than
+    // the head — a diameter of the user's own — has none: its profile would
+    // turn back into the hole and cross itself.
+    let head = match kind {
+        HoleKind::Counterbore => Some((size.cbore_d * 0.5 * mm, size.cbore_depth * mm)),
+        // 90°: the cone falls as far as it narrows.
+        HoleKind::Countersink => Some((size.csink_d * 0.5 * mm, size.csink_d * 0.5 * mm - r)),
+        _ => None,
+    }
+    .filter(|(cr, cd)| *cr > r + 1e-6 && *cd > 1e-6);
+    // Never shallower than its head, for the same reason.
+    let depth = depth.max(head.map_or(1e-5, |(_, cd)| cd));
     // Bottom to top, so the faces point out (see `primitives::lathe`).
     let mut profile: Vec<(f32, f32)> = Vec::new();
     if through {
@@ -207,21 +218,19 @@ pub fn hole_cutter(
         profile.push((0.0, (-depth - tip) as f32));
     }
     profile.push((r as f32, -depth as f32));
-    match kind {
-        HoleKind::Counterbore => {
-            let (cr, cd) = (size.cbore_d * 0.5 * mm, size.cbore_depth * mm);
+    if let Some((cr, cd)) = head {
+        if depth > cd + 1e-6 {
             profile.push((r as f32, -cd as f32));
+        }
+        if kind == HoleKind::Counterbore {
             profile.push((cr as f32, -cd as f32));
             profile.push((cr as f32, above as f32));
-        }
-        HoleKind::Countersink => {
-            // 90°: the cone falls as far as it narrows.
-            let cr = size.csink_d * 0.5 * mm;
-            profile.push((r as f32, -(cr - r) as f32));
+        } else {
             profile.push((cr as f32, 0.0));
             profile.push(((cr + above) as f32, above as f32));
         }
-        _ => profile.push((r as f32, above as f32)),
+    } else {
+        profile.push((r as f32, above as f32));
     }
     let top = profile.last().map(|p| p.1).unwrap_or(0.0);
     profile.push((0.0, top));
@@ -2437,5 +2446,38 @@ mod tests {
         assert!((max - 0.003).abs() < 1e-7, "{max}");
         let h = 3f64.sqrt() * 0.5 * 0.001;
         assert!((min - (0.003 - 5.0 / 8.0 * h)).abs() < 1e-7, "{min}");
+    }
+
+    #[test]
+    fn a_hole_wider_or_shallower_than_its_head_is_still_a_sound_cutter() {
+        let s = m6();
+        for kind in [HoleKind::Counterbore, HoleKind::Countersink] {
+            for through in [false, true] {
+                // Drilled wider than the head: a plain hole of that size.
+                let wide = Some(s.cbore_d.max(s.csink_d) * 0.001 + 0.002);
+                let got = solid(&hole_cutter(kind, &s, wide, 0.02, through));
+                let plain = solid(&hole_cutter(HoleKind::Simple, &s, wide, 0.02, through));
+                assert!((got - plain).abs() < plain * 1e-6, "{kind:?}");
+                // Shallower than the head: as deep as the head, and no less
+                // than a slightly deeper one.
+                let shallow = hole_cutter(kind, &s, None, 0.0005, through);
+                let deeper = hole_cutter(kind, &s, None, 0.02, through);
+                assert!(solid(&shallow) < solid(&deeper));
+                let head = match kind {
+                    HoleKind::Counterbore => s.cbore_depth * 0.001,
+                    _ => (s.csink_d - s.clearance) * 0.0005,
+                };
+                assert!(shallow.bounds().min.z <= -head as f32 + 1e-7);
+                // Never back out past the hole's own width below the head.
+                let flat = |z: f64| {
+                    shallow
+                        .positions()
+                        .iter()
+                        .filter(|p| (p.z as f64 - z).abs() < 1e-7)
+                        .count()
+                };
+                assert!(flat(-0.0005) == 0, "a floor above the head's");
+            }
+        }
     }
 }

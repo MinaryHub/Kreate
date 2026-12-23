@@ -1065,6 +1065,47 @@ pub struct DesignRecord {
     /// its order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback: Option<u64>,
+    /// The assembly's mates, solved together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assembly_mates: Vec<AssemblyMateRecord>,
+    /// The parts held still while the mates are solved, by identity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grounded: Vec<u64>,
+    /// The exploded view, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exploded: Option<ExplodedRecord>,
+}
+
+/// One assembly mate: see `kreate_scene::assembly::AssemblyMate`. Each side is
+/// the part's identity, a point and a direction in the part's own space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssemblyMateRecord {
+    /// `planar`, `concentric`, `distance`, `parallel`, `perpendicular` or
+    /// `angle`. One this build does not know is dropped, as a sketch's
+    /// constraint is: the other mates still hold.
+    pub kind: String,
+    pub body_a: u64,
+    pub anchor_a: [f64; 3],
+    pub axis_a: [f64; 3],
+    pub body_b: u64,
+    pub anchor_b: [f64; 3],
+    pub axis_b: [f64; 3],
+    /// The kind's number: an offset or a distance in metres, an angle in
+    /// radians. Absent for a kind without one, and for a concentric mate free
+    /// to slide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    /// A planar mate's faces look at each other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub flip: bool,
+}
+
+/// The exploded view: how far out, and where each part goes at one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExplodedRecord {
+    pub factor: f64,
+    #[serde(default)]
+    pub offsets: Vec<(u64, [f64; 3])>,
 }
 
 /// The scene's render settings. See `kreate_scene::render`.
@@ -2102,6 +2143,112 @@ pub struct UnknownEntry {
     pub bytes: Vec<u8>,
 }
 
+/// The name [`CarriedFields`] travel under in [`Loaded::unknown`]. Not an
+/// entry of the archive: they go back into the records they came from.
+const CARRIED: &str = "carried-fields.json";
+
+type Fields = BTreeMap<String, serde_json::Value>;
+
+/// The fields of `scene.json` a newer build wrote and this one does not know,
+/// kept from reading a file until it is saved again.
+///
+/// The document has nowhere to hold them, so they go round it, beside the
+/// entries this build does not know and handed back the same way. By identity
+/// rather than by place: what was deleted meanwhile takes its fields with it,
+/// and nothing else is given them.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct CarriedFields {
+    scene: Fields,
+    objects: BTreeMap<u64, Fields>,
+    cameras: BTreeMap<u64, Fields>,
+    lights: BTreeMap<u64, Fields>,
+    worlds: BTreeMap<u64, Fields>,
+    materials: BTreeMap<u64, Fields>,
+    images: BTreeMap<u64, Fields>,
+}
+
+impl CarriedFields {
+    fn taken_from(scene: &SceneFile) -> Self {
+        // A record with no identity has nothing to find it again by.
+        fn by_uid<'a>(records: impl Iterator<Item = (u64, &'a Fields)>) -> BTreeMap<u64, Fields> {
+            records
+                .filter(|(uid, extra)| *uid != 0 && !extra.is_empty())
+                .map(|(uid, extra)| (uid, extra.clone()))
+                .collect()
+        }
+        Self {
+            scene: scene.extra.clone(),
+            objects: by_uid(scene.objects.iter().map(|r| (r.uid, &r.extra))),
+            cameras: by_uid(scene.cameras.iter().map(|r| (r.uid, &r.extra))),
+            lights: by_uid(scene.lights.iter().map(|r| (r.uid, &r.extra))),
+            worlds: by_uid(scene.worlds.iter().map(|r| (r.uid, &r.extra))),
+            materials: by_uid(scene.materials.iter().map(|r| (r.uid, &r.extra))),
+            images: by_uid(scene.images.iter().map(|r| (r.uid, &r.extra))),
+        }
+    }
+
+    /// As an entry to carry, or `None` when there is nothing to.
+    fn entry(&self) -> Option<UnknownEntry> {
+        let empty = self.scene.is_empty()
+            && [
+                &self.objects,
+                &self.cameras,
+                &self.lights,
+                &self.worlds,
+                &self.materials,
+                &self.images,
+            ]
+            .iter()
+            .all(|m| m.is_empty());
+        if empty {
+            return None;
+        }
+        Some(UnknownEntry {
+            name: CARRIED.to_string(),
+            bytes: serde_json::to_vec(self).ok()?,
+        })
+    }
+
+    fn put_back(mut self, scene: &mut SceneFile) {
+        fn give<'a>(
+            records: impl Iterator<Item = (u64, &'a mut Fields)>,
+            kept: &mut BTreeMap<u64, Fields>,
+        ) {
+            for (uid, extra) in records {
+                if let Some(fields) = kept.remove(&uid) {
+                    *extra = fields;
+                }
+            }
+        }
+        scene.extra = std::mem::take(&mut self.scene);
+        give(
+            scene.objects.iter_mut().map(|r| (r.uid, &mut r.extra)),
+            &mut self.objects,
+        );
+        give(
+            scene.cameras.iter_mut().map(|r| (r.uid, &mut r.extra)),
+            &mut self.cameras,
+        );
+        give(
+            scene.lights.iter_mut().map(|r| (r.uid, &mut r.extra)),
+            &mut self.lights,
+        );
+        give(
+            scene.worlds.iter_mut().map(|r| (r.uid, &mut r.extra)),
+            &mut self.worlds,
+        );
+        give(
+            scene.materials.iter_mut().map(|r| (r.uid, &mut r.extra)),
+            &mut self.materials,
+        );
+        give(
+            scene.images.iter_mut().map(|r| (r.uid, &mut r.extra)),
+            &mut self.images,
+        );
+    }
+}
+
 /// Serialises a document into a `.kreate` archive in memory.
 pub fn write(
     document: &Document,
@@ -2297,54 +2444,7 @@ pub fn write_to<W: Write + Seek>(
             (document.cursor != kreate_math::DVec3::ZERO).then(|| document.cursor.to_array());
         scene.cursor_rotation = (document.cursor_rotation != kreate_math::DQuat::IDENTITY)
             .then(|| document.cursor_rotation.to_array());
-        scene.design = (!document.design.is_default()).then(|| DesignRecord {
-            length_unit: (document.design.length_unit != Default::default())
-                .then(|| document.design.length_unit.tag().to_string()),
-            measurements: document
-                .design
-                .measurements
-                .iter()
-                .map(|m| m.points.iter().map(|p| p.to_array()).collect())
-                .collect(),
-            density: (document.design.density != kreate_scene::design::DEFAULT_DENSITY)
-                .then_some(document.design.density),
-            section: document
-                .design
-                .section
-                .map(|s| (s.axis, s.offset, s.flip, s.cap)),
-            parameters: document
-                .design
-                .parameters
-                .iter()
-                .map(|p| (p.name.clone(), p.expression.clone(), p.value))
-                .collect(),
-            bindings: document
-                .design
-                .bindings
-                .iter()
-                .map(|b| match b.target {
-                    kreate_scene::design::Bound::SketchDimension { sketch, index } => (
-                        "sketch".to_string(),
-                        sketch.raw(),
-                        u64::from(index),
-                        b.expression.clone(),
-                    ),
-                    kreate_scene::design::Bound::FeatureAmount { body, order } => (
-                        "feature".to_string(),
-                        body.raw(),
-                        order,
-                        b.expression.clone(),
-                    ),
-                    kreate_scene::design::Bound::DrawingDimension { drawing, dim } => (
-                        "drawing".to_string(),
-                        drawing.raw(),
-                        u64::from(dim),
-                        b.expression.clone(),
-                    ),
-                })
-                .collect(),
-            rollback: document.design.rollback,
-        });
+        scene.design = (!document.design.is_default()).then(|| design_record(&document.design));
         scene.collections = document
             .collections()
             .map(|(_, c)| CollectionRecord {
@@ -2430,7 +2530,11 @@ pub fn write_to<W: Write + Seek>(
                     occlusion_strength: (m.occlusion_strength != 1.0)
                         .then_some(m.occlusion_strength),
                     normal_strength: (m.normal_strength != 1.0).then_some(m.normal_strength),
-                    emission: (m.emission_strength != 0.0).then_some([
+                    // The colour too when it is dark: a light turned down to
+                    // nothing comes back up the colour it was.
+                    emission: (m.emission_strength != 0.0
+                        || m.emission != kreate_math::SceneRgb::new(1.0, 1.0, 1.0))
+                    .then_some([
                         m.emission.r,
                         m.emission.g,
                         m.emission.b,
@@ -2743,6 +2847,12 @@ pub fn write_to<W: Write + Seek>(
             .filter_map(|id| index_of.get(id).copied())
             .collect();
 
+        if let Some(entry) = unknown.iter().find(|e| e.name == CARRIED) {
+            if let Ok(carried) = serde_json::from_slice::<CarriedFields>(&entry.bytes) {
+                carried.put_back(&mut scene);
+            }
+        }
+
         zip.start_file(SCENE, text)?;
         let scene_bytes = canonical_json(&scene)?;
         // Read back before it is kept. A number that is not finite is
@@ -2820,7 +2930,7 @@ pub fn write_to<W: Write + Seek>(
 
         // Last, and in the order they arrived, so their presence does not
         // disturb the position of anything else.
-        for entry in unknown {
+        for entry in unknown.iter().filter(|e| e.name != CARRIED) {
             zip.start_file(&entry.name, text)?;
             zip.write_all(&entry.bytes)?;
         }
@@ -2943,6 +3053,10 @@ fn read_as_written_inner<R: Read + Seek>(
             raw_meshes.push((key.to_string(), RawBytes::Owned(bytes)));
             continue;
         }
+        if name == CARRIED {
+            // Never written, so one in a file is not ours to believe.
+            continue;
+        }
         let mut file = zip.by_name(&name)?;
         let bytes = budget.read(&mut file)?;
         if let Some(key) = name
@@ -2962,6 +3076,10 @@ fn read_as_written_inner<R: Read + Seek>(
             // discard.
             unknown.push(UnknownEntry { name, bytes });
         }
+    }
+
+    if let Some(entry) = CarriedFields::taken_from(&scene).entry() {
+        unknown.push(entry);
     }
 
     let decoded: Result<Vec<(String, MeshData)>, ContainerError> = raw_meshes
@@ -3326,6 +3444,32 @@ fn read_as_written_inner<R: Read + Seek>(
                     flip,
                     cap,
                 });
+        document.design.assembly_mates = d
+            .assembly_mates
+            .iter()
+            .filter_map(assembly_mate_from)
+            .collect();
+        document.design.grounded = d
+            .grounded
+            .iter()
+            .map(|u| kreate_scene::Uid::from_raw(*u))
+            .collect();
+        if let Some(e) = d.exploded.as_ref().filter(|e| e.factor.is_finite()) {
+            document.design.exploded = kreate_scene::assembly::ExplodedState {
+                factor: e.factor,
+                offsets: e
+                    .offsets
+                    .iter()
+                    .filter(|(_, by)| by.iter().all(|v| v.is_finite()))
+                    .map(|(u, by)| {
+                        (
+                            kreate_scene::Uid::from_raw(*u),
+                            kreate_math::DVec3::from_array(*by),
+                        )
+                    })
+                    .collect(),
+            };
+        }
     }
     if let Some(w) = &scene.physics {
         document.physics = crate::physics_record::read_world(w);
@@ -3798,6 +3942,129 @@ fn affine_from_array(a: &[f64; 12]) -> glam::DAffine3 {
 /// A datablock kind from its stable name.
 fn kreate_reflect_kind(id: &str) -> Option<kreate_scene::DatablockKind> {
     kreate_scene::DatablockKind::from_id(id)
+}
+
+/// The design settings as the file holds them.
+///
+/// Taken apart with no `..`, so that a setting added to the scene does not
+/// compile here until somebody decides how it is saved: the assembly's mates
+/// were once added to the scene and silently lost on every save.
+fn design_record(design: &kreate_scene::design::DesignSettings) -> DesignRecord {
+    use kreate_scene::design::{Bound, DesignSettings};
+    let DesignSettings {
+        length_unit,
+        measurements,
+        density,
+        section,
+        parameters,
+        bindings,
+        rollback,
+        assembly_mates,
+        grounded,
+        exploded,
+    } = design;
+    DesignRecord {
+        length_unit: (*length_unit != Default::default()).then(|| length_unit.tag().to_string()),
+        measurements: measurements
+            .iter()
+            .map(|m| m.points.iter().map(|p| p.to_array()).collect())
+            .collect(),
+        density: (*density != kreate_scene::design::DEFAULT_DENSITY).then_some(*density),
+        section: section.map(|s| (s.axis, s.offset, s.flip, s.cap)),
+        parameters: parameters
+            .iter()
+            .map(|p| (p.name.clone(), p.expression.clone(), p.value))
+            .collect(),
+        bindings: bindings
+            .iter()
+            .map(|b| {
+                let (kind, of, at) = match b.target {
+                    Bound::SketchDimension { sketch, index } => {
+                        ("sketch", sketch.raw(), u64::from(index))
+                    }
+                    Bound::FeatureAmount { body, order } => ("feature", body.raw(), order),
+                    Bound::DrawingDimension { drawing, dim } => {
+                        ("drawing", drawing.raw(), u64::from(dim))
+                    }
+                };
+                (kind.to_string(), of, at, b.expression.clone())
+            })
+            .collect(),
+        rollback: *rollback,
+        // One that is not finite is left out here as well as on the way in: it
+        // holds nothing, and would have the whole save refused.
+        assembly_mates: assembly_mates
+            .iter()
+            .map(assembly_mate_record)
+            .filter(|r| assembly_mate_from(r).is_some())
+            .collect(),
+        grounded: grounded.iter().map(|u| u.raw()).collect(),
+        exploded: (*exploded != Default::default() && exploded.factor.is_finite()).then(|| {
+            ExplodedRecord {
+                factor: exploded.factor,
+                offsets: exploded
+                    .offsets
+                    .iter()
+                    .filter(|(_, by)| by.is_finite())
+                    .map(|(u, by)| (u.raw(), by.to_array()))
+                    .collect(),
+            }
+        }),
+    }
+}
+
+fn assembly_mate_record(m: &kreate_scene::assembly::AssemblyMate) -> AssemblyMateRecord {
+    use kreate_scene::assembly::AssemblyMateKind as Kind;
+    let (kind, value, flip) = match m.kind {
+        Kind::Planar { offset, flip } => ("planar", Some(offset), flip),
+        Kind::Concentric { axial_offset } => ("concentric", axial_offset, false),
+        Kind::Distance { distance } => ("distance", Some(distance), false),
+        Kind::Parallel => ("parallel", None, false),
+        Kind::Perpendicular => ("perpendicular", None, false),
+        Kind::Angle { radians } => ("angle", Some(radians), false),
+    };
+    AssemblyMateRecord {
+        kind: kind.to_string(),
+        body_a: m.body_a.raw(),
+        anchor_a: m.anchor_a.to_array(),
+        axis_a: m.axis_a.to_array(),
+        body_b: m.body_b.raw(),
+        anchor_b: m.anchor_b.to_array(),
+        axis_b: m.axis_b.to_array(),
+        value,
+        flip,
+    }
+}
+
+fn assembly_mate_from(r: &AssemblyMateRecord) -> Option<kreate_scene::assembly::AssemblyMate> {
+    use kreate_scene::assembly::{AssemblyMate, AssemblyMateKind as Kind};
+    let point = |v: [f64; 3]| Some(glam::DVec3::from_array(v)).filter(|v| v.is_finite());
+    if r.value.is_some_and(|v| !v.is_finite()) {
+        return None;
+    }
+    let kind = match r.kind.as_str() {
+        "planar" => Kind::Planar {
+            offset: r.value?,
+            flip: r.flip,
+        },
+        "concentric" => Kind::Concentric {
+            axial_offset: r.value,
+        },
+        "distance" => Kind::Distance { distance: r.value? },
+        "parallel" => Kind::Parallel,
+        "perpendicular" => Kind::Perpendicular,
+        "angle" => Kind::Angle { radians: r.value? },
+        _ => return None,
+    };
+    Some(AssemblyMate {
+        body_a: kreate_scene::Uid::from_raw(r.body_a),
+        anchor_a: point(r.anchor_a)?,
+        axis_a: point(r.axis_a)?,
+        body_b: kreate_scene::Uid::from_raw(r.body_b),
+        anchor_b: point(r.anchor_b)?,
+        axis_b: point(r.axis_b)?,
+        kind,
+    })
 }
 
 /// One feature of a body: see `kreate_scene::feature`.

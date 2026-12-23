@@ -57,6 +57,8 @@ pub fn bone_rows(m: glam::Affine3A) -> BoneRows {
 
 /// One skinned mesh's GPU state: the rest copy, the tables, the bones.
 pub struct Skin {
+    /// The mesh written into, told when it is.
+    stamp: crate::viewport::Stamp,
     skin: wgpu::BindGroup,
     live: wgpu::BindGroup,
     topology: wgpu::BindGroup,
@@ -190,6 +192,7 @@ impl Skin {
             ],
         });
         Some(Self {
+            stamp: mesh.stamp.clone(),
             skin,
             live,
             topology: topology_group(device, deformer, cpu),
@@ -226,6 +229,7 @@ impl Skin {
 
     /// Writes the skinned positions and their normals into the mesh's buffers.
     pub fn dispatch(&self, encoder: &mut wgpu::CommandEncoder, deformer: &Deformer) {
+        self.stamp.touch();
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("skin positions"),

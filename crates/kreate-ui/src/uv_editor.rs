@@ -551,7 +551,7 @@ fn coincident_corners(view: &UvView<'_>, slot: u32) -> Vec<u32> {
     for face in 0..view.face_count() {
         for &c in view.face(face) {
             if let Some(uv) = view.uv(c) {
-                if (uv - target).length_sq() <= 1e-10 && !out.contains(&c) {
+                if (uv - target).length_sq() <= 1e-10 {
                     out.push(c);
                 }
             }
@@ -560,7 +560,11 @@ fn coincident_corners(view: &UvView<'_>, slot: u32) -> Vec<u32> {
     if out.is_empty() {
         out.push(slot);
     } else {
+        // Once each, found by sorting rather than by asking of every corner
+        // whether it is in already: with a whole layout piled on one point —
+        // which is how an unwrapped mesh begins — that took seconds a click.
         out.sort_unstable();
+        out.dedup();
     }
     out
 }
@@ -744,6 +748,17 @@ mod tests {
             pinned: &[],
             stretch: &[],
         }
+    }
+
+    /// Everything on one point, which is how an unwrapped mesh begins: each
+    /// corner once, in order, however the faces list them.
+    #[test]
+    fn a_click_on_a_piled_up_layout_takes_every_corner_once() {
+        let uvs = vec![egui::vec2(0.25, 0.5); 8];
+        let selected = vec![false; 8];
+        let corners = [7, 6, 5, 4, 3, 2, 1, 0, 0, 3, 7, 5];
+        let view = view(&uvs, &selected, &[0, 4, 8, 12], &corners);
+        assert_eq!(coincident_corners(&view, 6), [0, 1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]

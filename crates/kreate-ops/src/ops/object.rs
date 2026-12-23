@@ -3744,6 +3744,10 @@ impl Operator for RevealObjects {
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct RenameParams {
     pub name: String,
+    /// The object, by identity in decimal; the active one when empty. For
+    /// the field F2 opens, over whatever became active while it was typed in.
+    #[param(hidden)]
+    pub uid: String,
 }
 
 /// Renames the active object — F2, or a double-click in the outliner.
@@ -3764,7 +3768,7 @@ impl Operator for Rename {
         "Rename"
     }
     fn poll(_ctx: &Context, doc: &Document) -> bool {
-        doc.selection.active.is_some()
+        doc.object_count() > 0
     }
 
     fn execute(
@@ -3773,8 +3777,17 @@ impl Operator for Rename {
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
         let d = doc.document();
-        let Some(id) = d.selection.active else {
-            return Ok(OpResult::Cancelled);
+        let id = match params.uid.trim() {
+            "" => d.selection.active,
+            uid => uid
+                .parse::<u64>()
+                .ok()
+                .and_then(|raw| d.object_by_uid(kreate_scene::Uid::from_raw(raw))),
+        };
+        let Some(id) = id else {
+            return Err(OpError::Failed(
+                "no object to rename: select one first".into(),
+            ));
         };
         let base = params.name.trim();
         if base.is_empty() || d.object(id).is_some_and(|o| o.name == base) {
@@ -3896,8 +3909,64 @@ pub struct JoinParams {}
 /// The active object survives and keeps its transform; the others are removed.
 /// Each arrival is brought through the active object's inverse world transform,
 /// so nothing moves on screen — which is the whole point of a join, and the
-/// part that is easy to get wrong.
+/// part that is easy to get wrong. Nothing changes colour either: the slots
+/// the arrivals' faces use are added to the active mesh's.
 pub struct Join;
+
+/// The slots a joined mesh needs and the slot of each of its faces, the
+/// parts' faces in the order the join puts them. The first part is the one
+/// joined into: its slots keep their numbers, and an arrival's material that
+/// it already has is not listed twice. `None` when no part shows a material.
+#[allow(clippy::type_complexity)]
+fn joined_slots(
+    doc: &Document,
+    parts: &[(ObjectId, &kreate_mesh::MeshData)],
+) -> Option<(Vec<Option<kreate_scene::MaterialId>>, Vec<i32>)> {
+    let (target, _) = *parts.first()?;
+    let object = doc.object(target)?;
+    let mut slots = doc.mesh_slots(object.mesh()?).to_vec();
+    // The faces of each part, by the slot of its own they are in. No layer,
+    // and an index below zero, are both the first slot.
+    let own: Vec<Vec<usize>> = parts
+        .iter()
+        .map(|(_, mesh)| {
+            let layer = mesh
+                .attributes()
+                .get_i32(kreate_mesh::attribute::names::MATERIAL_INDEX);
+            (0..mesh.num_faces() as usize)
+                .map(|f| {
+                    let slot = layer.and_then(|l| l.get(f)).copied().unwrap_or(0);
+                    slot.max(0) as usize
+                })
+                .collect()
+        })
+        .collect();
+    // Past everything the target's own faces and overrides number.
+    let reach = own[0].iter().map(|s| s + 1).max().unwrap_or(1);
+    let span = slots.len().max(object.material_overrides.len()).max(reach);
+    slots.resize(span, None);
+    // What each slot shows on the target, which an override may have changed.
+    let mut shown: Vec<_> = (0..span).map(|s| doc.material_id_at(target, s)).collect();
+    let mut faces: Vec<i32> = own[0].iter().map(|s| *s as i32).collect();
+    for ((id, _), own) in parts.iter().zip(&own).skip(1) {
+        let mut place: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for slot in own {
+            let at = *place.entry(*slot).or_insert_with(|| {
+                let material = doc.material_id_at(*id, *slot);
+                shown
+                    .iter()
+                    .position(|m| *m == material)
+                    .unwrap_or_else(|| {
+                        shown.push(material);
+                        slots.push(material);
+                        shown.len() - 1
+                    })
+            });
+            faces.push(at as i32);
+        }
+    }
+    shown.iter().any(Option::is_some).then_some((slots, faces))
+}
 
 impl Operator for Join {
     type Params = JoinParams;
@@ -3972,11 +4041,14 @@ impl Operator for Join {
             return Ok(OpResult::Cancelled);
         }
 
-        let (joined, report) = {
+        let (mut joined, report, slots) = {
             let d = doc.document();
             let Some(target) = d.mesh(target_mesh) else {
                 return Err(OpError::Failed("the active mesh is missing".into()));
             };
+            let mut shown = vec![(active, target)];
+            shown.extend(sources.iter().map(|(id, mesh, _)| (*id, &**mesh)));
+            let slots = joined_slots(d, &shown);
             let mut parts = Vec::with_capacity(sources.len() + 1);
             parts.push(edit::join::Part {
                 mesh: target,
@@ -3988,10 +4060,21 @@ impl Operator for Join {
                     transform: *transform,
                 });
             }
-            edit::join::join(&parts)
+            let (joined, report) = edit::join::join(&parts);
+            (joined, report, slots)
         };
 
         let d = doc.document_mut();
+        if let Some((slots, faces)) = slots {
+            // Over what the join numbered: it keeps the parts' groups apart
+            // without knowing what they show.
+            joined.attributes_mut().insert(
+                kreate_mesh::attribute::names::MATERIAL_INDEX,
+                kreate_mesh::attribute::Domain::Face,
+                kreate_mesh::attribute::AttrData::I32(std::sync::Arc::new(faces)),
+            );
+            d.set_mesh_slots(target_mesh, slots);
+        }
         if let Some(slot) = d.mesh_mut(target_mesh) {
             *slot = joined;
         }
@@ -4296,12 +4379,35 @@ impl Operator for Purge {
 
 /// An object's box in world space, or its origin as a point when it has no
 /// mesh: a lamp or an empty is aligned by where it is.
+///
+/// Of what it shows: the mesh a body holds is empty, and a curve's is the
+/// one it was made with.
 fn bounds_or_point(doc: &Document, id: ObjectId) -> Option<(DVec3, DVec3)> {
-    doc.object_world_bounds(id).or_else(|| {
-        doc.object(id)?;
-        let p = doc.world_transform(id).translation;
-        Some((p, p))
-    })
+    let world = doc.world_transform(id);
+    let shown = kreate_scene::modifier::shown_base(doc, id);
+    let points = shown.iter().flat_map(|m| m.positions());
+    points
+        .map(|p| world.transform_point3(p.as_dvec3()))
+        .fold(None, |b: Option<(DVec3, DVec3)>, p| {
+            Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))
+        })
+        .or_else(|| {
+            doc.object(id)?;
+            Some((world.translation, world.translation))
+        })
+}
+
+/// The objects with what they hang from first, so that placing one after
+/// another never moves one already placed.
+fn parents_first(doc: &Document, ids: &[ObjectId]) -> Vec<ObjectId> {
+    let mut ids = ids.to_vec();
+    ids.sort_by_key(|id| {
+        std::iter::successors(doc.object(*id).and_then(|o| o.parent), |p| {
+            doc.object(*p).and_then(|o| o.parent)
+        })
+        .count()
+    });
+    ids
 }
 
 /// Moves an object by a distance given in world space, whatever its parent.
@@ -4455,7 +4561,7 @@ impl Operator for PlaceOn {
         let name = params.target.trim();
         if name.is_empty() {
             // Empty target: drop every selected object flush onto the Z = 0 floor.
-            let ids = d.selection.objects.clone();
+            let ids = parents_first(d, &d.selection.objects);
             let mut moved_any = false;
             for id in ids {
                 let d_ref = doc.document();
@@ -4482,13 +4588,8 @@ impl Operator for PlaceOn {
             let Some(under) = bounds_or_point(d, active) else {
                 return Ok(OpResult::Cancelled);
             };
-            let others: Vec<_> = d
-                .selection
-                .objects
-                .iter()
-                .copied()
-                .filter(|&id| id != active)
-                .collect();
+            let mut others = parents_first(d, &d.selection.objects);
+            others.retain(|&id| id != active);
             if others.is_empty() {
                 return Err(OpError::Failed(
                     "select the object(s) to place, then Shift-select the target object last"
@@ -4595,11 +4696,8 @@ impl Operator for SetDimensions {
         let Some(active) = d.selection.active else {
             return Ok(OpResult::Cancelled);
         };
-        let Some(mesh) = d
-            .object(active)
-            .and_then(|o| o.mesh())
-            .and_then(|m| d.mesh(m))
-        else {
+        // What it shows: the mesh a body holds is empty and has no size.
+        let Some(mesh) = kreate_scene::modifier::shown_base(d, active) else {
             return Ok(OpResult::Cancelled);
         };
         let extent = mesh.bounds();
@@ -4610,7 +4708,8 @@ impl Operator for SetDimensions {
         let mut scale = object.transform.scale;
         for axis in 0..3 {
             if params.dimensions[axis] > 0.0 && extent[axis] > 1e-9 {
-                scale[axis] = params.dimensions[axis] / extent[axis];
+                // A mirrored object stays mirrored at its new size.
+                scale[axis] = (params.dimensions[axis] / extent[axis]).copysign(scale[axis]);
             }
         }
         if scale == object.transform.scale {
@@ -5277,7 +5376,7 @@ mod tests {
         crate::ops::register_builtin(&mut r);
         let mut doc = Document::new();
         use kreate_scene::document::{Object, ObjectData};
-        let _a = doc.add_object(Object::new("Lamp", ObjectData::Empty));
+        let a = doc.add_object(Object::new("Lamp", ObjectData::Empty));
         let b = doc.add_object(Object::new("Cube", ObjectData::Empty));
         doc.selection.add(b);
         let mut h = History::new();
@@ -5294,6 +5393,13 @@ mod tests {
             .unwrap();
         assert_eq!(doc.object(b).unwrap().name, "Box");
         assert!(h.undo(&mut doc));
+        assert_eq!(doc.object(b).unwrap().name, "Lamp.001");
+        // By identity, whichever is active.
+        let uid = doc.object_uid(a).unwrap().raw().to_string();
+        p.set("uid", crate::PropertyValue::Text(uid));
+        h.dispatch(&r, &mut doc, &Context::default(), "object.rename", &p)
+            .unwrap();
+        assert_eq!(doc.object(a).unwrap().name, "Box");
         assert_eq!(doc.object(b).unwrap().name, "Lamp.001");
     }
 

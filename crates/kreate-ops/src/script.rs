@@ -62,7 +62,7 @@ const PREFIX: &str = "kreate.ops.";
 
 /// Reads one line.
 pub fn parse_call(registry: &OperatorRegistry, line: &str) -> Result<Call, ScriptError> {
-    let line = line.trim();
+    let line = crate::program::without_comment(line).trim();
     let body = line.strip_prefix(PREFIX).unwrap_or(line);
     let open = body
         .find('(')
@@ -175,7 +175,7 @@ pub fn did_you_mean<'a>(wanted: &str, candidates: impl Iterator<Item = &'a str>)
 /// (a sketch on a face names the part that way), when it is not an operator
 /// line, or when it cannot be read — the ordinary parse says why then.
 pub fn take_object_target(registry: &OperatorRegistry, line: &str) -> (String, Option<String>) {
-    let line = line.trim();
+    let line = crate::program::without_comment(line).trim();
     let untouched = || (line.to_string(), None);
     let body = line.strip_prefix(PREFIX).unwrap_or(line);
     let (Some(open), true) = (body.find('('), body.ends_with(')')) else {
@@ -268,6 +268,8 @@ enum Raw {
     /// A number with a unit, or a tuple with one in it — `20mm`, `90deg`,
     /// `(10mm, 0, 2cm)` — read once the parameter's unit is known.
     Measured(Vec<String>),
+    /// A bracketed list with a unit in it: `[10mm, 0, 2cm]`.
+    MeasuredList(Vec<String>),
 }
 
 /// A unit written after a number: what it is a measure of.
@@ -314,6 +316,9 @@ fn with_units(raw: Raw, unit: kreate_reflect::Unit, name: &str) -> Result<Raw, S
     Ok(match raw {
         Raw::Measured(parts) if parts.len() == 1 => Raw::Float(one(&parts[0])?),
         Raw::Measured(parts) => Raw::Tuple(parts.iter().map(|p| one(p)).collect::<Result<_, _>>()?),
+        Raw::MeasuredList(parts) => {
+            Raw::FloatList(parts.iter().map(|p| one(p)).collect::<Result<_, _>>()?)
+        }
         Raw::Text(t) if field.is_some() && has_unit(&t) => Raw::Float(one(&t)?),
         other => other,
     })
@@ -351,6 +356,11 @@ fn parse_value(raw: &str) -> Result<Raw, ScriptError> {
             .map(|p| p.trim())
             .filter(|p| !p.is_empty())
             .collect();
+        if items.iter().any(|p| has_unit(p)) {
+            return Ok(Raw::MeasuredList(
+                items.iter().map(|p| p.to_string()).collect(),
+            ));
+        }
         if items.iter().any(|p| p.parse::<i64>().is_err())
             && items.iter().all(|p| p.parse::<f64>().is_ok())
         {
@@ -388,7 +398,7 @@ fn parse_value(raw: &str) -> Result<Raw, ScriptError> {
 }
 
 /// The inverse of `{:?}` on a string: double quotes, backslash escapes.
-fn unquote(raw: &str) -> Result<String, ScriptError> {
+pub(crate) fn unquote(raw: &str) -> Result<String, ScriptError> {
     let inner = raw
         .strip_prefix('"')
         .and_then(|r| r.strip_suffix('"'))
@@ -437,6 +447,17 @@ fn coerce(raw: Raw, kind: &PropertyKind, name: &str) -> Result<PropertyValue, Sc
         wanted,
         got: format!("{raw:?}"),
     };
+    // A whole number written as one that need not be: what arithmetic and a
+    // loop's counter come out as.
+    let raw = match (kind, raw) {
+        (PropertyKind::Enum { .. }, Raw::Float(f)) if f == f.trunc() => Raw::Int(f as i64),
+        (PropertyKind::Ints, Raw::FloatList(v) | Raw::Tuple(v))
+            if v.iter().all(|f| *f == f.trunc()) =>
+        {
+            Raw::List(v.into_iter().map(|f| f as i64).collect())
+        }
+        (_, raw) => raw,
+    };
     Ok(match (kind, raw) {
         (PropertyKind::Bool, Raw::Bool(b)) => PropertyValue::Bool(b),
         (PropertyKind::Int, Raw::Int(i)) => PropertyValue::Int(i),
@@ -472,11 +493,10 @@ fn coerce(raw: Raw, kind: &PropertyKind, name: &str) -> Result<PropertyValue, Sc
             PropertyValue::Vec3([v[0], v[1], v[2]])
         }
         (PropertyKind::Text, Raw::Text(t)) => PropertyValue::Text(t),
-        (PropertyKind::Ints, Raw::List(v)) => {
-            PropertyValue::Ints(v.into_iter().map(|i| i.max(0) as u32).collect())
-        }
-        (PropertyKind::Ints, Raw::Tuple(v)) => {
-            PropertyValue::Ints(v.into_iter().map(|f| f.max(0.0) as u32).collect())
+        // Below zero is a mistake to name: taken as zero, it would act on the
+        // first element instead.
+        (PropertyKind::Ints, Raw::List(v)) if v.iter().all(|i| u32::try_from(*i).is_ok()) => {
+            PropertyValue::Ints(v.into_iter().map(|i| i as u32).collect())
         }
         (PropertyKind::Floats, Raw::FloatList(v) | Raw::Tuple(v)) => PropertyValue::Floats(v),
         (PropertyKind::Floats, Raw::List(v)) => {
@@ -492,7 +512,7 @@ fn coerce(raw: Raw, kind: &PropertyKind, name: &str) -> Result<PropertyValue, Sc
                     PropertyKind::Color => "three numbers in parentheses",
                     PropertyKind::Text => "a quoted string",
                     PropertyKind::Enum { .. } => "a variant index or name",
-                    PropertyKind::Ints => "a list of integers",
+                    PropertyKind::Ints => "a list of integers, none below zero",
                     PropertyKind::Floats => "a list of numbers",
                 },
                 &raw,
@@ -661,6 +681,53 @@ mod tests {
         same(r[2], std::f64::consts::FRAC_PI_2);
         assert!(read("kreate.ops.object.rotate(angle=20mm)").is_err());
         assert!(read("kreate.ops.mesh.inset(thickness=90deg)").is_err());
+        // In a list as in a tuple.
+        let line = "kreate.ops.draft.line(points=[0, 0, 10mm, 2cm])";
+        match read(line).unwrap().params.get("points") {
+            Some(PropertyValue::Floats(v)) => {
+                assert_eq!(v.len(), 4);
+                same(v[2], 0.01);
+                same(v[3], 0.02);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(read("kreate.ops.draft.line(points=[0, 0, 10deg, 0])").is_err());
+    }
+
+    /// What a loop's counter comes out as fits a list of indices and a
+    /// variant by number, and an index below zero is not the first element.
+    #[test]
+    fn whole_floats_are_indices_and_negative_ones_are_refused() {
+        let r = registry();
+        let script =
+            "for i in range(1, 3):\n    kreate.ops.mesh.select_set(mode=i, elements=[i, i + 1])";
+        let lines = crate::program::unroll(script).unwrap();
+        let call = parse_call(&r, &lines[0]).unwrap();
+        assert_eq!(
+            call.params.get("elements"),
+            Some(&PropertyValue::Ints(vec![1, 2]))
+        );
+        assert_eq!(call.params.get("mode"), Some(&PropertyValue::Enum(1)));
+        for bad in ["[-1]", "[0.5]", "(-1, 2)"] {
+            assert!(
+                parse_call(&r, &format!("mesh.select_set(elements={bad})")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_after_a_call_is_not_part_of_it() {
+        let r = registry();
+        let line = "object.rename(name=\"Bolt #1\")  # the first (of six)";
+        let call = parse_call(&r, line).unwrap();
+        assert_eq!(
+            call.params.get("name"),
+            Some(&PropertyValue::Text("Bolt #1".into()))
+        );
+        let (line, name) = take_object_target(&r, "object.set_transform(object=\"Cube\") # moved");
+        assert_eq!(name.as_deref(), Some("Cube"));
+        assert!(line.ends_with("set_transform()"), "{line}");
     }
 
     use super::*;

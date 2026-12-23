@@ -67,7 +67,7 @@ pub const NGON_EXTENSION: &str = "KREATE_ngons";
 /// not depend on the renderer. The value matters for agreement, not for
 /// correctness: an export whose normals were averaged over a different angle
 /// than the viewport used would shade differently in the file than on screen.
-const DEFAULT_AUTO_SMOOTH: f32 = std::f32::consts::PI / 6.0;
+pub(crate) const DEFAULT_AUTO_SMOOTH: f32 = std::f32::consts::PI / 6.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct GltfExportOptions {
@@ -940,16 +940,10 @@ fn write_mesh(
     // Authored split normals win over computed ones, which is the whole point of
     // storing them: a mesh that carries them has had its shading decided by hand
     // and recomputing would overrule the author.
-    let authored = mesh.attributes().get_f32x3(names::CUSTOM_NORMAL);
-    let computed;
-    let normals: Option<&[Vec3]> = if !options.normals {
-        None
-    } else if let Some(n) = authored {
-        Some(n)
-    } else {
-        computed = mesh.compute_corner_normals(options.auto_smooth_angle);
-        Some(&computed)
-    };
+    let resolved = options
+        .normals
+        .then(|| mesh.resolved_corner_normals(options.auto_smooth_angle));
+    let normals: Option<&[Vec3]> = resolved.as_deref();
     let tangents: Option<Vec<[f32; 4]>> = if options.tangents {
         normals
             .zip(uvs)

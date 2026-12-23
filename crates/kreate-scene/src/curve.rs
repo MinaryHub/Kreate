@@ -503,8 +503,7 @@ impl Curve {
                 let mut out = Vec::new();
                 for side in [1.0, -1.0] {
                     for k in 0..=half {
-                        let a = std::f64::consts::PI * k as f64 / half as f64
-                            - std::f64::consts::FRAC_PI_2;
+                        let a = std::f64::consts::PI * k as f64 / half as f64;
                         let (s, c) = a.sin_cos();
                         out.push((c * d * side, e * side + s * d * side));
                     }
@@ -726,6 +725,21 @@ mod tests {
         assert!(closed(&m), "capped");
         let want = std::f64::consts::PI * 0.25 * 4.0;
         assert!((volume(&m) - want).abs() < want * 0.01, "{}", volume(&m));
+    }
+
+    #[test]
+    fn a_line_bevelled_and_extruded_is_a_rounded_slab() {
+        let mut c = Curve::poly(&[DVec3::ZERO, DVec3::X * 4.0], false);
+        (c.bevel_depth, c.extrude, c.bevel_resolution) = (0.1, 0.5, 64);
+        let m = c.to_mesh();
+        assert!(closed(&m), "capped");
+        // A box between two half cylinders, and as thick as the bevel all
+        // the way across.
+        let want = 4.0 * (0.2 * 1.0 + std::f64::consts::PI * 0.01);
+        assert!((volume(&m) - want).abs() < want * 0.01, "{}", volume(&m));
+        let size = m.bounds().max - m.bounds().min;
+        assert!((size.y.min(size.z) - 0.2).abs() < 1e-4, "{size}");
+        assert!((size.y.max(size.z) - 1.2).abs() < 1e-4, "{size}");
     }
 
     #[test]

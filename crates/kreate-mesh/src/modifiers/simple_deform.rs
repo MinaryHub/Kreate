@@ -5,8 +5,6 @@
 //! at the bottom nothing happens, at the top the whole amount does, and
 //! between them it is spread out.
 
-use kreate_math::Vec3;
-
 use crate::MeshData;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -122,7 +120,7 @@ pub fn simple_deform(input: &MeshData, params: &SimpleDeformParams) -> MeshData 
         }
         *p = q;
     }
-    let _ = Vec3::ZERO;
+    super::drop_corner_normals(&mut out);
     out
 }
 

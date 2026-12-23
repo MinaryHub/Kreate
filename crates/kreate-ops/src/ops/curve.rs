@@ -212,6 +212,14 @@ impl Operator for Set {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         active_curve(doc).is_some()
     }
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        _given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let id = active_curve(doc)?;
+        doc.object(id)?.curve.as_ref().map(curve_params)
+    }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,
@@ -360,6 +368,26 @@ impl Operator for PointSet {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         active_curve(doc).is_some()
     }
+    /// The point as it is, its handles carried along when only the point is
+    /// moved: left where they were they would bend the curve at it.
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let at = |name: &str| given.get(name).and_then(|v| v.as_int()).unwrap_or(0) as u32;
+        let (spline, index) = (at("spline"), at("index"));
+        let curve = doc.object(active_curve(doc)?)?.curve.as_ref()?;
+        let mut point = *curve
+            .splines
+            .get(spline as usize)?
+            .points
+            .get(index as usize)?;
+        if let Some(to) = given.get("position").and_then(|v| v.as_vec3()) {
+            point.translate(DVec3::from_array(to) - point.position);
+        }
+        Some(point_params(spline, index, &point))
+    }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,
@@ -451,6 +479,20 @@ impl Operator for SplineSet {
     }
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         active_curve(doc).is_some()
+    }
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let spline = given.get("spline").and_then(|v| v.as_int()).unwrap_or(0) as u32;
+        let curve = doc.object(active_curve(doc)?)?.curve.as_ref()?;
+        let s = curve.splines.get(spline as usize)?;
+        Some(SplineSetParams {
+            spline,
+            kind: SplineKind::ALL.iter().position(|k| *k == s.kind)? as u32,
+            closed: s.closed,
+        })
     }
     fn execute(
         params: &Self::Params,
@@ -673,6 +715,14 @@ impl Operator for FollowPathSet {
             .active
             .and_then(|id| doc.object(id))
             .is_some_and(|o| o.path.is_some())
+    }
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        _given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let o = doc.object(doc.selection.active?)?;
+        o.path.as_ref().map(|p| follow_params(doc, p))
     }
     fn execute(
         params: &Self::Params,

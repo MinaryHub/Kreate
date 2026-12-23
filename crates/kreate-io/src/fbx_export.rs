@@ -252,6 +252,30 @@ fn quat_to_fbx_euler_deg(q: DQuat) -> [f64; 3] {
     [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
 }
 
+/// FBX's number for a frame rate, and the rate for the one that is any other
+/// (`14`, which reads it beside it; the rest leave it at -1).
+fn time_mode(fps: f64) -> (i32, f64) {
+    const NAMED: [(f64, i32); 13] = [
+        (120.0, 1),
+        (100.0, 2),
+        (60.0, 3),
+        (50.0, 4),
+        (48.0, 5),
+        (30.0, 6),
+        (30_000.0 / 1001.0, 9),
+        (25.0, 10),
+        (24.0, 11),
+        (24_000.0 / 1001.0, 13),
+        (96.0, 15),
+        (72.0, 16),
+        (60_000.0 / 1001.0, 17),
+    ];
+    match NAMED.iter().find(|(f, _)| (f - fps).abs() < 5e-3) {
+        Some((_, mode)) => (*mode, -1.0),
+        None => (14, fps),
+    }
+}
+
 fn encode_png(img: &ImportImage) -> Option<Vec<u8>> {
     use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
     if img.width == 0
@@ -273,7 +297,11 @@ fn corner_normals(mesh: &MeshData) -> Vec<Vec3> {
     let nc = mesh.num_corners() as usize;
     if let Some(custom) = mesh.attributes().get_f32x3(names::CUSTOM_NORMAL) {
         if custom.len() == nc {
-            return custom.to_vec();
+            // Resolved: a corner nobody gave one is stored as zero, and was
+            // written as that, which is black.
+            return mesh
+                .resolved_corner_normals(crate::gltf_export::DEFAULT_AUTO_SMOOTH)
+                .into_owned();
         }
     }
     let positions = mesh.positions();
@@ -437,7 +465,7 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
             "Number",
             "",
             "A",
-            vec![Prop::F64(1.0)],
+            vec![Prop::F64(mat.emissive_strength as f64)],
         ));
         props.push(p70(
             "ShininessExponent",
@@ -1158,13 +1186,15 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
             let Some(&mid) = model_ids.get(track.node) else {
                 continue;
             };
-            let n = track.times.len().min(track.transforms.len());
-            if n == 0 {
+            // The curves say no interpolation of their own, so they are read
+            // as straight lines.
+            let keys = track.held();
+            if keys.is_empty() {
                 continue;
             }
-            let key_times: Vec<i64> = track.times[..n]
+            let key_times: Vec<i64> = keys
                 .iter()
-                .map(|&t| (t as f64 * TICKS).round() as i64)
+                .map(|(t, _)| (*t as f64 * TICKS).round() as i64)
                 .collect();
 
             let mut emit_vec3_channel =
@@ -1254,9 +1284,9 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
                 };
 
             if track.translation {
-                let series: Vec<[f32; 3]> = track.transforms[..n]
+                let series: Vec<[f32; 3]> = keys
                     .iter()
-                    .map(|tr| {
+                    .map(|(_, tr)| {
                         [
                             tr.translation.x as f32,
                             tr.translation.y as f32,
@@ -1270,9 +1300,13 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
             if track.rotation {
                 let is_cam = matches!(nodes[track.node].data, ImportNodeData::Camera(_));
                 let is_light = matches!(nodes[track.node].data, ImportNodeData::Light(_));
-                let series: Vec<[f32; 3]> = track.transforms[..n]
+                // Each on the last one's side: the curves run straight between
+                // numbers, and a turn past half a circle written as a jump
+                // from 180 to -180 would spin back through all of it.
+                let mut last = None;
+                let series: Vec<[f32; 3]> = keys
                     .iter()
-                    .map(|tr| {
+                    .map(|(_, tr)| {
                         let q = if is_cam {
                             tr.rotation * DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2)
                         } else if is_light {
@@ -1280,17 +1314,18 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
                         } else {
                             tr.rotation
                         };
-                        let e = quat_to_fbx_euler_deg(q);
-                        [e[0] as f32, e[1] as f32, e[2] as f32]
+                        let e = crate::build::continuous_euler(q.normalize(), last);
+                        last = Some(e);
+                        [e.x, e.y, e.z].map(|a| a.to_degrees() as f32)
                     })
                     .collect();
                 let d = series[0];
                 emit_vec3_channel("R", "Lcl Rotation", [d], series);
             }
             if track.scale {
-                let series: Vec<[f32; 3]> = track.transforms[..n]
+                let series: Vec<[f32; 3]> = keys
                     .iter()
-                    .map(|tr| [tr.scale.x as f32, tr.scale.y as f32, tr.scale.z as f32])
+                    .map(|(_, tr)| [tr.scale.x as f32, tr.scale.y as f32, tr.scale.z as f32])
                     .collect();
                 let d = series[0];
                 emit_vec3_channel("S", "Lcl Scaling", [d], series);
@@ -1360,7 +1395,15 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
         "",
         vec![Prop::F64(100.0)],
     ));
-    gs_props.push(p70("TimeMode", "enum", "", "", vec![Prop::I32(6)]));
+    let (mode, rate) = time_mode(scene.frame_rate.unwrap_or(30.0));
+    gs_props.push(p70("TimeMode", "enum", "", "", vec![Prop::I32(mode)]));
+    gs_props.push(p70(
+        "CustomFrameRate",
+        "double",
+        "Number",
+        "",
+        vec![Prop::F64(rate)],
+    ));
     let mut global_settings = Rec::new("GlobalSettings");
     global_settings.push(Rec::with_props("Version", vec![Prop::I32(1000)]));
     global_settings.push(gs_props);
@@ -1460,6 +1503,7 @@ mod tests {
     use crate::fbx::parse_fbx;
     use crate::ir::{
         ExportAnimation, ExportSkin, ExportTrack, ImportCamera, ImportLight, ImportMaterial,
+        ImportScene,
     };
     use kreate_math::{DAffine3, DTransform};
     use kreate_mesh::{
@@ -1623,5 +1667,97 @@ mod tests {
         assert_eq!(imported.animations.len(), 1);
         assert_eq!(imported.animations[0].name, "Walk");
         assert!(!imported.animations[0].channels.is_empty());
+    }
+
+    fn empties(track: ExportTrack, fps: Option<f64>) -> ImportScene {
+        let mut scene = ExportScene::new(Vec::new());
+        scene.nodes = vec![ExportNode::new("Door")];
+        scene.frame_rate = fps;
+        scene.animations.push(ExportAnimation {
+            name: "Swing".into(),
+            tracks: vec![track],
+            weights: Vec::new(),
+        });
+        parse_fbx(&write_fbx(&scene).0, &|_| None).expect("reads back")
+    }
+
+    #[test]
+    fn a_held_key_is_held_until_the_next() {
+        let at = |x: f64| DTransform::from_translation(DVec3::new(x, 0.0, 0.0));
+        let scene = empties(
+            ExportTrack {
+                node: 0,
+                times: vec![0.0, 1.0],
+                transforms: vec![at(1.0), at(5.0)],
+                step: true,
+                translation: true,
+                rotation: false,
+                scale: false,
+            },
+            None,
+        );
+        let channel = &scene.animations[0].channels[0];
+        let x = |t: f32| channel.vec3_at(t).unwrap().x;
+        assert!((x(0.9) - 1.0).abs() < 1e-3, "slid to {} early", x(0.9));
+        assert!((x(1.0) - 5.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_turn_past_half_a_circle_goes_on_round() {
+        // 170 degrees to 190, which alone would be written as -170.
+        let turned = |d: f64| DTransform::from_affine(DAffine3::from_rotation_z(d.to_radians()));
+        let track = ExportTrack {
+            node: 0,
+            times: vec![0.0, 1.0],
+            transforms: vec![turned(170.0), turned(190.0)],
+            step: false,
+            translation: false,
+            rotation: true,
+            scale: false,
+        };
+        let mut scene = ExportScene::new(Vec::new());
+        scene.nodes = vec![ExportNode::new("Door")];
+        scene.animations.push(ExportAnimation {
+            name: "Swing".into(),
+            tracks: vec![track],
+            weights: Vec::new(),
+        });
+        let (bytes, _) = write_fbx(&scene);
+        // The Z curve's two values, as they stand in the file.
+        let wanted: Vec<u8> = [170.0f32, 190.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert!(
+            bytes
+                .windows(8)
+                .any(|w| w.chunks(4).zip(wanted.chunks(4)).all(|(a, b)| {
+                    let f = |c: &[u8]| f32::from_le_bytes(c.try_into().unwrap());
+                    (f(a) - f(b)).abs() < 1e-2
+                })),
+            "the turn jumps back"
+        );
+    }
+
+    #[test]
+    fn a_glow_keeps_how_bright_it_is() {
+        let mut scene = ExportScene::new(Vec::new());
+        scene.materials.push(ImportMaterial {
+            name: "Lamp".into(),
+            emissive: Vec3::new(1.0, 0.5, 0.0),
+            emissive_strength: 40.0,
+            ..Default::default()
+        });
+        let read = parse_fbx(&write_fbx(&scene).0, &|_| None).unwrap();
+        let m = &read.materials[0];
+        assert_eq!(m.emissive, Vec3::new(1.0, 0.5, 0.0));
+        assert_eq!(m.emissive_strength, 40.0);
+    }
+
+    #[test]
+    fn a_frame_rate_is_said_by_number_or_as_itself() {
+        assert_eq!(time_mode(24.0), (11, -1.0));
+        assert_eq!(time_mode(23.976), (13, -1.0));
+        assert_eq!(time_mode(12.0), (14, 12.0));
     }
 }

@@ -327,3 +327,124 @@ fn a_usdz_carries_its_pictures_and_reads_back_with_them() {
         "metal and roughness, packed as they went"
     );
 }
+
+/// What `doc` is after going out as a stage and coming back.
+fn there_and_back(doc: &Document) -> (String, kreate_io::ImportScene) {
+    let dir = std::env::temp_dir().join(format!(
+        "kreate-usd-back-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let (scene, _) = kreate_io::scene_from_document(doc);
+    let package = kreate_io::usd::write_usd(&scene);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in &package.files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let path = dir.join("stage.usda");
+    std::fs::write(&path, &package.text).unwrap();
+    let read = kreate_io::usd_read::parse_usd_file(&path).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    (package.text, read)
+}
+
+#[test]
+fn a_mesh_whose_faces_all_use_its_second_slot_is_bound_to_that_one() {
+    use kreate_mesh::attribute::{names, AttrData, Domain};
+    let mut doc = Document::new();
+    let named = |doc: &mut Document, name: &str| {
+        doc.add_material(Material {
+            name: name.into(),
+            ..Default::default()
+        })
+    };
+    let (first, second) = (named(&mut doc, "First"), named(&mut doc, "Second"));
+    let mut cube = kreate_mesh::primitives::cube(1.0);
+    let faces = cube.num_faces() as usize;
+    cube.attributes_mut().insert(
+        names::MATERIAL_INDEX,
+        Domain::Face,
+        AttrData::I32(std::sync::Arc::new(vec![1; faces])),
+    );
+    let mesh = doc.add_mesh(cube);
+    doc.set_mesh_slots(mesh, vec![Some(first), Some(second)]);
+    doc.add_object(Object::new("Cube", ObjectData::Mesh(mesh)));
+    let text = usda(&doc);
+    let bound: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("rel material:binding"))
+        .collect();
+    assert!(
+        !bound.is_empty() && bound.iter().all(|l| l.contains("Second")),
+        "{bound:?}"
+    );
+}
+
+#[test]
+fn a_picture_is_still_multiplied_by_its_material_s_numbers() {
+    let mut doc = Document::new();
+    let picture = |doc: &mut Document, name: &str, space| {
+        let pixels = [200, 90, 40, 255, 20, 180, 220, 128];
+        let made = kreate_io::image_import::image_from_rgba8(name, 2, 1, &pixels, space);
+        doc.add_image(made.expect("an image"))
+    };
+    use kreate_scene::ColorSpace;
+    let colour = picture(&mut doc, "colour", ColorSpace::Srgb);
+    let normal = picture(&mut doc, "normal", ColorSpace::Raw);
+    let material = |name: &str, alpha_clip| Material {
+        name: name.into(),
+        base_color: kreate_math::SceneRgb::new(0.5, 0.25, 1.0),
+        base_color_image: Some(colour),
+        normal_image: Some(normal),
+        normal_strength: 0.4,
+        alpha_clip,
+        ..Default::default()
+    };
+    let cut = doc.add_material(material("Cut", Some(0.5)));
+    let solid = doc.add_material(material("Solid", None));
+    for (name, m) in [("A", cut), ("B", solid)] {
+        let mesh = doc.add_mesh(kreate_mesh::primitives::cube(1.0));
+        doc.set_mesh_slots(mesh, vec![Some(m)]);
+        doc.add_object(Object::new(name, ObjectData::Mesh(mesh)));
+    }
+    let (text, read) = there_and_back(&doc);
+    let find = |name: &str| read.materials.iter().find(|m| m.name == name).unwrap();
+    for name in ["Cut", "Solid"] {
+        let m = find(name);
+        assert_eq!(m.base_color, [0.5, 0.25, 1.0, 1.0], "{name}\n{text}");
+        assert!((m.normal_scale - 0.4).abs() < 1e-6, "{}", m.normal_scale);
+        assert!(m.base_color_texture.is_some());
+    }
+    // The picture's alpha cuts only what the material says it does.
+    assert_eq!(find("Cut").alpha_clip, Some(0.5));
+    assert_eq!(find("Solid").alpha_clip, None);
+    assert_eq!(text.matches("inputs:opacity.connect").count(), 1, "{text}");
+}
+
+#[test]
+fn a_held_key_is_held_until_the_next() {
+    use kreate_scene::animation::{Action, Interpolation};
+    let mut doc = Document::new();
+    doc.playback.fps = 24.0;
+    let mesh = doc.add_mesh(kreate_mesh::primitives::cube(1.0));
+    let cube = doc.add_object(Object::new("Cube", ObjectData::Mesh(mesh)));
+    let mut action = Action::new("Jump");
+    let start = doc.playback.start as f64;
+    for (frame, x) in [(0.0, 1.0), (24.0, 5.0)] {
+        action
+            .curve_mut("location", 0)
+            .insert(start + frame, x, Interpolation::Constant);
+    }
+    let action = doc.add_action(action);
+    doc.object_mut(cube).unwrap().action = Some(action);
+    let (_, read) = there_and_back(&doc);
+    let moved = read
+        .animations
+        .iter()
+        .flat_map(|a| &a.channels)
+        .find_map(|c| c.vec3_at(0.9).filter(|v| v.x > 0.5))
+        .expect("it moves");
+    assert!((moved.x - 1.0).abs() < 1e-2, "slid to {} early", moved.x);
+}

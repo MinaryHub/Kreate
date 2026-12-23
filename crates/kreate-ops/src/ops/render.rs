@@ -49,6 +49,18 @@ impl Operator for SetFrameRange {
         "Frame Range"
     }
 
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        _given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let p = &doc.playback;
+        Some(SetFrameRangeParams {
+            start: p.start as i64,
+            end: p.end as i64,
+            fps: p.fps,
+        })
+    }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,
@@ -146,6 +158,13 @@ impl Operator for SetRenderSettings {
         "Render Settings"
     }
 
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        _given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        Some(render_params(doc))
+    }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,

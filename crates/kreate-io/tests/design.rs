@@ -303,3 +303,69 @@ fn a_newer_builds_feature_is_kept_and_written_back() {
     let at = |s: &str| scene.find(s).unwrap_or_else(|| panic!("{s} not written"));
     assert!(at("\"coil\"") > at("\"order\":1") && at("\"coil\"") < at("\"order\":3"));
 }
+
+#[test]
+fn an_assembly_is_saved_with_its_mates_its_grounded_parts_and_its_exploded_view() {
+    use kreate_math::DVec3;
+    use kreate_scene::assembly::{AssemblyMate, AssemblyMateKind as Kind, ExplodedState};
+    use kreate_scene::Uid;
+    let mut doc = Document::new();
+    doc.design.assembly_mates = [
+        Kind::Planar {
+            offset: 0.002,
+            flip: true,
+        },
+        Kind::Planar {
+            offset: 0.0,
+            flip: false,
+        },
+        Kind::Concentric {
+            axial_offset: Some(-0.01),
+        },
+        Kind::Concentric { axial_offset: None },
+        Kind::Distance { distance: 0.25 },
+        Kind::Parallel,
+        Kind::Perpendicular,
+        Kind::Angle { radians: 0.6 },
+    ]
+    .into_iter()
+    .map(|kind| AssemblyMate {
+        body_a: Uid::from_raw(3),
+        anchor_a: DVec3::new(0.1, 0.2, 0.3),
+        axis_a: DVec3::Z,
+        body_b: Uid::from_raw(7),
+        anchor_b: DVec3::new(-0.1, 0.0, 0.5),
+        axis_b: DVec3::X,
+        kind,
+    })
+    .collect();
+    doc.design.grounded = vec![Uid::from_raw(7)];
+    doc.design.exploded = ExplodedState {
+        factor: 0.5,
+        offsets: [
+            (Uid::from_raw(3), DVec3::new(0.0, 0.0, 0.1)),
+            (Uid::from_raw(7), DVec3::new(0.0, -0.1, 0.0)),
+        ]
+        .into(),
+    };
+    assert_eq!(round_trip(&doc).design, doc.design);
+}
+
+#[test]
+fn a_mate_that_is_not_finite_costs_itself_and_not_the_save() {
+    use kreate_math::DVec3;
+    use kreate_scene::assembly::{AssemblyMate, AssemblyMateKind};
+    use kreate_scene::Uid;
+    let mate = |x: f64| AssemblyMate {
+        body_a: Uid::from_raw(1),
+        anchor_a: DVec3::new(x, 0.0, 0.0),
+        axis_a: DVec3::Z,
+        body_b: Uid::from_raw(2),
+        anchor_b: DVec3::ZERO,
+        axis_b: DVec3::Z,
+        kind: AssemblyMateKind::Parallel,
+    };
+    let mut doc = Document::new();
+    doc.design.assembly_mates = vec![mate(f64::NAN), mate(1.0)];
+    assert_eq!(round_trip(&doc).design.assembly_mates, vec![mate(1.0)]);
+}

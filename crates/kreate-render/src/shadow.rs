@@ -479,11 +479,13 @@ const CASCADE_REACH: f32 = 300.0;
 /// The corners of the slice of `camera`'s frustum between two distances.
 ///
 /// Eye-relative, like everything the shadow pass works in — so the eye is the
-/// origin and only the rotation matters.
+/// origin and only the rotation matters. `shift` is how far a shifted lens
+/// slides the picture, in normalised device coordinates.
 pub fn frustum_slice(
     rotation: glam::Quat,
     fov_y: f32,
     aspect: f32,
+    shift: glam::Vec2,
     near: f32,
     far: f32,
 ) -> [glam::Vec3; 8] {
@@ -498,7 +500,7 @@ pub fn frustum_slice(
         {
             // The camera looks down its own -Z, which is why the distance is
             // negated here and nowhere else.
-            let local = glam::Vec3::new(sx * w, sy * h, -d);
+            let local = glam::Vec3::new((sx + shift.x) * w, (sy + shift.y) * h, -d);
             out[i * 4 + j] = rotation * local;
         }
     }
@@ -586,6 +588,9 @@ pub struct CameraFrustum {
     pub fov_y: f32,
     /// Width over height.
     pub aspect: f32,
+    /// See `Camera::ndc_shift`: without it the slices are fitted to a view
+    /// beside the one drawn, and part of the picture has no sun shadow.
+    pub shift: glam::Vec2,
     pub near: f32,
     /// Half the view's height in an orthographic view, which has no field of
     /// view to widen with distance: every slice of it is as wide as the
@@ -603,7 +608,14 @@ impl CameraFrustum {
     /// way to the next.
     pub fn slice(&self, near: f32, far: f32) -> [glam::Vec3; 8] {
         let Some(h) = self.ortho_half_height else {
-            return frustum_slice(self.rotation, self.fov_y, self.aspect, near, far);
+            return frustum_slice(
+                self.rotation,
+                self.fov_y,
+                self.aspect,
+                self.shift,
+                near,
+                far,
+            );
         };
         let w = h * self.aspect;
         let mut out = [glam::Vec3::ZERO; 8];
@@ -612,7 +624,8 @@ impl CameraFrustum {
                 .into_iter()
                 .enumerate()
             {
-                out[i * 4 + j] = self.rotation * glam::Vec3::new(sx * w, sy * h, -d);
+                out[i * 4 + j] = self.rotation
+                    * glam::Vec3::new((sx + self.shift.x) * w, (sy + self.shift.y) * h, -d);
             }
         }
         out
@@ -1516,8 +1529,44 @@ mod tests {
             rotation: glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2),
             fov_y: 45f32.to_radians(),
             aspect: 16.0 / 9.0,
+            shift: glam::Vec2::ZERO,
             near,
             ortho_half_height: None,
+        }
+    }
+
+    /// A shifted lens frames what is beside the straight one's view, and the
+    /// slices have to be fitted to what is framed: the corners of one land on
+    /// the corners of the screen.
+    #[test]
+    fn a_shifted_lens_has_its_slices_where_the_picture_is() {
+        use crate::camera::{Camera, Projection};
+        let aspect = 16.0 / 9.0;
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            let camera = Camera {
+                projection,
+                shift_x: 0.4,
+                shift_y: -0.25,
+                ..Camera::default()
+            };
+            let frustum = CameraFrustum {
+                rotation: camera.rotation.as_quat(),
+                fov_y: camera.fov_y as f32,
+                aspect: aspect as f32,
+                shift: camera.ndc_shift().as_vec2(),
+                near: camera.near() as f32,
+                ortho_half_height: (projection == Projection::Orthographic)
+                    .then(|| (camera.ortho_height() * 0.5) as f32),
+            };
+            let vp = camera.view_projection(aspect);
+            for corner in frustum.slice(1.0, 5.0) {
+                let clip = vp * corner.extend(1.0);
+                let ndc = clip.truncate() / clip.w;
+                assert!(
+                    (ndc.x.abs() - 1.0).abs() < 1e-3 && (ndc.y.abs() - 1.0).abs() < 1e-3,
+                    "{projection:?}: a slice's corner is drawn at {ndc}"
+                );
+            }
         }
     }
 

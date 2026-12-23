@@ -21,8 +21,8 @@
 //! three — chosen per *face corner*, by how many of **that face's own** two edges
 //! at the vertex are being bevelled:
 //!
-//! - **Both** — the corner insets on both sides and becomes one point. Chamfer
-//!   every edge of a cube and this is every corner of every original face, which
+//! - **Both** — the corner insets from both edges, `width` from each whatever
+//!   the angle between them, and becomes one point. Chamfer every edge of a cube and this is every corner of every original face, which
 //!   is why those faces stay quads instead of becoming octagons.
 //! - **One** — the corner insets away from that edge only, along the other one,
 //!   and becomes one point.
@@ -33,6 +33,13 @@
 //!   vertex tears the mesh, because its neighbours have moved and no longer share
 //!   an edge with it.
 //!
+//! An edge between two faces of one plane is not an edge of the shape: a face
+//! with a hole in it is several faces, their seams running from the rim to the
+//! outline. So at a vertex, faces of one plane between two bevelled edges are
+//! one corner of one face, and it is the first rule that places it, however
+//! many seams end there. Slid along its seam instead, a rim's point goes off to
+//! the side, past the rim's next one.
+//!
 //! The three rules agree wherever they meet, which is what lets the pieces close
 //! up: the two-point form of one face uses exactly the points its neighbours
 //! arrived at by the one-point rule.
@@ -42,6 +49,8 @@
 //! Boundary and non-manifold edges. A bevel needs two faces to put the new quad
 //! between; with one there is nothing on the other side, and with three there is
 //! no single answer. Both are skipped and counted rather than guessed at.
+
+use std::collections::{HashMap, HashSet};
 
 use kreate_math::Vec3;
 
@@ -64,6 +73,8 @@ pub struct Bevel {
     pub skipped: usize,
     /// True if the width had to be reduced to keep the offsets from crossing.
     pub clamped: bool,
+    /// The width that was used.
+    pub width: f32,
 }
 
 /// A new vertex offset from `vertex` along `along`.
@@ -72,24 +83,118 @@ pub struct Bevel {
 /// meet rather than merely touch.
 struct EdgePoint {
     vertex: VertId,
-    along: EdgeId,
     created: VertId,
 }
 
-/// A new vertex inset from `vertex` on both sides, belonging to one face.
+/// A new vertex inset from `vertex` on both sides, belonging to one face,
+/// whose normal is `normal`.
 struct CornerPoint {
     vertex: VertId,
-    face: FaceId,
     created: VertId,
+    normal: Vec3,
+}
+
+/// A corner of one plane made of several faces: between two bevelled edges at
+/// `vertex`, with only flat `seams` between them.
+struct Flat {
+    vertex: VertId,
+    seams: Vec<EdgeId>,
+    /// The bevelled edges, the one walked into the vertex first.
+    sides: [EdgeId; 2],
+    /// Where the corner goes for one unit of width.
+    offset: Vec3,
+    normal: Vec3,
+    /// The face the corner goes into.
+    face: FaceId,
+}
+
+/// The corners at `v` that are one plane in several faces.
+fn flat_corners(mesh: &BMesh, v: VertId, bevelled: &impl Fn(EdgeId) -> bool) -> Vec<Flat> {
+    let mut out = Vec::new();
+    let faces = mesh.vert_faces(v);
+    let far = |g: EdgeId| mesh.edge_other_vert(g, v).and_then(|w| mesh.position(w));
+    for &first in &faces {
+        let Some((start, mut across)) = corner_edges(mesh, first, v) else {
+            continue;
+        };
+        if !bevelled(start) || bevelled(across) {
+            continue;
+        }
+        // Round the vertex from face to face, over each seam in turn.
+        let mut fan = vec![first];
+        let mut seams = Vec::new();
+        let end = loop {
+            if bevelled(across) {
+                break Some(across);
+            }
+            let [a, b] = mesh.edge_faces(across)[..] else {
+                break None;
+            };
+            let next = if Some(&a) == fan.last() { b } else { a };
+            if fan.contains(&next) {
+                break None;
+            }
+            // Wound the same way, it walks into the vertex by the seam.
+            let Some((incoming, outgoing)) = corner_edges(mesh, next, v) else {
+                break None;
+            };
+            if incoming != across {
+                break None;
+            }
+            seams.push(across);
+            fan.push(next);
+            across = outgoing;
+        };
+        let Some(end) = end.filter(|e| *e != start) else {
+            continue;
+        };
+        let normals: Vec<Vec3> = fan.iter().map(|f| mesh.face_normal(*f)).collect();
+        let normal = normals.iter().sum::<Vec3>().normalize_or_zero();
+        // A sliver with no plane of its own is in whichever its neighbours are.
+        let flat = normal != Vec3::ZERO
+            && normals
+                .iter()
+                .map(|n| n.normalize_or_zero())
+                .all(|n| n == Vec3::ZERO || n.dot(normal) > 0.9999);
+        let (Some(from), Some(here), Some(to)) = (far(start), mesh.position(v), far(end)) else {
+            continue;
+        };
+        if !flat {
+            continue;
+        }
+        let offset = super::inset::corner_offset(from, here, to, normal);
+        let face = fan.iter().copied().find(|f| {
+            let edges = corner_edges(mesh, *f, v);
+            edges.is_some_and(|(incoming, outgoing)| {
+                let (Some(a), Some(b)) = (far(outgoing), far(incoming)) else {
+                    return false;
+                };
+                (a - here).cross(offset).dot(normal) >= 0.0
+                    && offset.cross(b - here).dot(normal) >= 0.0
+            })
+        });
+        out.push(Flat {
+            vertex: v,
+            seams,
+            sides: [start, end],
+            offset,
+            normal,
+            face: face.unwrap_or(first),
+        });
+    }
+    out
 }
 
 /// Bevels the given edges by `width`, measured along the adjacent edges.
 ///
-/// The offset is measured *along the neighbouring edge* rather than as a
-/// perpendicular distance from the bevelled one. The two agree wherever corners
-/// are square; on an oblique corner this reads as a slightly wider chamfer than
-/// the number suggests. That is a v1 simplification, and the exact-distance
-/// variant belongs with the profile work.
+/// Where a bevelled edge ends at one that is not, the offset is measured *along
+/// that edge* rather than as a perpendicular distance from the bevelled one.
+/// The two agree wherever corners are square; on an oblique corner this reads
+/// as a slightly wider chamfer than the number suggests. That is a v1
+/// simplification, and the exact-distance variant belongs with the profile
+/// work. Where two bevelled edges meet in a face the distance is exact:
+/// measured along them, a corner of a many-sided cap — a cylinder's rim, whose
+/// edges run on nearly straight — would hardly move at all.
 pub fn bevel_edges(mesh: &mut BMesh, edges: &[EdgeId], width: f32) -> Result<Bevel, BmError> {
     bevel_edges_segments(mesh, edges, width, 1)
 }
@@ -141,25 +246,23 @@ pub fn bevel_edges_segments(
         .collect();
     touched.sort_unstable_by_key(|v| v.index());
     touched.dedup();
+    let mut is_touched = vec![false; mesh.slot_count(Domain::Point)];
+    for v in &touched {
+        is_touched[v.index() as usize] = true;
+    }
 
     // --- the plan ------------------------------------------------------------
     // Read in full before anything is written: every rule below reads the loop
     // cycles, and those stop existing the moment the old faces are removed.
-    let mut affected: Vec<FaceId> = Vec::new();
-    for &v in &touched {
-        for f in mesh.vert_faces(v) {
-            if !affected.contains(&f) {
-                affected.push(f);
-            }
-        }
-    }
+    let mut affected: Vec<FaceId> = touched.iter().flat_map(|v| mesh.vert_faces(*v)).collect();
     affected.sort_unstable_by_key(|f| f.index());
+    affected.dedup();
 
     /// Which of a face's corner replacements a vertex needs.
     enum Corner {
         /// One point, inset along the named edge.
         Along(EdgeId),
-        /// One point, inset along both of the face's edges at this vertex.
+        /// One point, inset from both of the face's edges at this vertex.
         Both,
         /// Two points, one along each edge, in traversal order.
         Split(EdgeId, EdgeId),
@@ -182,7 +285,9 @@ pub fn bevel_edges_segments(
                 // other one.
                 (true, false) => Corner::Along(outgoing),
                 (false, true) => Corner::Along(incoming),
-                (false, false) if touched.contains(&v) => Corner::Split(incoming, outgoing),
+                (false, false) if is_touched[v.index() as usize] => {
+                    Corner::Split(incoming, outgoing)
+                }
                 (false, false) => Corner::Keep,
             };
             corners.push((v, corner));
@@ -191,52 +296,83 @@ pub fn bevel_edges_segments(
     }
 
     // --- how far it can go --------------------------------------------------
-    // One width for the whole operation, clamped by the tightest place: every
-    // new point slides that far along one of its vertex's edges, so an edge
-    // one of whose ends slides along it takes a width short of its length,
-    // and one both of whose ends do, short of half — past that the two
-    // points pass and the face between them is inside out. Only the edges
-    // something slides along count: a short edge elsewhere at the vertex
-    // limits nothing. A per-edge clamp would keep the bevel legal and make
-    // it visibly uneven, which reads as a bug rather than as a limit.
-    let mut sliding: Vec<(VertId, EdgeId)> = Vec::new();
+    // One width for the whole operation, clamped by the tightest place: as
+    // the width grows each edge of a rebuilt face shortens in proportion, by
+    // how far the points at its two ends run along it towards each other —
+    // the whole width each on a square corner, a little of it on a nearly
+    // straight one. Past nothing left the two points pass and the face
+    // between them is inside out. Only an edge something runs along counts: a
+    // short edge elsewhere at the vertex limits nothing. A per-edge clamp
+    // would keep the bevel legal and make it visibly uneven, which reads as a
+    // bug rather than as a limit.
+    let toward = |mesh: &BMesh, v: VertId, g: EdgeId| -> Vec3 {
+        let ends = mesh
+            .edge_other_vert(g, v)
+            .and_then(|w| mesh.position(w))
+            .zip(mesh.position(v));
+        ends.map_or(Vec3::ZERO, |(to, from)| (to - from).normalize_or_zero())
+    };
+    // Where a `Both` corner of a face goes, for one unit of width.
+    let inset = |mesh: &BMesh, f: FaceId, v: VertId| -> Vec3 {
+        let Some((incoming, outgoing)) = corner_edges(mesh, f, v) else {
+            return Vec3::ZERO;
+        };
+        let normal = mesh.face_normal(f).normalize_or_zero();
+        if normal == Vec3::ZERO {
+            // A face with no plane has no inside: along both its edges.
+            return toward(mesh, v, incoming) + toward(mesh, v, outgoing);
+        }
+        let at = |w: Option<VertId>| w.and_then(|w| mesh.position(w)).unwrap_or(Vec3::ZERO);
+        super::inset::corner_offset(
+            at(mesh.edge_other_vert(incoming, v)),
+            at(Some(v)),
+            at(mesh.edge_other_vert(outgoing, v)),
+            normal,
+        )
+    };
+    // The corners of one plane in several faces, and which each seam ends at.
+    let mut flats: Vec<Flat> = Vec::new();
+    let mut flat_at: HashMap<(VertId, EdgeId), usize> = HashMap::new();
+    for &v in &touched {
+        for flat in flat_corners(mesh, v, &bevelled) {
+            flat_at.extend(flat.seams.iter().map(|g| ((v, *g), flats.len())));
+            flats.push(flat);
+        }
+    }
+    let slide = |mesh: &BMesh, v: VertId, g: EdgeId| match flat_at.get(&(v, g)) {
+        Some(i) => flats[*i].offset,
+        None => toward(mesh, v, g),
+    };
+    let mut limit = f32::INFINITY;
     for (f, corners) in &plan {
-        for (v, corner) in corners {
-            let along: Vec<EdgeId> = match corner {
-                Corner::Keep => Vec::new(),
-                Corner::Along(g) => vec![*g],
-                Corner::Split(a, b) => vec![*a, *b],
-                Corner::Both => corner_edges(mesh, *f, *v)
-                    .map(|(a, b)| vec![a, b])
-                    .unwrap_or_default(),
+        // Each corner's first point and its last, as offsets for one unit.
+        let offsets: Vec<[Vec3; 2]> = corners
+            .iter()
+            .map(|(v, corner)| match corner {
+                Corner::Keep => [Vec3::ZERO; 2],
+                Corner::Along(g) => [slide(mesh, *v, *g); 2],
+                Corner::Both => [inset(mesh, *f, *v); 2],
+                Corner::Split(a, b) => [slide(mesh, *v, *a), slide(mesh, *v, *b)],
+            })
+            .collect();
+        for i in 0..corners.len() {
+            let j = (i + 1) % corners.len();
+            let (Some(from), Some(to)) = (mesh.position(corners[i].0), mesh.position(corners[j].0))
+            else {
+                continue;
             };
-            for g in along {
-                if !sliding.contains(&(*v, g)) {
-                    sliding.push((*v, g));
-                }
+            let length = (to - from).length();
+            if length <= 1e-6 {
+                continue;
+            }
+            let shrinks = (offsets[i][1] - offsets[j][0]).dot((to - from) / length);
+            if shrinks > 1e-6 {
+                limit = limit.min(length * 0.98 / shrinks);
             }
         }
     }
-    let mut limit = f32::INFINITY;
-    for &(v, g) in &sliding {
-        let Some([a, b]) = mesh.edge_verts(g) else {
-            continue;
-        };
-        let (Some(pa), Some(pb)) = (mesh.position(a), mesh.position(b)) else {
-            continue;
-        };
-        let length = (pb - pa).length();
-        if length > 1e-6 {
-            let other = if a == v { b } else { a };
-            let ends = if sliding.contains(&(other, g)) {
-                2.0
-            } else {
-                1.0
-            };
-            limit = limit.min(length * 0.98 / ends);
-        }
-    }
     let applied = width.min(limit);
+    out.width = applied;
     if applied < width {
         out.clamped = true;
     }
@@ -244,98 +380,109 @@ pub fn bevel_edges_segments(
     // --- the new vertices ---------------------------------------------------
     let mut edge_points: Vec<EdgePoint> = Vec::new();
     let mut corner_points: Vec<CornerPoint> = Vec::new();
-    let offset_along = |mesh: &BMesh, v: VertId, g: EdgeId| -> Option<Vec3> {
-        let from = mesh.position(v)?;
-        let to = mesh.position(mesh.edge_other_vert(g, v)?)?;
-        let direction = (to - from).normalize_or_zero();
-        (direction != Vec3::ZERO).then(|| direction * applied)
-    };
+    // The same points by what they are looked up by, and what each is: the
+    // original vertex, moved with respect to these edges.
+    let mut along_points: HashMap<(VertId, EdgeId), VertId> = HashMap::new();
+    let mut both_points: HashMap<(VertId, FaceId), VertId> = HashMap::new();
+    let mut basis: HashMap<VertId, (VertId, Vec<EdgeId>)> = HashMap::new();
+
+    for flat in &flats {
+        let Some(base) = mesh.position(flat.vertex) else {
+            continue;
+        };
+        let at = base + flat.offset * applied;
+        let values = super::vert_values_inside(mesh, flat.face, at);
+        let created = mesh.add_vert(at);
+        mesh.set_vert_values(created, &values);
+        out.verts.push(created);
+        corner_points.push(CornerPoint {
+            vertex: flat.vertex,
+            created,
+            normal: flat.normal,
+        });
+        for g in &flat.seams {
+            along_points.insert((flat.vertex, *g), created);
+        }
+        basis.insert(created, (flat.vertex, flat.sides.to_vec()));
+    }
 
     for (f, corners) in &plan {
         for (v, corner) in corners {
-            match corner {
-                Corner::Keep => {}
-                Corner::Along(g) => {
-                    if edge_points.iter().any(|p| p.vertex == *v && p.along == *g) {
-                        continue;
-                    }
-                    let (Some(base), Some(step)) = (mesh.position(*v), offset_along(mesh, *v, *g))
+            let along: Vec<EdgeId> = match corner {
+                Corner::Keep => Vec::new(),
+                Corner::Along(g) => vec![*g],
+                Corner::Split(a, b) => vec![*a, *b],
+                Corner::Both => {
+                    let (Some((incoming, outgoing)), Some(base)) =
+                        (corner_edges(mesh, *f, *v), mesh.position(*v))
                     else {
                         continue;
                     };
-                    let created = mesh.add_vert(base + step);
-                    out.verts.push(created);
-                    edge_points.push(EdgePoint {
-                        vertex: *v,
-                        along: *g,
-                        created,
-                    });
-                }
-                Corner::Split(a, b) => {
-                    for g in [a, b] {
-                        if edge_points.iter().any(|p| p.vertex == *v && p.along == *g) {
-                            continue;
-                        }
-                        let (Some(base), Some(step)) =
-                            (mesh.position(*v), offset_along(mesh, *v, *g))
-                        else {
-                            continue;
-                        };
-                        let created = mesh.add_vert(base + step);
-                        out.verts.push(created);
-                        edge_points.push(EdgePoint {
-                            vertex: *v,
-                            along: *g,
-                            created,
-                        });
-                    }
-                }
-                Corner::Both => {
-                    let Some((incoming, outgoing)) = corner_edges(mesh, *f, *v) else {
-                        continue;
-                    };
-                    let (Some(base), Some(a), Some(b)) = (
-                        mesh.position(*v),
-                        offset_along(mesh, *v, incoming),
-                        offset_along(mesh, *v, outgoing),
-                    ) else {
-                        continue;
-                    };
-                    let created = mesh.add_vert(base + a + b);
+                    let at = base + inset(mesh, *f, *v) * applied;
+                    let values = super::vert_values_inside(mesh, *f, at);
+                    let normal = mesh.face_normal(*f).normalize_or_zero();
+                    let created = mesh.add_vert(at);
+                    mesh.set_vert_values(created, &values);
                     out.verts.push(created);
                     corner_points.push(CornerPoint {
                         vertex: *v,
-                        face: *f,
                         created,
+                        normal,
                     });
+                    both_points.insert((*v, *f), created);
+                    basis.insert(created, (*v, vec![incoming, outgoing]));
+                    continue;
                 }
+            };
+            for g in along {
+                if along_points.contains_key(&(*v, g)) {
+                    continue;
+                }
+                let step = toward(mesh, *v, g);
+                let (Some(base), Some(other)) = (mesh.position(*v), mesh.edge_other_vert(g, *v))
+                else {
+                    continue;
+                };
+                let Some(far) = mesh.position(other).filter(|_| step != Vec3::ZERO) else {
+                    continue;
+                };
+                let t = (applied / base.distance(far)).clamp(0.0, 1.0);
+                let created =
+                    mesh.add_vert_from(base + step * applied, &[(*v, 1.0 - t), (other, t)]);
+                out.verts.push(created);
+                edge_points.push(EdgePoint {
+                    vertex: *v,
+                    created,
+                });
+                along_points.insert((*v, g), created);
+                basis.insert(created, (*v, vec![g]));
             }
         }
     }
 
-    let along_point = |v: VertId, g: EdgeId| -> Option<VertId> {
-        edge_points
-            .iter()
-            .find(|p| p.vertex == v && p.along == g)
-            .map(|p| p.created)
-    };
-    let both_point = |v: VertId, f: FaceId| -> Option<VertId> {
-        corner_points
-            .iter()
-            .find(|p| p.vertex == v && p.face == f)
-            .map(|p| p.created)
-    };
+    let along_point =
+        |v: VertId, g: EdgeId| -> Option<VertId> { along_points.get(&(v, g)).copied() };
+    let both_point = |v: VertId, f: FaceId| -> Option<VertId> { both_points.get(&(v, f)).copied() };
 
-    // What each new point is: the original vertex, moved along these edges.
-    // The arc between two of them bends about the part they share — see `arc`.
-    let basis = |created: VertId| -> Option<(VertId, Vec<EdgeId>)> {
-        if let Some(p) = edge_points.iter().find(|p| p.created == created) {
-            return Some((p.vertex, vec![p.along]));
-        }
-        let p = corner_points.iter().find(|p| p.created == created)?;
-        let (incoming, outgoing) = corner_edges(mesh, p.face, p.vertex)?;
-        Some((p.vertex, vec![incoming, outgoing]))
-    };
+    // The edges that only lost an end or two, with where their ends are now:
+    // what is left of one is a new edge, and its crease or seam goes on it.
+    let mut shortened: Vec<EdgeId> = touched
+        .iter()
+        .flat_map(|v| mesh.vert_edges(*v))
+        .filter(|g| !bevelled(*g))
+        .collect();
+    shortened.sort_unstable_by_key(|g| g.index());
+    shortened.dedup();
+    let shortened: Vec<([VertId; 2], ElementValues)> = shortened
+        .into_iter()
+        .filter_map(|g| {
+            let ends = mesh.edge_verts(g)?;
+            Some((
+                ends.map(|v| along_point(v, g).unwrap_or(v)),
+                mesh.edge_values(g),
+            ))
+        })
+        .collect();
 
     // The rings for the rebuilt faces, and the single point each face presents
     // at each bevelled corner — which is what the walls are built from.
@@ -383,35 +530,35 @@ pub fn bevel_edges_segments(
     // that runs between the same two corners — where two bevelled edges turn
     // a corner together, both walls end on the same pair, and a curve of each
     // their own would leave a sliver open between them.
-    let mut arcs: Vec<((VertId, VertId), Vec<Vec3>)> = Vec::new();
+    let mut arcs: HashMap<(VertId, VertId), Vec<Vec3>> = HashMap::new();
     let mut profile = |mesh: &BMesh, from: VertId, to: VertId| -> Vec<Vec3> {
         if segments < 2 || from == to {
             return Vec::new();
         }
-        if let Some((_, points)) = arcs.iter().find(|(k, _)| *k == (from, to)) {
+        if let Some(points) = arcs.get(&(from, to)) {
             return points.clone();
         }
-        if let Some((_, points)) = arcs.iter().find(|(k, _)| *k == (to, from)) {
+        if let Some(points) = arcs.get(&(to, from)) {
             return points.iter().rev().copied().collect();
         }
         let points = (|| {
-            let (v, a) = basis(from)?;
-            let (_, b) = basis(to)?;
+            let (v, a) = basis.get(&from)?;
+            let (_, b) = basis.get(&to)?;
+            let here = mesh.position(*v)?;
+            let (start, end) = (mesh.position(from)?, mesh.position(to)?);
+            // How far along the edges they share the two ends have gone: the
+            // arc bends about the vertex moved that far — see `arc`.
+            let gone = (start - here + (end - here)) * 0.5;
             let shared: Vec3 = a
                 .iter()
                 .filter(|g| b.contains(g))
-                .filter_map(|g| offset_along(mesh, v, *g))
+                .map(|g| toward(mesh, *v, *g))
+                .map(|d| d * gone.dot(d))
                 .sum();
-            let corner = mesh.position(v)? + shared;
-            Some(arc(
-                corner,
-                mesh.position(from)?,
-                mesh.position(to)?,
-                segments,
-            ))
+            Some(arc(here + shared, start, end, segments))
         })()
         .unwrap_or_default();
-        arcs.push(((from, to), points.clone()));
+        arcs.insert((from, to), points.clone());
         points
     };
 
@@ -476,31 +623,35 @@ pub fn bevel_edges_segments(
     }
 
     // Each arc's vertices, made once.
-    let mut arc_verts: Vec<((VertId, VertId), Vec<VertId>, VertId)> = Vec::new();
+    let mut arc_verts: Vec<(Vec<VertId>, VertId)> = Vec::new();
+    let mut arc_at: HashMap<(VertId, VertId), usize> = HashMap::new();
     let mut rail = |mesh: &mut BMesh,
                     out: &mut Bevel,
                     ends: (VertId, VertId),
                     vertex: VertId|
      -> Vec<VertId> {
-        if let Some((_, made, _)) = arc_verts.iter().find(|(k, _, _)| *k == ends) {
-            return made.clone();
+        if let Some(i) = arc_at.get(&ends) {
+            return arc_verts[*i].0.clone();
         }
-        if let Some((_, made, _)) = arc_verts.iter().find(|(k, _, _)| *k == (ends.1, ends.0)) {
-            return made.iter().rev().copied().collect();
+        if let Some(i) = arc_at.get(&(ends.1, ends.0)) {
+            return arc_verts[*i].0.iter().rev().copied().collect();
         }
-        let points = arcs
-            .iter()
-            .find(|(k, _)| *k == ends)
-            .map(|(_, p)| p.clone())
-            .or_else(|| {
-                arcs.iter()
-                    .find(|(k, _)| *k == (ends.1, ends.0))
-                    .map(|(_, p)| p.iter().rev().copied().collect())
+        let points: Vec<Vec3> = match (arcs.get(&ends), arcs.get(&(ends.1, ends.0))) {
+            (Some(p), _) => p.clone(),
+            (None, Some(p)) => p.iter().rev().copied().collect(),
+            (None, None) => Vec::new(),
+        };
+        let made: Vec<VertId> = points
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let t = (i + 1) as f32 / segments as f32;
+                mesh.add_vert_from(p, &[(ends.0, 1.0 - t), (ends.1, t)])
             })
-            .unwrap_or_default();
-        let made: Vec<VertId> = points.into_iter().map(|p| mesh.add_vert(p)).collect();
+            .collect();
         out.verts.extend(&made);
-        arc_verts.push((ends, made.clone(), vertex));
+        arc_at.insert(ends, arc_verts.len());
+        arc_verts.push((made.clone(), vertex));
         made
     };
     // With each strip ring, the faces either side and how far across the
@@ -524,18 +675,42 @@ pub fn bevel_edges_segments(
         }
     }
 
-    // Where each corner's round is centred: the original vertex moved in along
-    // every bevelled edge that meets there. On a cube bevelled all round, every
-    // arc at the corner lies on a sphere about this point — which is what lets
-    // the cap be bent onto that sphere rather than left flat.
-    let centres: Vec<(VertId, Vec3)> = touched
+    // The points made at each vertex, for the corners below.
+    let mut made_at: HashMap<VertId, Vec<VertId>> = HashMap::new();
+    let mut insets_at: HashMap<VertId, Vec<&CornerPoint>> = HashMap::new();
+    for p in &edge_points {
+        made_at.entry(p.vertex).or_default().push(p.created);
+    }
+    for p in &corner_points {
+        made_at.entry(p.vertex).or_default().push(p.created);
+        insets_at.entry(p.vertex).or_default().push(p);
+    }
+    for (made, vertex) in &arc_verts {
+        made_at.entry(*vertex).or_default().extend(made);
+    }
+
+    // Where each corner's round is centred: the ball that touches every face
+    // at its inset corner. On a cube bevelled all round, every arc at the
+    // corner lies on it — which is what lets the cap be bent onto it rather
+    // than left flat. Where too few faces have such a corner to say, the
+    // original vertex moved in along every bevelled edge does instead.
+    let centres: HashMap<VertId, Vec3> = touched
         .iter()
         .filter_map(|&v| {
+            let insets: Vec<(Vec3, Vec3)> = insets_at
+                .get(&v)
+                .into_iter()
+                .flatten()
+                .filter_map(|p| Some((mesh.position(p.created)?, p.normal)))
+                .collect();
+            if insets.len() >= 3 {
+                return Some((v, ball_against(&insets)?));
+            }
             let moved: Vec3 = mesh
                 .vert_edges(v)
                 .into_iter()
                 .filter(|g| bevelled(*g))
-                .filter_map(|g| offset_along(mesh, v, g))
+                .map(|g| toward(mesh, v, g) * applied)
                 .sum();
             Some((v, mesh.position(v)? + moved))
         })
@@ -558,7 +733,12 @@ pub fn bevel_edges_segments(
             normal: mesh.face_normal(*f).normalize_or_zero(),
         })
         .collect();
-    let source = |f: FaceId| carried.iter().find(|c| c.face == f);
+    let carried_at: HashMap<FaceId, usize> = carried
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.face, i))
+        .collect();
+    let source = |f: FaceId| carried_at.get(&f).map(|i| &carried[*i]);
     // A vertex's values on face `f`: its own corner's, if `f` had one there,
     // or blended to where it lies in `f`.
     let on = |mesh: &BMesh, c: &Carried, v: VertId| -> ElementValues {
@@ -638,6 +818,10 @@ pub fn bevel_edges_segments(
         }
     }
 
+    for (ends, values) in &shortened {
+        mesh.set_chain_values(ends, values);
+    }
+
     // Whatever is left of the originals is litter.
     let mut stale: Vec<EdgeId> = touched
         .iter()
@@ -665,22 +849,11 @@ pub fn bevel_edges_segments(
     // is not a polygon — which is why bevelling one edge, or a ring of parallel
     // ones, needs no caps at all.
     for &v in &touched {
-        let ring: Vec<VertId> = edge_points
-            .iter()
-            .filter(|p| p.vertex == v)
-            .map(|p| p.created)
-            .chain(
-                corner_points
-                    .iter()
-                    .filter(|p| p.vertex == v)
-                    .map(|p| p.created),
-            )
-            .chain(
-                arc_verts
-                    .iter()
-                    .filter(|(_, _, vertex)| *vertex == v)
-                    .flat_map(|(_, made, _)| made.iter().copied()),
-            )
+        let ring: Vec<VertId> = made_at
+            .get(&v)
+            .into_iter()
+            .flatten()
+            .copied()
             .filter(|w| mesh.vert(*w).is_some())
             .collect();
         if ring.len() < 3 {
@@ -718,10 +891,11 @@ pub fn bevel_edges_segments(
             // three rounds meet with an even count of segments, a grid of
             // quads on the round; otherwise a fan to one point pushed out
             // onto it.
-            let centre = centres.iter().find(|(w, _)| *w == v).map(|(_, c)| *c);
-            let corners: Vec<VertId> = corner_points
-                .iter()
-                .filter(|p| p.vertex == v)
+            let centre = centres.get(&v).copied();
+            let corners: Vec<VertId> = insets_at
+                .get(&v)
+                .into_iter()
+                .flatten()
                 .map(|p| p.created)
                 .collect();
             for face in cap.faces {
@@ -758,6 +932,28 @@ struct Carried {
     /// The corners again, by position, for a new point to be blended in.
     placed: Vec<(Vec3, ElementValues)>,
     normal: Vec3,
+}
+
+/// The centre of the ball touching each of several planes at a point of its
+/// own, given as `(point, normal)`: the point that comes closest to lying one
+/// distance in from all of them. `None` where there is no telling — planes
+/// that hardly turn from one to the next, or a saddle, which has no one side
+/// for a ball to lie on.
+fn ball_against(touching: &[(Vec3, Vec3)]) -> Option<Vec3> {
+    let n = touching.len() as f32;
+    let point = touching.iter().map(|(p, _)| *p).sum::<Vec3>() / n;
+    let normal = touching.iter().map(|(_, m)| *m).sum::<Vec3>() / n;
+    let (mut turn, mut reach, mut spread) = (0.0, 0.0, 0.0f32);
+    for (p, m) in touching {
+        turn += (*m - normal).length_squared();
+        reach += (*m - normal).dot(*p - point);
+        spread = spread.max((*p - point).length());
+    }
+    if turn < 1e-6 * n {
+        return None;
+    }
+    let radius = reach / turn;
+    (radius.abs() > spread * 0.1).then(|| point - normal * radius)
 }
 
 /// The two edges of `face` that meet at `vertex`, as `(incoming, outgoing)`.
@@ -815,7 +1011,8 @@ fn grid_onto_round(
 
     let m = n / 2;
     mesh.remove_face(face);
-    let apex = mesh.add_vert(onto(middle));
+    let around: Vec<(VertId, f32)> = corners.iter().map(|v| (*v, 1.0)).collect();
+    let apex = mesh.add_vert_from(onto(middle), &around);
     // The three spokes, from each round's middle to the apex, `m` steps.
     let mut spokes: Vec<Vec<VertId>> = Vec::with_capacity(3);
     for k in 0..3 {
@@ -823,7 +1020,8 @@ fn grid_onto_round(
         let (a, b) = (position(mesh, from)?, position(mesh, apex)?);
         let mut spoke = vec![from];
         for j in 1..m {
-            spoke.push(mesh.add_vert(onto(a.lerp(b, j as f32 / m as f32))));
+            let t = j as f32 / m as f32;
+            spoke.push(mesh.add_vert_from(onto(a.lerp(b, t)), &[(from, 1.0 - t), (apex, t)]));
         }
         spoke.push(apex);
         spokes.push(spoke);
@@ -864,7 +1062,15 @@ fn grid_onto_round(
                             + pb[m] * s * (1.0 - t)
                             + pt[m] * s * t
                             + pt[0] * (1.0 - s) * t);
-                    mesh.add_vert(onto(p))
+                    mesh.add_vert_from(
+                        onto(p),
+                        &[
+                            (left[v], 1.0 - s),
+                            (right[v], s),
+                            (bottom[u], 1.0 - t),
+                            (top[u], t),
+                        ],
+                    )
                 };
             }
         }
@@ -901,7 +1107,8 @@ fn poke_onto_round(mesh: &mut BMesh, face: FaceId, centre: Vec3) -> Option<Vec<F
         return None;
     }
     mesh.remove_face(face);
-    let apex = mesh.add_vert(centre + outward * radius);
+    let around: Vec<(VertId, f32)> = ring.iter().map(|v| (*v, 1.0)).collect();
+    let apex = mesh.add_vert_from(centre + outward * radius, &around);
     let mut fan = Vec::with_capacity(ring.len());
     for i in 0..ring.len() {
         fan.push(
@@ -937,8 +1144,6 @@ pub fn bevel_selected_verts(mesh: &mut BMesh, width: f32) -> Result<Bevel, BmErr
 
 /// Bevels the given vertices by `width` measured along each incident edge.
 pub fn bevel_verts(mesh: &mut BMesh, verts: &[VertId], width: f32) -> Result<Bevel, BmError> {
-    use std::collections::{HashMap, HashSet};
-
     let mut out = Bevel::default();
     if width <= 0.0 || !width.is_finite() || verts.is_empty() {
         return Ok(out);
@@ -1034,17 +1239,10 @@ pub fn bevel_verts(mesh: &mut BMesh, verts: &[VertId], width: f32) -> Result<Bev
 
     // Create one cut vertex per (bevelled vertex, incident edge).
     let mut cut_vert: HashMap<(VertId, EdgeId), VertId> = HashMap::new();
-    let mut vert_normal: HashMap<VertId, Vec3> = HashMap::new();
     let mut vert_cap_pairs: HashMap<VertId, Vec<(VertId, VertId)>> = HashMap::new();
     let mut stale_edges: Vec<EdgeId> = Vec::new();
     for &v in &valid_verts {
         let pv = mesh.position(v).unwrap();
-        let n_sum: Vec3 = mesh
-            .vert_faces(v)
-            .into_iter()
-            .map(|f| mesh.face_normal(f))
-            .sum();
-        vert_normal.insert(v, n_sum.normalize_or_zero());
         for e in mesh.vert_edges(v) {
             stale_edges.push(e);
             let Some(other) = mesh.edge_other_vert(e, v) else {
@@ -1054,7 +1252,8 @@ pub fn bevel_verts(mesh: &mut BMesh, verts: &[VertId], width: f32) -> Result<Bev
                 continue;
             };
             let dir = (po - pv).normalize_or_zero();
-            let nv = mesh.add_vert(pv + dir * eff_width);
+            let t = eff_width / pv.distance(po);
+            let nv = mesh.add_vert_from(pv + dir * eff_width, &[(v, 1.0 - t), (other, t)]);
             cut_vert.insert((v, e), nv);
             out.verts.push(nv);
         }
@@ -1081,12 +1280,25 @@ pub fn bevel_verts(mesh: &mut BMesh, verts: &[VertId], width: f32) -> Result<Bev
         }
     }
 
+    // What is left of each edge is a new one between its cuts, and has its
+    // crease and seam.
+    stale_edges.sort_unstable_by_key(|e| e.index());
+    stale_edges.dedup();
+    let shortened: Vec<([VertId; 2], ElementValues)> = stale_edges
+        .iter()
+        .filter_map(|&e| {
+            let ends = mesh.edge_verts(e)?;
+            Some((
+                ends.map(|v| cut_vert.get(&(v, e)).copied().unwrap_or(v)),
+                mesh.edge_values(e),
+            ))
+        })
+        .collect();
+
     // Remove the original touched faces, stale wire edges, and old vertices.
     for sf in &saved_faces {
         mesh.remove_face(sf.face);
     }
-    stale_edges.sort_unstable_by_key(|e| e.index());
-    stale_edges.dedup();
     for e in stale_edges {
         if mesh.edge(e).is_some() && mesh.is_wire_edge(e) {
             mesh.remove_edge(e);
@@ -1131,6 +1343,10 @@ pub fn bevel_verts(mesh: &mut BMesh, verts: &[VertId], width: f32) -> Result<Bev
         }
     }
 
+    for (ends, values) in &shortened {
+        mesh.set_chain_values(ends, values);
+    }
+
     // Build cap polygon for each bevelled vertex by chaining directed pairs.
     for &v in &valid_verts {
         let Some(pairs) = vert_cap_pairs.get(&v) else {
@@ -1156,14 +1372,9 @@ pub fn bevel_verts(mesh: &mut BMesh, verts: &[VertId], width: f32) -> Result<Bev
         if ring.len() < 3 {
             continue;
         }
-        // Ensure outward winding matches the original vertex normal.
-        let expected_n = vert_normal.get(&v).copied().unwrap_or(Vec3::Z);
-        let p0 = mesh.position(ring[0]).unwrap_or(Vec3::ZERO);
-        let p1 = mesh.position(ring[1]).unwrap_or(Vec3::ZERO);
-        let p2 = mesh.position(ring[2]).unwrap_or(Vec3::ZERO);
-        if (p1 - p0).cross(p2 - p0).dot(expected_n) < 0.0 {
-            ring.reverse();
-        }
+        // Wound as it stands: against the faces around it, by the pairs. Its
+        // own shape says nothing — the first three points of a cap over a
+        // saddle or a dent turn either way.
         let cap = mesh.add_face(&ring)?;
         out.caps.push(cap);
         out.faces.push(cap);
@@ -1723,5 +1934,112 @@ mod tests {
         assert_eq!(all.num_faces(), 14);
         assert!(watertight(&all));
         assert_eq!(euler(&all), 2);
+    }
+
+    /// An L standing on the ground, one unit high, its inward corner at (1, 1).
+    fn ell() -> BMesh {
+        let outline = [
+            (0.0, 0.0),
+            (2.0, 0.0),
+            (2.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 2.0),
+            (0.0, 2.0),
+        ];
+        let points = [0.0, 1.0]
+            .iter()
+            .flat_map(|z| outline.iter().map(|(x, y)| Vec3::new(*x, *y, *z)))
+            .collect();
+        let mut faces = vec![vec![5, 4, 3, 2, 1, 0], vec![6, 7, 8, 9, 10, 11]];
+        for i in 0..6 {
+            let j = (i + 1) % 6;
+            faces.push(vec![i, j, j + 6, i + 6]);
+        }
+        BMesh::from_mesh_data(&crate::MeshData::from_faces(points, &faces))
+    }
+
+    /// The edges along the top of a mesh whose highest point is at `z`.
+    fn rim(m: &BMesh, z: f32) -> Vec<EdgeId> {
+        m.edge_ids()
+            .filter(|e| {
+                let ends = m.edge_verts(*e).unwrap();
+                ends.iter()
+                    .all(|v| (m.position(*v).unwrap().z - z).abs() < 1e-5)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_inward_corner_is_set_in_by_the_width_like_the_rest() {
+        let mut m = ell();
+        let edges = rim(&m, 1.0);
+        assert_eq!(edges.len(), 6);
+        let out = bevel_edges(&mut m, &edges, 0.1).unwrap();
+        m.assert_valid();
+        assert!(!out.clamped);
+        assert!(watertight(&m));
+        let top: Vec<Vec3> = m
+            .verts()
+            .map(|(_, v)| v.co)
+            .filter(|p| (p.z - 1.0).abs() < 1e-5)
+            .collect();
+        assert_eq!(top.len(), 6);
+        for (x, y) in [
+            (0.1, 0.1),
+            (1.9, 0.1),
+            (1.9, 0.9),
+            (0.9, 0.9),
+            (0.9, 1.9),
+            (0.1, 1.9),
+        ] {
+            let want = Vec3::new(x, y, 1.0);
+            assert!(
+                top.iter().any(|p| p.distance(want) < 1e-4),
+                "nothing at {want}: {top:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_round_rim_is_chamfered_by_the_whole_width() {
+        // The rim's corners are nearly straight: moved the width along the
+        // two edges' sum, they went in by next to nothing.
+        for n in [8, 32, 96] {
+            let mut m = BMesh::from_mesh_data(&primitives::cylinder(1.0, 2.0, n));
+            let edges = rim(&m, 1.0);
+            assert_eq!(edges.len(), n as usize);
+            let out = bevel_edges(&mut m, &edges, 0.2).unwrap();
+            m.assert_valid();
+            assert!(!out.clamped, "{n} sides");
+            assert!(watertight(&m));
+            let apothem = (std::f32::consts::PI / n as f32).cos();
+            let want = (apothem - 0.2) / apothem;
+            for (_, v) in m.verts() {
+                if (v.co.z - 1.0).abs() < 1e-5 {
+                    let r = v.co.truncate().length();
+                    assert!((r - want).abs() < 1e-3, "{n} sides: {r}, not {want}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_cap_of_a_vertex_on_a_saddle_is_wound_with_its_neighbours() {
+        // At the L's inward corner the faces round the vertex do not all look
+        // the way it points, which the cap was turned by.
+        let mut m = ell();
+        for v in m.vert_ids().collect::<Vec<_>>() {
+            let p = m.position(v).unwrap();
+            if (p.x - 1.0).abs() < 1e-5 && (p.y - 1.0).abs() < 1e-5 {
+                bevel_verts(&mut m, &[v], 0.2).unwrap();
+            }
+        }
+        m.assert_valid();
+        assert_eq!(m.num_faces(), 10, "both corners cut");
+        for e in m.edge_ids() {
+            let loops = m.edge_loops(e);
+            assert_eq!(loops.len(), 2);
+            assert_ne!(m.loop_vert(loops[0]), m.loop_vert(loops[1]));
+        }
     }
 }

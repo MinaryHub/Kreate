@@ -41,8 +41,9 @@ struct TileParams {
     /// plane in metres. w: nonzero for an orthographic camera, whose tiles are
     /// a box rather than a wedge.
     lens: vec4<f32>,
-    /// For an orthographic camera: the half-width and half-height of the whole
-    /// view in metres. Unused otherwise.
+    /// x, y: for an orthographic camera, the half-width and half-height of the
+    /// whole view in metres. z, w: how far a shifted lens slides the picture,
+    /// in normalised device coordinates.
     ortho: vec4<f32>,
 }
 
@@ -94,10 +95,13 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
 
     // The tile's bounds in normalised device coordinates. Y is flipped because
     // a tile row counts down the screen and clip space counts up.
-    let x0 = f32(id.x) / f32(across) * 2.0 - 1.0;
-    let x1 = f32(id.x + 1u) / f32(across) * 2.0 - 1.0;
-    let y1 = 1.0 - f32(id.y) / f32(down) * 2.0;
-    let y0 = 1.0 - f32(id.y + 1u) / f32(down) * 2.0;
+    //
+    // And moved by the lens shift, back to where an unshifted lens would have
+    // the tile: the planes below are that lens's.
+    let x0 = f32(id.x) / f32(across) * 2.0 - 1.0 + params.ortho.z;
+    let x1 = f32(id.x + 1u) / f32(across) * 2.0 - 1.0 + params.ortho.z;
+    let y1 = 1.0 - f32(id.y) / f32(down) * 2.0 + params.ortho.w;
+    let y0 = 1.0 - f32(id.y + 1u) / f32(down) * 2.0 + params.ortho.w;
 
     let f = params.lens.x;
     let aspect = params.lens.y;

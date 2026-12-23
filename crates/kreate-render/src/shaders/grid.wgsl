@@ -19,7 +19,8 @@ struct GridGlobals {
     // xyz: camera position in world space. w: tan(fov_y / 2) in perspective;
     // half the view's height, in metres, in orthographic.
     eye_and_tan: vec4<f32>,
-    // x: aspect ratio, y: 1 for perspective / 0 for orthographic, zw: unused.
+    // x: aspect ratio, y: 1 for perspective / 0 for orthographic, zw: how far
+    // a shifted lens slides the picture, in NDC.
     params: vec4<f32>,
     // The lattice and the two visible axis lines, linear RGBA. Supplied by the
     // CPU from the shared palette so the grid's X red is the same red the
@@ -83,6 +84,8 @@ fn fs_main(in: VsOut) -> FsOut {
     let tan_half = g.eye_and_tan.w;
     let aspect = g.params.x;
     let perspective = g.params.y > 0.5;
+    // Where an unshifted lens would have this pixel: the rays below are its.
+    let at = in.ndc + g.params.zw;
     // Perspective: every ray from the eye, spreading. Orthographic: every ray
     // the same direction, each from its own place across the view — rays from
     // one point here drew a perspective floor under an orthographic model, its
@@ -92,13 +95,13 @@ fn fs_main(in: VsOut) -> FsOut {
     var dir: vec3<f32>;
     if (perspective) {
         dir = normalize(inv_view * vec3<f32>(
-            in.ndc.x * tan_half * aspect,
-            in.ndc.y * tan_half,
+            at.x * tan_half * aspect,
+            at.y * tan_half,
             -1.0,
         ));
     } else {
         dir = normalize(inv_view * vec3<f32>(0.0, 0.0, -1.0));
-        origin = inv_view * vec3<f32>(in.ndc.x * tan_half * aspect, in.ndc.y * tan_half, 0.0);
+        origin = inv_view * vec3<f32>(at.x * tan_half * aspect, at.y * tan_half, 0.0);
     }
 
     // The camera is at the origin of camera-relative space, so the world Z = 0

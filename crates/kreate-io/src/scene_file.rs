@@ -143,37 +143,34 @@ pub fn read_scene_file_with(
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Import".to_string());
-    let text = |bytes: Vec<u8>| String::from_utf8(bytes).map_err(|e| format!("not utf-8: {e}"));
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut unreadable = false;
+    let garbled = || BuildNote::Read(in_a_code_page());
     // A 2D drawing comes in as a drawing, not through the mesh IR: its
-    // circles stay circles a dimension can take hold of. Read lossily, as a
-    // drafting program's text is often in its own code page.
+    // circles stay circles a dimension can take hold of. In whatever code
+    // page, as a drafting program's text is often in its own.
     if lower == "dxf" {
-        let doc =
-            crate::dxf_read::parse_dxf_with(&String::from_utf8_lossy(&bytes), &name, progress)?;
-        return Ok((doc, Vec::new()));
+        let text = text_of(&bytes, &mut unreadable);
+        let doc = crate::dxf_read::parse_dxf_with(&text, &name, progress)?;
+        return Ok((doc, unreadable.then(garbled).into_iter().collect()));
     }
     progress.start(ReadStage::Parsing, 0);
     let scene = match lower.as_str() {
         // A texture an FBX names but does not carry is looked for beside it:
         // where it says, then by its file name alone — what a model copied
         // from another machine still has.
-        "fbx" => {
-            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-            crate::parse_fbx(&bytes, &|named: &str| {
-                if progress.cancelled() {
-                    return None;
-                }
-                let named = named.replace('\\', "/");
-                let bare = named.rsplit('/').next().map(|n| dir.join(n));
-                std::fs::read(dir.join(&named))
-                    .ok()
-                    .or_else(|| bare.and_then(|b| std::fs::read(b).ok()))
-            })
-            .map_err(|e| e.to_string())?
-        }
+        "fbx" => crate::parse_fbx(&bytes, &|named: &str| {
+            if progress.cancelled() {
+                return None;
+            }
+            read_beside(dir, named)
+        })
+        .map_err(|e| e.to_string())?,
         "3mf" => crate::parse_3mf(&bytes).map_err(|e| e.to_string())?,
         "ply" => crate::ply::parse_ply_with(&bytes, &name, progress).map_err(|e| e.to_string())?,
-        "off" => crate::parse_off(&text(bytes)?, &name).map_err(|e| e.to_string())?,
+        "off" => {
+            crate::parse_off(&text_of(&bytes, &mut unreadable), &name).map_err(|e| e.to_string())?
+        }
         // glTF declares its own units and orientation, so there is nothing
         // for an option to override: second-guessing the one format that
         // bothers to say would be the wrong kind of helpful.
@@ -181,12 +178,16 @@ pub fn read_scene_file_with(
             .map_err(|e| e.to_string())?,
         "stl" => crate::stl::parse_stl_with(&bytes, &Default::default(), progress)
             .map_err(|e| e.to_string())?,
-        "obj" => crate::obj::parse_obj_with(&text(bytes)?, Default::default(), progress)
-            .map_err(|e| e.to_string())?,
+        "obj" => obj_beside(
+            dir,
+            &text_of(&bytes, &mut unreadable),
+            Default::default(),
+            progress,
+        )?,
         "dae" => crate::dae::parse_dae_file(path).map_err(|e| e.to_string())?,
-        // Read lossily: a CAD program's names are often in its own code page.
+        // A CAD program's names are often in its own code page.
         "step" | "stp" => {
-            crate::step_read::parse_step_with(&String::from_utf8_lossy(&bytes), &name, progress)
+            crate::step_read::parse_step_with(&text_of(&bytes, &mut unreadable), &name, progress)
                 .map_err(|e| match e {
                     crate::step_read::StepError::Cancelled => CANCELLED.to_string(),
                     e => e.to_string(),
@@ -197,12 +198,8 @@ pub fn read_scene_file_with(
         "usd" | "usda" | "usdc" | "usdz" => {
             crate::usd_read::parse_usd_file(path).map_err(|e| e.to_string())?
         }
-        "urdf" => crate::urdf::parse_urdf(
-            &text(bytes)?,
-            path.parent().unwrap_or(Path::new(".")),
-            &read_part,
-        )
-        .map_err(|e| e.to_string())?,
+        "urdf" => crate::urdf::parse_urdf(&text_of(&bytes, &mut unreadable), dir, &read_part)
+            .map_err(|e| e.to_string())?,
         other => return Err(format!("`.{other}` is not a scene file Kreate reads")),
     };
     if progress.cancelled() {
@@ -210,11 +207,102 @@ pub fn read_scene_file_with(
     }
     progress.start(ReadStage::Building, 0);
     let mut doc = Document::new();
-    let (made, notes) = crate::build::build_into(&scene, &mut doc);
+    let (made, mut notes) = crate::build::build_into(&scene, &mut doc);
+    notes.extend(unreadable.then(garbled));
+    notes.extend(scene.source.notes.into_iter().map(BuildNote::Read));
     if let Some(first) = made.first() {
         doc.selection.add(*first);
     }
     Ok((doc, notes))
+}
+
+/// An OBJ in units and axes the caller says — the format says neither — with
+/// the materials beside it.
+pub fn read_obj(
+    path: &Path,
+    bytes: &[u8],
+    opts: crate::obj::ObjOptions,
+) -> Result<crate::ir::ImportScene, String> {
+    let mut unreadable = false;
+    let text = text_of(bytes, &mut unreadable);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut scene = obj_beside(dir, &text, opts, &ReadProgress::default())?;
+    if unreadable {
+        scene.source.notes.push(in_a_code_page());
+    }
+    Ok(scene)
+}
+
+fn obj_beside(
+    dir: &Path,
+    text: &str,
+    opts: crate::obj::ObjOptions,
+    progress: &ReadProgress,
+) -> Result<crate::ir::ImportScene, String> {
+    crate::obj::parse_obj_beside(text, opts, progress, &|named| read_beside(dir, named))
+        .map_err(|e| e.to_string())
+}
+
+fn in_a_code_page() -> crate::LossyNote {
+    crate::LossyNote::Unsupported {
+        what: "the file's text is in a code page and not UTF-8, so names and text in it may be unreadable".to_string(),
+    }
+}
+
+/// A text format's bytes, read whatever code page its names are in: a mesh is
+/// not worth refusing for what one of its parts is called. Sets `unreadable`
+/// when something in it is not UTF-8, for a note to say so.
+///
+/// A byte that is not UTF-8 becomes the character of its own number, and not
+/// the one replacement character all of them share: two layers named in Korean
+/// would otherwise come out as the same row of question marks, and everything
+/// on the one would land on the other.
+pub fn text_of<'a>(bytes: &'a [u8], unreadable: &mut bool) -> std::borrow::Cow<'a, str> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.into();
+    }
+    *unreadable = true;
+    let mut out = String::with_capacity(bytes.len() + bytes.len() / 8);
+    for chunk in bytes.utf8_chunks() {
+        out.push_str(chunk.valid());
+        out.extend(chunk.invalid().iter().map(|b| char::from(*b)));
+    }
+    out.into()
+}
+
+/// A file a model names, from beside it: where it says, then by its file name
+/// alone — what a model copied from another machine still has.
+///
+/// Never from another computer. A name that starts with two slashes is a
+/// network share, and Windows signs in to whichever one it is asked for: a
+/// model from a stranger could collect the user's credentials by naming its
+/// own. One on the share the model itself is on is no news to anybody.
+pub(crate) fn read_beside(dir: &Path, named: &str) -> Option<Vec<u8>> {
+    let named = named.replace('\\', "/");
+    let bare = named.rsplit('/').next().filter(|n| !n.is_empty())?;
+    let at = if stays_here(dir, &named) {
+        std::fs::read(dir.join(&named)).ok()
+    } else {
+        None
+    };
+    at.or_else(|| std::fs::read(dir.join(bare)).ok())
+}
+
+/// Whether a file named by a model in `dir` is on this computer, or on the
+/// computer the model is on. See [`read_beside`].
+pub(crate) fn stays_here(dir: &Path, named: &str) -> bool {
+    let host = |path: &str| -> Option<String> {
+        let path = path.replace('\\', "/");
+        let rest = path.strip_prefix("//")?;
+        Some(rest.split('/').next().unwrap_or("").to_lowercase())
+    };
+    match host(named) {
+        None => true,
+        Some(there) => {
+            !matches!(there.as_str(), "" | "?" | ".")
+                && host(&dir.to_string_lossy()).is_some_and(|here| here == there)
+        }
+    }
 }
 
 /// A mesh file a robot description names, in Kreate's axes and metres. ROS
@@ -240,12 +328,14 @@ pub fn read_part(path: &Path) -> Result<crate::ir::ImportScene, String> {
             },
         )
         .map_err(|e| e.to_string())?,
-        "obj" => crate::parse_obj(
-            &String::from_utf8_lossy(&bytes()?),
+        "obj" => crate::obj::parse_obj_beside(
+            &text_of(&bytes()?, &mut false),
             crate::obj::ObjOptions {
                 axis: kreate_math::AxisConvention::KREATE,
                 unit_scale: 1.0,
             },
+            &ReadProgress::default(),
+            &|named| read_beside(path.parent().unwrap_or(Path::new(".")), named),
         )
         .map_err(|e| e.to_string())?,
         "ply" => crate::parse_ply(&bytes()?, &name).map_err(|e| e.to_string())?,
@@ -443,5 +533,71 @@ mod robots_and_stages {
             .unwrap_err(),
             CANCELLED
         );
+    }
+
+    /// `한글` and `도면`, in Korean Windows' own code page.
+    const HANGUL: [&[u8]; 2] = [&[0xc7, 0xd1, 0xb1, 0xdb], &[0xb5, 0xb5, 0xb8, 0xe9]];
+
+    #[test]
+    fn a_name_in_a_code_page_does_not_cost_the_mesh() {
+        let dir = std::env::temp_dir().join(format!("kreate-cp949-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("made");
+        let path = dir.join("part.obj");
+        let mut bytes = Vec::new();
+        for (name, first) in HANGUL.iter().zip([1, 4]) {
+            bytes.extend_from_slice(b"o ");
+            bytes.extend_from_slice(name);
+            bytes.extend_from_slice(b"\nv 0 0 0\nv 1 0 0\nv 1 1 0\n");
+            bytes.extend_from_slice(format!("f {first} {} {}\n", first + 1, first + 2).as_bytes());
+        }
+        std::fs::write(&path, &bytes).expect("written");
+        let (doc, notes) = read_scene_file(&path).expect("the mesh reads");
+        let mut names: Vec<_> = doc.objects().map(|(_, o)| o.name.clone()).collect();
+        names.dedup();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            notes.iter().any(|n| matches!(n, BuildNote::Read(
+                crate::LossyNote::Unsupported { what }) if what.contains("code page"))),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_layers_named_in_a_code_page_stay_two() {
+        let dir = std::env::temp_dir().join(format!("kreate-cp949-dxf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("made");
+        let path = dir.join("plan.dxf");
+        let mut bytes = b"0\nSECTION\n2\nENTITIES\n".to_vec();
+        for (layer, x) in HANGUL.iter().zip([0, 5]) {
+            bytes.extend_from_slice(b"0\nLINE\n8\n");
+            bytes.extend_from_slice(layer);
+            bytes.extend_from_slice(format!("\n10\n{x}\n20\n0\n11\n{x}\n21\n9\n").as_bytes());
+        }
+        bytes.extend_from_slice(b"0\nENDSEC\n0\nEOF\n");
+        std::fs::write(&path, &bytes).expect("written");
+        let (doc, notes) = read_scene_file(&path).expect("the drawing reads");
+        let drawing = doc
+            .objects()
+            .find_map(|(_, o)| o.drawing.as_ref())
+            .expect("a drawing");
+        let drawn: std::collections::HashSet<_> =
+            drawing.entities.iter().map(|e| e.layer).collect();
+        assert_eq!(drawn.len(), 2, "both lines are on one layer");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_on_another_computer_is_not_asked_for() {
+        let here = Path::new("C:/models");
+        assert!(stays_here(here, "tex/a.png"));
+        assert!(stays_here(here, "/tex/a.png"));
+        assert!(!stays_here(here, r"\\evil\share\a.png"));
+        assert!(!stays_here(here, "//evil/share/a.png"));
+        assert!(!stays_here(here, r"\\?\UNC\evil\share\a.png"));
+        let share = Path::new(r"\\Studio\show");
+        assert!(stays_here(share, r"\\studio\tex\a.png"));
+        assert!(!stays_here(share, r"\\evil\tex\a.png"));
     }
 }

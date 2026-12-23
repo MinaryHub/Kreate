@@ -392,6 +392,13 @@ impl Environment {
         // pass would be a reduction and a readback to learn nine numbers.
         let sh9 = irradiance_sh9(width, height, pixels);
 
+        let (width, height, pixels) = fit(
+            width,
+            height,
+            pixels,
+            device.limits().max_texture_dimension_2d,
+        );
+        let pixels = &pixels[..];
         let equirect = upload_equirect(device, queue, width, height, pixels);
         let cube = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("environment cube"),
@@ -534,6 +541,54 @@ impl Environment {
             sh9: [Vec3::ZERO; 9],
         }
     }
+}
+
+/// The image as large as a texture may be: itself when neither side is over
+/// `limit`, and otherwise reduced by a whole number, each pixel the mean of
+/// the ones it stands for, so that the sky is as bright as it was.
+///
+/// Skies are published at sizes some devices have no texture for, and making
+/// one that big is a validation error rather than a coarser sky.
+pub(crate) fn fit(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    limit: u32,
+) -> (u32, u32, std::borrow::Cow<'_, [u8]>) {
+    let factor = width.max(height).div_ceil(limit.max(1));
+    if factor <= 1 {
+        return (width, height, pixels.into());
+    }
+    let (w, h) = ((width / factor).max(1), (height / factor).max(1));
+    // Which of the image's columns, or rows, one of the result stands for.
+    let span = |i: u32, small: u32, big: u32| {
+        let at = |i: u32| (i as u64 * big as u64 / small as u64) as usize;
+        at(i)..at(i + 1)
+    };
+    let mut out = Vec::with_capacity(w as usize * h as usize * 8);
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0.0f32; 4];
+            let mut count = 0.0f32;
+            for sy in span(y, h, height) {
+                for sx in span(x, w, width) {
+                    let from = (sy * width as usize + sx) * 8;
+                    count += 1.0;
+                    // Black past the end of a short slice, as the upload has it.
+                    let Some(texel) = pixels.get(from..from + 8) else {
+                        continue;
+                    };
+                    for (s, b) in sum.iter_mut().zip(texel.as_chunks::<2>().0) {
+                        *s += half::f16::from_le_bytes(*b).to_f32();
+                    }
+                }
+            }
+            for s in sum {
+                out.extend_from_slice(&half::f16::from_f32(s / count.max(1.0)).to_le_bytes());
+            }
+        }
+    }
+    (w, h, out.into())
 }
 
 fn upload_equirect(
@@ -840,6 +895,45 @@ mod tests {
             out.extend_from_slice(&one);
         }
         out
+    }
+
+    /// A sky larger than the device's textures comes down to what they hold,
+    /// and gives the same light; one that fits is not touched.
+    #[test]
+    fn a_sky_too_big_for_the_device_is_reduced_and_as_bright() {
+        let image: Vec<u8> = (0..100 * 50)
+            .flat_map(|i| [(i % 100) as f32, (i / 100) as f32, 2.0, 1.0])
+            .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        let (w, h, same) = fit(100, 50, &image, 100);
+        assert_eq!((w, h), (100, 50));
+        assert!(matches!(same, std::borrow::Cow::Borrowed(_)));
+
+        let mean = |pixels: &[u8]| {
+            let mut sum = [0.0f32; 4];
+            for texel in pixels.as_chunks::<8>().0 {
+                for (s, b) in sum.iter_mut().zip(texel.as_chunks::<2>().0) {
+                    *s += half::f16::from_le_bytes(*b).to_f32();
+                }
+            }
+            sum.map(|s| s / (pixels.len() / 8) as f32)
+        };
+        // A pixel over, and several times over.
+        for limit in [99, 32, 7] {
+            let (w, h, small) = fit(100, 50, &image, limit);
+            assert!(w <= limit && h <= limit && w > limit / 3, "{w}x{h}");
+            assert_eq!(small.len(), (w * h * 8) as usize);
+            for (a, b) in mean(&image).iter().zip(mean(&small)) {
+                assert!((a - b).abs() < 1.0, "{a} became {b} at {limit}");
+            }
+        }
+        // Left goes left and right right, in one no whole number divides.
+        let (w, _, small) = fit(100, 50, &image, 7);
+        let red = |x: u32| {
+            let at = x as usize * 8;
+            half::f16::from_le_bytes([small[at], small[at + 1]]).to_f32()
+        };
+        assert!(red(0) < 10.0 && red(w - 1) > 90.0);
     }
 
     #[test]

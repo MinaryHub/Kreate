@@ -1421,7 +1421,10 @@ impl Operator for RepairManifold {
                 next_map.entry(a).or_default().push(b);
             }
             let mut used: HashSet<(kreate_mesh::VertId, kreate_mesh::VertId)> = HashSet::new();
-            let starts: Vec<kreate_mesh::VertId> = next_map.keys().copied().collect();
+            // In the mesh's order and not the map's, which is another one
+            // each time: a redo has to make the same faces in the same places.
+            let mut starts: Vec<kreate_mesh::VertId> = next_map.keys().copied().collect();
+            starts.sort_by_key(|v| v.index());
             for start in starts {
                 let mut ring = Vec::new();
                 let mut cur = start;
@@ -2215,7 +2218,18 @@ impl Operator for FillHole {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
+        // With nothing selected a mesh's one hole is filled; asked of each
+        // mesh, that would fill a hole nobody chose in the object beside the
+        // one being worked on, or refuse the fill because it has none.
+        let chosen = !nothing_selected_anywhere(doc.document());
         let built: usize = each_bmesh(doc, |bm| {
+            if chosen
+                && bm.selected_verts().is_empty()
+                && bm.selected_edges().is_empty()
+                && bm.selected_faces().is_empty()
+            {
+                return Ok(0);
+            }
             let span = (params.span > 0).then_some(params.span as usize);
             match edit::fill_selected(bm, params.grid, span) {
                 Ok(out) => Ok(out.faces.len() + out.edges.len()),
@@ -3891,8 +3905,21 @@ impl Operator for Separate {
         };
 
         let d = doc.document_mut();
+        // The part keeps its colours: its faces still name the slots they
+        // named, so it takes the slots, and this object's own changes to them.
+        let slots = d
+            .object(source)
+            .and_then(|o| o.mesh())
+            .map(|m| d.mesh_slots(m).to_vec())
+            .unwrap_or_default();
+        let overrides = d
+            .object(source)
+            .map(|o| o.material_overrides.clone())
+            .unwrap_or_default();
         let mesh = d.add_mesh(taken);
+        d.set_mesh_slots(mesh, slots);
         let mut object = Object::new(name, ObjectData::Mesh(mesh));
+        object.material_overrides = overrides;
         // The source's placement, so the geometry stays where it was: the
         // vertices were copied in the source's local space, and reading them
         // in any other space would move them.

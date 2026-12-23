@@ -49,6 +49,7 @@ pub fn displace(input: &MeshData, params: &DisplaceParams) -> MeshData {
         let amount = params.strength * ((1.0 - noise) + noise * lump);
         *p += *n * amount;
     }
+    super::drop_corner_normals(&mut out);
     out
 }
 
@@ -142,5 +143,41 @@ mod tests {
             .fold((f32::MAX, f32::MIN), |(lo, hi), r| (lo.min(*r), hi.max(*r)));
         assert!(lo >= 0.8 - 0.02 && hi <= 1.2 + 0.02, "{lo} {hi}");
         assert!(hi - lo > 0.1, "roughened: {lo} {hi}");
+    }
+
+    #[test]
+    fn a_surface_that_moved_does_not_keep_the_normals_it_had() {
+        use crate::attribute::{names, AttrData, Domain};
+        let mut grid = crate::primitives::grid(2.0, 8, 8);
+        let corners = grid.num_corners() as usize;
+        grid.attributes_mut().insert(
+            names::CUSTOM_NORMAL,
+            Domain::Corner,
+            AttrData::F32x3(std::sync::Arc::new(vec![Vec3::Z; corners])),
+        );
+        let lumpy = DisplaceParams {
+            strength: 0.5,
+            noise: 1.0,
+            scale: 0.5,
+        };
+        let twist = crate::modifiers::simple_deform::SimpleDeformParams::default();
+        let ball = crate::primitives::uv_sphere(1.0, 16, 8);
+        let wrap = crate::modifiers::shrinkwrap::ShrinkwrapParams::default();
+        for out in [
+            displace(&grid, &lumpy),
+            crate::modifiers::simple_deform::simple_deform(&grid, &twist),
+            crate::modifiers::shrinkwrap::shrinkwrap(&grid, &ball, &wrap),
+        ] {
+            assert!(!out.attributes().contains(names::CUSTOM_NORMAL));
+        }
+        // Nothing moved, nothing dropped.
+        let still = displace(
+            &grid,
+            &DisplaceParams {
+                strength: 0.0,
+                ..lumpy
+            },
+        );
+        assert!(still.attributes().contains(names::CUSTOM_NORMAL));
     }
 }

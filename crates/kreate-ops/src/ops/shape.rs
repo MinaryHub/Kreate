@@ -9,6 +9,7 @@ use kreate_scene::shape::{self, ShapeKey};
 use kreate_scene::{DocMut, Document};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
+use crate::property::PropertyMap;
 use crate::OpParams;
 
 pub fn register(registry: &mut crate::operator::OperatorRegistry) {
@@ -166,6 +167,16 @@ impl Operator for SetKey {
     fn poll(ctx: &Context, doc: &Document) -> bool {
         has_mesh(ctx, doc)
     }
+    fn current(_ctx: &Context, doc: &Document, given: &PropertyMap) -> Option<Self::Params> {
+        let name = given.get("name")?.as_text()?;
+        let o = doc.object(target(doc)?)?;
+        let key = o.shape_keys.iter().find(|k| k.name == name)?;
+        Some(SetKeyParams {
+            name: key.name.clone(),
+            value: key.value as f64,
+            new_name: String::new(),
+        })
+    }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,
@@ -179,35 +190,22 @@ impl Operator for SetKey {
             return Ok(OpResult::Cancelled);
         };
         let value = params.value.clamp(0.0, 1.0) as f32;
-        let rename = (!params.new_name.trim().is_empty()
-            && params.new_name != params.name
-            && !o.shape_keys.iter().any(|k| k.name == params.new_name))
-        .then(|| params.new_name.clone());
-        if rename.is_none() && key.value == value {
+        let new = params.new_name.trim();
+        let rename = !new.is_empty() && new != params.name;
+        if !rename && key.value == value {
             return Ok(OpResult::Cancelled);
         }
-        let mesh = o.mesh().expect("target");
         let d = doc.document_mut();
-        if let Some(new) = &rename {
-            if let Some(m) = d.mesh_mut(mesh) {
-                if let Some(layer) = m.attributes().get(&shape::layer(&params.name)).cloned() {
-                    m.attributes_mut().remove(&shape::layer(&params.name));
-                    m.attributes_mut()
-                        .insert(&shape::layer(new), layer.domain, layer.data);
-                }
-            }
-        }
         let o = d.object_mut(id).expect("target");
         if let Some(k) = o.shape_keys.iter_mut().find(|k| k.name == params.name) {
             k.value = value;
-            if let Some(new) = &rename {
-                k.name = new.clone();
-            }
         }
-        if let Some(new) = rename {
-            if o.active_shape.as_deref() == Some(params.name.as_str()) {
-                o.active_shape = Some(new);
-            }
+        // Everywhere at once: a name left behind in a curve or a driver is
+        // an animation that quietly stops.
+        if rename && !d.rename_shape_key(id, &params.name, new) {
+            return Err(OpError::Failed(format!(
+                "a shape key called {new:?} is already there"
+            )));
         }
         Ok(OpResult::Finished)
     }

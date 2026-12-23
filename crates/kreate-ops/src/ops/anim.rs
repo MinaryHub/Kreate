@@ -1019,6 +1019,15 @@ impl Operator for NlaStripSet {
             .and_then(|id| doc.object(id))
             .is_some_and(|o| !o.nla.is_empty())
     }
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let index = given.get("index").and_then(|v| v.as_int()).unwrap_or(0) as usize;
+        let o = doc.object(doc.selection.active?)?;
+        o.nla.get(index).map(|s| nla_strip_params(index, s))
+    }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,

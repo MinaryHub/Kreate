@@ -86,7 +86,7 @@ fn a_previewed_drag_frame_does_not_extract_a_render_mesh() {
     let verts = cpu.positions.len();
     let viewport =
         kreate_render::Viewport::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64);
-    let gpu_mesh =
+    let mut gpu_mesh =
         kreate_render::GpuMesh::upload(&g.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
     let deformer = Deformer::new(&g.device);
 
@@ -127,7 +127,7 @@ fn a_previewed_drag_frame_does_not_extract_a_render_mesh() {
     // move changes.
     let on_cpu = median_time(5, || {
         let cpu = RenderMeshCpu::extract(&mesh);
-        gpu_mesh.update_positions(&g.queue, &cpu);
+        assert!(gpu_mesh.update_positions(&g.queue, &cpu));
         g.queue.submit([]);
         g.device.poll(wgpu::PollType::wait_indefinitely()).ok();
     });

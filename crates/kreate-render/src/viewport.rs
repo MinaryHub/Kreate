@@ -292,7 +292,8 @@ struct GroundGlobals {
     /// Metres per unit of stored depth, metres per texel, the layer, and the
     /// height over which a shadow fades.
     light: [f32; 4],
-    /// How far the shadow spreads from the footprint, in metres.
+    /// How far the shadow spreads from the footprint, in metres, and how far
+    /// a shifted lens slides the picture, in NDC.
     extra: [f32; 4],
 }
 
@@ -336,11 +337,47 @@ struct GridGlobals {
     axis_y_color: [f32; 4],
 }
 
+/// Which contents a mesh's buffers hold, as a number no other contents have.
+///
+/// What tells a still view that a draw is the one its mean is made of. Not
+/// the mesh's address: a mesh moves in memory without changing, which began
+/// the mean again for nothing, and a new one can take an old one's place.
+///
+/// Shared with what writes the buffers on the GPU — a skin, a drag, a sculpt
+/// stroke — so that a dispatch says so without its caller having to.
+#[derive(Clone, Debug)]
+pub(crate) struct Stamp(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl Stamp {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(Self::next().into()))
+    }
+
+    fn next() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The buffers hold something else now.
+    pub(crate) fn touch(&self) {
+        self.0
+            .store(Self::next(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// A mesh resident on the GPU.
 ///
 /// The buffers are separate rather than interleaved so that the hot ones can be
 /// rewritten without touching the cold ones — see `mesh_gpu`.
 pub struct GpuMesh {
+    /// Changed by every write that changes how the surface is drawn. The
+    /// element flags are not one: only the overlays read those, and they are
+    /// drawn over the mean rather than into it.
+    pub(crate) stamp: Stamp,
     positions: wgpu::Buffer,
     normals: wgpu::Buffer,
     /// Surface coordinates, read only by the rendered pass.
@@ -645,6 +682,7 @@ impl GpuMesh {
         });
 
         Self {
+            stamp: Stamp::new(),
             positions,
             normals,
             uvs,
@@ -689,15 +727,34 @@ impl GpuMesh {
         &self.normals
     }
 
-    /// Rewrites only the position and normal buffers.
+    /// Rewrites the positions and normals, and the triangles, which a concave
+    /// face takes differently once its corners have moved.
+    ///
+    /// Refused, and nothing written, when `cpu` splits its vertices another
+    /// way than the mesh here was split: a bevel's angle crossing the smooth
+    /// limit in one place and coming back under it in another leaves as many
+    /// render vertices as before, each some other corner's. The caller then
+    /// uploads the mesh again.
     ///
     /// The path a transform drag would take on the CPU. It exists to prove the
     /// buffer split works; the eventual interactive path does this on the GPU
     /// from an immutable rest-position buffer, so the CPU uploads one small
     /// uniform per frame instead of the whole array.
-    pub fn update_positions(&self, queue: &wgpu::Queue, cpu: &RenderMeshCpu) {
+    #[must_use]
+    pub fn update_positions(&mut self, queue: &wgpu::Queue, cpu: &RenderMeshCpu) -> bool {
+        if cpu.render_verts() != self.render_verts
+            || cpu.counts != self.counts
+            || cpu.submeshes != self.submeshes
+            || cpu.corner_render[..] != self.corner_render[..]
+        {
+            return false;
+        }
         queue.write_buffer(&self.positions, 0, bytemuck::cast_slice(&cpu.positions));
         queue.write_buffer(&self.normals, 0, bytemuck::cast_slice(&cpu.normals));
+        queue.write_buffer(&self.indices, 0, bytemuck::cast_slice(&cpu.indices));
+        self.bounds = cpu.bounds;
+        self.stamp.touch();
+        true
     }
 
     /// Refreshes the cached edge topology/feature bits after a CPU re-extraction
@@ -726,6 +783,7 @@ impl GpuMesh {
             return false;
         };
         queue.write_buffer(&self.uvs, 0, padded(bytemuck::cast_slice(&uvs)));
+        self.stamp.touch();
         true
     }
 
@@ -1890,6 +1948,11 @@ pub struct Viewport {
     /// points. On in edit mode and off outside it — a scene full of vertex dots
     /// is unreadable when the user is arranging objects.
     pub show_elements: bool,
+    /// Whether something reads the depth of the picture after it is drawn:
+    /// the id pass, which a path-traced view has no other depth for. Without
+    /// it every hidden thing answers a click. On by default; an offline
+    /// render, which nobody clicks in, turns it off and draws no depth.
+    pub needs_pick_depth: bool,
     /// Vertex dot diameter, in pixels.
     pub point_size: f32,
     /// Wireframe line width, in pixels.
@@ -3082,6 +3145,7 @@ impl Viewport {
             show_wireframe: true,
             show_feature_edges: true,
             show_elements: false,
+            needs_pick_depth: true,
             wireframe_width: 1.5,
             point_size: 6.0,
             pick_scale: 1.0,
@@ -3214,7 +3278,7 @@ impl Viewport {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         for v in volumes {
-            (v.key, v.cells).hash(&mut h);
+            (v.smoke.as_ptr() as usize, v.cells).hash(&mut h);
             v.smoke_color.map(f32::to_bits).hash(&mut h);
             (v.detail.to_bits(), v.time.to_bits()).hash(&mut h);
         }
@@ -3613,8 +3677,8 @@ impl Viewport {
                 } else {
                     0.0
                 },
-                0.0,
-                0.0,
+                camera.ndc_shift().x as f32,
+                camera.ndc_shift().y as f32,
             ],
             line_color: self.grid_line_color(),
             axis_x_color: palette::display_rgba(palette::AXIS_X),
@@ -3900,6 +3964,7 @@ impl Viewport {
                 rotation: camera.rotation.as_quat(),
                 fov_y: camera.fov_y as f32,
                 aspect,
+                shift: camera.ndc_shift().as_vec2(),
                 near: camera.near() as f32,
                 ortho_half_height: (camera.projection == crate::camera::Projection::Orthographic)
                     .then(|| (camera.ortho_height() * 0.5) as f32),
@@ -4085,9 +4150,7 @@ impl Viewport {
         let Some(frame) = self.ground else {
             return;
         };
-        let mut params = grid.params;
-        params[2] = frame.floor;
-        params[3] = GROUND_SHADOW_OPACITY;
+        let [aspect, perspective, shift_x, shift_y] = grid.params;
         queue.write_buffer(
             &self.ground_buf,
             0,
@@ -4097,7 +4160,7 @@ impl Viewport {
                 inv_view_row1: grid.inv_view_row1,
                 inv_view_row2: grid.inv_view_row2,
                 eye_and_tan: grid.eye_and_tan,
-                params,
+                params: [aspect, perspective, frame.floor, GROUND_SHADOW_OPACITY],
                 light_view_proj: frame.view.view_proj.to_cols_array_2d(),
                 light: [
                     (frame.view.far - frame.view.near).max(1e-6),
@@ -4107,7 +4170,7 @@ impl Viewport {
                     // the floor is dark under it, a lamp hung over it is not.
                     (frame.height * 0.9).clamp(0.05, 50.0),
                 ],
-                extra: [frame.spread, 0.0, 0.0, 0.0],
+                extra: [frame.spread, shift_x, shift_y, 0.0],
             }),
         );
     }
@@ -4375,6 +4438,13 @@ impl Viewport {
         height: u32,
         pixels: &[u8],
     ) {
+        let (width, height, pixels) = crate::environment::fit(
+            width,
+            height,
+            pixels,
+            device.limits().max_texture_dimension_2d,
+        );
+        let pixels = &pixels[..];
         self.environment =
             crate::environment::Environment::new(device, queue, width, height, pixels);
         self.has_environment = true;
@@ -5642,7 +5712,7 @@ impl Viewport {
         // called once before a frame loop match subsequent frames.
         self.lighting_hashes.hash(&mut h);
         for d in draws {
-            (d.mesh as *const GpuMesh as usize).hash(&mut h);
+            d.mesh.stamp.get().hash(&mut h);
             for v in d.transform.to_cols_array() {
                 v.to_bits().hash(&mut h);
             }
@@ -6071,11 +6141,12 @@ impl Viewport {
         skipped
     }
 
-    /// Whether any active viewport overlay in `Rendered` mode tests against
-    /// `self.depth` while path tracing. Offline renders and clean viewports
-    /// return `false` and skip rasterization entirely.
+    /// Whether the id pass or any active viewport overlay in `Rendered` mode
+    /// tests against `self.depth` while path tracing. Offline renders return
+    /// `false` and skip rasterization entirely.
     fn pt_needs_raster_depth(&self, draws: &[Draw]) -> bool {
-        self.ground.is_some()
+        self.needs_pick_depth
+            || self.ground.is_some()
             || self.show_elements
             || (self.show_outline && draws.iter().any(|d| d.selected))
             || draws.iter().any(|d| self.edge_show(d) != EdgeShow::None)

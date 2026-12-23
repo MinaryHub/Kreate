@@ -22,7 +22,7 @@
 
 use kreate_math::Vec3;
 
-use crate::arena::{ArenaIndex, FaceId, VertId};
+use crate::arena::{ArenaIndex, EdgeId, FaceId, VertId};
 use crate::attribute::ElementValues;
 use crate::bmesh::{BMesh, BmError};
 use crate::Domain;
@@ -117,21 +117,29 @@ pub fn merge_groups(
     // Every face touching anything that is about to move, with its ring. Read in
     // full before any removal: the loop cycles are gone the moment the faces
     // are.
-    let mut affected: Vec<FaceId> = Vec::new();
-    for &v in &doomed {
-        for f in mesh.vert_faces(v) {
-            if !affected.contains(&f) {
-                affected.push(f);
-            }
-        }
-    }
+    let mut affected: Vec<FaceId> = doomed.iter().flat_map(|v| mesh.vert_faces(*v)).collect();
     affected.sort_unstable_by_key(|f| f.index());
+    affected.dedup();
     // With what they carry, by corner: a face rebuilt is born with no UVs,
     // material 0 and flat shading unless it is given them back.
     let rings: Vec<_> = affected
         .iter()
         .map(|&f| (mesh.face_values(f), mesh.face_corner_values(f)))
         .collect();
+    // And the edges that lose an end: the edge drawn from the survivor in its
+    // place is new unless one was there, which then keeps its own crease and
+    // seam.
+    let mut moving: Vec<EdgeId> = doomed.iter().flat_map(|v| mesh.vert_edges(*v)).collect();
+    moving.sort_unstable_by_key(|e| e.index());
+    moving.dedup();
+    let mut moving: Vec<([VertId; 2], ElementValues)> = moving
+        .into_iter()
+        .filter_map(|e| {
+            let ends = mesh.edge_verts(e)?.map(|v| mapped(v, &remap));
+            Some((ends, mesh.edge_values(e)))
+        })
+        .collect();
+    moving.retain(|([a, b], _)| a != b && mesh.edge_between(*a, *b).is_none());
 
     // --- write --------------------------------------------------------------
     for &f in &affected {
@@ -180,6 +188,10 @@ pub fn merge_groups(
             mesh.remove_vert(v);
             out.removed += 1;
         }
+    }
+
+    for (ends, values) in &moving {
+        mesh.set_chain_values(ends, values);
     }
 
     // Wire edges left where a collapsed face's edges used to be.

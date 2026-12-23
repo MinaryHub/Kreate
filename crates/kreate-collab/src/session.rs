@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use kreate_scene::{Changes, Document};
@@ -31,6 +32,11 @@ pub enum SessionEvent {
     },
     /// The scene was replaced by the session's: history no longer applies.
     SceneReplaced,
+    /// The session's scene was put in again whole — after the line dropped
+    /// and came back, or an edit the session turned down — with what was
+    /// done here meanwhile kept. History no longer applies, but it is still
+    /// the same scene.
+    Resynced,
     /// Someone else's edit changed the scene: these datablocks, all of a
     /// turn's edits together.
     Changed(Changes),
@@ -79,6 +85,14 @@ pub struct Session {
     reconnect_at: Option<Instant>,
     reconnect_backoff: Duration,
     reconnect_initial: Duration,
+    /// A reconnect under way, on its own thread: a relay that cannot be
+    /// reached takes seconds to say so, and the window would stand still.
+    connecting: Option<Receiver<io::Result<Connection>>>,
+    /// The scene as it was agreed when the line dropped, until the session's
+    /// comes back: what differs from it was done here in between.
+    before_drop: Option<Replica>,
+    /// What arrives is left waiting. See [`Session::hold`].
+    held: bool,
 }
 
 impl Session {
@@ -130,6 +144,9 @@ impl Session {
             reconnect_at: None,
             reconnect_backoff: RECONNECT_INITIAL,
             reconnect_initial: RECONNECT_INITIAL,
+            connecting: None,
+            before_drop: None,
+            held: false,
         })
     }
 
@@ -165,34 +182,74 @@ impl Session {
         self.replica.as_ref().map_or(0, |r| r.waiting())
     }
 
+    /// While `held`, what others send waits on the line, in order.
+    ///
+    /// For an interactive drag: it holds the scene as it was when it began
+    /// and puts that back on every move. An edit taken in under it was turned
+    /// back by the next move, and that then went out as this participant's
+    /// own change — undoing it for everyone.
+    pub fn hold(&mut self, held: bool) {
+        self.held = held;
+    }
+
+    /// Starts a due reconnect on a thread, and takes the line it opened.
+    fn reconnect(&mut self) {
+        let opened = match &self.connecting {
+            None => {
+                if self.reconnect_at.is_none_or(|due| Instant::now() < due) {
+                    return;
+                }
+                let (tx, rx) = mpsc::channel();
+                let (addr, name) = (self.connect_addr.clone(), self.name.clone());
+                let (room, key) = (self.room.clone(), self.key.clone());
+                let spawned = std::thread::Builder::new()
+                    .name("kreate-collab-connect".into())
+                    .spawn(move || {
+                        let _ = tx.send(Connection::open(&addr, &name, &room, &key));
+                    });
+                if spawned.is_ok() {
+                    self.connecting = Some(rx);
+                }
+                return;
+            }
+            Some(rx) => match rx.try_recv() {
+                Ok(opened) => opened,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(io::Error::other("connect failed")),
+            },
+        };
+        self.connecting = None;
+        match opened {
+            Ok(conn) => {
+                self.conn = conn;
+                self.state = State::Knocking;
+                self.reconnect_at = None;
+                self.peers.clear();
+                self.looks.clear();
+                self.locks.clear();
+            }
+            Err(_) => {
+                let next = (self.reconnect_backoff * 2).min(RECONNECT_MAX);
+                self.reconnect_backoff = next;
+                self.reconnect_at = Some(Instant::now() + next);
+            }
+        }
+    }
+
     /// Once a frame: sends what changed here, takes in what changed
     /// elsewhere, and says where this participant is looking.
     pub fn tick(&mut self, doc: &mut Document, look: Option<Presence>) -> Vec<SessionEvent> {
         let mut events = Vec::new();
         if self.state == State::Reconnecting {
-            if let Some(due) = self.reconnect_at {
-                if Instant::now() >= due {
-                    match Connection::open(&self.connect_addr, &self.name, &self.room, &self.key) {
-                        Ok(conn) => {
-                            self.conn = conn;
-                            self.state = State::Knocking;
-                            self.reconnect_at = None;
-                            self.peers.clear();
-                            self.looks.clear();
-                            self.locks.clear();
-                        }
-                        Err(_) => {
-                            let next = (self.reconnect_backoff * 2).min(RECONNECT_MAX);
-                            self.reconnect_backoff = next;
-                            self.reconnect_at = Some(Instant::now() + next);
-                        }
-                    }
-                }
-            }
+            self.reconnect();
             return events;
         }
 
-        let arrived = self.conn.poll();
+        let arrived = if self.held {
+            Vec::new()
+        } else {
+            self.conn.poll()
+        };
         let remote_edit = arrived
             .iter()
             .any(|i| matches!(i, Incoming::Frame(f) if matches!(f.msg, Msg::Applied { .. })));
@@ -212,6 +269,7 @@ impl Session {
                             self.reconnect_backoff = (delay * 2).min(RECONNECT_MAX);
                             self.reconnect_at = Some(Instant::now() + delay);
                             self.state = State::Reconnecting;
+                            self.before_drop = self.replica.take();
                             events.push(SessionEvent::Reconnecting {
                                 reason,
                                 retry_in_secs: delay.as_secs().max(1),
@@ -306,6 +364,7 @@ impl Session {
                 if seeded || role == Role::Viewer {
                     self.state = State::AwaitingScene;
                 } else {
+                    self.before_drop = None;
                     if let Some(bytes) = replica.seed(doc) {
                         self.conn.send(Frame::with_body(Msg::Patch, bytes));
                     }
@@ -316,10 +375,24 @@ impl Session {
             }
             Msg::Snapshot { .. } => {
                 if let Some(replica) = &mut self.replica {
+                    // What was done here while the line was down, to be put
+                    // on top of the session's scene and sent on.
+                    let before = self.before_drop.take();
+                    let again = before.is_some() || self.state == State::Live;
+                    let mine = before
+                        .filter(|_| self.role == Role::Editor)
+                        .map(|old| (old.unsent(doc), doc.clone()));
                     match replica.adopt_snapshot(doc, &frame.body) {
                         Ok(()) => {
+                            if let Some((changes, from)) = mine {
+                                replica.put_on_top(doc, &from, changes);
+                            }
                             self.state = State::Live;
-                            events.push(SessionEvent::SceneReplaced);
+                            events.push(if again {
+                                SessionEvent::Resynced
+                            } else {
+                                SessionEvent::SceneReplaced
+                            });
                         }
                         Err(e) => {
                             self.auto_reconnect = false;
@@ -329,6 +402,9 @@ impl Session {
                     }
                 }
             }
+            // Before the scene has come there is nothing to apply an edit to,
+            // and the scene that comes has it in.
+            Msg::Applied { .. } if self.state == State::AwaitingScene => {}
             Msg::Applied { from, .. } => {
                 if let Some(replica) = &mut self.replica {
                     match replica.incoming(doc, from, &frame.body) {
@@ -557,5 +633,109 @@ mod tests {
         assert_eq!(doc.object_count(), 1);
         assert_eq!(doc.objects().next().unwrap().1.name, "Survivor");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_done_while_the_line_was_down_is_kept_and_sent() {
+        let dir = std::env::temp_dir().join(format!("kreate-offline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = || RelayConfig {
+            state_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let relay = Relay::start("127.0.0.1:0", config()).unwrap();
+        let at = format!("127.0.0.1:{}", relay.addr().port());
+        let mut doc = Document::new();
+        doc.add_mesh_object("Survivor", kreate_mesh::primitives::cube(2.0));
+        let mut client = Session::join(&at, "Client", "").unwrap();
+        client.set_reconnect_backoff(Duration::from_millis(40));
+        settle(&mut [(&mut client, &mut doc)]);
+        assert!(client.is_live());
+        drop(relay);
+        for _ in 0..200 {
+            client.tick(&mut doc, None);
+            if client.is_reconnecting() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(client.is_reconnecting());
+
+        // Off the line: one moved, one made.
+        let survivor = doc.objects().next().unwrap().0;
+        doc.object_mut(survivor).unwrap().transform.translation.z = 3.0;
+        doc.add_mesh_object("Offline", kreate_mesh::primitives::cube(1.0));
+
+        let _relay = Relay::start(&at, config()).unwrap();
+        let mut events = Vec::new();
+        for _ in 0..300 {
+            events.extend(client.tick(&mut doc, None));
+            if client.is_live() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(events.contains(&SessionEvent::Resynced), "{events:?}");
+        let mut other = Document::new();
+        let mut guest = Session::join(&at, "Guest", "").unwrap();
+        settle(&mut [(&mut client, &mut doc), (&mut guest, &mut other)]);
+        for d in [&doc, &other] {
+            assert_eq!(d.object_count(), 2);
+            let (id, o) = d.objects().find(|(_, o)| o.name == "Survivor").unwrap();
+            assert_eq!(o.transform.translation.z, 3.0);
+            assert!(d.object(id).unwrap().mesh().is_some());
+            let (_, made) = d.objects().find(|(_, o)| o.name == "Offline").unwrap();
+            assert!(d.mesh(made.mesh().unwrap()).is_some(), "with its mesh");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_arrives_during_a_drag_waits_for_its_end() {
+        let mut a = Document::new();
+        a.add_mesh_object("Cube", kreate_mesh::primitives::cube(2.0));
+        let mut host = Session::host(0, "A", "").unwrap();
+        let port = host.relay.as_ref().unwrap().addr().port();
+        settle(&mut [(&mut host, &mut a)]);
+        let mut b = Document::new();
+        let mut guest = Session::join(&format!("127.0.0.1:{port}"), "B", "").unwrap();
+        settle(&mut [(&mut host, &mut a), (&mut guest, &mut b)]);
+
+        host.hold(true);
+        let before = a.clone();
+        b.add_mesh_object("FromB", kreate_mesh::primitives::cube(1.0));
+        settle(&mut [(&mut host, &mut a), (&mut guest, &mut b)]);
+        assert_eq!(a.object_count(), 1, "not under the drag");
+        // The drag's next move puts back what was there when it began.
+        a.adopt(before);
+        settle(&mut [(&mut host, &mut a), (&mut guest, &mut b)]);
+        host.hold(false);
+        settle(&mut [(&mut host, &mut a), (&mut guest, &mut b)]);
+        assert_eq!((a.object_count(), b.object_count()), (2, 2));
+    }
+
+    #[test]
+    fn someone_joining_while_edits_go_on_ends_with_the_same_scene() {
+        let mut a = Document::new();
+        for i in 0..40 {
+            a.add_mesh_object(format!("Cube{i}"), kreate_mesh::primitives::cube(2.0));
+        }
+        let mut host = Session::host(0, "A", "").unwrap();
+        let port = host.relay.as_ref().unwrap().addr().port();
+        settle(&mut [(&mut host, &mut a)]);
+        let mut b = Document::new();
+        let mut guest = Session::join(&format!("127.0.0.1:{port}"), "B", "").unwrap();
+        let moved = a.objects().next().unwrap().0;
+        for i in 1..=200 {
+            a.object_mut(moved).unwrap().transform.translation.x = f64::from(i);
+            host.flush(&a);
+            host.tick(&mut a, None);
+            guest.tick(&mut b, None);
+        }
+        settle(&mut [(&mut host, &mut a), (&mut guest, &mut b)]);
+        assert!(guest.is_live());
+        let uid = a.object_uid(moved).unwrap();
+        let there = b.object(b.object_by_uid(uid).unwrap()).unwrap();
+        assert_eq!(there.transform.translation.x, 200.0);
     }
 }

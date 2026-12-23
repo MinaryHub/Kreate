@@ -1835,6 +1835,22 @@ impl ShaderGraph {
         out
     }
 
+    /// Points every image node through `image`, those inside groups too: what
+    /// a copy into another document does. One it answers `None` for shows no
+    /// image, rather than whichever the other document has in that slot.
+    pub fn remap_images(&mut self, image: &mut impl FnMut(ImageId) -> Option<ImageId>) {
+        fn walk(nodes: &mut [Node], image: &mut impl FnMut(ImageId) -> Option<ImageId>) {
+            for n in nodes {
+                match &mut n.kind {
+                    NodeKind::Image { image: i, .. } => *i = i.and_then(&mut *image),
+                    NodeKind::Group(g) => walk(&mut g.nodes, image),
+                    _ => {}
+                }
+            }
+        }
+        walk(&mut self.nodes, image);
+    }
+
     /// Whether any node here is a group.
     pub fn has_groups(&self) -> bool {
         self.nodes

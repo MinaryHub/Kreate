@@ -210,16 +210,15 @@ pub fn set_shade_smooth(mesh: &mut BMesh, faces: &[FaceId], smooth: bool) -> usi
         return 0;
     }
     let len = mesh.slot_count(Domain::Face);
-    mesh.attributes_mut()
-        .ensure(names::SHADE_SMOOTH, Domain::Face, AttrType::Bool, len);
     // New faces default to `false`, and a mesh with no layer at all renders as
     // smooth, so creating the layer must fill it with what was being shown
     // rather than with the type's default — otherwise marking one face smooth
-    // turns every other face flat.
-    let existed = mesh
-        .attributes()
-        .get_bool(names::SHADE_SMOOTH)
-        .is_some_and(|s| s.iter().any(|x| *x));
+    // turns every other face flat. Whether the layer was there, not whether
+    // anything in it is set: a mesh shaded flat all over has one, all false.
+    let existed =
+        !mesh
+            .attributes_mut()
+            .ensure(names::SHADE_SMOOTH, Domain::Face, AttrType::Bool, len);
     let slots: Vec<u32> = region.faces.iter().map(|f| f.index()).collect();
     let all: Vec<u32> = mesh.face_ids().map(|f| f.index()).collect();
     if let Some(values) = mesh.attributes_mut().make_mut_bool(names::SHADE_SMOOTH) {
@@ -708,5 +707,35 @@ mod tests {
         assert_eq!(set_sharp(&mut m, &[], true), 0);
         assert_eq!(recalculate(&mut m, &[], false), Recalculation::default());
         m.assert_valid();
+    }
+
+    #[test]
+    fn smoothing_one_face_of_a_flat_mesh_leaves_the_rest_flat() {
+        // The layer there and all false is a mesh shaded flat, not one with
+        // nothing said about it.
+        let mut m = BMesh::from_mesh_data(&primitives::cube(2.0));
+        let len = m.slot_count(Domain::Face);
+        m.attributes_mut()
+            .ensure(names::SHADE_SMOOTH, Domain::Face, AttrType::Bool, len);
+        let f = m.face_ids().next().unwrap();
+        set_shade_smooth(&mut m, &[f], true);
+        let smooth = m.attributes().get_bool(names::SHADE_SMOOTH).unwrap();
+        assert_eq!(smooth.iter().filter(|s| **s).count(), 1);
+    }
+
+    #[test]
+    fn turning_a_face_over_turns_its_authored_normals() {
+        let mut m = BMesh::from_mesh_data(&primitives::plane(2.0));
+        let len = m.slot_count(Domain::Corner);
+        let store = m.attributes_mut();
+        store.ensure(names::CUSTOM_NORMAL, Domain::Corner, AttrType::F32x3, len);
+        let up = Vec3::new(0.6, 0.0, 0.8);
+        store.make_mut_f32x3(names::CUSTOM_NORMAL).unwrap().fill(up);
+        let f = m.face_ids().next().unwrap();
+        assert_eq!(flip(&mut m, &[f]), 1);
+        let normals = m.attributes().get_f32x3(names::CUSTOM_NORMAL).unwrap();
+        for l in m.face_loops(f) {
+            assert_eq!(normals[l.index() as usize], -up);
+        }
     }
 }

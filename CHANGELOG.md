@@ -10,6 +10,52 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **OBJ export writes its materials**: an `.mtl` and the pictures beside the file, with colour, glow, roughness, metal, opacity and normal maps; reading one brings them back.
+- **Scripts** take `# comments` after a call, lists with units (`[10mm, 2cm]`), loop variables as indices and arithmetic on `size("Base")[2]`. A loop that never ends is stopped with an error.
+- **KOrchestra tags are undoable**: setting an object's kind, stroke, power or material is one step in the history.
+- **New Collection** (`collection.add`): the outliner's `+` makes one. It named an operator that did not exist, and did nothing.
+
+### Changed
+
+- **AI chat** defaults to Claude Sonnet 5.5; `fable`, `opus` and `haiku` mean their 5.x models too.
+- **A script line that sets one setting leaves the others as they are**, for render settings, curves, poses, constraints, drivers, NLA strips and dimensions, as `object.set_transform` already did.
+- **Command-line conversion** (`kreatec`) writes every format as the scene looks: modifiers applied, hidden objects left out and said so. A format it cannot write is refused rather than guessed.
+- **Bevel and Fillet** keep their full width on inward corners, round rims and plates with holes. A round that used to be refused, or came out thinner, is now made; a design that has one will rebuild with it.
+
+### Fixed
+
+- **Saving**: an assembly's mates, grounded parts and exploded view are kept in the file. They were lost on save. What a newer Kreate wrote and this one does not know is put back too.
+- **Linked files** no longer grow each time a document with links is opened and saved, and pictures inside node groups survive linking, pasting and import.
+- **AI preview**: editing, saving, undoing or autosaving while a proposal was shown worked on the proposal instead of the document. Any of them now puts the document back first. A proposal that fails when applied says so.
+- **Opening another file** stops the render and the bake that belonged to the last one, and forgets the last chat's Revert buttons, which took steps back in the new document. A large file that finishes loading after you went on working asks before replacing your work.
+- **AI chat**: long conversations no longer run past the model's limit, pictures and PDFs go along when an API key is used, long answers are not cut off after a fixed time, and messages of several lines work with Gemini and Codex on Windows.
+- **Shared sessions**: work done while the connection was down is kept and sent; an edit arriving during a drag is no longer undone for everyone; large scenes get through; the last edit before leaving is sent.
+- **Frame All** and an object's size in scripts and checks include CAD bodies, which counted as empty.
+- **Orthographic views**: clicks, snapping, sculpting and drops land under the pointer, and a click in a path-traced view takes the object in front.
+- **Rendering**: glowing surfaces and light panels light their surroundings at full strength in path-traced renders; smoke under a wide sun is no longer twice as bright; the grid, shadows and lamps line up with a camera whose lens is shifted; a view with a rigged character settles, so Render Image finishes.
+- **Crashes**: typing Hangul in a colour's hex box, and a sky picture too big for the graphics card.
+- **Number fields** keep their exact value when tabbed through, and a second 3D view shows textures and material changes.
+- **Outliner**: selecting an object opens the folded collection it is in.
+- **Edge Slide** (G G) starts. It said it was not possible.
+- **Join and Separate** keep materials, shape keys, creases, bone weights and the outside of mirrored parts.
+- **Cut, bevel, split, merge, fill, extrude and inset** keep bone weights, seams and creases.
+- **Section view and Bisect** cap parts with holes correctly, and a 360° Spin leaves no wall inside.
+- **Decimate** keeps outlines, material borders and textures.
+- **Boolean cuts** are shaded properly and stop after 8 seconds in all, rather than for each attempt.
+- **Shading**: smoothing one face leaves the rest flat, and Mirror, Solidify and Path Array turn authored normals with their faces.
+- **Apply Transform** is right for curves, mirrored meshes and shape keys.
+- **Assemblies**: scaled parts mate face to face, an edited or removed mate no longer pulls its part back, exploded views are right for nested parts, and the parts list gives the real size and mass of CAD bodies.
+- **CAD**: a pattern or mirror of a suppressed feature goes with it, the same on the screen and in STEP; a hole goes right through a plain mesh; a counterbore deeper than its hole is made.
+- **Physics**: baking again starts where the first bake did, pinned soft bodies rest, and a body hung from a falling one falls as far and no further.
+- **Materials**: a wired IOR or Transmission takes effect, and a muted Bump no longer bumps.
+- **Shape keys**: renaming one keeps its animation and drivers, and editing one leaves the base mesh alone.
+- **Export and import**: mirrored parts come out the right way in OBJ; URDF writes parts as they look, at their size; USD uses the right material with its numbers; stepped keys stay stepped in FBX and USD; glow keeps its strength in FBX; new faces no longer export black. OBJ, DXF, STEP and URDF files in a Korean code page open, with a note where names could not be read.
+- **Rename** (F2) names the object it was opened on, whatever is clicked to end it.
+- **KOrchestra**: a sync that ends after another document was opened no longer marks that document's parts as deleted.
+- **Quitting during a video render** finishes the file with the frames it has, so it plays.
+
 ## [0.27.4] - 2026-12-22
 
 ### Fixed

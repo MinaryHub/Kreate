@@ -33,9 +33,12 @@
 //! asset server mounted at the same place everywhere — but it is never *produced*
 //! by [`relative_reference`].
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use kreate_scene::document::{Linkage, Object, ObjectData};
+use kreate_scene::document::{
+    ImageId, Linkage, MaterialId, MaterialMap, MeshId, Object, ObjectData,
+};
 use kreate_scene::Document;
 
 #[derive(Debug, thiserror::Error)]
@@ -167,27 +170,19 @@ pub fn link_object(
     // with the copy that was just read — so this is a handful of pointer bumps,
     // not a copy of the geometry.
     let local_mesh = document.add_mesh(mesh);
-    let mut mat_map = std::collections::HashMap::new();
-    let mut img_map = std::collections::HashMap::new();
-    let slots = copy_slots(
+    let mut copies = MaterialCopies::default();
+    let slots = copies.slots(
         &loaded.document,
         loaded.document.mesh_slots(mesh_id),
         document,
-        &mut mat_map,
-        &mut img_map,
     );
     if !slots.is_empty() {
         document.set_mesh_slots(local_mesh, slots);
     }
     let mut object = Object::new(source.name.clone(), ObjectData::Mesh(local_mesh));
     object.transform = source.transform;
-    object.material_overrides = copy_slots(
-        &loaded.document,
-        &source.material_overrides,
-        document,
-        &mut mat_map,
-        &mut img_map,
-    );
+    object.material_overrides =
+        copies.slots(&loaded.document, &source.material_overrides, document);
     object.linkage = Linkage::Linked {
         library: reference.library.clone(),
         name: reference.name.clone(),
@@ -195,69 +190,191 @@ pub fn link_object(
     Ok(document.add_object(object))
 }
 
-/// Copies a slice of material slot references (and any images/shader-graph
-/// textures they reach) from `src` into `dst`, deduplicating within `mat_map`
-/// and `img_map` so shared library materials and textures stay shared.
-fn copy_slots(
-    src: &Document,
-    slots: &[Option<kreate_scene::document::MaterialId>],
-    dst: &mut Document,
-    mat_map: &mut std::collections::HashMap<
-        kreate_scene::document::MaterialId,
-        kreate_scene::document::MaterialId,
-    >,
-    img_map: &mut std::collections::HashMap<
-        kreate_scene::document::ImageId,
-        kreate_scene::document::ImageId,
-    >,
-) -> Vec<Option<kreate_scene::document::MaterialId>> {
-    slots
+/// Copies a library's materials into a document, and the images they reach.
+/// Each once, however many slots name it, so what the library shared stays
+/// shared.
+#[derive(Default)]
+struct MaterialCopies {
+    materials: HashMap<MaterialId, MaterialId>,
+    images: HashMap<ImageId, ImageId>,
+    /// The document's own copies from the last time this library was read, to
+    /// be written over by name instead of joined by more: see [`Spare`].
+    spare: Spare,
+}
+
+/// Materials and images that hold a library's as they were read last time and
+/// that nothing but this library's links uses, so nothing else changes when
+/// they are read again.
+///
+/// Without them every open of a file with links left another whole set behind,
+/// which was saved with it: a shot of forty props grew by forty meshes and
+/// their textures each time it was opened.
+#[derive(Default)]
+struct Spare {
+    materials: Vec<MaterialId>,
+    images: Vec<ImageId>,
+}
+
+impl Spare {
+    fn of(document: &Document, library: &str) -> Self {
+        let ours: HashSet<MeshId> = document
+            .objects()
+            .filter(|(_, o)| links_to(o, library, None))
+            .filter_map(|(_, o)| o.mesh())
+            .filter(|mesh| shown_only_by(document, *mesh, library, None))
+            .collect();
+        // In the order the slots name them, which is the order they are asked
+        // for again.
+        let mut materials: Vec<MaterialId> = Vec::new();
+        for (_, object) in document.objects() {
+            let Some(mesh) = object.mesh().filter(|m| ours.contains(m)) else {
+                continue;
+            };
+            for material in document.mesh_slots(mesh).iter().flatten() {
+                if !materials.contains(material) {
+                    materials.push(*material);
+                }
+            }
+        }
+        // An override is this document's own, and so is whatever another mesh
+        // is made of.
+        let held: HashSet<MaterialId> = document
+            .objects()
+            .flat_map(|(_, o)| o.material_overrides.iter().flatten().copied())
+            .chain(
+                document
+                    .meshes()
+                    .filter(|(id, _)| !ours.contains(id))
+                    .flat_map(|(id, _)| document.mesh_slots(id).iter().flatten().copied()),
+            )
+            .collect();
+        materials.retain(|m| !held.contains(m));
+
+        let mut images: Vec<ImageId> = Vec::new();
+        for material in &materials {
+            for image in document
+                .material(*material)
+                .iter()
+                .flat_map(|m| every_image(m))
+            {
+                if !images.contains(&image) {
+                    images.push(image);
+                }
+            }
+        }
+        let reached: HashSet<ImageId> = document
+            .materials()
+            .filter(|(id, _)| !materials.contains(id))
+            .flat_map(|(_, m)| every_image(m))
+            .chain(document.worlds().filter_map(|(_, w)| match w.background {
+                kreate_scene::Background::Image(image) => Some(image),
+                _ => None,
+            }))
+            .collect();
+        images.retain(|i| !reached.contains(i));
+        Self { materials, images }
+    }
+
+    fn material(&mut self, document: &Document, name: &str) -> Option<MaterialId> {
+        let named = |id: &MaterialId| document.material(*id).is_some_and(|m| m.name == name);
+        let at = self.materials.iter().position(named)?;
+        Some(self.materials.remove(at))
+    }
+
+    fn image(&mut self, document: &Document, name: &str) -> Option<ImageId> {
+        let named = |id: &ImageId| document.image(*id).is_some_and(|i| i.name == name);
+        let at = self.images.iter().position(named)?;
+        Some(self.images.remove(at))
+    }
+}
+
+/// The images a material holds, in its slots as well as its graph.
+fn every_image(material: &kreate_scene::Material) -> Vec<ImageId> {
+    MaterialMap::ALL
         .iter()
-        .map(|slot| slot.map(|m| copy_library_material(src, m, dst, mat_map, img_map)))
+        .filter_map(|map| material.map(*map))
+        .chain(material.graph.iter().flat_map(|g| g.images()))
         .collect()
 }
 
-fn copy_library_material(
-    src: &Document,
-    id: kreate_scene::document::MaterialId,
-    dst: &mut Document,
-    mat_map: &mut std::collections::HashMap<
-        kreate_scene::document::MaterialId,
-        kreate_scene::document::MaterialId,
-    >,
-    img_map: &mut std::collections::HashMap<
-        kreate_scene::document::ImageId,
-        kreate_scene::document::ImageId,
-    >,
-) -> kreate_scene::document::MaterialId {
-    if let Some(&done) = mat_map.get(&id) {
-        return done;
+/// Whether `object` is linked from `library`, and as `name` when one is given.
+fn links_to(object: &Object, library: &str, name: Option<&str>) -> bool {
+    match &object.linkage {
+        Linkage::Linked {
+            library: from,
+            name: as_,
+        } => from == library && name.is_none_or(|n| n == as_),
+        Linkage::Local => false,
     }
-    let mut material = src.material(id).cloned().unwrap_or_default();
-    let mut carry_image =
-        |img_id: kreate_scene::document::ImageId| -> Option<kreate_scene::document::ImageId> {
-            if let Some(&done) = img_map.get(&img_id) {
-                return Some(done);
-            }
-            let copied = dst.add_image(src.image(img_id)?.clone());
-            img_map.insert(img_id, copied);
-            Some(copied)
-        };
-    for map in kreate_scene::document::MaterialMap::ALL {
-        let slot = material.map_mut(map);
-        *slot = slot.and_then(&mut carry_image);
+}
+
+/// Whether every object that shows `mesh` is linked from `library`.
+fn shown_only_by(document: &Document, mesh: MeshId, library: &str, name: Option<&str>) -> bool {
+    document
+        .objects()
+        .filter(|(_, o)| o.mesh() == Some(mesh))
+        .all(|(_, o)| links_to(o, library, name))
+}
+
+impl MaterialCopies {
+    fn slots(
+        &mut self,
+        src: &Document,
+        slots: &[Option<MaterialId>],
+        dst: &mut Document,
+    ) -> Vec<Option<MaterialId>> {
+        slots
+            .iter()
+            .map(|slot| slot.map(|m| self.material(src, m, dst)))
+            .collect()
     }
-    if let Some(graph) = &mut material.graph {
-        for node in &mut graph.nodes {
-            if let kreate_scene::shader::NodeKind::Image { image, .. } = &mut node.kind {
-                *image = image.and_then(&mut carry_image);
-            }
+
+    fn image(&mut self, src: &Document, id: ImageId, dst: &mut Document) -> Option<ImageId> {
+        if let Some(&done) = self.images.get(&id) {
+            return Some(done);
         }
+        let mut image = src.image(id)?.clone();
+        let copied = match self.spare.image(dst, &image.name) {
+            Some(old) => {
+                if let Some(slot) = dst.image_mut(old) {
+                    image.uid = slot.uid;
+                    *slot = image;
+                }
+                old
+            }
+            None => dst.add_image(image),
+        };
+        self.images.insert(id, copied);
+        Some(copied)
     }
-    material.action = None;
-    let new_id = dst.add_material(material);
-    mat_map.insert(id, new_id);
-    new_id
+
+    fn material(&mut self, src: &Document, id: MaterialId, dst: &mut Document) -> MaterialId {
+        if let Some(&done) = self.materials.get(&id) {
+            return done;
+        }
+        let mut material = src.material(id).cloned().unwrap_or_default();
+        for map in MaterialMap::ALL {
+            let slot = material.map_mut(map);
+            *slot = slot.and_then(|i| self.image(src, i, dst));
+        }
+        if let Some(graph) = &mut material.graph {
+            // Inside its node groups too.
+            graph.remap_images(&mut |i| self.image(src, i, dst));
+        }
+        material.action = None;
+        let copied = match self.spare.material(dst, &material.name) {
+            Some(old) => {
+                if let Some(slot) = dst.material_mut(old) {
+                    material.uid = slot.uid;
+                    *slot = material;
+                }
+                old
+            }
+            None => dst.add_material(material),
+        };
+        self.materials.insert(id, copied);
+        copied
+    }
 }
 
 /// Links every mesh object a library holds, reading it once.
@@ -284,8 +401,7 @@ pub fn link_all(
         }
     })?;
     let mut made = Vec::new();
-    let mut mat_map = std::collections::HashMap::new();
-    let mut img_map = std::collections::HashMap::new();
+    let mut copies = MaterialCopies::default();
     let mut eval_cache = kreate_scene::modifier::ModifierCache::new();
     for (src_id, source) in loaded.document.objects() {
         let Some((mesh_id, mesh)) =
@@ -294,25 +410,18 @@ pub fn link_all(
             continue;
         };
         let local_mesh = document.add_mesh(mesh);
-        let slots = copy_slots(
+        let slots = copies.slots(
             &loaded.document,
             loaded.document.mesh_slots(mesh_id),
             document,
-            &mut mat_map,
-            &mut img_map,
         );
         if !slots.is_empty() {
             document.set_mesh_slots(local_mesh, slots);
         }
         let mut object = Object::new(source.name.clone(), ObjectData::Mesh(local_mesh));
         object.transform = source.transform;
-        object.material_overrides = copy_slots(
-            &loaded.document,
-            &source.material_overrides,
-            document,
-            &mut mat_map,
-            &mut img_map,
-        );
+        object.material_overrides =
+            copies.slots(&loaded.document, &source.material_overrides, document);
         object.linkage = Linkage::Linked {
             library: library.to_string(),
             name: source.name.clone(),
@@ -354,22 +463,13 @@ pub fn refresh_links(document: &mut Document, document_dir: &Path) -> Vec<Librar
 
     // One library read per file, not per object: a scene linking forty props
     // from one asset file should open it once.
-    #[allow(clippy::type_complexity)]
-    let mut cache: std::collections::BTreeMap<
-        String,
-        Option<(
-            Document,
-            kreate_scene::modifier::ModifierCache,
-            std::collections::HashMap<
-                kreate_scene::document::MaterialId,
-                kreate_scene::document::MaterialId,
-            >,
-            std::collections::HashMap<
-                kreate_scene::document::ImageId,
-                kreate_scene::document::ImageId,
-            >,
-        )>,
-    > = std::collections::BTreeMap::new();
+    struct Library {
+        document: Document,
+        evaluated: kreate_scene::modifier::ModifierCache,
+        copies: MaterialCopies,
+    }
+    let mut cache: std::collections::BTreeMap<String, Option<Library>> =
+        std::collections::BTreeMap::new();
     // Libraries already reported as unreadable.
     let mut reported_libraries: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
@@ -380,16 +480,16 @@ pub fn refresh_links(document: &mut Document, document_dir: &Path) -> Vec<Librar
             std::fs::File::open(&path)
                 .ok()
                 .and_then(|f| crate::container::read(std::io::BufReader::new(f)).ok())
-                .map(|loaded| {
-                    (
-                        loaded.document,
-                        kreate_scene::modifier::ModifierCache::new(),
-                        std::collections::HashMap::new(),
-                        std::collections::HashMap::new(),
-                    )
+                .map(|loaded| Library {
+                    document: loaded.document,
+                    evaluated: kreate_scene::modifier::ModifierCache::new(),
+                    copies: MaterialCopies {
+                        spare: Spare::of(document, &reference.library),
+                        ..Default::default()
+                    },
                 })
         });
-        let Some((library_document, eval_cache, mat_map, img_map)) = library else {
+        let Some(library) = library else {
             // Once per library, not once per object. A scene linking forty props
             // from one missing asset file has one problem — the file — and
             // saying so forty times buries it. A *missing object* in a library
@@ -408,12 +508,13 @@ pub fn refresh_links(document: &mut Document, document_dir: &Path) -> Vec<Librar
             continue;
         };
 
-        let src_id = library_document
+        let src_id = library
+            .document
             .objects()
             .find(|(_, object)| object.name == reference.name)
             .map(|(oid, _)| oid);
-        let found =
-            src_id.and_then(|oid| evaluated_library_mesh(library_document, oid, eval_cache));
+        let found = src_id
+            .and_then(|oid| evaluated_library_mesh(&library.document, oid, &mut library.evaluated));
         let Some((src_mesh_id, mesh)) = found else {
             problems.push(LibraryError::NoSuchObject {
                 library: reference.library.clone(),
@@ -422,22 +523,34 @@ pub fn refresh_links(document: &mut Document, document_dir: &Path) -> Vec<Librar
             continue;
         };
 
-        let new_mesh = document.add_mesh(mesh);
-        let slots = copy_slots(
-            library_document,
-            library_document.mesh_slots(src_mesh_id),
+        let slots = library.copies.slots(
+            &library.document,
+            library.document.mesh_slots(src_mesh_id),
             document,
-            mat_map,
-            img_map,
         );
-        if !slots.is_empty() {
-            document.set_mesh_slots(new_mesh, slots);
+        // Over the mesh it had, where that shows nothing but this same link:
+        // a new one beside it would leave the old in the document for good.
+        let old = document
+            .object(id)
+            .and_then(|o| o.mesh())
+            .filter(|m| shown_only_by(document, *m, &reference.library, Some(&reference.name)));
+        let refreshed = match old {
+            Some(old) => {
+                if let Some(slot) = document.mesh_mut(old) {
+                    *slot = mesh;
+                }
+                old
+            }
+            None => document.add_mesh(mesh),
+        };
+        if old.is_some() || !slots.is_empty() {
+            document.set_mesh_slots(refreshed, slots);
         }
         if let Some(object) = document.object_mut(id) {
             // Only the geometry (and its mesh material slots). The transform,
             // the name, the parent, local material overrides, and visibility
             // belong to this document's object.
-            object.data = ObjectData::Mesh(new_mesh);
+            object.data = ObjectData::Mesh(refreshed);
         }
     }
     problems

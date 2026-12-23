@@ -68,6 +68,8 @@ fn update_dirty_chunks(
 /// One mesh's reshaping state: which mesh vertex each render vertex is, and
 /// the normal passes bound to the mesh's buffers.
 pub struct Reshape {
+    /// The mesh written into, told when it is.
+    stamp: crate::viewport::Stamp,
     live: wgpu::BindGroup,
     topology: wgpu::BindGroup,
     render_to_vert: Vec<u32>,
@@ -132,6 +134,7 @@ impl Reshape {
             ],
         });
         Some(Self {
+            stamp: mesh.stamp.clone(),
             live,
             topology: topology_group(device, deformer, cpu),
             mesh_verts: cpu
@@ -176,6 +179,7 @@ impl Reshape {
 
     /// Recomputes the normals from the positions last written.
     pub fn dispatch(&self, encoder: &mut wgpu::CommandEncoder, deformer: &Deformer) {
+        self.stamp.touch();
         for (label, pipeline, items) in [
             ("reshape face normals", &deformer.face_normals, self.faces),
             (

@@ -146,6 +146,14 @@ fn mirror_one(input: &MeshData, axis: usize, threshold: f32) -> MeshData {
     // `reflection` is source-to-*copy*, which would move every crease onto the
     // mirrored edge and leave the original smooth.
     super::gather_edges_by_pair(&mut out, input, &point_order);
+    // The copies' normals and shape offsets reflect as their positions did.
+    let reflected = |mut v: Vec3| {
+        v[axis] = -v[axis];
+        v
+    };
+    let corners = input.num_corners() as usize;
+    super::turn_corner_normals(&mut out, |c, n| if c < corners { n } else { reflected(n) });
+    super::turn_shape_offsets(&mut out, |v, o| if v < count { o } else { reflected(o) });
     out
 }
 
@@ -462,5 +470,29 @@ mod tests {
         );
         out.assert_valid();
         assert_eq!(out.num_verts(), 12, "exact zeros are still on the plane");
+    }
+
+    #[test]
+    fn authored_normals_reflect_with_their_faces() {
+        let mut half = primitives::cube(2.0);
+        for p in half.positions_mut() {
+            p.x += 3.0;
+        }
+        let n = Vec3::new(0.8, 0.0, 0.6);
+        let corners = half.num_corners() as usize;
+        half.attributes_mut().insert(
+            crate::attribute::names::CUSTOM_NORMAL,
+            crate::attribute::Domain::Corner,
+            crate::attribute::AttrData::F32x3(std::sync::Arc::new(vec![n; corners])),
+        );
+        let out = mirror(&half, &MirrorParams::default());
+        let normals = out
+            .attributes()
+            .get_f32x3(crate::attribute::names::CUSTOM_NORMAL)
+            .unwrap();
+        assert!(normals[..corners].iter().all(|m| *m == n));
+        assert!(normals[corners..]
+            .iter()
+            .all(|m| *m == Vec3::new(-0.8, 0.0, 0.6)));
     }
 }

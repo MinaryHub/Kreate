@@ -1,4 +1,4 @@
-body Body features 3 volume 7.1040e-6 bounds [0.0000, 0.0000, 0.0000] [0.0400, 0.0200, 0.0100]
+body Body features 3 volume 7.0276e-6 bounds [0.0000, 0.0000, 0.0000] [0.0400, 0.0200, 0.0100]
 body Body.001 features 1 volume 8.2923e-4 bounds [-0.0900, -0.0900, -0.0000] [0.0900, 0.0900, 0.0350]
 sketch Sketch regions [7.8316e-5, 7.2168e-4]
   52 lines, constraints [fixed, horizontal, vertical, horizontal, vertical, distance=0.0400, distance=0.0200, circle]

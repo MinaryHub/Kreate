@@ -118,23 +118,9 @@ impl Room {
     /// Collects the channels and streams of participants waiting for the seed
     /// along with a copy-on-write snapshot of `doc` so encoding runs outside
     /// the room mutex.
-    fn take_pending_snapshot(&mut self) -> Option<PendingSnapshotJob> {
-        let waiting = std::mem::take(&mut self.pending);
-        if waiting.is_empty() {
-            return None;
-        }
-        let targets: Vec<_> = waiting
-            .into_iter()
-            .filter_map(|site| {
-                let m = self.peers.get(&site)?;
-                let s = m.stream.try_clone().ok()?;
-                Some((m.tx.clone(), s))
-            })
-            .collect();
-        if targets.is_empty() {
-            return None;
-        }
-        Some((self.doc.clone(), self.seq, targets))
+    /// Those who joined before there was a scene, to be sent it now.
+    fn take_pending(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.pending)
     }
 
     fn locks_frame(&self) -> Frame {
@@ -144,26 +130,48 @@ impl Room {
     }
 }
 
-type PendingSnapshotJob = (Document, u64, Vec<(SyncSender<Frame>, TcpStream)>);
+/// How often a scene is encoded again because it was edited meanwhile before
+/// the room is made to wait for it.
+const SNAPSHOT_TRIES: usize = 4;
 
-fn deliver_pending_snapshot(job: Option<PendingSnapshotJob>) {
-    let Some((doc, seq, targets)) = job else {
+/// Sends the room's scene whole to `sites`.
+///
+/// Encoded outside the room's mutex, so nobody else stalls on a large scene,
+/// but queued under it and only if the scene has not moved on: an edit made
+/// while encoding is queued to the same participants before the snapshot, and
+/// a snapshot older than it would put the scene back to before that edit.
+fn send_snapshot(room: &Mutex<Room>, sites: &[u16]) {
+    if sites.is_empty() {
         return;
-    };
-    let bytes = kreate_io::sync::encode_all(&doc).ok();
-    for (tx, stream) in targets {
-        match &bytes {
-            Some(b) => {
-                if let Err(TrySendError::Full(_)) =
-                    tx.try_send(Frame::with_body(Msg::Snapshot { seq }, b.clone()))
-                {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+    let lock = || room.lock().unwrap_or_else(|p| p.into_inner());
+    for left in (0..SNAPSHOT_TRIES).rev() {
+        let (doc, seq) = {
+            let room = lock();
+            (room.doc.clone(), room.seq)
+        };
+        let mut bytes = kreate_io::sync::encode_all(&doc);
+        let room = lock();
+        if room.seq != seq {
+            if left > 0 {
+                continue;
+            }
+            bytes = kreate_io::sync::encode_all(&room.doc);
+        }
+        for member in sites.iter().filter_map(|site| room.peers.get(site)) {
+            match &bytes {
+                Ok(b) => {
+                    member.send(Frame::with_body(Msg::Snapshot { seq: room.seq }, b.clone()));
+                }
+                Err(_) => {
+                    member.send(Frame::new(Msg::Refused {
+                        reason: "the session's scene could not be sent".into(),
+                    }));
+                    member.close();
                 }
             }
-            None => {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
         }
+        return;
     }
 }
 
@@ -509,7 +517,7 @@ fn serve(
         }
     };
 
-    let (site, join_snapshot) = {
+    let (site, wants_scene) = {
         let mut room = room_handle.lock().unwrap_or_else(|p| p.into_inner());
         if room.peers.len() >= config.max_peers {
             drop(room);
@@ -545,16 +553,12 @@ fn serve(
             seeded: !seeds,
             role,
         }));
-        let join_snapshot = if seeds {
+        if seeds {
             room.seeder = Some(site);
-            None
-        } else if room.seeded {
-            // Clone the CoW Document under the mutex and encode outside it.
-            Some((room.doc.clone(), room.seq))
-        } else {
+        } else if !room.seeded {
             room.pending.push(site);
-            None
-        };
+        }
+        let wants_scene = room.seeded;
         for (other, presence) in &room.looks {
             let _ = tx.try_send(Frame::new(Msg::Seen {
                 site: *other,
@@ -571,29 +575,17 @@ fn serve(
                 stream: stream.try_clone()?,
             },
         );
-        (site, join_snapshot)
+        (site, wants_scene)
     };
 
-    // Encode late-joiner snapshot outside the room mutex so other peers do not stall.
-    if let Some((doc_snap, seq)) = join_snapshot {
-        match kreate_io::sync::encode_all(&doc_snap) {
-            Ok(bytes) => {
-                let _ = tx.try_send(Frame::with_body(Msg::Snapshot { seq }, bytes));
-            }
-            Err(_) => {
-                let _ = tx.try_send(Frame::new(Msg::Refused {
-                    reason: "the session's scene could not be sent".into(),
-                }));
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            }
-        }
+    if wants_scene {
+        send_snapshot(&room_handle, &[site]);
     }
 
     let result = (|| -> io::Result<()> {
         loop {
             let frame = input.read_frame()?;
-            let mut pending_job = None;
-            let mut lock_rollback = None;
+            let mut send_scene_to = Vec::new();
             let mut persist_doc = None;
             {
                 let mut room = room_handle.lock().unwrap_or_else(|p| p.into_inner());
@@ -614,7 +606,7 @@ fn serve(
                             if let Some(me) = room.peers.get(&site) {
                                 me.send(Frame::new(Msg::Ack { seq }));
                             }
-                            lock_rollback = Some((room.doc.clone(), seq));
+                            send_scene_to.push(site);
                         } else {
                             // Kept only if it reads: a patch the relay cannot apply
                             // would be one the others cannot either. And the sender is
@@ -647,7 +639,7 @@ fn serve(
                                         ));
                                     }
                                 }
-                                pending_job = room.take_pending_snapshot();
+                                send_scene_to = room.take_pending();
                             } else {
                                 room.broadcast(
                                     &Frame::with_body(Msg::Applied { from: site, seq }, frame.body),
@@ -680,39 +672,34 @@ fn serve(
                     _ => {}
                 }
             }
-            if let Some((doc_snap, seq)) = lock_rollback {
-                if let Ok(bytes) = kreate_io::sync::encode_all(&doc_snap) {
-                    let _ = tx.try_send(Frame::with_body(Msg::Snapshot { seq }, bytes));
-                }
-            }
-            deliver_pending_snapshot(pending_job);
+            send_snapshot(&room_handle, &send_scene_to);
             if let (Some(dir), Some(doc_snap)) = (&config.state_dir, persist_doc) {
                 save_room_snapshot(dir, &room_name, &doc_snap);
             }
         }
     })();
 
-    let pending_job = {
+    let waiting = {
         let mut room = room_handle.lock().unwrap_or_else(|p| p.into_inner());
         room.peers.remove(&site);
         room.pending.retain(|s| *s != site);
-        let job = if room.seeder == Some(site) && !room.seeded {
+        let waiting = if room.seeder == Some(site) && !room.seeded {
             // Gone before its scene arrived: the room is seeded empty, and
             // those waiting start from that rather than waiting for ever.
             room.seeder = None;
             room.seeded = true;
-            room.take_pending_snapshot()
+            room.take_pending()
         } else {
-            None
+            Vec::new()
         };
         room.looks.remove(&site);
         room.locks.retain(|_, s| *s != site);
         room.broadcast(&Frame::new(Msg::Left { site }), None);
         let frame = room.locks_frame();
         room.broadcast(&frame, None);
-        job
+        waiting
     };
-    deliver_pending_snapshot(pending_job);
+    send_snapshot(&room_handle, &waiting);
     // An empty room's scene stays, so the last one out can come back to
     // it: a relay that forgot on every disconnect would lose work to a
     // dropped Wi-Fi.

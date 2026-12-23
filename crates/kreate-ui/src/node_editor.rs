@@ -1463,17 +1463,20 @@ fn control(
                     } else {
                         format!("{label}  ")
                     };
-                    let response = ui.add_sized(
-                        cell.size(),
-                        egui::DragValue::new(&mut v)
-                            .range(*min..=*max)
-                            // By the range, within what a hand can aim: an
-                            // open-ended value moved ten thousand a pixel.
-                            .speed((((*max - *min) / 200.0) as f64).clamp(0.001, 0.1))
-                            .max_decimals(3)
-                            .update_while_editing(false)
-                            .prefix(prefix),
+                    let drag = egui::DragValue::new(&mut v)
+                        .range(*min..=*max)
+                        // By the range, within what a hand can aim: an
+                        // open-ended value moved ten thousand a pixel.
+                        .speed((((*max - *min) / 200.0) as f64).clamp(0.001, 0.1))
+                        .max_decimals(3)
+                        .update_while_editing(false)
+                        .prefix(prefix);
+                    let drag = crate::property_editor::read_typed(
+                        ui,
+                        drag,
+                        crate::property_editor::parse_plain,
                     );
+                    let response = ui.add_sized(cell.size(), drag);
                     if response.changed() && v != *value {
                         out.push(NodeEdit::SetValue {
                             node: n as u32,

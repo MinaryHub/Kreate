@@ -702,6 +702,8 @@ struct ExtraView {
     /// Made since the scene's sky, materials and traced scene were last
     /// handed over: they are handed to it whole on the next lit frame.
     fresh: bool,
+    /// The images its solid modes hold: see `App::solid_images`.
+    solid_images: Vec<(kreate_scene::document::ImageId, u64)>,
 }
 
 impl Gfx {
@@ -854,7 +856,9 @@ struct App {
     )>,
     /// Structural snapshot captured at the end of a dry-run trial for 3D preview.
     ai_trial_after: Option<Document>,
-    /// `(before, after, currently_showing_after)` for live Before/After AI 3D preview.
+    /// `(before, after, currently_showing_after)` for live Before/After AI 3D
+    /// preview. While it is showing, `doc` is a picture and not the document:
+    /// see `leave_ai_preview`.
     ai_preview_docs: Option<(Document, Document, bool)>,
     /// The release the update check downloaded, once it has; said in the
     /// status bar, then forgotten. See `kreate::update`.
@@ -1320,9 +1324,12 @@ struct App {
     korchestra_synced: std::collections::BTreeSet<String>,
     /// Persistent background channel for KOrchestra sync/orphan results.
     korchestra_sync: (
-        std::sync::mpsc::Sender<kreate::korchestra::SyncReport>,
-        std::sync::mpsc::Receiver<kreate::korchestra::SyncReport>,
+        std::sync::mpsc::Sender<SentSync>,
+        std::sync::mpsc::Receiver<SentSync>,
     ),
+    /// Counts the documents this window has held, so what a thread began for
+    /// one is not taken for the next's.
+    doc_generation: u64,
 }
 
 impl App {
@@ -1532,6 +1539,7 @@ impl App {
             shown_title: String::new(),
             korchestra_synced: std::collections::BTreeSet::new(),
             korchestra_sync: std::sync::mpsc::channel(),
+            doc_generation: 0,
         }
     }
 
@@ -1542,6 +1550,7 @@ impl App {
     }
 
     fn run_op(&mut self, op_id: &str, mut params: PropertyMap) {
+        self.leave_ai_preview();
         // A new shape on the cursor lands inside whatever is already there —
         // on a new scene, inside the cube — and nothing seems to happen. Set
         // beside it instead, and said, when the spot is taken.
@@ -1827,6 +1836,7 @@ impl App {
     /// the interface's copy of the mode, the tooltips and a redraw. There were
     /// three callers before this and each remembered a different subset.
     fn set_mode(&mut self, mode: OpMode) {
+        self.leave_ai_preview();
         // The decision is `kreate::mode::plan`, where it can be tested: this
         // function needs a window, a GPU and an event loop, so nothing written
         // inside it can be. A sweep proved the point — the guard that used to
@@ -3503,16 +3513,14 @@ impl App {
         // pressed the key — and adopting the handle is what makes that sync find
         // nothing to do, which is in turn what lets the preview survive it.
         //
-        // Refused rather than forced if the topology moved: `update_positions`
-        // has no size check of its own, and a mismatch would write past the end
-        // of a buffer.
+        // Refused rather than forced if the topology moved, or if the vertices
+        // now split another way: the frame then goes through the document.
         if !stale.only_positions_differ(&doc_mesh) && !Arc::ptr_eq(&stale, &doc_mesh) {
             return;
         }
-        if cpu.positions.len() as u32 != gpu_mesh.render_verts {
+        if !gpu_mesh.update_positions(&gfx.gpu.queue, &cpu) {
             return;
         }
-        gpu_mesh.update_positions(&gfx.gpu.queue, &cpu);
         *held = doc_mesh.clone();
 
         let mut encoder = gfx
@@ -4146,8 +4154,7 @@ impl App {
         let Some(ndc) = self.cursor_ndc() else { return };
         let aspect = self.viewport_aspect();
         self.evaluate_scene();
-        let eye = self.camera.eye();
-        let dir = self.camera.ray_direction(ndc, aspect).as_dvec3();
+        let (eye, dir) = self.camera.ray(ndc, aspect);
         let hit = self
             .pick
             .raycast_ndc(&self.doc, &self.evaluated, &self.camera, ndc, aspect);
@@ -4217,8 +4224,7 @@ impl App {
         let at = match hit {
             Some(hit) => hit.point,
             None => {
-                let eye = self.camera.eye();
-                let dir = self.camera.ray_direction(ndc, aspect).as_dvec3();
+                let (eye, dir) = self.camera.ray(ndc, aspect);
                 let normal = self.camera.forward();
                 let denom = dir.dot(normal);
                 if denom.abs() < 1e-9 {
@@ -5486,6 +5492,18 @@ impl App {
         &mut self,
         selected_only: bool,
     ) -> Vec<(String, Arc<MeshData>, glam::DAffine3)> {
+        self.shown_meshes(selected_only)
+            .into_iter()
+            .filter_map(|(id, mesh)| {
+                let name = self.doc.object(id)?.name.clone();
+                Some((name, mesh, self.doc.world_transform(id)))
+            })
+            .collect()
+    }
+
+    /// The meshes an export writes, each as it looks and whole where the
+    /// section view cuts it.
+    fn shown_meshes(&mut self, selected_only: bool) -> Vec<(ObjectId, Arc<MeshData>)> {
         self.evaluated = self.modifiers.evaluate_scene(&self.doc, &self.eval_ctx());
         self.evaluated
             .iter()
@@ -5497,17 +5515,13 @@ impl App {
                 }
             })
             .filter_map(|(id, mesh)| {
-                let object = self.doc.object(*id)?;
                 let whole = self
                     .sectioned
                     .iter()
                     .find(|(_, _, out)| Arc::ptr_eq(out, mesh))
                     .map(|(input, _, _)| input.clone())
                     .unwrap_or_else(|| mesh.clone());
-                if whole.is_empty() {
-                    return None;
-                }
-                Some((object.name.clone(), whole, self.doc.world_transform(*id)))
+                (!whole.is_empty()).then_some((*id, whole))
             })
             .collect()
     }
@@ -6350,11 +6364,7 @@ impl App {
         };
         tool.hover = caught.or_else(|| {
             let ndc = self.cursor_ndc()?;
-            let eye = self.camera.eye();
-            let dir = self
-                .camera
-                .ray_direction(ndc, self.viewport_aspect())
-                .as_dvec3();
+            let (eye, dir) = self.camera.ray(ndc, self.viewport_aspect());
             let n = self.camera.forward();
             let through = tool.points.last().copied().unwrap_or(self.doc.cursor);
             let denom = dir.dot(n);
@@ -6454,21 +6464,7 @@ impl App {
     /// The ray under the pointer: from the eye in perspective, from the view's
     /// plane straight on in orthographic.
     fn cursor_ray(&self) -> Option<(DVec3, DVec3)> {
-        let ndc = self.cursor_ndc()?;
-        let aspect = self.viewport_aspect();
-        match self.camera.projection {
-            kreate_render::Projection::Perspective => {
-                let d = self.camera.ray_direction(ndc, aspect);
-                Some((self.camera.eye(), d.as_dvec3().normalize()))
-            }
-            kreate_render::Projection::Orthographic => {
-                let h = self.camera.ortho_height() * 0.5;
-                let origin = self.camera.eye()
-                    + self.camera.right() * (ndc.x as f64 * h * aspect)
-                    + self.camera.up() * (ndc.y as f64 * h);
-                Some((origin, self.camera.forward()))
-            }
-        }
+        Some(self.camera.ray(self.cursor_ndc()?, self.viewport_aspect()))
     }
 
     /// What of the active curve is under the pointer: its spline, point,
@@ -7142,12 +7138,7 @@ impl App {
     /// undone by the next move, its step left in the history and the
     /// assistant told it had worked. They wait for the gesture to end.
     fn serve_arrivals(&mut self) {
-        let busy = self.gesture.is_some()
-            || self.uv_gesture.is_some()
-            || self.sketch_drag_session.is_some()
-            || self.curve_drag.is_some()
-            || self.paint_stroke.is_some()
-            || self.sculpt_stroke.is_some();
+        let busy = self.mid_gesture();
         self.arrivals_waiting = busy;
         if busy {
             return;
@@ -10263,6 +10254,9 @@ impl App {
         if self.redraw.0 & changed != 0 {
             if let Some(gfx) = self.gfx.as_mut() {
                 gfx.viewport.restart_accumulation();
+                for v in gfx.extra.values_mut() {
+                    v.viewport.restart_accumulation();
+                }
             }
         }
     }
@@ -10287,6 +10281,20 @@ impl App {
                 }
             }
             last = Some(command.clone());
+            // Looking round a proposal keeps it up; anything else is about
+            // the document. `Dispatch` decides for itself, by its action.
+            if !matches!(
+                command,
+                Command::SetShading(_)
+                    | Command::SnapToAxis(_)
+                    | Command::OrbitBy { .. }
+                    | Command::PanBy { .. }
+                    | Command::ZoomBy { .. }
+                    | Command::FrameSelection
+                    | Command::Dispatch { .. }
+            ) {
+                self.leave_ai_preview();
+            }
             match command {
                 // A boolean from a menu or the ribbon is chosen in the
                 // viewport, as Fusion's Combine is; a script's runs as given.
@@ -10508,16 +10516,22 @@ impl App {
                     material,
                     kynex_template,
                 } => {
-                    if let Some(id) = shell::object_from_key(&self.doc, object_key) {
-                        if let Some(obj) = self.doc.object_mut(id) {
-                            obj.entity_uid = entity_uid;
-                            obj.engineering_kind = engineering_kind;
-                            obj.engineering_props.stroke_mm = stroke_mm;
-                            obj.engineering_props.power_kw = power_kw;
-                            obj.engineering_props.material = material;
-                            obj.engineering_props.kynex_template = kynex_template;
-                        }
-                        self.redraw.set(RedrawReason::UI);
+                    let uid = shell::object_from_key(&self.doc, object_key)
+                        .and_then(|id| self.doc.object_uid(id));
+                    if let Some(uid) = uid {
+                        let text = |s: Option<String>| PropertyValue::Text(s.unwrap_or_default());
+                        self.run_op_with(
+                            "object.set_engineering",
+                            &[
+                                ("uid", PropertyValue::Text(uid.raw().to_string())),
+                                ("entity_uid", text(entity_uid)),
+                                ("kind", text(engineering_kind)),
+                                ("stroke_mm", PropertyValue::Float(stroke_mm.unwrap_or(0.0))),
+                                ("power_kw", PropertyValue::Float(power_kw.unwrap_or(0.0))),
+                                ("material", text(material)),
+                                ("kynex_template", text(kynex_template)),
+                            ],
+                        );
                     }
                 }
                 Command::ContactSend {
@@ -10753,6 +10767,8 @@ impl App {
                         // without a word reads as one that was ignored.
                         Err(e) => self.status(&e.to_string()),
                     }
+                    // Adjusting undoes the step and runs it again.
+                    self.collab_after_undo();
                 }
                 Command::SetShading(mode) => {
                     if let Some(gfx) = self.gfx.as_mut() {
@@ -11136,6 +11152,8 @@ impl App {
             return;
         }
         self.quitting = true;
+        // A video without its index does not play: closed with what it has.
+        self.finish_render_job("render stopped");
         // Out of a shared session first, so the others see the leaving now
         // rather than when the connection times out.
         self.collab_leave_quietly();
@@ -11364,6 +11382,7 @@ impl App {
             name.push(".kreate");
             std::path::PathBuf::from(name)
         };
+        self.leave_ai_preview();
         kreate::korchestra::ensure_entity_uids(&mut self.doc);
         self.file.set_view(&self.camera);
         match self.file.save(&path, &self.doc) {
@@ -11428,9 +11447,10 @@ impl App {
         let wake = self.import_wake.clone();
         let syncing = self.ui.catalog.get("korchestra-status-syncing");
         self.ui.korchestra_status = Some(syncing);
+        let generation = self.doc_generation;
         std::thread::spawn(move || {
             let report = kreate::korchestra::push_mech_sync(&cfg, &items, &orphans, orphan_reason);
-            let _ = tx.send(report);
+            let _ = tx.send((generation, report));
             if let Some(wake) = wake {
                 wake();
             }
@@ -11462,11 +11482,14 @@ impl App {
 
     /// Drains finished background KOrchestra sync reports and updates UI state.
     fn poll_korchestra_sync(&mut self) {
-        while let Ok(report) = self.korchestra_sync.1.try_recv() {
-            for uid in &report.patched {
+        while let Ok((generation, report)) = self.korchestra_sync.1.try_recv() {
+            // Another document's parts, taken for this one's, are parts this
+            // one is missing: the next sync reported them all as deleted.
+            let ours = generation == self.doc_generation;
+            for uid in report.patched.iter().filter(|_| ours) {
                 self.korchestra_synced.insert(uid.clone());
             }
-            for uid in &report.orphaned {
+            for uid in report.orphaned.iter().filter(|_| ours) {
                 self.korchestra_synced.remove(uid);
                 if let Some(state) = self.ui.twin_states.get_mut(uid) {
                     state.orphaned = true;
@@ -11600,12 +11623,14 @@ impl App {
                 let drop_world = if let Some(h) = &hit {
                     h.point
                 } else if let Some(n) = ndc {
-                    let eye = self.camera.eye();
-                    let dir = self.camera.ray_direction(n, aspect).as_dvec3();
+                    let (from, dir) = self.camera.ray(n, aspect);
                     if dir.z.abs() > 1e-4 {
-                        let t = -eye.z / dir.z;
-                        if t > 0.0 && t < 500.0 {
-                            eye + dir * t
+                        let t = -from.z / dir.z;
+                        let at = from + dir * t;
+                        // Far from the eye rather than along the ray: an
+                        // orthographic ray starts well behind it.
+                        if t > 0.0 && at.distance(self.camera.eye()) < 500.0 {
+                            at
                         } else {
                             self.camera.pivot
                         }
@@ -12106,7 +12131,15 @@ impl App {
                     .file_stem()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "robot".into());
-                let robot = kreate_io::urdf::write_urdf(&self.doc, &name);
+                // As it looks, hidden collision shapes with it.
+                let ctx = self.eval_ctx();
+                let looks = kreate_io::evaluate::evaluated_robot(
+                    &self.doc,
+                    &mut self.modifiers,
+                    &ctx,
+                    selected_only.then_some(self.doc.selection.objects.as_slice()),
+                );
+                let robot = kreate_io::urdf::write_urdf(&looks, &name);
                 notes.extend(robot.notes);
                 match write_beside(path, &robot.files) {
                     Ok(()) => Ok(robot.urdf.into_bytes()),
@@ -12133,8 +12166,8 @@ impl App {
                 }
             }
             "obj" => {
-                let parts = self.printable_parts_filtered(selected_only);
-                if parts.is_empty() {
+                let shown = self.shown_meshes(selected_only);
+                if shown.is_empty() {
                     Err("there is no geometry to write".to_string())
                 } else {
                     if !scene.lights.is_empty() {
@@ -12142,24 +12175,29 @@ impl App {
                             what: "obj holds no lights or cameras".to_string(),
                         });
                     }
-                    let baked: Vec<(String, MeshData)> = parts
-                        .iter()
-                        .map(|(name, mesh, world)| {
-                            let mut m = MeshData::clone(mesh);
-                            for p in m.positions_mut() {
-                                let wp = world.transform_point3(p.as_dvec3());
-                                *p = glam::Vec3::new(wp.x as f32, wp.y as f32, wp.z as f32);
-                            }
-                            (name.clone(), m)
-                        })
-                        .collect();
-                    let baked_refs: Vec<(String, &MeshData)> =
-                        baked.iter().map(|(n, m)| (n.clone(), m)).collect();
                     let opts = ObjOptions {
                         unit_scale: metres_per_unit.max(1e-9) as f32,
                         ..ObjOptions::default()
                     };
-                    Ok(kreate_io::write_obj(&baked_refs, opts).into_bytes())
+                    let stem = path
+                        .file_stem()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "scene".into());
+                    // Numbered by the document's order of materials, which
+                    // the scene written from it keeps.
+                    let parts = kreate_io::obj::parts_of(&self.doc, &shown);
+                    let package = kreate_io::write_obj_package(
+                        &parts,
+                        &scene.materials,
+                        &scene.images,
+                        &stem,
+                        opts,
+                    );
+                    notes.extend(package.notes);
+                    match write_beside(path, &package.files) {
+                        Ok(()) => Ok(package.text.into_bytes()),
+                        Err(e) => Err(e),
+                    }
                 }
             }
             _ => {
@@ -12321,6 +12359,7 @@ impl App {
             path: path.to_path_buf(),
             started: Instant::now(),
             opening,
+            over: (self.doc_generation, self.doc.version()),
             progress: progress.clone(),
         });
         self.redraw.set(RedrawReason::UI);
@@ -12328,10 +12367,13 @@ impl App {
         let path = path.to_path_buf();
         std::thread::spawn(move || {
             let result = match kreate_io::scene_file::read_scene_file_with(&path, &progress) {
-                Ok((document, _)) => {
+                Ok((document, notes)) => {
+                    for note in &notes {
+                        tracing::info!(?note, "import note");
+                    }
                     let bounds = document.world_bounds();
                     kreate_io::scene_file::prepare(&path, document);
-                    Ok((path, bounds, opening))
+                    Ok((path, bounds, opening, notes.len()))
                 }
                 Err(why) => Err((
                     path.clone(),
@@ -12360,22 +12402,34 @@ impl App {
         }
         for result in ready {
             let path = match &result {
-                Ok((path, _, _)) | Err((path, _)) => path.clone(),
+                Ok((path, ..)) | Err((path, _)) => path.clone(),
             };
-            if let Some(at) = self.importing.iter().position(|i| i.path == path) {
-                self.importing.remove(at);
-            }
+            let read = self
+                .importing
+                .iter()
+                .position(|i| i.path == path)
+                .map(|at| self.importing.remove(at));
             self.publish_imports();
+            // Asked about when the reading began, which can be minutes ago:
+            // what was done meanwhile went without a word.
+            let edited_since =
+                read.is_some_and(|i| i.over != (self.doc_generation, self.doc.version()));
             match result {
-                Ok((path, _, true)) => match kreate_io::scene_file::take(&path) {
+                Ok((path, _, true, notes)) => match kreate_io::scene_file::take(&path) {
+                    Ok(_)
+                        if edited_since
+                            && !self.confirm_discarding_changes("unsaved-what-open") =>
+                    {
+                        self.status(&format!("{} was not opened", path.display()));
+                    }
                     Ok(document) => {
                         self.adopt((*document).clone());
                         self.file = DocumentFile::new();
-                        self.status(&format!("opened {}", path.display()));
+                        self.status(&format!("opened {}{}", path.display(), noted(notes)));
                     }
                     Err(why) => self.status(&format!("cannot open {}: {why}", path.display())),
                 },
-                Ok((path, bounds, false)) => {
+                Ok((path, bounds, false, notes)) => {
                     let mut wish = self.import_wishes.remove(&path).unwrap_or_default();
                     let mut params = PropertyMap::new();
                     params.set("path", PropertyValue::Text(path.display().to_string()));
@@ -12418,7 +12472,7 @@ impl App {
                             self.frame_selected();
                         }
                     }
-                    self.status(&format!("added {}", path.display()));
+                    self.status(&format!("added {}{}", path.display(), noted(notes)));
                 }
                 Err((path, why)) => {
                     if let Some(mut wish) = self.import_wishes.remove(&path) {
@@ -12939,6 +12993,30 @@ impl App {
         self.cancel_curve_drag();
         self.sketch_drag_session = None;
         self.sketching = Default::default();
+        // So were a render, which put its camera and frame back into the new
+        // one, and a bake, whose result landed on it as a step.
+        self.finish_render_job("render stopped");
+        self.finish_bridge_render();
+        if let Some(job) = self.bake_job.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        // And what an assistant proposed or did there: its steps count in a
+        // history that is going, and Revert took back that many of the new
+        // document's.
+        self.ai_preview_docs = None;
+        self.ai_trial_after = None;
+        self.ui.ai_pending = None;
+        self.ui.ai_pending_decision = None;
+        self.chat_turns.clear();
+        for m in &mut self.ui.chat_log {
+            if matches!(m.role, kreate_ui::chat::ChatRole::Turn(_)) {
+                m.role = kreate_ui::chat::ChatRole::Note;
+            }
+        }
+        if let Some((cursor, _)) = &mut self.ai_mark {
+            *cursor = 0;
+        }
+        self.doc_generation += 1;
         self.doc = document;
         self.seed_korchestra_synced();
         // Local view named objects of the scene that went; in the new one the
@@ -12990,7 +13068,10 @@ impl App {
         // The view goes with an autosave too, so a recovered document opens
         // where it was being looked at.
         self.file.set_view(&self.camera);
-        self.file.maybe_autosave(&self.doc);
+        // Not a proposal being shown: a crash would recover it as the work.
+        if !self.ai_preview_shown() {
+            self.file.maybe_autosave(&self.doc);
+        }
         if let Some(err) = self.file.take_autosave_error() {
             self.ui.autosave_error = Some(err.clone());
             self.status(&format!("autosave failed: {err}"));
@@ -13010,6 +13091,7 @@ impl App {
     /// The keyboard route to the adjust panel. It needs no per-operator support:
     /// restore, then run again with edited values — the same path redo takes.
     fn adjust_last(&mut self, factor: f64) {
+        self.leave_ai_preview();
         let Some(entry) = self.history.last() else {
             println!("  nothing to adjust");
             return;
@@ -13060,9 +13142,11 @@ impl App {
             Ok(false) => {}
             Err(e) => println!("  adjust failed: {e}"),
         }
+        self.collab_after_undo();
     }
 
     fn undo(&mut self) {
+        self.leave_ai_preview();
         self.forget_sketch_picks();
         if self.history.undo(&mut self.doc) {
             self.collab_after_undo();
@@ -13074,6 +13158,7 @@ impl App {
     }
 
     fn redo(&mut self) {
+        self.leave_ai_preview();
         self.forget_sketch_picks();
         match self
             .history
@@ -13095,7 +13180,15 @@ impl App {
 
     /// Frames the whole scene, gliding to it or jumping.
     fn frame_all_with(&mut self, animate: bool) {
-        let bounds = self.doc.world_bounds();
+        // And what is drawn: a body's own mesh is empty, and a scene of nothing
+        // but bodies was framed by its lamp.
+        self.evaluate_scene();
+        let bounds = self
+            .mesh_boxes()
+            .into_iter()
+            .fold(self.doc.world_bounds(), |b, (lo, hi)| {
+                b.extend(lo.as_vec3()).extend(hi.as_vec3())
+            });
         if bounds.is_empty() {
             return;
         }
@@ -13515,27 +13608,31 @@ impl App {
                 }
             }
             let cpu = RenderMeshCpu::extract(mesh);
-            if cpu.positions.len() as u32 == gpu_mesh.render_verts {
-                gpu_mesh.update_positions(&gfx.gpu.queue, &cpu);
+            if gpu_mesh.update_positions(&gfx.gpu.queue, &cpu) {
                 gpu_mesh.refresh_edge_topology(&cpu);
-                *held = mesh.clone();
-                // First interactive frame for this mesh: arm GPU Reshape for
-                // all subsequent drag/stroke frames.
-                if interactive_reshape
-                    && gfx.reshape_views.len() < MAX_RESHAPE_VIEWS
-                    && !gfx.reshape_views.iter().any(|v| Arc::ptr_eq(&v.held, held))
-                {
-                    if let Some(reshape) =
-                        kreate_render::Reshape::new(&gfx.gpu.device, &gfx.deformer, gpu_mesh, &cpu)
-                    {
-                        gfx.reshape_views.push(SculptView {
-                            held: mesh.clone(),
-                            reshape,
-                        });
-                    }
-                }
             } else {
-                old[*slot] = None;
+                // The move made or unmade a crease, so the vertices split
+                // another way. Uploaded again in its own slot, as above: a
+                // dropped slot is not among this plan's uploads, and the
+                // object would be gone from this frame.
+                let color = gpu_mesh.color;
+                *gpu_mesh = GpuMesh::upload(&gfx.gpu.device, &gfx.viewport.layouts, &cpu, color);
+            }
+            *held = mesh.clone();
+            // First interactive frame for this mesh: arm GPU Reshape for
+            // all subsequent drag/stroke frames.
+            if interactive_reshape
+                && gfx.reshape_views.len() < MAX_RESHAPE_VIEWS
+                && !gfx.reshape_views.iter().any(|v| Arc::ptr_eq(&v.held, held))
+            {
+                if let Some(reshape) =
+                    kreate_render::Reshape::new(&gfx.gpu.device, &gfx.deformer, gpu_mesh, &cpu)
+                {
+                    gfx.reshape_views.push(SculptView {
+                        held: mesh.clone(),
+                        reshape,
+                    });
+                }
             }
         }
         if let Some(encoder) = reshaped {
@@ -13936,6 +14033,7 @@ impl App {
                     rect_px: (0.0, 0.0, 0.0, 0.0),
                     size,
                     fresh: true,
+                    solid_images: Vec::new(),
                 }
             });
             view.rect_px = (
@@ -14625,8 +14723,7 @@ impl App {
             // The pointer on the plane through where it took hold, facing the view.
             if let Some(ndc) = self.cursor_ndc() {
                 let aspect = self.viewport_aspect();
-                let eye = self.camera.eye();
-                let dir = self.camera.ray_direction(ndc, aspect).as_dvec3();
+                let (eye, dir) = self.camera.ray(ndc, aspect);
                 let n = self.camera.forward();
                 let denom = dir.dot(n);
                 if denom.abs() > 1e-9 {
@@ -14639,8 +14736,7 @@ impl App {
             // plane through the last dab, facing the view.
             self.cursor_ndc().and_then(|ndc| {
                 let aspect = self.viewport_aspect();
-                let eye = self.camera.eye();
-                let dir = self.camera.ray_direction(ndc, aspect).as_dvec3();
+                let (eye, dir) = self.camera.ray(ndc, aspect);
                 let n = self.camera.forward();
                 let denom = dir.dot(n);
                 (denom.abs() > 1e-9).then(|| eye + dir * ((last - eye).dot(n) / denom))
@@ -17191,7 +17287,11 @@ impl App {
             .iter()
             .filter_map(|i| Some((*i, self.doc.image(*i)?.revision())))
             .collect();
-        if (textured || !images.is_empty()) && want != self.solid_images {
+        // Every view keeps its own copy, so one opened since the images last
+        // changed is still without them.
+        let wanting =
+            want != self.solid_images || gfx.extra.values().any(|v| v.solid_images != want);
+        if (textured || !images.is_empty()) && wanting {
             let pixels: Vec<(u32, u32, Vec<u8>)> = images
                 .iter()
                 .filter_map(|i| self.doc.image(*i))
@@ -17211,8 +17311,15 @@ impl App {
                     pixels: p,
                 })
                 .collect();
-            gfx.viewport
-                .set_solid_images(&gfx.gpu.device, &gfx.gpu.queue, &sources);
+            if want != self.solid_images {
+                gfx.viewport
+                    .set_solid_images(&gfx.gpu.device, &gfx.gpu.queue, &sources);
+            }
+            for v in gfx.extra.values_mut().filter(|v| v.solid_images != want) {
+                v.viewport
+                    .set_solid_images(&gfx.gpu.device, &gfx.gpu.queue, &sources);
+                v.solid_images = want.clone();
+            }
             self.solid_images = want;
         }
         // A boolean's cutter is drawn as edges, or it would cover the very
@@ -17311,6 +17418,7 @@ impl App {
         // thing: sculpt and weight-paint modes will also be editing a mesh
         // and will also not want element dots.
         gfx.viewport.show_elements = self.op_ctx.mode.shows_elements() && !self.rendering_still;
+        gfx.viewport.needs_pick_depth = !self.rendering_still;
         // A tolerance chosen in pixels is a tolerance chosen for one screen
         // density; without this, picking on a high-density display is a third as
         // forgiving as it was designed to be.
@@ -18006,7 +18114,11 @@ impl App {
             kreate::glyphs::markers_only(&self.doc, shown, local.as_deref())
         };
         if !self.rendering_still {
-            marker_lines.extend(collab::peer_lines(self.session.as_ref(), &self.doc));
+            marker_lines.extend(collab::peer_lines(
+                self.session.as_ref(),
+                &self.doc,
+                &self.evaluated,
+            ));
         }
         gfx.viewport.set_markers(
             &gfx.gpu.device,
@@ -18038,7 +18150,6 @@ impl App {
                     min: track.bounds.min.as_dvec3(),
                     max: track.bounds.max.as_dvec3(),
                     smoke_color: d.smoke_color.as_vec3().to_array(),
-                    key: std::sync::Arc::as_ptr(&at.smoke) as *const u8 as usize,
                     detail: d.detail as f32,
                     time: (now / self.doc.playback.fps.max(1.0)) as f32,
                 })
@@ -18113,6 +18224,8 @@ impl App {
             v.show_ground_shadow = main.show_ground_shadow;
             v.show_wireframe = main.show_wireframe;
             v.show_elements = main.show_elements;
+            // Clicks are read from the first one's ids alone.
+            v.needs_pick_depth = false;
             v.show_outline = main.show_outline;
             v.xray = main.xray;
             v.face_orientation = main.face_orientation;
@@ -18731,6 +18844,9 @@ impl App {
     }
 
     fn dispatch_action(&mut self, action: &Action) {
+        if !action.op_id.starts_with("view.") {
+            self.leave_ai_preview();
+        }
         match action.op_id.as_str() {
             // The three transforms start a gesture rather than running an
             // operator. The keymap still names the fixed-step operator ids, so a
@@ -19302,15 +19418,16 @@ impl App {
             }
             "app.rename" => {
                 // The active object's name, in a field under the pointer.
-                let name = self
+                let named = self
                     .doc
                     .selection
                     .active
                     .and_then(|a| self.doc.object(a))
-                    .map(|o| o.name.clone());
-                if let (Some(name), Some((x, y))) = (name, self.input.cursor) {
+                    .map(|o| (o.uid, o.name.clone()));
+                if let (Some((uid, name)), Some((x, y))) = (named, self.input.cursor) {
                     let scale = self.egui_ctx.pixels_per_point().max(0.01);
-                    self.ui.rename = Some((egui::pos2(x as f32 / scale, y as f32 / scale), name));
+                    let at = egui::pos2(x as f32 / scale, y as f32 / scale);
+                    self.ui.rename = Some((at, uid, name));
                     self.redraw.set(RedrawReason::UI);
                 }
             }
@@ -19962,7 +20079,21 @@ struct ChatTurn {
 /// A read finished: the file, what it holds the room of, and whether it
 /// replaces the document (Open) rather than joining it (Import).
 type ImportReady =
-    Result<(std::path::PathBuf, kreate_math::Aabb, bool), (std::path::PathBuf, String)>;
+    Result<(std::path::PathBuf, kreate_math::Aabb, bool, usize), (std::path::PathBuf, String)>;
+
+/// That a file did not come through whole, for the end of the line that says
+/// it came: which picture was missing, which names were unreadable, is said
+/// in the log.
+fn noted(notes: usize) -> String {
+    match notes {
+        0 => String::new(),
+        n => format!(" ({n} notes in the log)"),
+    }
+}
+
+/// A finished KOrchestra sync, with the [`App::doc_generation`] it was sent
+/// for.
+type SentSync = (u64, kreate::korchestra::SyncReport);
 
 /// A scene file being read on a thread of its own.
 struct Importing {
@@ -19970,6 +20101,8 @@ struct Importing {
     path: std::path::PathBuf,
     started: Instant,
     opening: bool,
+    /// The document and version it was asked for over.
+    over: (u64, u64),
     progress: std::sync::Arc<kreate_io::scene_file::ReadProgress>,
 }
 
@@ -20391,6 +20524,14 @@ impl ApplicationHandler for App {
                 self.mouse_seen();
                 self.flush_coalesced_pointer();
                 let pressed = state == ElementState::Pressed;
+                // A press on a proposal is on what is not there yet.
+                if pressed
+                    && button == MouseButton::Left
+                    && self.ai_preview_shown()
+                    && self.press_belongs_to_viewport()
+                {
+                    self.leave_ai_preview();
+                }
                 let slot = match button {
                     MouseButton::Left => Some(0),
                     MouseButton::Middle => Some(1),
@@ -23731,6 +23872,98 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
         assert_eq!(app.doc.objects().count(), 1);
     }
 
+    /// A proposal on show is a picture: the next edit is made to the
+    /// document itself, and lands in it.
+    #[test]
+    fn an_edit_during_a_preview_is_made_to_the_document() {
+        let mut app = app();
+        app.ui.chat_approve = true;
+        app.run_op("object.add_primitive", two_metre_cube());
+        let add =
+            serde_json::json!({ "script": "kreate.ops.object.add_primitive(shape=\"cube\")" });
+        app.bridge_call("run", &add).unwrap();
+        app.ui.ai_pending.as_mut().unwrap().previewing = true;
+        app.settle_ai_pending();
+        assert_eq!(app.doc.object_count(), 2);
+        let shown = app.doc.version();
+
+        app.run_op("object.add_primitive", two_metre_cube());
+        app.settle_ai_pending();
+        assert_eq!(app.doc.object_count(), 2, "the first cube and the new one");
+        assert!(!app.ui.ai_pending.as_ref().unwrap().previewing);
+        assert!(app.doc.version() > shown, "the caches see it change back");
+        app.undo();
+        assert_eq!(app.doc.object_count(), 1);
+        app.redo();
+
+        // Shown again, it is the proposal on the document as it is now.
+        app.ui.ai_pending.as_mut().unwrap().previewing = true;
+        app.settle_ai_pending();
+        assert_eq!(app.doc.object_count(), 3);
+        app.ui.ai_pending_decision = Some(false);
+        app.settle_ai_pending();
+        assert_eq!(app.doc.object_count(), 2);
+        app.undo();
+        app.undo();
+        assert_eq!(app.doc.object_count(), 0);
+    }
+
+    /// What an assistant proposed and did belongs to the document it was in:
+    /// Revert under an old answer took steps back in the one opened since.
+    #[test]
+    fn another_document_leaves_the_last_one_s_answers_behind() {
+        let mut app = app();
+        app.ui.chat_approve = true;
+        let add =
+            serde_json::json!({ "script": "kreate.ops.object.add_primitive(shape=\"cube\")" });
+        app.bridge_call("run", &add).unwrap();
+        app.chat_turns.push(ChatTurn {
+            start: 0,
+            objects: Default::default(),
+            end: Some(1),
+        });
+        app.ui.chat_log.push(kreate_ui::chat::ChatMessage {
+            role: kreate_ui::chat::ChatRole::Turn(0),
+            text: String::new(),
+        });
+        app.ai_mark = Some((7, app.scene_snapshot()));
+        app.adopt(Document::new());
+        assert!(app.ui.ai_pending.is_none() && app.ai_preview_docs.is_none());
+        assert!(app.chat_turns.is_empty());
+        assert!(!app
+            .ui
+            .chat_log
+            .iter()
+            .any(|m| matches!(m.role, kreate_ui::chat::ChatRole::Turn(_))));
+        app.run_op("object.add_primitive", two_metre_cube());
+        let since = app.user_changes_since_mark().expect("a change");
+        assert!(since.get("undone").is_none(), "{since}");
+    }
+
+    /// A sync that ends after another document was opened says nothing about
+    /// that one's parts.
+    #[test]
+    fn a_sync_of_the_last_document_is_not_taken_for_this_one_s() {
+        let mut app = app();
+        let report = || kreate::korchestra::SyncReport {
+            patched: vec!["M-1".into()],
+            ..Default::default()
+        };
+        app.korchestra_sync
+            .0
+            .send((app.doc_generation, report()))
+            .unwrap();
+        app.poll_korchestra_sync();
+        assert!(app.korchestra_synced.contains("M-1"));
+        app.adopt(Document::new());
+        app.korchestra_sync
+            .0
+            .send((app.doc_generation - 1, report()))
+            .unwrap();
+        app.poll_korchestra_sync();
+        assert!(app.korchestra_synced.is_empty());
+    }
+
     /// What the person did between an assistant's calls is said with the
     /// next answer; with nothing done, nothing is said.
     #[test]
@@ -23958,6 +24191,37 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
             serde_json::json!({}),
         );
         assert_eq!(app.doc.objects().count(), objects + 1);
+    }
+
+    /// A body's own mesh is empty: asked how big it is, and framed, it goes
+    /// by the shape its features make.
+    #[test]
+    fn a_body_has_the_size_and_the_place_it_is_drawn_with() {
+        let mut app = app();
+        let out = app
+            .bridge_call(
+                "run",
+                &serde_json::json!({ "script": "kreate.ops.sketch.new()\n\
+                    kreate.ops.sketch.rectangle(a=(1, 0, 0), b=(1.1, 0.06, 0))\n\
+                    kreate.ops.feature.extrude(seeds=[1.05, 0.03], distance=0.02)" }),
+            )
+            .unwrap();
+        for line in out["lines"].as_array().unwrap() {
+            assert_eq!(line["ok"], true, "{line}");
+        }
+        let (id, _) = app
+            .doc
+            .objects()
+            .find(|(_, o)| !o.features.is_empty())
+            .expect("a body");
+        let (lo, hi) = app.doc.object_world_bounds(id).expect("a box");
+        assert!(
+            (hi - lo).abs_diff_eq(DVec3::new(0.1, 0.06, 0.02), 1e-6),
+            "{lo} {hi}"
+        );
+        // Between the sketch's origin and the body's far side.
+        app.frame_all_with(false);
+        assert!(app.camera.pivot.x > 0.5, "{}", app.camera.pivot);
     }
 
     /// The scene says a body's design history — its features with what

@@ -112,7 +112,17 @@ impl SoftSim {
             }
         }
         let soft = settings.kind == SoftKind::Soft;
-        let centre = x.iter().copied().sum::<DVec3>() / n.max(1) as f64;
+        // Of what is free to move, as `match_shape` measures it each step: a
+        // centre that counted the pinned too was off from that one while the
+        // body was still at rest, and it stretched away from its pins.
+        let free = pinned.iter().filter(|p| !**p).count();
+        let centre = x
+            .iter()
+            .zip(&pinned)
+            .filter(|(_, p)| !**p || free == 0)
+            .map(|(p, _)| *p)
+            .sum::<DVec3>()
+            / if free == 0 { n.max(1) } else { free } as f64;
         let mut sim = Self {
             offsets: x.iter().map(|p| *p - centre).collect(),
             prev: x.clone(),
@@ -439,6 +449,35 @@ mod tests {
             if r.y > 0.99 {
                 assert!(p.distance(*r) < 1e-9, "a pinned vertex stays");
             }
+        }
+    }
+
+    #[test]
+    fn a_soft_body_at_rest_on_its_pins_stays_as_it_is() {
+        let mut mesh = kreate_mesh::primitives::cube(1.0);
+        let w: Vec<f32> = mesh
+            .positions()
+            .iter()
+            .map(|p| if p.z < 0.0 { 1.0 } else { 0.0 })
+            .collect();
+        mesh.attributes_mut().insert(
+            &crate::skin::weight_layer("Pin"),
+            Domain::Point,
+            AttrData::F32(std::sync::Arc::new(w)),
+        );
+        let settings = SoftBody {
+            pin_group: Some("Pin".into()),
+            ..SoftBody::new(SoftKind::Soft)
+        };
+        let mut sim = SoftSim::new(&mesh, DAffine3::IDENTITY, &settings);
+        for _ in 0..48 {
+            sim.advance(1.0 / 24.0, 10, 2, DVec3::ZERO, DAffine3::IDENTITY, &[]);
+        }
+        for (p, r) in sim.x.iter().zip(&sim.rest) {
+            assert!(
+                p.distance(*r) < 1e-3,
+                "nothing pulls on it: {r} went to {p}"
+            );
         }
     }
 

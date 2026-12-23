@@ -1568,6 +1568,9 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
     // went, for weighting a glow it finds; negative when the light-aiming
     // could not have found it (the camera's ray, glass), and it counts whole.
     var last_pdf = -1.0;
+    // Whether the way the path is going was drawn by smoke, which had just
+    // aimed at the lamps: a sun it finds that way is one it has counted.
+    var sun_done = false;
     // The floor: whether the camera's ray has been tried against it, and,
     // once it was met, the backdrop it stands for — what a reflection off it
     // that finds nothing shows.
@@ -1756,6 +1759,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 origin = at;
                 dir = pt_hg_sample(dir, PT_VOLUME_G);
                 last_pdf = -1.0;
+                sun_done = true;
                 if (bounce >= 3u) {
                     let keep = clamp(max(max(throughput.r, throughput.g), throughput.b), 0.05, 0.95);
                     if (pt_random() > keep) {
@@ -1783,7 +1787,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                     weight = pt_power(last_pdf, pt_env_share() * pt_env_pdf(dir));
                 }
                 sky_c = throughput * pt_environment(dir) * weight;
-                if ((bounce > 0u || !sight) && pt.light_count > 0u) {
+                if ((bounce > 0u || !sight) && !sun_done && pt.light_count > 0u) {
                     let lamp_share = pt_lamp_share();
                     for (var k = 0u; k < pt.light_count; k = k + 1u) {
                         let light = lights[k];
@@ -2106,6 +2110,8 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             break;
         }
 
+        // From here the surface chooses where the path goes, not the smoke.
+        sun_done = false;
         let transmission = select(mat_transmission, 0.0, emerging);
 
         // Glass, chosen as often as the surface is glass: uses exact unpolarized

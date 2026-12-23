@@ -161,6 +161,54 @@ impl Replica {
         self.base = doc.clone();
     }
 
+    /// What was done to `doc` that the relay has not answered: what is not
+    /// yet sent, and what was sent and may not have arrived.
+    pub fn unsent(&self, doc: &Document) -> Changes {
+        let mut changes = doc.changes_since(&self.base);
+        for sent in &self.in_flight {
+            for key in &sent.changed {
+                let there = key.0 != DatablockKind::Object || doc.object_by_uid(key.1).is_some();
+                if there {
+                    changes.changed.insert(*key);
+                }
+            }
+            changes.removed.extend(
+                sent.removed
+                    .iter()
+                    .filter(|uid| doc.object_by_uid(**uid).is_none()),
+            );
+        }
+        changes
+    }
+
+    /// Puts `changes`, as they are in `from`, on top of `doc`, which was just
+    /// taken from a snapshot. They go out with the next
+    /// [`Replica::outgoing`], as this participant's own.
+    pub fn put_on_top(&self, doc: &mut Document, from: &Document, mut changes: Changes) {
+        if changes.is_empty() {
+            return;
+        }
+        // An object whose mesh the session no longer has brings it along.
+        let objects: Vec<Uid> = changes
+            .changed
+            .iter()
+            .filter(|key| key.0 == DatablockKind::Object)
+            .map(|key| key.1)
+            .collect();
+        for uid in objects {
+            let mesh = from
+                .object_by_uid(uid)
+                .and_then(|id| from.object(id))
+                .and_then(|o| o.mesh())
+                .and_then(|mesh| from.mesh_uid(mesh));
+            if let Some(mesh) = mesh.filter(|m| doc.mesh_by_uid(*m).is_none()) {
+                changes.changed.insert((DatablockKind::Mesh, mesh));
+            }
+        }
+        let patch = from.patch(&changes);
+        doc.apply_patch(&patch, &changes);
+    }
+
     /// After an undo or redo: puts back what someone else did, so stepping
     /// back through one's own history takes back only one's own edits.
     ///

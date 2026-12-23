@@ -311,11 +311,19 @@ impl Document {
                     crate::feature::Shape::Loft { sections } => {
                         sections.iter_mut().for_each(|s| *s = re(*s));
                     }
+                    // Round nothing it knows, a ring turns about the body's
+                    // own axis, as one that was never given an object does.
+                    crate::feature::Shape::Circular { around, .. } => {
+                        *around = around.and_then(|u| uids.get(&u).copied());
+                    }
                     _ => {}
                 }
             }
             if let Some(p) = &mut copy.path {
                 p.curve = re(p.curve);
+            }
+            for c in &mut copy.pose.constraints {
+                c.target_object = c.target_object.and_then(|u| uids.get(&u).copied());
             }
             // A mate without the part it is against is no mate.
             copy.mate = copy.mate.and_then(|mut m| {
@@ -365,11 +373,7 @@ impl Document {
         }
         // And the graph's own image nodes, through the same table.
         if let Some(graph) = &mut material.graph {
-            for node in &mut graph.nodes {
-                if let crate::shader::NodeKind::Image { image, .. } = &mut node.kind {
-                    *image = image.and_then(&mut carry);
-                }
-            }
+            graph.remap_images(&mut carry);
         }
         // Its action, through the same table, so a material and the lamp
         // beside it sharing one blink still share it in the paste.
@@ -518,6 +522,99 @@ mod tests {
         let mut elsewhere = Document::new();
         let landed = elsewhere.merge_from(&alone);
         assert_eq!(operand_of(&elsewhere, landed[0]), crate::Uid::NONE);
+    }
+
+    #[test]
+    fn an_image_inside_a_node_group_comes_along_as_the_copys_own() {
+        use crate::shader::{Node, NodeGroup, NodeKind, ShaderGraph};
+        let mut doc = Document::new();
+        let a = cube(&mut doc, "A");
+        let image = doc.add_image(Image::new("Bricks", 4, 4, PixelFormat::Rgba8));
+        let mut graph = ShaderGraph::for_material(&Material::default());
+        let folded = |nodes| {
+            NodeKind::Group(Box::new(NodeGroup {
+                name: "G".into(),
+                nodes,
+                links: Vec::new(),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            }))
+        };
+        // A group in a group, as folding twice makes.
+        let inner = folded(vec![Node::new("Image", NodeKind::image(Some(image)))]);
+        let outer = folded(vec![Node::new("Inner", inner)]);
+        graph.nodes.push(Node::new("Outer", outer));
+        let material = doc.add_material(Material {
+            graph: Some(graph),
+            ..Default::default()
+        });
+        let mesh = doc.object(a).unwrap().mesh().unwrap();
+        doc.set_mesh_slots(mesh, vec![Some(material)]);
+
+        // Somewhere the first image is somebody else's.
+        let mut elsewhere = Document::new();
+        elsewhere.add_image(Image::new("Stranger", 4, 4, PixelFormat::Rgba8));
+        let landed = elsewhere.merge_from(&doc.extract_objects(&[a]));
+        let held = elsewhere.material_id_at(landed[0], 0).unwrap();
+        let images = elsewhere.material(held).unwrap().images();
+        assert_eq!(images.len(), 1);
+        assert_eq!(elsewhere.image(images[0]).unwrap().name, "Bricks");
+    }
+
+    /// A bone that follows an object, and a ring turned about one, follow the
+    /// copy of it — or nothing, where it did not come.
+    #[test]
+    fn a_pasted_constraint_and_ring_name_the_pasted_objects() {
+        let mut doc = Document::new();
+        let armature = doc.add_armature(crate::armature::Armature::new("Rig"));
+        let rig = doc.add_object(Object::new("Rig", ObjectData::Armature(armature)));
+        let body = cube(&mut doc, "Body");
+        let goal = cube(&mut doc, "Goal");
+        let uid = doc.object_uid(goal);
+        doc.object_mut(rig)
+            .unwrap()
+            .pose
+            .constraints
+            .push(crate::armature::BoneConstraint {
+                bone: "Hand".into(),
+                kind: crate::armature::ConstraintKind::ChildOf,
+                target: String::new(),
+                target_object: uid,
+                influence: 1.0,
+                enabled: true,
+            });
+        doc.object_mut(body).unwrap().features = vec![crate::feature::Feature {
+            shape: crate::feature::Shape::Circular {
+                count: 3,
+                axis: 2,
+                angle: 0.0,
+                around: uid,
+            },
+            sketch: crate::Uid::NONE,
+            seeds: Vec::new(),
+            operation: crate::feature::Operation::Join,
+            order: 1,
+            suppressed: false,
+            name: String::new(),
+        }];
+        let named = |doc: &Document, rig: ObjectId, body: ObjectId| {
+            let ring = match doc.object(body).unwrap().features[0].shape {
+                crate::feature::Shape::Circular { around, .. } => around,
+                _ => unreachable!(),
+            };
+            let bone = doc.object(rig).unwrap().pose.constraints[0].target_object;
+            (bone, ring)
+        };
+        let mut scene = Document::new();
+        for name in ["A", "B", "C"] {
+            cube(&mut scene, name);
+        }
+        let all = scene.merge_from(&doc.extract_objects(&[rig, body, goal]));
+        let own = scene.object_uid(all[2]);
+        assert_ne!(own, uid, "the fixture must give it a new number");
+        assert_eq!(named(&scene, all[0], all[1]), (own, own));
+        let some = scene.merge_from(&doc.extract_objects(&[rig, body]));
+        assert_eq!(named(&scene, some[0], some[1]), (None, None));
     }
 
     #[test]

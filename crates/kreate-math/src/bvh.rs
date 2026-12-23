@@ -377,6 +377,8 @@ impl Bvh {
         let mut best_lo = 0.0f32;
         let mut best_scale = 0.0f32;
 
+        // The axis indexes the vectors, not the list of them.
+        #[allow(clippy::needless_range_loop)]
         for axis in 0..3 {
             let lo = centroid_bounds.min[axis];
             let hi = centroid_bounds.max[axis];

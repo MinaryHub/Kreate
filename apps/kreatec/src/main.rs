@@ -10,12 +10,13 @@ use std::process::ExitCode;
 
 use kreate_io::build::scene_from_document;
 use kreate_io::container::{self, Manifest, UnknownEntry};
-use kreate_io::gltf_export::{write_gltf, write_gltf_scene, GltfExportOptions};
-use kreate_io::gltf_import::{parse_gltf, GltfOptions};
-use kreate_io::obj::{parse_obj, write_obj, ObjOptions};
+use kreate_io::evaluate;
+use kreate_io::gltf_export::{write_gltf_scene, GltfExportOptions};
+use kreate_io::obj::{ObjOptions, ObjPart};
 use kreate_io::stl::{parse_stl, write_stl, StlOptions};
 use kreate_mesh::MeshData;
-use kreate_scene::document::{Object, ObjectData};
+use kreate_scene::document::{Object, ObjectData, ObjectId};
+use kreate_scene::modifier::{EvalCtx, ModifierCache};
 use kreate_scene::Document;
 
 const USAGE: &str = "\
@@ -36,6 +37,10 @@ FORMATS:
 
     .kreate is the native format and carries the full scene: objects,
     hierarchy, transforms, CAD features, 2D drawings and shared datablocks.
+
+    Every other format is written as the scene looks: modifiers, features and
+    nodes applied, hidden objects left out. OBJ brings its materials in an .mtl
+    beside it.
 
     STL is triangles only, so a convert to it triangulates and says so.
     glTF is too, but records the original faces in a KREATE_ngons extension,
@@ -145,21 +150,14 @@ fn save_document(
     std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
-/// Reads a file through the IR, printing anything that had to be assumed or
-/// dropped along the way.
-fn load(path: &Path, opts: ObjOptions, quiet: bool) -> Result<Vec<(String, MeshData)>, String> {
+/// Reads an OBJ or an STL as a document. Neither declares units or
+/// orientation, so the command line's `--scale` and `--z-up` are the only
+/// source of truth, and this is where they are heard: the formats that say
+/// their own go through `read_scene_file`, where overriding what the file
+/// states would be second-guessing the ones that bother to.
+fn load(path: &Path, opts: ObjOptions, quiet: bool) -> Result<Document, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let scene = if is_gltf(path) {
-        // glTF declares its own units and orientation, so the command line
-        // flags do not apply: overriding what the file states would be
-        // second-guessing the one format that bothers to say.
-        parse_gltf(&bytes, &GltfOptions::default())
-            .map_err(|e| format!("{}: {e}", path.display()))?
-    } else if is_stl(path) {
-        // STL declares neither units nor orientation, so the command line's
-        // `--scale` and `--z-up` are the only source of truth. Passed through
-        // rather than left at the format's default, or the flags would silently
-        // do nothing for the one format that most needs them.
+    let scene = if is_stl(path) {
         let stl = StlOptions {
             axis: opts.axis,
             unit_scale: opts.unit_scale,
@@ -167,19 +165,27 @@ fn load(path: &Path, opts: ObjOptions, quiet: bool) -> Result<Vec<(String, MeshD
         };
         parse_stl(&bytes, &stl).map_err(|e| format!("{}: {e}", path.display()))?
     } else {
-        let text = String::from_utf8(bytes)
-            .map_err(|e| format!("{} is not utf-8: {e}", path.display()))?;
-        parse_obj(&text, opts).map_err(|e| format!("{}: {e}", path.display()))?
+        kreate_io::scene_file::read_obj(path, &bytes, opts)
+            .map_err(|e| format!("{}: {e}", path.display()))?
     };
-    let (meshes, source) = scene.into_mesh_data();
-    for note in &source.notes {
-        if quiet {
-            eprintln!("  note: {note:?}");
-        } else {
-            println!("  note: {note:?}");
-        }
+    let mut document = Document::new();
+    let (_, notes) = kreate_io::build_into(&scene, &mut document);
+    for note in &scene.source.notes {
+        say(&format!("{note:?}"), quiet);
     }
-    Ok(meshes)
+    for note in &notes {
+        say(&format!("{note:?}"), quiet);
+    }
+    Ok(document)
+}
+
+/// A note, beside the output rather than in it when that is for a program.
+fn say(note: &str, quiet: bool) {
+    if quiet {
+        eprintln!("  note: {note}");
+    } else {
+        println!("  note: {note}");
+    }
 }
 
 fn is_kreate(path: &Path) -> bool {
@@ -197,9 +203,8 @@ struct Opened {
 
 /// Reads any supported file as a document.
 ///
-/// The interchange formats have no scene, so their meshes become unparented
-/// objects named after the mesh. That is a real widening rather than a
-/// convenience: it means `inspect`, `validate` and `diff` are written once
+/// The interchange formats are read as the program itself imports them. That
+/// is a real widening rather than a convenience: it means `inspect`, `validate` and `diff` are written once
 /// against a document instead of three times against whatever each format
 /// happens to produce.
 fn open(path: &Path, opts: ObjOptions, quiet: bool) -> Result<Opened, String> {
@@ -215,21 +220,13 @@ fn open(path: &Path, opts: ObjOptions, quiet: bool) -> Result<Opened, String> {
         let mut document = loaded.document;
         let directory = path.parent().unwrap_or(Path::new("."));
         for problem in kreate_io::library::refresh_links(&mut document, directory) {
-            if quiet {
-                eprintln!("  note: {problem}");
-            } else {
-                println!("  note: {problem}");
-            }
+            say(&problem.to_string(), quiet);
         }
         for entry in &loaded.unknown {
             // Not a warning. An unknown entry is how a newer build's data
             // survives a round trip through this one, and saying so is how the
             // user learns their file has more in it than this build understands.
-            if quiet {
-                eprintln!("  note: kept unrecognised entry {}", entry.name);
-            } else {
-                println!("  note: kept unrecognised entry {}", entry.name);
-            }
+            say(&format!("kept unrecognised entry {}", entry.name), quiet);
         }
         return Ok(Opened {
             document,
@@ -237,34 +234,16 @@ fn open(path: &Path, opts: ObjOptions, quiet: bool) -> Result<Opened, String> {
             unknown: loaded.unknown,
         });
     }
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !matches!(ext.as_str(), "obj" | "stl" | "gltf" | "glb")
-        && kreate_io::scene_file::is_scene_file(path)
-    {
+    let document = if !is_obj(path) && !is_stl(path) && kreate_io::scene_file::is_scene_file(path) {
         let (document, notes) = kreate_io::scene_file::read_scene_file(path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         for note in &notes {
-            if quiet {
-                eprintln!("  note: {note:?}");
-            } else {
-                println!("  note: {note:?}");
-            }
+            say(&format!("{note:?}"), quiet);
         }
-        return Ok(Opened {
-            document,
-            manifest: None,
-            unknown: Vec::new(),
-        });
-    }
-    let meshes = load(path, opts, quiet)?;
-    let mut document = Document::new();
-    for (name, mesh) in meshes {
-        let id = document.add_mesh(mesh);
-        document.add_object(Object::new(name, ObjectData::Mesh(id)));
-    }
+        document
+    } else {
+        load(path, opts, quiet)?
+    };
     Ok(Opened {
         document,
         manifest: None,
@@ -295,6 +274,16 @@ fn named_meshes(document: &Document) -> Vec<(String, &MeshData)> {
 fn is_gltf(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("gltf") || e.eq_ignore_ascii_case("glb"))
+}
+
+fn is_obj(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("obj"))
+}
+
+fn is_fbx(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("fbx"))
 }
 
 fn is_stl(path: &Path) -> bool {
@@ -332,64 +321,62 @@ fn is_urdf(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("urdf"))
 }
 
-/// Writes one mesh in whichever format the destination names.
+/// Refuses a destination no writer here is for. Named rather than guessed: a
+/// `.ply` full of OBJ text is a file nothing opens.
+fn writable(path: &Path) -> Result<(), String> {
+    let known = [
+        is_kreate, is_obj, is_stl, is_gltf, is_fbx, is_usda, is_usdc, is_usdz, is_step, is_3mf,
+        is_urdf,
+    ];
+    if known.iter().any(|is| is(path)) {
+        return Ok(());
+    }
+    Err(format!(
+        "cannot write {}: the formats written are .kreate, .obj, .stl, .gltf, .glb, .fbx, .usd, \
+         .usda, .usdc, .usdz, .step, .stp, .3mf and .urdf",
+        path.display()
+    ))
+}
+
+fn write_file(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn stem_of(path: &Path, otherwise: &str) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| otherwise.to_string())
+}
+
+/// Writes the meshes a scene shows, for the formats that hold nothing else:
+/// each as it looks, where it stands. Answers what was written.
 ///
 /// Notes are printed rather than swallowed: exporting to STL drops n-gons, UVs
 /// and names, and a user who is not told will find out from the next program to
 /// open the file.
-fn save(path: &Path, meshes: &[(String, &MeshData)], opts: ObjOptions) -> Result<(), String> {
-    if is_kreate(path) {
-        // A mesh list is not a scene, so this builds the minimal document that
-        // holds it. `save_document` is the path that keeps a hierarchy.
-        let mut document = Document::new();
-        for (name, mesh) in meshes {
-            let id = document.add_mesh((*mesh).clone());
-            document.add_object(Object::new(name.clone(), ObjectData::Mesh(id)));
-        }
-        return save_document(path, &document, &Manifest::default(), &[]);
-    }
-    if is_step(path) {
-        let parts: Vec<(String, &MeshData, kreate_math::DAffine3)> = meshes
+fn save_meshes(
+    path: &Path,
+    document: &Document,
+    shown: &[(ObjectId, std::sync::Arc<MeshData>)],
+    opts: ObjOptions,
+) -> Result<String, String> {
+    let parts: Vec<ObjPart> = kreate_io::obj::parts_of(document, shown);
+    let count = parts.len();
+    if is_step(path) || is_3mf(path) {
+        let placed: Vec<(String, &MeshData, kreate_math::DAffine3)> = parts
             .iter()
-            .map(|(n, m)| (n.clone(), *m, kreate_math::DAffine3::IDENTITY))
+            .map(|p| (p.name.clone(), p.mesh, p.world))
             .collect();
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "part".to_string());
-        let text = kreate_io::step::write_step(&stem, &parts, f64::from(opts.unit_scale));
-        return std::fs::write(path, text)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()));
-    }
-    if is_3mf(path) {
-        let parts: Vec<(String, &MeshData, kreate_math::DAffine3)> = meshes
-            .iter()
-            .map(|(n, m)| (n.clone(), *m, kreate_math::DAffine3::IDENTITY))
-            .collect();
-        let bytes = kreate_io::threemf::write_3mf(&parts, f64::from(opts.unit_scale));
-        return std::fs::write(path, bytes)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()));
-    }
-    if is_gltf(path) {
-        let gltf = GltfExportOptions {
-            // `.gltf` gets the JSON form with an embedded buffer, `.glb` the
-            // binary one. Chosen from the extension rather than a flag, because
-            // a `.glb` full of JSON is a file no viewer will open.
-            binary: path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("glb")),
-            ..GltfExportOptions::default()
-        };
-        // No material table: `into_mesh_data` keeps the per-face material
-        // indices but not the materials themselves, so the exporter writes
-        // placeholders and the partition survives. Worth saying, since the
-        // colours will not come back.
-        let (bytes, notes) = write_gltf(meshes, &[], &gltf);
-        for note in &notes {
-            println!("  note: {note:?}");
+        let scale = f64::from(opts.unit_scale);
+        if is_step(path) {
+            write_file(
+                path,
+                kreate_io::step::write_step(&stem_of(path, "part"), &placed, scale),
+            )?;
+        } else {
+            write_file(path, kreate_io::threemf::write_3mf(&placed, scale))?;
         }
-        return std::fs::write(path, bytes)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()));
+        return Ok(format!("{count} part(s)"));
     }
     if is_stl(path) {
         let stl = StlOptions {
@@ -400,23 +387,36 @@ fn save(path: &Path, meshes: &[(String, &MeshData)], opts: ObjOptions) -> Result
         // STL holds a single unnamed solid, so several meshes cannot travel in
         // one file. Said plainly rather than writing the first and dropping the
         // rest.
-        if meshes.len() > 1 {
+        if count > 1 {
             return Err(format!(
-                "{} meshes cannot be written to one STL; it holds a single unnamed solid",
-                meshes.len()
+                "{count} meshes cannot be written to one STL; it holds a single unnamed solid"
             ));
         }
-        let empty = MeshData::empty();
-        let mesh = meshes.first().map(|(_, m)| *m).unwrap_or(&empty);
-        let (bytes, notes) = write_stl(mesh, &stl);
+        let mesh = parts
+            .first()
+            .map(|p| evaluate::placed(p.mesh, p.world))
+            .unwrap_or_else(MeshData::empty);
+        let (bytes, notes) = write_stl(&mesh, &stl);
         for note in &notes {
             println!("  note: {note:?}");
         }
-        std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
-    } else {
-        let text = write_obj(meshes, opts);
-        std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        write_file(path, bytes)?;
+        return Ok(format!("{count} mesh(es)"));
     }
+    let (scene, _) = scene_from_document(document);
+    let package = kreate_io::obj::write_obj_package(
+        &parts,
+        &scene.materials,
+        &scene.images,
+        &stem_of(path, "scene"),
+        opts,
+    );
+    for note in &package.notes {
+        println!("  note: {note:?}");
+    }
+    write_file(path, &package.text)?;
+    write_sidecars(path, &package.files)?;
+    Ok(format!("{count} mesh(es)"))
 }
 
 fn inspect(path: &Path, opts: ObjOptions, json_out: bool) -> Result<(), String> {
@@ -993,243 +993,195 @@ fn matches_uid_filter(object: &Object, filter: &str) -> bool {
     false
 }
 
+/// The objects `--uid` names.
+fn picked(document: &Document, filter: &str) -> Result<Vec<ObjectId>, String> {
+    let found: Vec<ObjectId> = document
+        .objects()
+        .filter(|(_, o)| matches_uid_filter(o, filter))
+        .map(|(id, _)| id)
+        .collect();
+    if found.is_empty() {
+        return Err(format!("no object matching --uid '{filter}'"));
+    }
+    Ok(found)
+}
+
 fn convert(
     src: &Path,
     dst: &Path,
     opts: ObjOptions,
     uid_filter: Option<&str>,
 ) -> Result<(), String> {
+    writable(dst)?;
     let opened = open(src, opts, false)?;
+    let only = uid_filter
+        .map(|filter| picked(&opened.document, filter))
+        .transpose()?;
+    // A robot's links are empties with their meshes under them; anywhere else
+    // an object with no mesh is nothing to write.
+    if let (Some(filter), Some(only), false) = (uid_filter, &only, is_urdf(dst)) {
+        for object in only.iter().filter_map(|id| opened.document.object(*id)) {
+            if object.mesh().is_none() {
+                return Err(format!(
+                    "object '{}' matching --uid '{filter}' has no mesh geometry",
+                    object.name
+                ));
+            }
+        }
+    }
+    let wrote = write_out(dst, &opened, only.as_deref(), opts)?;
+    println!("wrote {} ({wrote})", dst.display());
+    Ok(())
+}
+
+/// Writes a document, or `only` some of its objects, in whichever format the
+/// destination names. Answers what was written.
+fn write_out(
+    dst: &Path,
+    opened: &Opened,
+    only: Option<&[ObjectId]>,
+    opts: ObjOptions,
+) -> Result<String, String> {
+    let document = &opened.document;
+    let counts = |d: &Document| {
+        format!(
+            "{} object(s), {} mesh(es)",
+            d.object_count(),
+            named_meshes(d).len()
+        )
+    };
 
     // Native to native keeps the whole document — hierarchy, shared datablocks,
     // unrecognised entries and the source manifest. Going out through the mesh
     // list would silently flatten a scene into a pile of unparented objects,
     // which is a conversion nobody asked for.
-    if is_kreate(dst) && uid_filter.is_none() {
+    if is_kreate(dst) {
+        if let Some(only) = only {
+            let part = document.extract_objects(only);
+            save_document(dst, &part, &Manifest::default(), &[])?;
+            return Ok(counts(&part));
+        }
         let manifest = opened.manifest.clone().unwrap_or_default();
-        save_document(dst, &opened.document, &manifest, &opened.unknown)?;
-        println!(
-            "wrote {} ({} object(s), {} mesh(es))",
-            dst.display(),
-            opened.document.object_count(),
-            named_meshes(&opened.document).len()
-        );
-        return Ok(());
+        save_document(dst, document, &manifest, &opened.unknown)?;
+        return Ok(counts(document));
     }
 
-    // Full-scene glTF/GLB export preserves materials, textures, hierarchy,
-    // cameras, lights, armatures, and animations.
-    if is_gltf(dst) && uid_filter.is_none() {
-        let (scene, mut notes) = scene_from_document(&opened.document);
-        let gltf = GltfExportOptions {
-            binary: dst
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("glb")),
-            ..GltfExportOptions::default()
-        };
-        let (bytes, more) = write_gltf_scene(&scene, &gltf);
-        notes.extend(more);
-        for note in &notes {
-            println!("  note: {note:?}");
-        }
-        std::fs::write(dst, bytes).map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
-        println!(
-            "wrote {} ({} object(s), {} mesh(es))",
-            dst.display(),
-            opened.document.object_count(),
-            named_meshes(&opened.document).len()
-        );
-        return Ok(());
-    }
-
-    // Full-scene Binary FBX 7.4 export (.fbx).
-    if dst
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("fbx"))
-        && uid_filter.is_none()
-    {
-        let (scene, mut notes) = scene_from_document(&opened.document);
-        let (bytes, more) = kreate_io::write_fbx(&scene);
-        notes.extend(more);
-        for note in &notes {
-            println!("  note: {note:?}");
-        }
-        std::fs::write(dst, bytes).map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
-        println!(
-            "wrote {} ({} object(s), {} mesh(es))",
-            dst.display(),
-            opened.document.object_count(),
-            named_meshes(&opened.document).len()
-        );
-        return Ok(());
-    }
-
-    // Full-scene USD export (.usd, .usda, .usdc, .usdz).
-    if (is_usda(dst) || is_usdc(dst) || is_usdz(dst)) && uid_filter.is_none() {
-        let (scene, mut notes) = scene_from_document(&opened.document);
-        if is_usdz(dst) {
-            let (bytes, more) = kreate_io::usd::write_usdz(&scene);
-            notes.extend(more);
-            std::fs::write(dst, bytes)
-                .map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
-        } else if is_usdc(dst) {
-            let pkg = kreate_io::usd::write_usd_binary(&scene);
-            notes.extend(pkg.notes);
-            std::fs::write(dst, &pkg.text)
-                .map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
-            write_sidecars(dst, &pkg.files)?;
-        } else {
-            let pkg = kreate_io::usd::write_usd(&scene);
-            notes.extend(pkg.notes);
-            std::fs::write(dst, &pkg.text)
-                .map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
-            write_sidecars(dst, &pkg.files)?;
-        }
-        for note in &notes {
-            println!("  note: {note:?}");
-        }
-        println!(
-            "wrote {} ({} object(s), {} mesh(es))",
-            dst.display(),
-            opened.document.object_count(),
-            named_meshes(&opened.document).len()
-        );
-        return Ok(());
-    }
+    // Everything else is written as it looks, as the program's own export
+    // does: the mesh in the document is what a modifier or a feature starts
+    // from, and for a body made of features it is empty.
+    let mut cache = ModifierCache::new();
+    let ctx = EvalCtx::still();
 
     // URDF robot description + sidecar mesh files.
-    if is_urdf(dst) && uid_filter.is_none() {
-        let stem = dst
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "robot".to_string());
-        let written = kreate_io::urdf::write_urdf(&opened.document, &stem);
+    if is_urdf(dst) {
+        let robot = evaluate::evaluated_robot(document, &mut cache, &ctx, only);
+        let written = kreate_io::urdf::write_urdf(&robot, &stem_of(dst, "robot"));
         for note in &written.notes {
             println!("  note: {note:?}");
         }
-        std::fs::write(dst, &written.urdf)
-            .map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
+        write_file(dst, &written.urdf)?;
         write_sidecars(dst, &written.files)?;
-        println!(
-            "wrote {} ({} sidecar mesh(es))",
-            dst.display(),
-            written.files.len()
-        );
-        return Ok(());
+        return Ok(format!("{} sidecar mesh(es)", written.files.len()));
     }
 
-    // STEP / 3MF: preserve world transforms and exact OCCT B-rep solids when available.
-    if is_step(dst) || is_3mf(dst) {
-        let mut parts: Vec<(String, &MeshData, kreate_math::DAffine3)> = Vec::new();
-        let mut exact_solids: Vec<(String, kreate_occt::Shape)> = Vec::new();
-        let mut all_exact = kreate_scene::feature::exact::enabled();
-        let mut matched_any = false;
-        for (id, object) in opened.document.objects() {
-            if let Some(filter) = uid_filter {
-                if !matches_uid_filter(object, filter) {
-                    continue;
-                }
-                matched_any = true;
-            }
-            let Some(mesh_id) = object.mesh() else {
-                if let Some(filter) = uid_filter {
-                    return Err(format!(
-                        "object '{}' matching --uid '{filter}' has no mesh geometry",
-                        object.name
-                    ));
-                }
-                continue;
-            };
-            let Some(mesh) = opened.document.mesh(mesh_id) else {
-                continue;
-            };
-            let world = opened.document.world_transform(id);
-            parts.push((object.name.clone(), mesh, world));
-            if is_step(dst) && all_exact {
-                if let Some(solid) = kreate_scene::feature::exact::world_solid(&opened.document, id)
-                {
-                    exact_solids.push((object.name.clone(), solid));
-                } else {
-                    all_exact = false;
-                }
-            }
-        }
-        if let Some(filter) = uid_filter {
-            if !matched_any {
-                return Err(format!("no object matching --uid '{filter}'"));
-            }
-        }
-        if is_step(dst) {
-            if all_exact && !exact_solids.is_empty() {
-                let refs: Vec<(&str, &kreate_occt::Shape)> =
-                    exact_solids.iter().map(|(n, s)| (n.as_str(), s)).collect();
-                if kreate_occt::write_step_named(&refs, dst, true, true) {
-                    println!(
-                        "wrote {} ({} exact B-rep solid(s))",
-                        dst.display(),
-                        exact_solids.len()
-                    );
-                    return Ok(());
-                }
-            }
-            let stem = dst
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "part".to_string());
-            let text = kreate_io::step::write_step(&stem, &parts, f64::from(opts.unit_scale));
-            std::fs::write(dst, text)
-                .map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
-            println!("wrote {} ({} part(s))", dst.display(), parts.len());
-            return Ok(());
-        } else {
-            let bytes = kreate_io::threemf::write_3mf(&parts, f64::from(opts.unit_scale));
-            std::fs::write(dst, bytes)
-                .map_err(|e| format!("cannot write {}: {e}", dst.display()))?;
-            println!("wrote {} ({} part(s))", dst.display(), parts.len());
-            return Ok(());
-        }
-    }
-
-    let meshes: Vec<(String, &MeshData)> = if let Some(filter) = uid_filter {
-        let mut filtered = Vec::new();
-        let mut matched_any = false;
-        for (_, object) in opened.document.objects() {
-            if !matches_uid_filter(object, filter) {
-                continue;
-            }
-            matched_any = true;
-            let Some(mesh_id) = object.mesh() else {
-                return Err(format!(
-                    "object '{}' matching --uid '{filter}' has no mesh geometry",
-                    object.name
-                ));
-            };
-            if let Some(mesh) = opened.document.mesh(mesh_id) {
-                filtered.push((object.name.clone(), mesh));
-            }
-        }
-        if !matched_any {
-            return Err(format!("no object matching --uid '{filter}'"));
-        }
-        filtered
-    } else {
-        named_meshes(&opened.document)
+    let mut kept: Vec<ObjectId> = match only {
+        Some(only) => only.to_vec(),
+        None => document
+            .objects()
+            .map(|(id, _)| id)
+            .filter(|id| document.is_shown(*id))
+            .collect(),
     };
-    if opened.manifest.is_some()
-        && uid_filter.is_none()
-        && opened.document.object_count() > meshes.len()
-    {
-        // Said rather than left to be discovered: the interchange formats have
-        // no scene, so everything that is not geometry has nowhere to go.
+    let hidden = document.object_count() - kept.len();
+    if only.is_none() && hidden > 0 {
         println!(
-            "  note: {} object(s) carry no mesh and will not appear in {}",
-            opened.document.object_count() - meshes.len(),
+            "  note: {hidden} hidden object(s) will not appear in {}",
             dst.display()
         );
     }
-    save(dst, &meshes, opts)?;
-    println!("wrote {} ({} mesh(es))", dst.display(), meshes.len());
-    Ok(())
+
+    // The formats that hold a scene: materials, textures, hierarchy, cameras,
+    // lights, armatures and animations.
+    if is_gltf(dst) || is_fbx(dst) || is_usda(dst) || is_usdc(dst) || is_usdz(dst) {
+        // A skinned mesh is nothing without the armature that bends it.
+        let rigs: Vec<ObjectId> = kept
+            .iter()
+            .filter_map(|id| document.object_by_uid(document.object(*id)?.skin?))
+            .collect();
+        kept.extend(rigs);
+        let looks =
+            evaluate::evaluated_document(document, &mut cache, &ctx, |id| kept.contains(&id));
+        let (scene, mut notes) = scene_from_document(&looks);
+        let (bytes, more, files) = if is_gltf(dst) {
+            let gltf = GltfExportOptions {
+                // `.gltf` gets the JSON form with an embedded buffer, `.glb`
+                // the binary one. Chosen from the extension rather than a
+                // flag, because a `.glb` full of JSON is a file no viewer
+                // will open.
+                binary: dst
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("glb")),
+                ..GltfExportOptions::default()
+            };
+            let (bytes, more) = write_gltf_scene(&scene, &gltf);
+            (bytes, more, Vec::new())
+        } else if is_fbx(dst) {
+            let (bytes, more) = kreate_io::write_fbx(&scene);
+            (bytes, more, Vec::new())
+        } else if is_usdz(dst) {
+            let (bytes, more) = kreate_io::usd::write_usdz(&scene);
+            (bytes, more, Vec::new())
+        } else if is_usdc(dst) {
+            let package = kreate_io::usd::write_usd_binary(&scene);
+            (package.text, package.notes, package.files)
+        } else {
+            let package = kreate_io::usd::write_usd(&scene);
+            (package.text.into(), package.notes, package.files)
+        };
+        notes.extend(more);
+        for note in &notes {
+            println!("  note: {note:?}");
+        }
+        write_file(dst, bytes)?;
+        write_sidecars(dst, &files)?;
+        return Ok(counts(&looks));
+    }
+
+    let shown: Vec<(ObjectId, std::sync::Arc<MeshData>)> = kept
+        .iter()
+        .filter_map(|id| {
+            let mesh = cache.evaluated(document, *id, &ctx)?;
+            (!mesh.is_empty()).then_some((*id, mesh))
+        })
+        .collect();
+    if opened.manifest.is_some() && only.is_none() && kept.len() > shown.len() {
+        // Said rather than left to be discovered: these formats have no
+        // scene, so everything that is not geometry has nowhere to go.
+        println!(
+            "  note: {} object(s) carry no mesh and will not appear in {}",
+            kept.len() - shown.len(),
+            dst.display()
+        );
+    }
+
+    // Exact OCCT solids for STEP, when every part has one.
+    if is_step(dst) && kreate_scene::feature::exact::enabled() {
+        let solids: Option<Vec<(String, kreate_occt::Shape)>> = shown
+            .iter()
+            .map(|(id, _)| {
+                let solid = kreate_scene::feature::exact::world_solid(document, *id)?;
+                Some((document.object(*id)?.name.clone(), solid))
+            })
+            .collect();
+        if let Some(solids) = solids.filter(|s| !s.is_empty()) {
+            let refs: Vec<(&str, &kreate_occt::Shape)> =
+                solids.iter().map(|(n, s)| (n.as_str(), s)).collect();
+            if kreate_occt::write_step_named(&refs, dst, true, true) {
+                return Ok(format!("{} exact B-rep solid(s)", solids.len()));
+            }
+        }
+    }
+    save_meshes(dst, document, &shown, opts)
 }
 
 /// Builds a synthetic mesh by name.
@@ -1261,18 +1213,23 @@ fn build_shape(spec: &str) -> Result<MeshData, String> {
 }
 
 fn gen(shape: &str, dst: &Path, opts: ObjOptions) -> Result<(), String> {
+    writable(dst)?;
     let mesh = build_shape(shape)?;
     let violations = mesh.validate();
     if !violations.is_empty() {
         return Err(format!("generated mesh is invalid: {violations:?}"));
     }
-    save(dst, &[(shape.to_string(), &mesh)], opts)?;
-    println!(
-        "wrote {} ({} verts, {} faces)",
-        dst.display(),
-        mesh.num_verts(),
-        mesh.num_faces()
-    );
+    let made = format!("{} verts, {} faces", mesh.num_verts(), mesh.num_faces());
+    let mut document = Document::new();
+    let id = document.add_mesh(mesh);
+    document.add_object(Object::new(shape, ObjectData::Mesh(id)));
+    let opened = Opened {
+        document,
+        manifest: None,
+        unknown: Vec::new(),
+    };
+    write_out(dst, &opened, None, opts)?;
+    println!("wrote {} ({made})", dst.display());
     Ok(())
 }
 

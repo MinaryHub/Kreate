@@ -79,6 +79,95 @@ fn read(gpu: &kreate_render::Gpu, texture: &wgpu::Texture) -> Vec<[u8; 4]> {
     pixels
 }
 
+/// A still view's mean is of what the meshes hold, not of where they sit in
+/// memory: a mesh moved to another place goes on resting, and one whose
+/// buffers were rewritten where it sits begins again.
+#[test]
+fn a_still_view_starts_again_when_a_mesh_changes_and_only_then() {
+    let opts = GpuOptions::default();
+    let instance = kreate_render::Gpu::create_instance(&opts);
+    let Ok(gpu) = pollster::block_on(kreate_render::Gpu::new(instance, &opts, None)) else {
+        eprintln!("no adapter; skipped");
+        return;
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut viewport = Viewport::new(&gpu.device, format, SIZE, SIZE);
+    viewport.shading = ShadingMode::Studio;
+    let cube = kreate_mesh::primitives::cube(1.0);
+    let upload = |mesh: &kreate_mesh::MeshData| {
+        GpuMesh::upload(
+            &gpu.device,
+            &viewport.layouts,
+            &RenderMeshCpu::extract(mesh),
+            Vec4::ONE,
+        )
+    };
+    let mut slots = vec![upload(&cube)];
+    let mut spare = Vec::with_capacity(1);
+    let (_tex, view) = target(&gpu.device);
+    let camera = Camera::default();
+    // Whether the view still wants frames after this one.
+    let mut frame = |mesh: &GpuMesh| {
+        let mut draws = vec![Draw::new(mesh, DAffine3::IDENTITY)];
+        viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        viewport.render(&mut encoder, &view, &draws);
+        gpu.queue.submit(Some(encoder.finish()));
+        viewport.accumulating()
+    };
+    let mut frames = 0;
+    while frame(&slots[0]) {
+        frames += 1;
+        assert!(frames < 1000, "the view never came to rest");
+    }
+
+    spare.append(&mut slots);
+    assert!(!frame(&spare[0]), "the same mesh, only elsewhere in memory");
+
+    let mut moved = cube.clone();
+    for p in moved.positions_mut() {
+        p.x += 0.5;
+    }
+    let moved = RenderMeshCpu::extract(&moved);
+    assert!(spare[0].update_positions(&gpu.queue, &moved));
+    assert!(frame(&spare[0]), "the mesh has moved, where it sat");
+}
+
+/// As many render vertices as before is not the same split: two creases
+/// trading places keep the count and give each vertex to other corners.
+#[test]
+fn moved_vertices_that_split_another_way_are_refused() {
+    let opts = GpuOptions::default();
+    let instance = kreate_render::Gpu::create_instance(&opts);
+    let Ok(gpu) = pollster::block_on(kreate_render::Gpu::new(instance, &opts, None)) else {
+        eprintln!("no adapter; skipped");
+        return;
+    };
+    let viewport = Viewport::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb, 8, 8);
+    // A strip of four quads folded along one of its two inner creases.
+    let strip = |fold: usize| {
+        let mut m = kreate_mesh::primitives::grid(4.0, 4, 1);
+        let mut xs: Vec<f32> = m.positions().iter().map(|p| p.x).collect();
+        xs.sort_by(f32::total_cmp);
+        xs.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+        let at = xs[fold];
+        for p in m.positions_mut() {
+            if p.x > at + 1e-3 {
+                p.z = (p.x - at) * 3.0;
+            }
+        }
+        RenderMeshCpu::extract(&m)
+    };
+    let (before, after) = (strip(1), strip(3));
+    assert_eq!(before.render_verts(), after.render_verts());
+    assert_ne!(before.corner_render, after.corner_render);
+    let mut mesh = GpuMesh::upload(&gpu.device, &viewport.layouts, &before, Vec4::ONE);
+    assert!(!mesh.update_positions(&gpu.queue, &after));
+    assert!(mesh.update_positions(&gpu.queue, &before));
+}
+
 /// How many pixels are not the background, judged by the corner.
 fn covered(pixels: &[[u8; 4]]) -> usize {
     let bg = pixels[0];

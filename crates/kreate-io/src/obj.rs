@@ -9,7 +9,8 @@
 //! # What is supported
 //!
 //! `v`, `vt`, `vn`, `f`, `o`, `g`, `s`, `usemtl`, `mtllib`; 1-based and negative
-//! indices; all four `f` index forms; n-gons of any size.
+//! indices; all four `f` index forms; n-gons of any size. The materials of the
+//! `.mtl` it names, where a caller can say how to read it: see [`crate::mtl`].
 //!
 //! # What OBJ does not tell us
 //!
@@ -114,6 +115,17 @@ pub fn parse_obj_with(
     opts: ObjOptions,
     progress: &crate::scene_file::ReadProgress,
 ) -> Result<ImportScene, ObjError> {
+    parse_obj_beside(text, opts, progress, &|_| None)
+}
+
+/// The same, with the files it names read by `file`: the `.mtl` of its
+/// materials, and the pictures that names in turn.
+pub fn parse_obj_beside(
+    text: &str,
+    opts: ObjOptions,
+    progress: &crate::scene_file::ReadProgress,
+    file: &crate::mtl::Beside<'_>,
+) -> Result<ImportScene, ObjError> {
     progress.start(crate::scene_file::ReadStage::Parsing, text.len() as u64);
     let mut positions: Vec<Vec3> = Vec::new();
     let mut uvs: Vec<Vec2> = Vec::new();
@@ -158,6 +170,11 @@ pub fn parse_obj_with(
         }
         let mut it = content.split_whitespace();
         let Some(keyword) = it.next() else { continue };
+        // A name is the rest of its line, a `#` in it included: "Part #2".
+        let named = || {
+            let line = raw_line.trim();
+            line.get(keyword.len()..).unwrap_or("").trim()
+        };
 
         match keyword {
             "v" => {
@@ -235,7 +252,7 @@ pub fn parse_obj_with(
                 groups[g].smoothing.push(cur_smoothing);
             }
             "o" | "g" => {
-                let name: String = content[keyword.len()..].trim().to_string();
+                let name = named().to_string();
                 let name = if name.is_empty() {
                     format!("{keyword}_{line}")
                 } else {
@@ -262,7 +279,7 @@ pub fn parse_obj_with(
                 };
             }
             "usemtl" => {
-                let name = content["usemtl".len()..].trim().to_string();
+                let name = named().to_string();
                 // `(null)`: no material, as some exporters (and this one)
                 // write to end a run of one.
                 cur_material = match materials.iter().position(|m| *m == name) {
@@ -275,7 +292,7 @@ pub fn parse_obj_with(
                 };
             }
             "mtllib" => {
-                mtllibs.extend(it.map(str::to_string));
+                mtllibs.push(named().to_string());
             }
             // Free-form geometry (curves, surfaces) and the rest of the OBJ spec
             // are recognised and skipped rather than treated as errors — a file
@@ -294,20 +311,44 @@ pub fn parse_obj_with(
     source.notes.push(LossyNote::AssumedUnitScale {
         assumed: format!("{} m per unit", opts.unit_scale),
     });
-    if !mtllibs.is_empty() {
-        source.notes.push(LossyNote::Unsupported {
-            what: format!("mtllib not read: {}", mtllibs.join(", ")),
-        });
+    let mut pictures = crate::mtl::Pictures::default();
+    let mut library = std::collections::HashMap::new();
+    for names in &mtllibs {
+        // One file whose name has spaces, as most mean it; or several, as the
+        // format has it.
+        let whole = file(names).map(|bytes| vec![(names.as_str(), Some(bytes))]);
+        let files =
+            whole.unwrap_or_else(|| names.split_whitespace().map(|n| (n, file(n))).collect());
+        for (name, bytes) in files {
+            match bytes {
+                Some(bytes) => crate::mtl::read(
+                    &crate::scene_file::text_of(&bytes, &mut false),
+                    file,
+                    &mut pictures,
+                    &mut library,
+                ),
+                None => source.notes.push(LossyNote::Unsupported {
+                    what: format!("mtllib not read: {name}"),
+                }),
+            }
+        }
     }
+    source.notes.append(&mut pictures.notes);
 
     let mut scene = ImportScene::new(source);
     scene.materials = materials
         .into_iter()
-        .map(|name| crate::ir::ImportMaterial {
-            name,
-            ..Default::default()
+        .map(|name| {
+            library
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| crate::ir::ImportMaterial {
+                    name,
+                    ..Default::default()
+                })
         })
         .collect();
+    scene.images = pictures.images;
     for g in groups {
         if g.faces.is_empty() {
             continue;
@@ -452,6 +493,183 @@ fn build_mesh(
 pub fn write_obj(meshes: &[(String, &MeshData)], opts: ObjOptions) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Written by Kreate");
+    write_meshes(&mut out, meshes, opts, &|_, slot| {
+        slot.filter(|s| *s >= 0).map(|s| format!("material{s}"))
+    });
+    out
+}
+
+/// One part of an OBJ written with [`write_obj_package`].
+#[derive(Clone, Debug)]
+pub struct ObjPart<'a> {
+    pub name: String,
+    pub mesh: &'a MeshData,
+    /// Where it stands: OBJ has no transforms, so it is written there.
+    pub world: glam::DAffine3,
+    /// The material of each of the slots its faces name, by its place in the
+    /// materials written with it.
+    pub slots: Vec<Option<usize>>,
+}
+
+/// `shown`'s meshes as the objects of `doc` wear them, their materials by
+/// their place in the document: the order of `scene_from_document`'s.
+pub fn parts_of<'a>(
+    doc: &kreate_scene::Document,
+    shown: &'a [(kreate_scene::ObjectId, std::sync::Arc<MeshData>)],
+) -> Vec<ObjPart<'a>> {
+    let place: AHashMap<kreate_scene::MaterialId, usize> = doc
+        .materials()
+        .enumerate()
+        .map(|(i, (id, _))| (id, i))
+        .collect();
+    shown
+        .iter()
+        .filter_map(|(id, mesh)| {
+            let slots = mesh
+                .attributes()
+                .get_i32(names::MATERIAL_INDEX)
+                .and_then(|m| m.iter().max().copied())
+                .unwrap_or(0)
+                .max(0) as usize
+                + 1;
+            Some(ObjPart {
+                name: doc.object(*id)?.name.clone(),
+                mesh,
+                world: doc.world_transform(*id),
+                // As far as faces name them, but not as far as a damaged
+                // one says.
+                slots: (0..slots.min(1 << 16))
+                    .map(|slot| {
+                        doc.material_id_at(*id, slot)
+                            .and_then(|m| place.get(&m).copied())
+                    })
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// An OBJ, and what goes beside it.
+#[derive(Clone, Debug, Default)]
+pub struct ObjPackage {
+    pub text: String,
+    /// The `.mtl` and its pictures, by path from the OBJ's folder.
+    pub files: Vec<(String, Vec<u8>)>,
+    pub notes: Vec<LossyNote>,
+}
+
+/// Writes parts where they stand, with the materials they wear in an `.mtl`
+/// beside: `stem` is the OBJ's own name, which its files are named by.
+pub fn write_obj_package(
+    parts: &[ObjPart<'_>],
+    materials: &[crate::ir::ImportMaterial],
+    images: &[crate::ir::ImportImage],
+    stem: &str,
+    opts: ObjOptions,
+) -> ObjPackage {
+    let mut package = ObjPackage::default();
+    let mut worn: Vec<usize> = parts
+        .iter()
+        .flat_map(|p| p.slots.iter().flatten().copied())
+        .filter(|m| *m < materials.len())
+        .collect();
+    worn.sort_unstable();
+    worn.dedup();
+
+    let mut taken = std::collections::HashSet::new();
+    let mut unique = |name: &str| {
+        let base = crate::mtl::plain_name(name);
+        let mut made = base.clone();
+        let mut n = 1;
+        // Without regard to case: a picture's name is a file's too.
+        while !taken.insert(made.to_lowercase()) {
+            n += 1;
+            made = format!("{base}_{n}");
+        }
+        made
+    };
+    let material_names: AHashMap<usize, String> = worn
+        .iter()
+        .map(|m| (*m, unique(&materials[*m].name)))
+        .collect();
+
+    // Each picture they use, once.
+    let mut paths: Vec<Option<String>> = vec![None; images.len()];
+    for m in &worn {
+        let m = &materials[*m];
+        for i in [m.base_color_texture, m.emissive_texture, m.normal_texture]
+            .into_iter()
+            .flatten()
+        {
+            let Some(image) = images.get(i).filter(|_| paths[i].is_none()) else {
+                continue;
+            };
+            let Some(png) = png_of(image) else { continue };
+            let file: String = unique(&image.name)
+                .chars()
+                .map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
+                .collect();
+            let path = format!("{stem}_textures/{file}.png");
+            package.files.push((path.clone(), png));
+            paths[i] = Some(path);
+        }
+    }
+    let _ = writeln!(package.text, "# Written by Kreate");
+    if !worn.is_empty() {
+        let mut mtl = String::from("# Written by Kreate\n");
+        for m in &worn {
+            crate::mtl::write(
+                &mut mtl,
+                &material_names[m],
+                &materials[*m],
+                &paths,
+                &mut package.notes,
+            );
+        }
+        let _ = writeln!(package.text, "mtllib {stem}.mtl");
+        package
+            .files
+            .push((format!("{stem}.mtl"), mtl.into_bytes()));
+    }
+
+    let placed: Vec<MeshData> = parts
+        .iter()
+        .map(|p| crate::evaluate::placed(p.mesh, p.world))
+        .collect();
+    let meshes: Vec<(String, &MeshData)> = parts
+        .iter()
+        .zip(&placed)
+        .map(|(p, mesh)| (p.name.clone(), mesh))
+        .collect();
+    write_meshes(&mut package.text, &meshes, opts, &|part, slot| {
+        let slots = &parts[part].slots;
+        if slots.iter().all(Option::is_none) {
+            // No materials, only which faces go together: kept as names of
+            // nothing, as `write_obj` keeps it.
+            return slot.filter(|s| *s >= 0).map(|s| format!("slot{s}"));
+        }
+        let material = (*slots.get(usize::try_from(slot.unwrap_or(0)).ok()?)?)?;
+        material_names.get(&material).cloned()
+    });
+    package
+}
+
+fn png_of(image: &crate::ir::ImportImage) -> Option<Vec<u8>> {
+    let rgba = image::RgbaImage::from_raw(image.width, image.height, image.pixels.clone())?;
+    let mut png = Vec::new();
+    rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(png)
+}
+
+/// Every mesh, one after another, each face's material named by
+/// `material(mesh, slot)`: no slot, for a mesh whose faces name none.
+fn write_meshes(
+    out: &mut String,
+    meshes: &[(String, &MeshData)],
+    opts: ObjOptions,
+    material: &dyn Fn(usize, Option<i32>) -> Option<String>,
+) {
     let inv =
         opts.axis.from_kreate() * glam::Mat3::from_diagonal(Vec3::splat(1.0 / opts.unit_scale));
 
@@ -460,8 +678,10 @@ pub fn write_obj(meshes: &[(String, &MeshData)], opts: ObjOptions) -> String {
     let mut v_base = 1usize;
     let mut vt_base = 1usize;
 
-    for (name, mesh) in meshes {
-        let _ = writeln!(out, "o {name}");
+    // `usemtl` holds until the next, over an `o` as well.
+    let mut worn = false;
+    for (index, (name, mesh)) in meshes.iter().enumerate() {
+        let _ = writeln!(out, "o {}", name.replace(['\r', '\n'], " "));
         for p in mesh.positions() {
             let p = inv * *p;
             let _ = writeln!(out, "v {} {} {}", fnum(p.x), fnum(p.y), fnum(p.z));
@@ -483,24 +703,28 @@ pub fn write_obj(meshes: &[(String, &MeshData)], opts: ObjOptions) -> String {
         // rebuilds `material_index`, so omitting it made export the one direction
         // that dropped materials.
         let materials = mesh.attributes().get_i32(names::MATERIAL_INDEX);
-        let mut last_material: Option<i32> = None;
+        let mut last_slot: Option<Option<i32>> = None;
         for f in 0..mesh.num_faces() {
             let is_smooth = smooth.map(|s| s[f as usize]).unwrap_or(false);
             if last_smooth != Some(is_smooth) {
                 let _ = writeln!(out, "s {}", if is_smooth { "1" } else { "off" });
                 last_smooth = Some(is_smooth);
             }
-            if let Some(materials) = materials {
-                let m = materials[f as usize];
-                if last_material != Some(m) {
-                    if m >= 0 {
-                        let _ = writeln!(out, "usemtl material{m}");
-                    } else if last_material.is_some() {
-                        // No material after one: said so, or the reader carries
-                        // the one before over this face too.
-                        let _ = writeln!(out, "usemtl (null)");
+            let slot = materials.map(|m| m[f as usize]);
+            if last_slot != Some(slot) {
+                last_slot = Some(slot);
+                match material(index, slot) {
+                    Some(name) => {
+                        let _ = writeln!(out, "usemtl {name}");
+                        worn = true;
                     }
-                    last_material = Some(m);
+                    // No material after one: said so, or the reader carries
+                    // the one before over this face too.
+                    None if worn => {
+                        let _ = writeln!(out, "usemtl (null)");
+                        worn = false;
+                    }
+                    None => {}
                 }
             }
             out.push('f');
@@ -525,7 +749,6 @@ pub fn write_obj(meshes: &[(String, &MeshData)], opts: ObjOptions) -> String {
             vt_base += uvs.len();
         }
     }
-    out
 }
 
 /// Formats a float compactly but losslessly enough for a round trip.
@@ -865,5 +1088,148 @@ f 1 2 3
         assert!(parse("v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 3\n").meshes[0]
             .corner_colors
             .is_none());
+    }
+
+    /// Twice the volume a closed mesh holds: below nothing when it is inside
+    /// out.
+    fn volume(mesh: &MeshData) -> f32 {
+        let p = mesh.positions();
+        (0..mesh.num_faces())
+            .flat_map(|f| {
+                let ring = mesh.face_verts(f).to_vec();
+                (1..ring.len() - 1)
+                    .map(move |i| [ring[0], ring[i], ring[i + 1]])
+                    .collect::<Vec<_>>()
+            })
+            .map(|[a, b, c]| p[a as usize].dot(p[b as usize].cross(p[c as usize])))
+            .sum()
+    }
+
+    #[test]
+    fn a_mirrored_part_is_written_the_right_way_out() {
+        let cube = kreate_mesh::primitives::cube(2.0);
+        let part = ObjPart {
+            name: "Left".into(),
+            mesh: &cube,
+            world: glam::DAffine3::from_scale(glam::DVec3::new(-1.0, 1.0, 1.0)),
+            slots: Vec::new(),
+        };
+        let package = write_obj_package(&[part], &[], &[], "left", identity_opts());
+        assert!(package.files.is_empty(), "no materials, so no .mtl");
+        let read = parse_obj(&package.text, identity_opts()).unwrap();
+        let (meshes, _) = read.into_mesh_data();
+        assert!(volume(&cube) > 0.0);
+        assert!(
+            volume(&meshes[0].1) > 0.0,
+            "the mirrored cube is inside out"
+        );
+    }
+
+    #[test]
+    fn materials_and_their_pictures_come_back_from_beside_the_file() {
+        let cube = kreate_mesh::primitives::cube(1.0);
+        let picture = crate::ir::ImportImage {
+            name: "bark #1".into(),
+            width: 2,
+            height: 1,
+            pixels: vec![200, 100, 50, 255, 10, 20, 30, 0],
+        };
+        let materials = [
+            crate::ir::ImportMaterial {
+                name: "Unused".into(),
+                ..Default::default()
+            },
+            crate::ir::ImportMaterial {
+                name: "Oak bark".into(),
+                base_color: [1.0, 1.0, 1.0, 1.0],
+                base_color_texture: Some(0),
+                alpha_clip: Some(0.5),
+                metallic: 0.25,
+                roughness: 0.75,
+                emissive: Vec3::new(0.5, 1.0, 0.0),
+                emissive_strength: 3.0,
+                ior: 1.33,
+                ..Default::default()
+            },
+        ];
+        let part = ObjPart {
+            name: "Trunk".into(),
+            mesh: &cube,
+            world: glam::DAffine3::IDENTITY,
+            slots: vec![Some(1)],
+        };
+        let package = write_obj_package(&[part], &materials, &[picture], "tree", identity_opts());
+        assert!(package.text.contains("mtllib tree.mtl"), "{}", package.text);
+        let files: std::collections::HashMap<String, Vec<u8>> = package.files.into_iter().collect();
+        assert_eq!(files.len(), 2, "{:?}", files.keys());
+        let read = parse_obj_beside(&package.text, identity_opts(), &Default::default(), &|n| {
+            files.get(n).cloned()
+        })
+        .unwrap();
+        assert!(!read
+            .source
+            .notes
+            .iter()
+            .any(|n| matches!(n, LossyNote::Unsupported { .. })));
+        assert_eq!(read.materials.len(), 1, "{:?}", read.materials);
+        let m = &read.materials[0];
+        assert_eq!(m.name, "Oak_bark");
+        assert_eq!((m.metallic, m.roughness, m.ior), (0.25, 0.75, 1.33));
+        assert_eq!(m.alpha_clip, Some(0.5));
+        assert!((m.emissive * m.emissive_strength - Vec3::new(1.5, 3.0, 0.0)).length() < 1e-5);
+        let image = &read.images[m.base_color_texture.expect("its picture")];
+        assert_eq!(image.pixels, [200, 100, 50, 255, 10, 20, 30, 0]);
+    }
+
+    /// A library as another program writes it.
+    const LIBRARY: &str = "\
+newmtl Steel #2
+Kd 0.2 0.4 0.6
+Ns 250
+d 0.5
+newmtl Leaf
+Kd 0 0 0
+map_Kd -s 1 1 1 my leaf.png
+map_d mask.png
+map_Bump -bm 0.3 bumps.png
+";
+
+    #[test]
+    fn a_library_of_another_program_is_read() {
+        let png = |pixels: &[[u8; 4]]| {
+            let mut out = Vec::new();
+            image::RgbaImage::from_raw(pixels.len() as u32, 1, pixels.concat())
+                .unwrap()
+                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .unwrap();
+            out
+        };
+        let text = "mtllib my parts.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nusemtl Steel #2\nf 1 2 3\nusemtl Leaf\nf 3 2 1\n";
+        let read = parse_obj_beside(text, identity_opts(), &Default::default(), &|n| match n {
+            "my parts.mtl" => Some(LIBRARY.into()),
+            "my leaf.png" => Some(png(&[[9, 8, 7, 255], [6, 5, 4, 255]])),
+            "mask.png" => Some(png(&[[255, 255, 255, 255], [0, 0, 0, 255]])),
+            "bumps.png" => Some(png(&[[10, 10, 10, 255], [90, 90, 90, 255]])),
+            _ => None,
+        })
+        .unwrap();
+        let find = |name: &str| read.materials.iter().find(|m| m.name == name).unwrap();
+        let steel = find("Steel #2");
+        assert_eq!(steel.base_color, [0.2, 0.4, 0.6, 0.5]);
+        assert!((steel.roughness - 0.5).abs() < 1e-6);
+        // The picture in place of the black, and the mask in its alpha.
+        let leaf = find("Leaf");
+        assert_eq!(leaf.base_color, [1.0; 4]);
+        assert_eq!(leaf.alpha_clip, Some(0.5));
+        let image = &read.images[leaf.base_color_texture.unwrap()];
+        assert_eq!(image.pixels, [9, 8, 7, 255, 6, 5, 4, 0]);
+        // A height map is not a map of directions: said, and left.
+        assert_eq!(leaf.normal_texture, None);
+        assert!(
+            read.source.notes.iter().any(|n| matches!(n,
+                LossyNote::Unsupported { what } if what.contains("height map"))),
+            "{:?}",
+            read.source.notes
+        );
     }
 }

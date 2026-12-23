@@ -138,7 +138,9 @@ const SPANNING: u8 = 3;
 /// a plate takes some seconds; past this, the answer is no answer.
 const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// When to give up, looked at every few thousand plane tests.
+/// When to give up, looked at every few thousand plane tests. Every try a
+/// boolean makes — the tree, the arrangement after it, each with the cutter
+/// nudged — works to the one time it all has to be done by.
 struct Budget {
     deadline: std::time::Instant,
     count: u32,
@@ -146,9 +148,9 @@ struct Budget {
 }
 
 impl Budget {
-    fn new() -> Budget {
+    fn until(deadline: std::time::Instant) -> Budget {
         Budget {
-            deadline: std::time::Instant::now() + TIME_LIMIT,
+            deadline,
             count: 0,
             over: false,
         }
@@ -573,8 +575,9 @@ pub fn try_boolean_by(
         |(lo, hi), p| (lo.min(*p), hi.max(*p)),
     );
     let size = (hi - lo).length();
+    let deadline = std::time::Instant::now() + TIME_LIMIT;
     if !(size.is_finite() && size > 0.0) {
-        return try_boolean_at_size(a, b, op, method);
+        return try_boolean_at_size(a, b, op, method, deadline);
     }
     let centre = (lo + hi) * 0.5;
     let k = 100.0 / size;
@@ -590,17 +593,17 @@ pub fn try_boolean_by(
     // thread's crest on a plate's face — can leave edges that are not one
     // face each way. Tried again with the cutter moved a hair, a few
     // hundred-millionths of the size, when that happens; the cleanest kept.
-    let mut out = try_boolean_at_size(&sa, &sb, op, method)?;
+    let mut out = try_boolean_at_size(&sa, &sb, op, method, deadline)?;
     let mut flaws = unmatched_edges(&out);
     for nudge in [Vec3::new(0.31, 0.57, 0.73), Vec3::new(-0.67, 0.29, -0.41)] {
-        if flaws == 0 {
+        if flaws == 0 || std::time::Instant::now() > deadline {
             break;
         }
         let mut moved = sb.clone();
         for p in moved.positions_mut() {
             *p += nudge * 3e-5;
         }
-        let Ok(again) = try_boolean_at_size(&sa, &moved, op, method) else {
+        let Ok(again) = try_boolean_at_size(&sa, &moved, op, method, deadline) else {
             break;
         };
         let f = unmatched_edges(&again);
@@ -635,6 +638,7 @@ fn try_boolean_at_size(
     b: &MeshData,
     op: BooleanOp,
     method: Method,
+    deadline: std::time::Instant,
 ) -> Result<MeshData, TooComplex> {
     if a.is_empty() {
         return Ok(match op {
@@ -680,17 +684,20 @@ fn try_boolean_at_size(
         u
     };
     let polygons = match method {
-        Method::Bsp => bsp(a, b, op, &mut Budget::new())?,
-        Method::Arrangement => arrangement(a, b, op, &mut Budget::new())?,
+        Method::Bsp => bsp(a, b, op, &mut Budget::until(deadline))?,
+        Method::Arrangement => arrangement(a, b, op, &mut Budget::until(deadline))?,
         // The tree for small meshes, where it is quick and long proven; the
-        // arrangement for large ones, and wherever the tree runs out of time.
+        // arrangement for large ones, and wherever the tree has not finished in
+        // half the time there is.
         Method::Auto if a.num_faces() + b.num_faces() <= ARRANGE_ABOVE => {
-            match bsp(a, b, op, &mut Budget::new()) {
+            let now = std::time::Instant::now();
+            let half = now + deadline.saturating_duration_since(now) / 2;
+            match bsp(a, b, op, &mut Budget::until(half)) {
                 Ok(p) => p,
-                Err(TooComplex) => arrangement(a, b, op, &mut Budget::new())?,
+                Err(TooComplex) => arrangement(a, b, op, &mut Budget::until(deadline))?,
             }
         }
-        Method::Auto => arrangement(a, b, op, &mut Budget::new())?,
+        Method::Auto => arrangement(a, b, op, &mut Budget::until(deadline))?,
     };
     Ok(assemble(polygons, &untouched, a, b))
 }
@@ -1432,6 +1439,12 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
         return;
     }
     let a_faces = a.num_faces();
+    // What a face or corner from the mesh without a layer has in it: smooth
+    // shading, a white colour, nothing otherwise — see `AttrData::absent`.
+    let absent = |name: &str| match name {
+        names::COLOR => Vec4::ONE,
+        _ => Vec4::ZERO,
+    };
 
     // --- Face-domain attributes --------------------------------------------
     let mut face_layers: Vec<(Box<str>, AttrType)> = Vec::new();
@@ -1447,6 +1460,7 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
     }
 
     for (name, ty) in &face_layers {
+        let white = absent(name);
         let la = a.attributes().get(name.as_ref()).map(|l| &l.data);
         let lb = b.attributes().get(name.as_ref()).map(|l| &l.data);
         let data = match ty {
@@ -1483,7 +1497,7 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
                 AttrData::F32x2(Arc::new(out))
             }
             AttrType::F32x3 => {
-                let mut out = vec![Vec3::ZERO; nf];
+                let mut out = vec![white.truncate(); nf];
                 for (out_f, &src) in face_sources.iter().enumerate() {
                     let (layer, idx) = if src < a_faces {
                         (la, src as usize)
@@ -1499,7 +1513,7 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
                 AttrData::F32x3(Arc::new(out))
             }
             AttrType::F32x4 => {
-                let mut out = vec![Vec4::ZERO; nf];
+                let mut out = vec![white; nf];
                 for (out_f, &src) in face_sources.iter().enumerate() {
                     let (layer, idx) = if src < a_faces {
                         (la, src as usize)
@@ -1531,7 +1545,7 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
                 AttrData::I32(Arc::new(out))
             }
             AttrType::Bool => {
-                let mut out = vec![false; nf];
+                let mut out = vec![name.as_ref() == names::SHADE_SMOOTH; nf];
                 for (out_f, &src) in face_sources.iter().enumerate() {
                     let (layer, idx) = if src < a_faces {
                         (la, src as usize)
@@ -1547,7 +1561,7 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
                 AttrData::Bool(Arc::new(out))
             }
             AttrType::U8x4 => {
-                let mut out = vec![[0u8; 4]; nf];
+                let mut out = vec![white.to_array().map(|c| (c * 255.0) as u8); nf];
                 for (out_f, &src) in face_sources.iter().enumerate() {
                     let (layer, idx) = if src < a_faces {
                         (la, src as usize)
@@ -1585,6 +1599,8 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
     #[derive(Clone, Copy)]
     struct CornerSample {
         from_b: bool,
+        /// The face was turned over: a cutter's, now a wall of the hole.
+        turned: bool,
         c0: usize,
         c1: usize,
         c2: usize,
@@ -1602,12 +1618,14 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
         let src_corners = src_mesh.face_corner_range(src_face);
         let src_pos = src_mesh.positions();
         let out_ring = mesh.face_verts(out_f as u32);
+        let turned = newell(src_ring, src_pos).dot(newell(out_ring, out_positions)) < 0.0;
         for &v in out_ring {
             let p = out_positions[v as usize];
             let (c0, c1, c2, w0, w1, w2) =
                 barycentric_on_face(p, src_ring, src_pos, src_corners.start);
             samples.push(CornerSample {
                 from_b,
+                turned,
                 c0,
                 c1,
                 c2,
@@ -1619,6 +1637,7 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
     }
 
     for (name, ty) in &corner_layers {
+        let white = absent(name);
         let la = a.attributes().get(name.as_ref()).map(|l| &l.data);
         let lb = b.attributes().get(name.as_ref()).map(|l| &l.data);
         let data = match ty {
@@ -1645,18 +1664,22 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
                 AttrData::F32x2(Arc::new(out))
             }
             AttrType::F32x3 => {
-                let mut out = vec![Vec3::ZERO; nc];
+                let mut out = vec![white.truncate(); nc];
                 for (i, s) in samples.iter().enumerate() {
                     if let Some(AttrData::F32x3(v)) = if s.from_b { lb } else { la } {
                         if s.c0 < v.len() && s.c1 < v.len() && s.c2 < v.len() {
                             out[i] = v[s.c0] * s.w0 + v[s.c1] * s.w1 + v[s.c2] * s.w2;
+                            if name.as_ref() == names::CUSTOM_NORMAL {
+                                let side = if s.turned { -1.0 } else { 1.0 };
+                                out[i] = out[i].normalize_or_zero() * side;
+                            }
                         }
                     }
                 }
                 AttrData::F32x3(Arc::new(out))
             }
             AttrType::F32x4 => {
-                let mut out = vec![Vec4::ZERO; nc];
+                let mut out = vec![white; nc];
                 for (i, s) in samples.iter().enumerate() {
                     if let Some(AttrData::F32x4(v)) = if s.from_b { lb } else { la } {
                         if s.c0 < v.len() && s.c1 < v.len() && s.c2 < v.len() {
@@ -1691,7 +1714,7 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
                 AttrData::Bool(Arc::new(out))
             }
             AttrType::U8x4 => {
-                let mut out = vec![[0u8; 4]; nc];
+                let mut out = vec![white.to_array().map(|c| (c * 255.0) as u8); nc];
                 for (i, s) in samples.iter().enumerate() {
                     if let Some(AttrData::U8x4(v)) = if s.from_b { lb } else { la } {
                         if s.c0 < v.len() && s.c1 < v.len() && s.c2 < v.len() {
@@ -1710,6 +1733,14 @@ fn transfer_attributes(mesh: &mut MeshData, face_sources: &[u32], a: &MeshData, 
         mesh.attributes_mut()
             .insert(name.as_ref(), Domain::Corner, data);
     }
+}
+
+/// A face's normal, its length twice the face's area.
+fn newell(ring: &[u32], positions: &[Vec3]) -> Vec3 {
+    let at = |i: usize| positions[ring[i % ring.len()] as usize];
+    (0..ring.len())
+        .map(|i| (at(i) - at(0)).cross(at(i + 1) - at(0)))
+        .sum()
 }
 
 fn dominant_corner(c0: usize, c1: usize, c2: usize, w0: f32, w1: f32, w2: f32) -> usize {
@@ -2426,5 +2457,79 @@ mod tests {
             uvs.iter().any(|uv| uv.x > 0.2 && uv.y > 0.2),
             "UVs must preserve non-trivial coordinates"
         );
+    }
+
+    /// What a layer one mesh has and the other has not means for the other's
+    /// faces: smooth and white, not flat and black. And a cutter's authored
+    /// normals, on what are now the walls of a hole, point into the hole.
+    #[test]
+    fn a_cutter_without_a_layer_and_with_normals_of_its_own_leaves_a_good_hole() {
+        use crate::attribute::{names, AttrData, Domain};
+        use glam::Vec4;
+        use std::sync::Arc;
+        let mut block = crate::primitives::cube(2.0);
+        let (faces, corners) = (block.num_faces() as usize, block.num_corners() as usize);
+        let store = block.attributes_mut();
+        store.insert(
+            names::SHADE_SMOOTH,
+            Domain::Face,
+            AttrData::Bool(Arc::new(vec![false; faces])),
+        );
+        store.insert(
+            names::COLOR,
+            Domain::Corner,
+            AttrData::F32x4(Arc::new(vec![Vec4::new(1.0, 0.0, 0.0, 1.0); corners])),
+        );
+        let mut drill = crate::primitives::cylinder(0.5, 4.0, 24);
+        let outward = drill.compute_corner_normals(0.7);
+        drill.attributes_mut().insert(
+            names::CUSTOM_NORMAL,
+            Domain::Corner,
+            AttrData::F32x3(Arc::new(outward)),
+        );
+        for method in [Method::Bsp, Method::Arrangement] {
+            let out = try_boolean_by(&block, &drill, BooleanOp::Difference, method).unwrap();
+            let smooth = out.attributes().get_bool(names::SHADE_SMOOTH).unwrap();
+            let colour = out.attributes().get_f32x4(names::COLOR).unwrap();
+            let normal = out.attributes().get_f32x3(names::CUSTOM_NORMAL).unwrap();
+            let mut walls = 0;
+            for f in 0..out.num_faces() {
+                let ring = out.face_verts(f);
+                let wall = ring.iter().all(|v| {
+                    let p = out.positions()[*v as usize];
+                    (p.truncate().length() - 0.5).abs() < 1e-3
+                });
+                walls += wall as usize;
+                assert_eq!(smooth[f as usize], wall);
+                for (c, v) in out.face_corner_range(f).zip(ring) {
+                    let p = out.positions()[*v as usize];
+                    if wall {
+                        assert!((colour[c] - Vec4::ONE).length() < 1e-4);
+                        let inward = -p.truncate().normalize().extend(0.0);
+                        assert!(normal[c].dot(inward) > 0.9, "{:?} at {p:?}", normal[c]);
+                    } else {
+                        assert!((colour[c] - Vec4::new(1.0, 0.0, 0.0, 1.0)).length() < 1e-4);
+                        assert_eq!(normal[c], Vec3::ZERO, "the block says nothing");
+                    }
+                }
+            }
+            assert!(walls >= 24, "{walls}");
+        }
+    }
+
+    /// One time limit for all the tries, not a fresh one for each.
+    #[test]
+    fn a_boolean_whose_time_is_up_does_not_begin_again() {
+        let a = crate::primitives::uv_sphere(1.0, 96, 48);
+        let mut b = a.clone();
+        for p in b.positions_mut() {
+            *p += Vec3::new(0.3, 0.2, 0.1);
+        }
+        let now = std::time::Instant::now();
+        for method in [Method::Auto, Method::Bsp, Method::Arrangement] {
+            let r = try_boolean_at_size(&a, &b, BooleanOp::Union, method, now);
+            assert!(r.is_err(), "{method:?} went on");
+        }
+        assert!(now.elapsed() < TIME_LIMIT / 2);
     }
 }

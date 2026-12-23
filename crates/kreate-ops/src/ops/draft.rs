@@ -1153,6 +1153,24 @@ impl Operator for DraftDimensionSet {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         active_drawing(doc).is_some()
     }
+    /// The size it has, for a line that only turns it driving or driven. A
+    /// line that gives a size still means it to drive, as the defaults say.
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let id = u32::try_from(given.get("id")?.as_int()?).ok()?;
+        let drawing = doc.object(active_drawing(doc)?)?.drawing.as_deref()?;
+        match &drawing.entity(EntityId(id))?.kind {
+            EntityKind::Dimension(dim) => Some(DraftDimensionSetParams {
+                id,
+                value: dim.value,
+                driving: dim.driving || given.get("value").is_some(),
+            }),
+            _ => None,
+        }
+    }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,

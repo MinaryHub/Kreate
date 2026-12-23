@@ -16,6 +16,7 @@ pub mod design;
 pub mod draft;
 pub mod driver;
 pub mod edges_sketch;
+pub mod engineering;
 pub mod feature;
 pub mod geo;
 pub mod marker;
@@ -48,6 +49,7 @@ pub fn register_builtin(registry: &mut crate::operator::OperatorRegistry) {
     bake::register(registry);
     collection::register(registry);
     driver::register(registry);
+    engineering::register(registry);
     geo::register(registry);
     marker::register(registry);
     mech::register(registry);

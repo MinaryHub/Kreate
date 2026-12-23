@@ -1092,6 +1092,50 @@ pub fn body(doc: &Document, features: &[Feature], body_world: DAffine3) -> MeshD
     body_with_status(doc, features, body_world).0
 }
 
+/// The features a body is built from: `features` without what is suppressed,
+/// what is past the rollback marker, and what repeats either. The one rule
+/// for the screen, an export and anything that asks the kernel for the body,
+/// so that none of them builds a body the others do not show.
+pub fn active_features(doc: &Document, features: &[Feature]) -> Vec<Feature> {
+    active_places(doc, features)
+        .into_iter()
+        .map(|i| features[i].clone())
+        .collect()
+}
+
+/// Where [`active_features`] stand among `features`.
+fn active_places(doc: &Document, features: &[Feature]) -> Vec<usize> {
+    // A pattern, a ring or a mirror repeats the feature before it: with that
+    // one left out there is nothing of its own to repeat, and it goes too —
+    // taken as it stood, it repeated whatever came before that instead, and a
+    // suppressed hole's pattern made five plates.
+    let mut source_gone = false;
+    (0..features.len())
+        .filter(|i| {
+            let f = &features[*i];
+            let left_out = f.suppressed || doc.design.rollback.is_some_and(|r| f.order > r);
+            let repeats = matches!(
+                f.shape,
+                Shape::Pattern { .. } | Shape::Circular { .. } | Shape::Mirror { .. }
+            );
+            let from_sketch = matches!(
+                f.shape,
+                Shape::Extrude { .. }
+                    | Shape::Revolve { .. }
+                    | Shape::Sweep { .. }
+                    | Shape::Loft { .. }
+                    | Shape::SheetMetal { .. }
+                    | Shape::Hole { .. }
+                    | Shape::Rib { .. }
+            );
+            if from_sketch {
+                source_gone = left_out;
+            }
+            !left_out && !(repeats && source_gone)
+        })
+        .collect()
+}
+
 /// Why a feature made nothing of the body, as a catalogue key: its sketch
 /// gone, its regions closed up or changed, its edges gone, nothing before
 /// it to repeat. One for each of `features`; `None` for one that built, or
@@ -1116,57 +1160,12 @@ pub fn body_with_status_base(
     base_mesh: Option<&MeshData>,
 ) -> (MeshData, Vec<FeatureStatus>) {
     let mut status: Vec<FeatureStatus> = vec![None; features.len()];
-    // Past the rollback marker, left out as a suppressed one is.
-    let rolled = |f: &Feature| doc.design.rollback.is_some_and(|r| f.order > r);
-    let marked: Vec<Feature>;
-    let features = if features.iter().any(&rolled) {
-        marked = features
-            .iter()
-            .map(|f| Feature {
-                suppressed: f.suppressed || rolled(f),
-                ..f.clone()
-            })
-            .collect();
-        &marked[..]
-    } else {
-        features
-    };
     // Where each of what is built stands among all of them, for its status.
-    let places: Vec<usize> = (0..features.len())
-        .filter(|i| !features[*i].suppressed)
-        .collect();
-    // Without what is suppressed, for the kernel and the meshes alike.
+    let places = active_places(doc, features);
+    // Without what is left out, for the kernel and the meshes alike.
     let live: Vec<Feature>;
-    let features = if features.iter().any(|f| f.suppressed) {
-        // A pattern, a ring or a mirror repeats the feature before it:
-        // with that one left out there is nothing of its own to repeat, and
-        // it goes too — taken as it stood, it repeated whatever came before
-        // that instead, and a suppressed hole's pattern made five plates.
-        let mut source_gone = false;
-        live = features
-            .iter()
-            .filter(|f| {
-                let repeats = matches!(
-                    f.shape,
-                    Shape::Pattern { .. } | Shape::Circular { .. } | Shape::Mirror { .. }
-                );
-                let from_sketch = matches!(
-                    f.shape,
-                    Shape::Extrude { .. }
-                        | Shape::Revolve { .. }
-                        | Shape::Sweep { .. }
-                        | Shape::Loft { .. }
-                        | Shape::SheetMetal { .. }
-                        | Shape::Hole { .. }
-                        | Shape::Rib { .. }
-                );
-                if from_sketch {
-                    source_gone = f.suppressed;
-                }
-                !f.suppressed && !(repeats && source_gone)
-            })
-            .cloned()
-            .collect();
+    let features = if places.len() < features.len() {
+        live = places.iter().map(|i| features[*i].clone()).collect();
         &live[..]
     } else {
         features
@@ -1778,6 +1777,62 @@ mod tests {
         // One plate, whole: not three of them.
         let want = 0.04 * 0.02 * 0.01;
         assert!((v - want).abs() < want * 1e-3, "{v} against {want}");
+    }
+
+    /// An export and the kernel's own questions build from the same list the
+    /// screen does, and a feature that fails says so of itself, not of one
+    /// left out before it.
+    #[test]
+    fn what_repeats_a_feature_left_out_is_left_out_for_everyone() {
+        let mut doc = Document::new();
+        let s = sketch(&mut doc, &[rect(0.04, 0.02)]);
+        let plate = Feature {
+            shape: Shape::Extrude {
+                distance: 0.01,
+                symmetric: false,
+                more: Default::default(),
+            },
+            sketch: s,
+            seeds: vec![[0.002, 0.002]],
+            operation: Operation::Join,
+            order: 1,
+            suppressed: false,
+            name: String::new(),
+        };
+        let second = Feature {
+            order: 2,
+            suppressed: true,
+            ..plate.clone()
+        };
+        let pattern = Feature {
+            shape: Shape::Pattern {
+                count: 3,
+                step: [0.1, 0.0, 0.0],
+                count2: 1,
+                step2: [0.0; 3],
+            },
+            order: 3,
+            ..plate.clone()
+        };
+        // A region that is not there.
+        let lost = Feature {
+            seeds: vec![[5.0, 5.0]],
+            order: 4,
+            ..plate.clone()
+        };
+        let mut features = vec![plate, second, pattern, lost];
+        let kept = |doc: &Document, f: &[Feature]| -> Vec<u64> {
+            active_features(doc, f).iter().map(|f| f.order).collect()
+        };
+        assert_eq!(kept(&doc, &features), [1, 4]);
+        let (_, status) = body_with_status(&doc, &features, DAffine3::IDENTITY);
+        assert_eq!(status[2], None, "left out, not failed");
+        assert!(status[3].is_some(), "the one that failed");
+        // Past the marker is as good as suppressed.
+        features[1].suppressed = false;
+        assert_eq!(kept(&doc, &features), [1, 2, 3, 4]);
+        doc.design.rollback = Some(2);
+        assert_eq!(kept(&doc, &features), [1, 2]);
     }
 
     /// A fillet on one edge rounds that edge only — less taken away than

@@ -569,6 +569,14 @@ impl Operator for SetDisplay {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         active_armature(doc).is_some()
     }
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        _given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let (_, id) = active_armature(doc)?;
+        doc.armature(id).map(display_params)
+    }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,
@@ -652,6 +660,16 @@ impl Operator for SetBone {
     }
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         active_armature(doc).is_some()
+    }
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let (_, id) = active_armature(doc)?;
+        let armature = doc.armature(id)?;
+        let bone = armature.bone_index(given.get("bone")?.as_text()?)?;
+        bone_params(armature, bone)
     }
     fn execute(
         params: &Self::Params,

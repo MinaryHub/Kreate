@@ -638,8 +638,13 @@ fn join_or_cut_mesh(
         .map(|id| d.world_transform(id))
         .unwrap_or_default();
     // Through all: past the far side of the part as it stands.
-    let reach = match f.shape {
-        Shape::Extrude { more, .. } if more.through => {
+    let through = match &f.shape {
+        Shape::Extrude { more, .. } => more.through,
+        Shape::Hole { through, .. } => *through,
+        _ => false,
+    };
+    let reach = match through {
+        true => {
             let to_sketch = sketch_world.inverse() * d.world_transform(target);
             kreate_scene::modifier::shown_base(d, target).map(|m| {
                 m.positions()
@@ -648,7 +653,7 @@ fn join_or_cut_mesh(
                     .fold(0.0f64, f64::max)
             })
         }
-        _ => None,
+        false => None,
     };
     let mut piece = feature::solid_reaching(d, &f, reach);
     if piece.num_faces() == 0 {
@@ -758,6 +763,13 @@ impl Operator for SweepFeature {
             .filter(|id| *id != path)
             .find(|id| !feature::sketch_regions(d, *id).is_empty());
         let Some(profile) = profile else {
+            // A plain part is all the round profile makes: asked to join or
+            // cut, a new part beside the body would pass for having done it.
+            if params.operation != 0 {
+                return Err(OpError::Failed(
+                    "a join or a cut needs a profile: select a sketch with a closed outline and the path, the path active".into(),
+                ));
+            }
             // No sketch to follow: the round profile of the one-off sweep.
             let round = crate::ops::mech::SweepAlongParams {
                 scale_end: params.scale_end,
@@ -1764,8 +1776,10 @@ impl Operator for Round {
         // Optional G1 tangent edge chain expansion via the exact B-rep kernel.
         if params.tangent_chain && !edges.is_empty() {
             if let Some(o) = d.object(body) {
-                if let Some(solid) =
-                    kreate_scene::feature::exact::body_solid(d, &o.features, body_world)
+                // Of the body as it shows: a suppressed feature's edges are
+                // not there to run along.
+                let shown = feature::active_features(d, &o.features);
+                if let Some(solid) = kreate_scene::feature::exact::body_solid(d, &shown, body_world)
                 {
                     let mut expanded: Vec<[f64; 3]> = Vec::new();
                     for &seed in &edges {

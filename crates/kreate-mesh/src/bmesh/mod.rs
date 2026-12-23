@@ -45,7 +45,7 @@ pub use validate::BmViolation;
 use kreate_math::Vec3;
 
 use crate::arena::{Arena, ArenaIndex, EdgeId, FaceId, LoopId, VertId};
-use crate::attribute::{AttributeStore, Domain, ElementValues};
+use crate::attribute::{names, AttributeStore, Domain, ElementValues};
 
 /// A vertex.
 #[derive(Clone, Copy, Debug)]
@@ -702,6 +702,32 @@ impl BMesh {
         for (i, &l) in loops.iter().enumerate() {
             self.radial_insert(l, edges[(i + n - 1) % n]);
         }
+        // A split normal left pointing out of the side the face had would
+        // have the turned face lit from behind. Asked of the face rather than
+        // assumed: what mirrors a mesh has carried its normals over already,
+        // and turns the faces round to match them.
+        let normal = self.face_normal(f);
+        let turned = |n: &[Vec3]| -> bool {
+            loops
+                .iter()
+                .filter_map(|l| n.get(l.index() as usize))
+                .map(|n| n.dot(normal))
+                .sum::<f32>()
+                < 0.0
+        };
+        if self
+            .attributes
+            .get_f32x3(names::CUSTOM_NORMAL)
+            .is_some_and(turned)
+        {
+            if let Some(normals) = self.attributes.make_mut_f32x3(names::CUSTOM_NORMAL) {
+                for l in &loops {
+                    if let Some(n) = normals.get_mut(l.index() as usize) {
+                        *n = -*n;
+                    }
+                }
+            }
+        }
         true
     }
 
@@ -737,12 +763,26 @@ impl BMesh {
 
         let leaving = self.loops[l].edge;
         let arriving = self.loops[previous].edge;
+        // An edge made here stands in for the one the corner leaves, and has
+        // its crease, sharpness and seam; one already there has its own.
+        let (had_leaving, had_arriving) = (
+            self.edge_between(new, after).is_some(),
+            self.edge_between(before, new).is_some(),
+        );
         let Ok(new_leaving) = self.add_edge(new, after) else {
             return false;
         };
         let Ok(new_arriving) = self.add_edge(before, new) else {
             return false;
         };
+        if !had_leaving {
+            let values = self.edge_values(leaving);
+            self.set_edge_values(new_leaving, &values);
+        }
+        if !had_arriving {
+            let values = self.edge_values(arriving);
+            self.set_edge_values(new_arriving, &values);
+        }
 
         // Out of the old radial cycles before the edges change, or a cycle ends
         // up holding a loop that no longer references it.
@@ -954,6 +994,87 @@ impl BMesh {
         if self.loops.get(l).is_some() {
             self.attributes
                 .set_element_values(Domain::Corner, l.index() as usize, values);
+        }
+    }
+
+    /// A vertex's own values (its bone weights, its colour), read out for a
+    /// vertex made from it to take. The shape keys' layers are left out: see
+    /// [`names::is_shape`].
+    pub fn vert_values(&self, v: VertId) -> ElementValues {
+        if self.verts.get(v).is_none() {
+            return ElementValues::default();
+        }
+        let mut values = self
+            .attributes
+            .element_values(Domain::Point, v.index() as usize);
+        values.retain(|name| !names::is_shape(name));
+        values
+    }
+
+    /// Writes values read by [`BMesh::vert_values`] onto a vertex.
+    pub fn set_vert_values(&mut self, v: VertId, values: &ElementValues) {
+        if self.verts.get(v).is_some() {
+            self.attributes
+                .set_element_values(Domain::Point, v.index() as usize, values);
+        }
+    }
+
+    /// Adds a vertex carrying the weighted blend of what `sources` carry: a
+    /// copy of one, or one placed among several.
+    ///
+    /// A new vertex is otherwise born with nothing, and on a rigged mesh a
+    /// vertex on no bone stays behind when the rest of the surface moves.
+    pub fn add_vert_from(&mut self, co: Vec3, sources: &[(VertId, f32)]) -> VertId {
+        let read: Vec<(ElementValues, f32)> = sources
+            .iter()
+            .filter(|(v, _)| self.verts.get(*v).is_some())
+            .map(|(v, w)| (self.vert_values(*v), *w))
+            .collect();
+        let v = self.add_vert(co);
+        let parts: Vec<(&ElementValues, f32)> = read.iter().map(|(e, w)| (e, *w)).collect();
+        self.set_vert_values(v, &ElementValues::blend(&parts));
+        v
+    }
+
+    /// Adds a second vertex where `v` is, with everything `v` has: a split's
+    /// copy. The shape keys' layers too, unlike [`BMesh::add_vert_from`] —
+    /// the copy is `v` as far as any shape is concerned, and one that moved
+    /// only half of the pair would tear the seam open.
+    pub fn duplicate_vert(&mut self, v: VertId) -> Option<VertId> {
+        let co = self.position(v)?;
+        let values = self
+            .attributes
+            .element_values(Domain::Point, v.index() as usize);
+        let copy = self.add_vert(co);
+        self.set_vert_values(copy, &values);
+        Some(copy)
+    }
+
+    /// An edge's values (crease, sharp, seam), read out so they outlive it.
+    pub fn edge_values(&self, e: EdgeId) -> ElementValues {
+        if self.edges.get(e).is_none() {
+            return ElementValues::default();
+        }
+        self.attributes
+            .element_values(Domain::Edge, e.index() as usize)
+    }
+
+    /// Writes values read by [`BMesh::edge_values`] onto an edge.
+    pub fn set_edge_values(&mut self, e: EdgeId, values: &ElementValues) {
+        if self.edges.get(e).is_some() {
+            self.attributes
+                .set_element_values(Domain::Edge, e.index() as usize, values);
+        }
+    }
+
+    /// Writes an edge's values onto every edge along `chain`: the pieces it
+    /// was cut into, or the one edge that took its place. A pair no edge
+    /// joins is passed over.
+    pub fn set_chain_values(&mut self, chain: &[VertId], values: &ElementValues) {
+        for pair in chain.windows(2) {
+            if let Some(e) = self.edge_between(pair[0], pair[1]) {
+                self.set_edge_values(e, values);
+            }
         }
     }
 

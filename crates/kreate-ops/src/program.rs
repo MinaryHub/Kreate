@@ -25,16 +25,23 @@
 //!   parameter's own unit check still reads it.
 //! - **`$last`** is passed through: the runner puts the name of the last
 //!   object made in its place when the line runs.
+//! - **Branches and queries.** `if`/`elif`/`else`, and `size("Name")`,
+//!   `bbox("Name")`, `pos("Name")`, `param("name")` as part of a value.
+//! - **Comments.** `#` to the end of the line, outside a text.
 //!
-//! What it is not: no `if`, no functions, no reading the document. The
-//! result is plain lines, each its own undo step, exactly as if they had
-//! been written out — which is what the history then shows.
+//! What it is not: no functions of one's own. The result is plain lines,
+//! each its own undo step, exactly as if they had been written out — which
+//! is what the history then shows.
 
 use std::collections::HashMap;
 
 /// Lines it will not unroll past: a loop that runs away is a mistake, and a
 /// million undo steps would be a second one.
 pub const MOST_LINES: usize = 5000;
+
+/// Statements it will not work through: loops in loops that make no lines
+/// would otherwise never meet [`MOST_LINES`] and hold the application still.
+const MOST_STEPS: usize = 200_000;
 
 /// What a name or scene query holds.
 #[derive(Clone, Debug, PartialEq)]
@@ -105,7 +112,10 @@ pub fn needs_unrolling(source: &str) -> bool {
         if t.starts_with('#') || t.is_empty() {
             return false;
         }
-        t.starts_with("for ")
+        // A comment after the call: the one-line reader is handed the line
+        // without it.
+        without_comment(t).len() < t.len()
+            || t.starts_with("for ")
             || t.starts_with("if ")
             || assignment(t).is_some()
             || t.contains("f\"")
@@ -152,6 +162,99 @@ fn inline_expression(line: &str) -> bool {
     false
 }
 
+/// The line up to a `#` that is not inside a text.
+pub(crate) fn without_comment(line: &str) -> &str {
+    let mut at = 0;
+    while at < line.len() {
+        if let Some(end) = text_end(line, at) {
+            at = end;
+            continue;
+        }
+        if line.as_bytes()[at] == b'#' {
+            return line[..at].trim_end();
+        }
+        at += char_len(line, at);
+    }
+    line
+}
+
+fn char_len(text: &str, at: usize) -> usize {
+    text[at..].chars().next().map_or(1, char::len_utf8)
+}
+
+/// Where the text that starts at `at` ends, past its closing quote; `None`
+/// when none starts there or it never closes. Inside an f-string's braces a
+/// quote belongs to the expression: `f"{size("Base")[2]}"`.
+fn text_end(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let formatted = bytes.get(at) == Some(&b'f')
+        && bytes.get(at + 1) == Some(&b'"')
+        && !(at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'));
+    let mut i = if formatted { at + 1 } else { at };
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let mut braces = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            // `{{` is a brace to write, not an expression.
+            b'{' if formatted && braces == 0 && bytes.get(i + 1) == Some(&b'{') => i += 1,
+            b'{' if formatted => braces += 1,
+            b'}' if formatted => braces = braces.saturating_sub(1),
+            b'"' if braces == 0 => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where the bracket that opens at `at` closes, past it.
+fn bracket_end(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut i = at;
+    while i < bytes.len() {
+        if let Some(end) = text_end(text, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The inside of `raw` when one pair of brackets holds all of it:
+/// `(a, b)`, and not `(a + b) * f(c, d)`.
+fn inside(raw: &str, open: char) -> Option<&str> {
+    (raw.starts_with(open) && bracket_end(raw, 0) == Some(raw.len()))
+        .then(|| &raw[1..raw.len() - 1])
+}
+
+/// The argument of `raw` when all of it is one call of `name`.
+fn argument_of<'a>(raw: &'a str, name: &str) -> Option<&'a str> {
+    inside(raw.strip_prefix(name)?.trim_start(), '(')
+}
+
+/// Where the name that starts at `at` ends.
+fn word_end(text: &str, at: usize) -> usize {
+    text[at..]
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .map_or(text.len(), |n| at + n)
+}
+
 /// `name = value`, where the name is a name and the line is not an
 /// operator call or a conditional.
 fn assignment(line: &str) -> Option<(&str, &str)> {
@@ -187,13 +290,20 @@ pub fn unroll(source: &str) -> Result<Vec<String>, String> {
 pub fn unroll_with(source: &str, query: &SceneQuery<'_>) -> Result<Vec<String>, String> {
     let lines: Vec<(usize, &str)> = source
         .lines()
-        .map(|l| (indent(l), l.trim_end()))
-        .filter(|(_, l)| !l.trim().is_empty() && !l.trim().starts_with('#'))
+        .map(|l| (indent(l), without_comment(l).trim_end()))
+        .filter(|(_, l)| !l.trim().is_empty())
         .collect();
-    let mut out = Vec::new();
+    let mut out = Unrolled::default();
     let mut names = HashMap::new();
     block(&lines, &mut names, query, &mut out)?;
-    Ok(out)
+    Ok(out.lines)
+}
+
+/// The lines made so far, and the statements it took.
+#[derive(Default)]
+struct Unrolled {
+    lines: Vec<String>,
+    steps: usize,
 }
 
 fn indent(line: &str) -> usize {
@@ -225,12 +335,18 @@ fn block(
     lines: &[(usize, &str)],
     names: &mut HashMap<String, Value>,
     query: &SceneQuery<'_>,
-    out: &mut Vec<String>,
+    out: &mut Unrolled,
 ) -> Result<(), String> {
     let mut i = 0;
     while i < lines.len() {
         let (depth, raw) = lines[i];
         let line = raw.trim();
+        out.steps += 1;
+        if out.steps > MOST_STEPS {
+            return Err(format!(
+                "`{line}`: the loops run more than {MOST_STEPS} steps: make fewer at once"
+            ));
+        }
         if let Some(head) = line.strip_prefix("for ") {
             let head = head
                 .strip_suffix(':')
@@ -306,8 +422,9 @@ fn block(
             let v = value_of(value, names, query).map_err(|e| format!("`{line}`: {e}"))?;
             names.insert(name.to_string(), v);
         } else {
-            out.push(call(line, names, query).map_err(|e| format!("`{line}`: {e}"))?);
-            if out.len() > MOST_LINES {
+            out.lines
+                .push(call(line, names, query).map_err(|e| format!("`{line}`: {e}"))?);
+            if out.lines.len() > MOST_LINES {
                 return Err(format!(
                     "the loops make more than {MOST_LINES} lines: make fewer at once"
                 ));
@@ -365,26 +482,24 @@ fn split_top_keyword<'a>(text: &'a str, needle: &str) -> Option<(&'a str, &'a st
     let bytes = text.as_bytes();
     let nbytes = needle.as_bytes();
     let mut depth = 0i32;
-    let mut quoted = false;
     let mut i = 0;
     while i + nbytes.len() <= bytes.len() {
-        let b = bytes[i];
-        if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
-            quoted = !quoted;
-        } else if !quoted {
-            match b {
-                b'(' | b'[' => depth += 1,
-                b')' | b']' => depth -= 1,
-                _ => {}
+        if let Some(end) = text_end(text, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && &bytes[i..i + nbytes.len()] == nbytes {
+            // Avoid matching `<` inside `<=`, `>` inside `>=`, etc.
+            if (needle == "<" || needle == ">") && bytes.get(i + 1).copied() == Some(b'=') {
+                i += 2;
+                continue;
             }
-            if depth == 0 && &bytes[i..i + nbytes.len()] == nbytes {
-                // Avoid matching `<` inside `<=`, `>` inside `>=`, etc.
-                if (needle == "<" || needle == ">") && bytes.get(i + 1).copied() == Some(b'=') {
-                    i += 2;
-                    continue;
-                }
-                return Some((text[..i].trim(), text[i + nbytes.len()..].trim()));
-            }
+            return Some((text[..i].trim(), text[i + nbytes.len()..].trim()));
         }
         i += 1;
     }
@@ -438,15 +553,12 @@ fn scene_call(
     query: &SceneQuery<'_>,
 ) -> Result<Option<Value>, String> {
     for fn_name in ["bbox", "size", "pos", "param"] {
-        if let Some(rest) = raw.strip_prefix(fn_name) {
-            let rest = rest.trim_start();
-            if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-                let arg_val = value_of(inner.trim(), names, query)?;
-                let arg_str = arg_val.display();
-                return query(fn_name, &arg_str)
-                    .map(Some)
-                    .ok_or_else(|| format!("{fn_name}({arg_str:?}) matched nothing in the scene"));
-            }
+        if let Some(inner) = argument_of(raw, fn_name) {
+            let arg_val = value_of(inner.trim(), names, query)?;
+            let arg_str = arg_val.display();
+            return query(fn_name, &arg_str)
+                .map(Some)
+                .ok_or_else(|| format!("{fn_name}({arg_str:?}) matched nothing in the scene"));
         }
     }
     Ok(None)
@@ -489,37 +601,27 @@ fn format_string(
     Ok(out)
 }
 
+/// Where the `[index]` of `raw` opens, when all of `raw` is one thing —
+/// a name, a call or a tuple — and its index: `pt[0]`, and not
+/// `a[0] + b[0]`, which is a sum that happens to end in a bracket.
+fn index_open(raw: &str) -> Option<usize> {
+    let mut at = word_end(raw, 0);
+    let spaces = raw[at..].len() - raw[at..].trim_start().len();
+    if raw[at + spaces..].starts_with('(') {
+        at = bracket_end(raw, at + spaces)?;
+    }
+    (at > 0 && raw[at..].starts_with('[') && bracket_end(raw, at) == Some(raw.len())).then_some(at)
+}
+
 /// Evaluates trailing `[index]` on a tuple expression (`pt[0]`, `size("Cube")[2]`).
 fn indexed_value(
     raw: &str,
     names: &HashMap<String, Value>,
     query: &SceneQuery<'_>,
 ) -> Result<Option<Value>, String> {
-    if !raw.ends_with(']') || raw.starts_with('[') {
-        return Ok(None);
-    }
-    let bytes = raw.as_bytes();
-    let mut depth = 0i32;
-    let mut open = None;
-    for (i, &b) in bytes.iter().enumerate().rev() {
-        match b {
-            b']' => depth += 1,
-            b'[' => {
-                depth -= 1;
-                if depth == 0 {
-                    open = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let Some(open) = open else {
+    let Some(open) = index_open(raw) else {
         return Ok(None);
     };
-    if open == 0 {
-        return Ok(None);
-    }
     let base = raw[..open].trim();
     let idx_expr = raw[open + 1..raw.len() - 1].trim();
     let base_val = value_of(base, names, query)?;
@@ -550,41 +652,49 @@ fn value_of(
     query: &SceneQuery<'_>,
 ) -> Result<Value, String> {
     let raw = raw.trim();
-    if let Some(body) = raw.strip_prefix("f\"").and_then(|s| s.strip_suffix('"')) {
-        return format_string(body, names, query).map(Value::Text);
+    // One text, all of it: read as the one-line reader reads it, so that a
+    // backslash written out again is not doubled. Its body as it stands when
+    // an escape is not one (a Windows path).
+    let body = |quoted: &str| {
+        crate::script::unquote(quoted)
+            .unwrap_or_else(|_| quoted[1..quoted.len().max(2) - 1].to_string())
+    };
+    if text_end(raw, 0) == Some(raw.len()) {
+        return match raw.strip_prefix('f') {
+            Some(quoted) => format_string(&body(quoted), names, query).map(Value::Text),
+            None => Ok(Value::Text(body(raw))),
+        };
     }
-    if let Some(inner) = raw.strip_prefix("str(").and_then(|s| s.strip_suffix(')')) {
+    if let Some(inner) = argument_of(raw, "str") {
         return Ok(Value::Text(value_of(inner, names, query)?.display()));
     }
-    if let Some(inner) = raw.strip_prefix("len(").and_then(|s| s.strip_suffix(')')) {
+    if let Some(inner) = argument_of(raw, "len") {
         return match value_of(inner, names, query)? {
             Value::Tuple(xs) => Ok(Value::Number(xs.len() as f64)),
             Value::Text(t) => Ok(Value::Number(t.chars().count() as f64)),
             Value::Number(_) => Err(format!("`{inner}` has no length")),
         };
     }
-    if raw.len() >= 2
-        && raw.starts_with('"')
-        && raw.ends_with('"')
-        && !raw[1..raw.len() - 1].contains('"')
-    {
-        return Ok(Value::Text(raw[1..raw.len() - 1].to_string()));
+    // Texts put together (`"Bolt_" + str(i)`): any one text among the parts
+    // makes all of it one.
+    let mut parts = Vec::new();
+    let mut rest = raw;
+    while let Some((part, after)) = split_top_keyword(rest, "+") {
+        parts.push(part);
+        rest = after;
     }
-    // String concatenation (`"Bolt_" + str(i)`).
-    if let Some((lhs, rhs)) = split_top_keyword(raw, "+") {
-        if lhs.starts_with('"')
-            || lhs.starts_with("f\"")
-            || lhs.starts_with("str(")
-            || rhs.starts_with('"')
-            || rhs.starts_with("f\"")
-            || rhs.starts_with("str(")
-        {
-            let lv = value_of(lhs, names, query)?;
-            let rv = value_of(rhs, names, query)?;
-            if matches!(lv, Value::Text(_)) || matches!(rv, Value::Text(_)) {
-                return Ok(Value::Text(format!("{}{}", lv.display(), rv.display())));
-            }
+    parts.push(rest);
+    let is_text = |p: &&str| {
+        text_end(p, 0) == Some(p.len())
+            || argument_of(p, "str").is_some()
+            || matches!(names.get(*p), Some(Value::Text(_)))
+    };
+    if parts.len() > 1 && parts.iter().any(is_text) {
+        let mut text = String::new();
+        for part in parts {
+            text.push_str(&value_of(part, names, query)?.display());
         }
+        return Ok(Value::Text(text));
     }
     if let Some(v) = scene_call(raw, names, query)? {
         return Ok(v);
@@ -592,7 +702,7 @@ fn value_of(
     if let Some(v) = indexed_value(raw, names, query)? {
         return Ok(v);
     }
-    if let Some(inner) = raw.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+    if let Some(inner) = inside(raw, '(') {
         let parts = split(inner);
         if parts.len() > 1 {
             return parts
@@ -615,52 +725,46 @@ fn preprocess_numeric(
     names: &HashMap<String, Value>,
     query: &SceneQuery<'_>,
 ) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if let Some(Value::Number(x)) = scene_call(trimmed, names, query)? {
-        return Ok(format!("({x:?})"));
-    }
-    if let Some(Value::Number(x)) = indexed_value(trimmed, names, query)? {
-        return Ok(format!("({x:?})"));
-    }
-    // Replace inline `ident[idx]` occurrences such as `pt[0] + 5mm`.
+    let text = raw.trim();
     let mut out = String::new();
-    let chars: Vec<char> = trimmed.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
-            let start = i;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            if i < chars.len() && chars[i] == '[' {
-                let mut depth = 0i32;
-                let mut end = None;
-                for (k, &ch) in chars.iter().enumerate().skip(i) {
-                    if ch == '[' {
-                        depth += 1;
-                    } else if ch == ']' {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = Some(k);
-                            break;
-                        }
-                    }
-                }
-                if let Some(end) = end {
-                    let token: String = chars[start..=end].iter().collect();
-                    if let Some(Value::Number(x)) = indexed_value(&token, names, query)? {
-                        out.push_str(&format!("({x:?})"));
-                        i = end + 1;
-                        continue;
-                    }
-                }
-            }
-            let ident: String = chars[start..i].iter().collect();
-            out.push_str(&ident);
+    let mut at = 0;
+    while at < text.len() {
+        let c = text[at..].chars().next().unwrap_or(' ');
+        // A number, its unit with it: `6mm` is no name.
+        if c.is_ascii_digit() {
+            let end = word_end(text, at);
+            out.push_str(&text[at..end]);
+            at = end;
             continue;
         }
-        out.push(chars[i]);
-        i += 1;
+        if !(c.is_ascii_alphabetic() || c == '_') {
+            out.push(c);
+            at += c.len_utf8();
+            continue;
+        }
+        let word = word_end(text, at);
+        let mut end = word;
+        // What the expression language does not have, with its argument; its
+        // own functions stay, and their arguments are read in their turn.
+        if matches!(&text[at..word], "bbox" | "size" | "pos" | "param" | "len") {
+            let open = word + (text[word..].len() - text[word..].trim_start().len());
+            if text[open..].starts_with('(') {
+                end = bracket_end(text, open).unwrap_or(end);
+            }
+        }
+        if text[end..].starts_with('[') {
+            end = bracket_end(text, end).unwrap_or(end);
+        }
+        let token = &text[at..end];
+        if end > word {
+            match value_of(token, names, query)? {
+                Value::Number(x) => out.push_str(&format!("({x:?})")),
+                _ => return Err(format!("`{token}` is not a number")),
+            }
+        } else {
+            out.push_str(token);
+        }
+        at = end;
     }
     Ok(out)
 }
@@ -749,22 +853,13 @@ fn with_units(raw: &str) -> String {
 /// The parts of a comma-separated list, respecting brackets and quotes.
 fn split(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let (mut depth, mut quoted, mut part) = (0i32, false, String::new());
-    for c in text.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            '(' | '[' if !quoted => depth += 1,
-            ')' | ']' if !quoted => depth -= 1,
-            ',' if !quoted && depth == 0 => {
-                out.push(std::mem::take(&mut part).trim().to_string());
-                continue;
-            }
-            _ => {}
-        }
-        part.push(c);
+    let mut rest = text;
+    while let Some((part, after)) = split_top_keyword(rest, ",") {
+        out.push(part.to_string());
+        rest = after;
     }
-    if !part.trim().is_empty() {
-        out.push(part.trim().to_string());
+    if !rest.trim().is_empty() {
+        out.push(rest.trim().to_string());
     }
     out
 }
@@ -805,16 +900,15 @@ fn argument(
     if raw.starts_with("f\"") || raw.starts_with("str(") {
         return Ok(value_of(raw, names, query)?.script());
     }
-    if raw.starts_with('"') && !raw.contains('+') {
+    if raw.starts_with('"') && (text_end(raw, 0) == Some(raw.len()) || !raw.contains('+')) {
         return Ok(raw.to_string());
     }
     if raw == "True" || raw == "False" || raw.contains("$last") {
         return Ok(raw.to_string());
     }
-    let open_close = |o: char, c: char| raw.starts_with(o) && raw.ends_with(c);
-    if open_close('(', ')') || open_close('[', ']') {
+    if let Some(inner) = inside(raw, '(').or_else(|| inside(raw, '[')) {
         let (o, c) = (&raw[..1], &raw[raw.len() - 1..]);
-        let inner = split(&raw[1..raw.len() - 1]);
+        let inner = split(inner);
         // A single parenthesised value is arithmetic, not a tuple.
         if o == "(" && inner.len() == 1 {
             return scalar(raw, names, query);
@@ -907,6 +1001,92 @@ mod tests {
             lines[0],
             "kreate.ops.object.set_transform(object=\"$last\", scale=(2.0, 2.0, 1), location=(5mm, 0, 0))"
         );
+    }
+
+    /// The one value of `kreate.ops.a(v=…)` after the lines before it.
+    fn worked_out(before: &str, value: &str) -> String {
+        let query = |name: &str, arg: &str| match (name, arg) {
+            ("size", "Base") => Some(Value::Tuple(vec![0.2, 0.3, 0.05])),
+            ("param", "width") => Some(Value::Number(0.04)),
+            _ => None,
+        };
+        let lines = unroll_with(&format!("{before}\nkreate.ops.a(v={value})"), &query)
+            .unwrap_or_else(|e| panic!("{value}: {e}"));
+        lines[0]
+            .strip_prefix("kreate.ops.a(v=")
+            .and_then(|l| l.strip_suffix(')'))
+            .unwrap()
+            .to_string()
+    }
+
+    fn near(before: &str, value: &str, wanted: f64) {
+        let got: f64 = worked_out(before, value).parse().unwrap();
+        assert!((got - wanted).abs() < 1e-12, "{value}: {got} not {wanted}");
+    }
+
+    #[test]
+    fn indexes_and_queries_work_inside_arithmetic() {
+        let b = "b = (1, 2, 3)\nd = (10, 20, 30)";
+        near(b, "b[2] + d[2]", 33.0);
+        near(b, "-b[0]", -1.0);
+        near(b, "10mm + b[0]", 1.01);
+        near(b, "(b[0] + b[1]) * max(b[2], d[0])", 30.0);
+        near(b, "d[b[0]]", 20.0);
+        near("", "size(\"Base\")[2] / 2", 0.025);
+        near("", "param(\"width\") * 2 + size(\"Base\")[0]", 0.28);
+        near(b, "len(b) * 2", 6.0);
+        // A sum that ends in an index, named and then used in a tuple.
+        assert_eq!(
+            worked_out(&format!("{b}\nz = b[2] + d[2]"), "(0, z, b[0] - 1)"),
+            "(0, 33.0, 0.0)"
+        );
+        // A name that is also a query's is still a name.
+        near("size = 5mm", "size * 2", 0.01);
+        near("", "size (\"Base\")[1] * 2", 0.6);
+        assert!(unroll("b = (1, 2)\nz = b * 2").is_err());
+    }
+
+    #[test]
+    fn texts_put_together_and_escaped() {
+        let i = "i = 0\nname = \"Bolt\"";
+        assert_eq!(worked_out(i, "f\"A_{i}\" + \"_x\""), "\"A_0_x\"");
+        assert_eq!(worked_out(i, "str(i) + str(i)"), "\"00\"");
+        assert_eq!(worked_out(i, "name + \"_\" + str(i)"), "\"Bolt_0\"");
+        assert_eq!(worked_out(i, "\"a+b\""), "\"a+b\"");
+        assert_eq!(
+            worked_out("", "f\"{size(\"Base\")[2]} thick\""),
+            "\"0.05 thick\""
+        );
+        // A backslash named and written out again is the same backslash.
+        assert_eq!(
+            worked_out("p = \"C:\\\\a\"", "p"),
+            "\"C:\\\\a\"",
+            "not doubled"
+        );
+        assert_eq!(
+            worked_out("p = \"say \\\"hi\\\"\"", "p"),
+            "\"say \\\"hi\\\"\""
+        );
+    }
+
+    #[test]
+    fn a_comment_after_a_line_is_left_out() {
+        let s = "for i in range(2):  # two of them\n    kreate.ops.a(name=\"Bolt #1\", v=i) # here";
+        assert_eq!(
+            unroll(s).unwrap(),
+            vec![
+                "kreate.ops.a(name=\"Bolt #1\", v=0.0)",
+                "kreate.ops.a(name=\"Bolt #1\", v=1.0)"
+            ]
+        );
+        assert!(needs_unrolling("kreate.ops.a(v=1) # one"));
+        assert!(!needs_unrolling("kreate.ops.a(name=\"Bolt #1\")"));
+    }
+
+    #[test]
+    fn loops_that_make_no_lines_still_stop() {
+        let s = "for i in range(5000):\n  for j in range(5000):\n    for k in range(5000):\n      x = 1";
+        assert!(unroll(s).unwrap_err().contains("steps"));
     }
 
     #[test]

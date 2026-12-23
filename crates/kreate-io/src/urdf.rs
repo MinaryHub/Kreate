@@ -414,6 +414,11 @@ fn add_visual(
 /// Where a mesh file is: beside the description, under a ROS package found
 /// by walking up from it (or on `ROS_PACKAGE_PATH`), or a `file://` path.
 pub fn resolve(filename: &str, base: &Path) -> Option<PathBuf> {
+    // Looking is enough to be signed in to a share: see `read_beside`.
+    let bare = filename.strip_prefix("file://").unwrap_or(filename);
+    if !crate::scene_file::stays_here(base, bare) {
+        return None;
+    }
     if let Some(path) = filename.strip_prefix("file://") {
         let p = PathBuf::from(path);
         return p.is_file().then_some(p);
@@ -617,6 +622,13 @@ pub fn write_urdf_with_options(
         }
         world
     };
+    // A link's or a joint's frame: where it is and how it is turned. URDF has
+    // nowhere to put a scale but on a mesh, so a link's own is left out of its
+    // frame and lands there.
+    let rest_frame = |id: ObjectId| -> kreate_math::DAffine3 {
+        let (_, rotation, translation) = rest_world(id).to_scale_rotation_translation();
+        kreate_math::DAffine3::from_rotation_translation(rotation, translation)
+    };
     let robot_doc = objects
         .iter()
         .any(|id| matches!(part(*id), Some(RobotPart::Link { .. })));
@@ -690,6 +702,32 @@ pub fn write_urdf_with_options(
     } else {
         Some(unique("base_link"))
     };
+    // The joint object between a link and the one above it, if the robot has
+    // one.
+    let joint_of = |link: ObjectId| -> Option<ObjectId> {
+        let parent = parent_link(link);
+        let mut at = doc.object(link).and_then(|o| o.parent);
+        while let Some(i) = at.filter(|i| Some(*i) != parent) {
+            if matches!(part(i), Some(RobotPart::Joint(_))) {
+                return Some(i);
+            }
+            at = doc.object(i).and_then(|o| o.parent);
+        }
+        None
+    };
+    // Every joint named before any is written: one may follow a joint that
+    // comes after it, by the name it goes out under.
+    let joint_name: std::collections::HashMap<ObjectId, String> = links
+        .iter()
+        .filter(|link| parent_link(**link).is_some() || base.is_some())
+        .filter_map(|link| joint_of(*link))
+        .map(|id| {
+            (
+                id,
+                unique(&doc.object(id).map(|o| o.name.clone()).unwrap_or_default()),
+            )
+        })
+        .collect();
 
     // A link's mass, centre of mass and inertia about it in the link's
     // frame, from the closed visual meshes it holds and their densities:
@@ -780,11 +818,12 @@ pub fn write_urdf_with_options(
     }
     for &link in &links {
         let name = &link_name[&link];
-        let frame = rest_world(link);
-        let inverse = frame.inverse();
+        let inverse = rest_frame(link).inverse();
         let _ = writeln!(out, "  <link name=\"{}\">", escape(name));
         if let Some(RobotPart::Link { inertial: Some(i) }) = part(link) {
-            let t = i.origin.to_affine();
+            let mut t = i.origin.to_affine();
+            // Given in the link's space, scale and all.
+            t.translation *= rest_world(link).to_scale_rotation_translation().0;
             let [ixx, ixy, ixz, iyy, iyz, izz] = i.inertia.map(tidy);
             let _ = writeln!(out, "    <inertial>");
             let _ = writeln!(out, "      {}", origin(&t));
@@ -927,27 +966,18 @@ pub fn write_urdf_with_options(
             (None, Some(b)) => b.clone(),
             (None, None) => continue,
         };
-        // The joint object between them, if the robot has one.
-        let mut joint_obj = None;
-        let mut at = doc.object(link).and_then(|o| o.parent);
-        while let Some(i) = at {
-            if Some(i) == parent {
-                break;
-            }
-            if let Some(RobotPart::Joint(j)) = part(i) {
-                joint_obj = Some((i, j));
-                break;
-            }
-            at = doc.object(i).and_then(|o| o.parent);
-        }
+        let joint_obj = joint_of(link).and_then(|i| match part(i) {
+            Some(RobotPart::Joint(j)) => Some((i, j)),
+            _ => None,
+        });
         let parent_frame = parent
-            .map(rest_world)
+            .map(rest_frame)
             .unwrap_or(kreate_math::DAffine3::IDENTITY);
-        let child_frame = rest_world(link);
+        let child_frame = rest_frame(link);
         let relative = parent_frame.inverse() * child_frame;
         let (name, kind, joint) = match &joint_obj {
             Some((i, j)) => (
-                unique(&doc.object(*i).map(|o| o.name.clone()).unwrap_or_default()),
+                joint_name.get(i).cloned().unwrap_or_default(),
                 j.kind.urdf_tag(),
                 Some(j.clone()),
             ),
@@ -991,10 +1021,14 @@ pub fn write_urdf_with_options(
                 );
             }
             if let Some(m) = &j.mimic {
+                let follows = joint_name
+                    .iter()
+                    .find(|(id, _)| doc.object(**id).is_some_and(|o| o.name == m.joint))
+                    .map_or(m.joint.as_str(), |(_, name)| name.as_str());
                 let _ = writeln!(
                     out,
                     "    <mimic joint=\"{}\" multiplier=\"{}\" offset=\"{}\"/>",
-                    escape(&m.joint),
+                    escape(follows),
                     tidy(m.multiplier),
                     tidy(m.offset)
                 );
@@ -1204,6 +1238,61 @@ mod tests {
             .parse()
             .unwrap();
         assert!((ixx - i).abs() < i * 1e-6, "{ixx} against {i}");
+    }
+
+    #[test]
+    fn a_scaled_object_is_written_at_its_size_and_its_child_where_it_is() {
+        let mut doc = kreate_scene::Document::new();
+        let big = doc.add_mesh_object("Big", kreate_mesh::primitives::cube(1.0));
+        let small = doc.add_mesh_object("Small", kreate_mesh::primitives::cube(1.0));
+        doc.set_parent(small, Some(big)).unwrap();
+        if let Some(o) = doc.object_mut(big) {
+            o.transform.scale = kreate_math::DVec3::splat(2.0);
+        }
+        if let Some(o) = doc.object_mut(small) {
+            o.transform.translation.x = 3.0;
+        }
+        let written = write_urdf(&doc, "two");
+        let link = |name: &str| {
+            let from = written
+                .urdf
+                .find(&format!("<link name=\"{name}\">"))
+                .unwrap();
+            let end = written.urdf[from..].find("</link>").unwrap();
+            written.urdf[from..from + end].to_string()
+        };
+        for name in ["Big", "Small"] {
+            assert!(link(name).contains("scale=\"2 2 2\""), "{}", written.urdf);
+            let mass = format!("<mass value=\"{}\"/>", tidy(8.0 * doc.design.density));
+            assert!(link(name).contains(&mass), "{}", written.urdf);
+        }
+        // Three along in a parent twice the size is six in the world.
+        assert!(
+            written
+                .urdf
+                .contains("<origin xyz=\"6 0 0\" rpy=\"0 0 0\"/>"),
+            "{}",
+            written.urdf
+        );
+    }
+
+    #[test]
+    fn a_joint_that_follows_another_names_it_as_it_is_written() {
+        let xml = r#"<robot name="hand">
+          <link name="palm"/><link name="a"/><link name="b"/>
+          <joint name="b joint" type="revolute"><parent link="palm"/><child link="b"/>
+            <limit lower="0" upper="1" effort="1" velocity="1"/>
+            <mimic joint="a joint" multiplier="1" offset="0"/></joint>
+          <joint name="a joint" type="revolute"><parent link="palm"/><child link="a"/>
+            <limit lower="0" upper="1" effort="1" velocity="1"/></joint>
+        </robot>"#;
+        let none = |_: &Path| -> Result<ImportScene, String> { Err("none".into()) };
+        let scene = parse_urdf(xml, Path::new("."), &none).unwrap();
+        let mut doc = kreate_scene::Document::new();
+        crate::build::build_into(&scene, &mut doc);
+        let written = write_urdf(&doc, "hand").urdf;
+        assert!(written.contains("<joint name=\"a_joint\""), "{written}");
+        assert!(written.contains("<mimic joint=\"a_joint\""), "{written}");
     }
 
     #[test]

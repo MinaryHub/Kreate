@@ -1060,7 +1060,7 @@ struct PtVolumeGpu {
     cells: Vec<[u32; 3]>,
     /// What each gas's bytes were: one that is the same is not uploaded
     /// again.
-    keys: Vec<usize>,
+    held: Vec<Option<std::sync::Arc<[u8]>>>,
     bind: wgpu::BindGroup,
     last: PtVolumeParams,
     /// `flame_cells`, and how many.
@@ -1140,7 +1140,7 @@ impl PtVolumeGpu {
             grid,
             atlas,
             cells: Vec::new(),
-            keys: Vec::new(),
+            held: Vec::new(),
             bind,
             last: PtVolumeParams::default(),
             flame,
@@ -1486,7 +1486,7 @@ impl PathTracer {
             ];
             v.grid = PtVolumeGpu::grid(device, v.atlas);
             v.cells = cells;
-            v.keys = vec![usize::MAX; volumes.len()];
+            v.held = vec![None; volumes.len()];
             changed = true;
         }
         let mut layer = 0;
@@ -1494,7 +1494,7 @@ impl PathTracer {
         let mut first_layer = Vec::with_capacity(volumes.len());
         for (i, data) in volumes.iter().enumerate() {
             first_layer.push(layer);
-            if v.keys[i] != data.key {
+            if !crate::volume::is_held(&v.held[i], data.smoke) {
                 let (nx, ny, nz) = (
                     data.cells[0] as usize,
                     data.cells[1] as usize,
@@ -1569,7 +1569,7 @@ impl PathTracer {
                         depth_or_array_layers: data.cells[2],
                     },
                 );
-                v.keys[i] = data.key;
+                v.held[i] = Some(data.smoke.clone());
                 regrid = true;
             }
             layer += data.cells[2];

@@ -25,9 +25,11 @@ use crate::bmesh::{BMesh, BmError};
 pub struct Spin {
     /// The faces at the end of the revolution — the new selection.
     pub faces: Vec<FaceId>,
-    /// Every vertex the spin created.
+    /// Every vertex the spin created and kept.
     pub verts: Vec<VertId>,
-    /// The rings, in order, **starting with the profile's own**.
+    /// The rings, in order, **starting with the profile's own**. A vertex
+    /// inside a profile of several faces is in the last ring alone: extruding
+    /// on from a ring takes the ones inside it away.
     ///
     /// Including the original matters: a full revolution lands on the profile,
     /// not on the first band, so a caller welding the ends has to join the last
@@ -79,6 +81,7 @@ pub fn spin(
         .map(|p| (p.as_dvec3() - centre).length() as f32)
         .fold(0.0f32, f32::max)
         .max(1e-6);
+    let start: Vec<Vec3> = origin.iter().filter_map(|v| mesh.position(*v)).collect();
     out.rings.push(origin);
 
     let mut current: Vec<FaceId> = faces.to_vec();
@@ -99,27 +102,26 @@ pub fn spin(
             let local = p.as_dvec3() - centre;
             mesh.set_position(v, (centre + step_rotation * local).as_vec3());
         }
-        out.verts.extend(ring.iter().copied());
+        // What the extrude took from inside the ring before leaves it now: a
+        // later vertex can be given the same handle.
+        if let Some(before) = out.rings.last_mut() {
+            before.retain(|v| mesh.vert(*v).is_some());
+        }
         out.rings.push(ring);
         current = grown.new_faces;
     }
+    out.verts = out.rings[1..].concat();
 
     // Did the profile come back to where it started? Asked geometrically rather
     // than by comparing the angle against `TAU`, so two half-turns and a wrapped
     // angle are caught as well. The tolerance is relative to the radius, because
     // a millimetre is a closed circle at one scale and a gap at another.
     if out.rings.len() > 1 {
-        let first = out.rings[0].clone();
-        let last = out.rings[out.rings.len() - 1].clone();
-        out.closed = first.len() == last.len()
+        let last = &out.rings[out.rings.len() - 1];
+        out.closed = start.len() == last.len()
             && last.iter().all(|v| {
-                let Some(p) = mesh.position(*v) else {
-                    return false;
-                };
-                first.iter().any(|w| {
-                    mesh.position(*w)
-                        .is_some_and(|q| (q - p).length() < scale * 1e-3)
-                })
+                mesh.position(*v)
+                    .is_some_and(|p| start.iter().any(|q| (*q - p).length() < scale * 1e-3))
             });
     }
 
@@ -149,6 +151,10 @@ pub fn spin_selected(
 /// Separate from [`spin`] on purpose: a spin that silently welds cannot build a
 /// spiral, and one that silently does not leaves a seam. Doing nothing when the
 /// ends do not meet keeps a partial revolution from being pulled shut.
+///
+/// The end faces go first: where the ends meet they are a wall across the
+/// inside of the ring, on which every edge would have three faces. What the
+/// spin made is selected instead.
 pub fn close_spin(mesh: &mut BMesh, spun: &Spin) -> Result<usize, BmError> {
     if !spun.closed || spun.rings.len() < 2 {
         return Ok(0);
@@ -156,6 +162,17 @@ pub fn close_spin(mesh: &mut BMesh, spun: &Spin) -> Result<usize, BmError> {
     let (Some(first), Some(last)) = (spun.rings.first(), spun.rings.last()) else {
         return Ok(0);
     };
+    for &f in &spun.faces {
+        if mesh.face(f).is_some() {
+            mesh.remove_face(f);
+        }
+    }
+    // Inside the end face, on nothing now.
+    for &v in last {
+        if mesh.vert(v).is_some() && mesh.vert_faces(v).is_empty() {
+            mesh.remove_vert(v);
+        }
+    }
     let mut groups: Vec<Vec<VertId>> = Vec::new();
     for &v in last {
         let Some(p) = mesh.position(v) else { continue };
@@ -175,6 +192,21 @@ pub fn close_spin(mesh: &mut BMesh, spun: &Spin) -> Result<usize, BmError> {
         }
     }
     let merged = super::merge::merge_groups(mesh, &groups, super::merge::MergeTarget::Centre)?;
+    let mut on = vec![false; mesh.slot_count(crate::Domain::Point)];
+    for v in spun.rings.iter().flatten() {
+        if mesh.vert(*v).is_some() {
+            on[v.index() as usize] = true;
+        }
+    }
+    let swept: Vec<FaceId> = mesh
+        .face_ids()
+        .filter(|f| mesh.face_verts(*f).iter().all(|v| on[v.index() as usize]))
+        .collect();
+    mesh.select_none();
+    for f in swept {
+        mesh.set_face_selected(f, true);
+    }
+    mesh.flush_selection(crate::SelectMode::Face);
     Ok(merged.removed)
 }
 
@@ -401,5 +433,34 @@ mod tests {
         spin(&mut m, &[f], Vec3::new(0.0, -3.0, 0.0), Vec3::Y, 1.5, 5).unwrap();
         m.assert_valid();
         assert_eq!(m.to_mesh_data().validate(), Vec::new());
+    }
+
+    #[test]
+    fn closing_a_full_turn_leaves_no_wall_across_the_inside() {
+        // One face, and a block of four with a vertex in the middle.
+        for cells in [1, 2] {
+            let mut grid = primitives::grid(1.0, cells, cells);
+            for p in grid.positions_mut() {
+                *p = Vec3::new(p.x + 2.5, 0.0, p.y);
+            }
+            let mut m = BMesh::from_mesh_data(&grid);
+            let profile: Vec<FaceId> = m.face_ids().collect();
+            let out = spin(
+                &mut m,
+                &profile,
+                Vec3::ZERO,
+                Vec3::Z,
+                std::f32::consts::TAU,
+                12,
+            )
+            .unwrap();
+            assert!(out.closed, "{cells} cells across");
+            close_spin(&mut m, &out).unwrap();
+            m.assert_valid();
+            assert!(m.edge_ids().all(|e| m.edge_face_count(e) == 2));
+            assert_eq!(m.num_faces(), (cells * 4 * 12) as usize);
+            assert_eq!(m.num_verts(), (cells * 4 * 12) as usize, "no loose ones");
+            assert_eq!(m.selected_faces().len(), m.num_faces());
+        }
     }
 }

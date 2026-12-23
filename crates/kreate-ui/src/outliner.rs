@@ -235,6 +235,13 @@ pub fn visible_rows_grouped_ext(
     out
 }
 
+/// The collection the object at `index` is in, if it is in one: the last to
+/// start at or before it. An empty one starts where the next does, and the
+/// objects are the later one's.
+fn group_of(groups: &[OutlinerGroup], index: usize) -> Option<&OutlinerGroup> {
+    groups.iter().rev().find(|g| g.start <= index)
+}
+
 /// How a click was modified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClickModifiers {
@@ -330,6 +337,10 @@ pub fn outliner(
     let revealed_id = ui.id().with("revealed");
     let revealed: Option<u32> = ui.data(|d| d.get_temp(revealed_id)).flatten();
     let mut reveal: Option<usize> = None;
+    let collapsed_groups_id = ui.id().with("collapsed-groups");
+    let mut collapsed_groups: std::collections::HashSet<String> = ui
+        .data(|d| d.get_temp(collapsed_groups_id))
+        .unwrap_or_default();
     if active != revealed {
         ui.data_mut(|d| d.insert_temp(revealed_id, active));
         if let Some(index) = active.and_then(|a| order.iter().position(|k| *k == a)) {
@@ -342,15 +353,16 @@ pub fn outliner(
             if opened {
                 ui.data_mut(|d| d.insert_temp(expanded_id, expanded.clone()));
             }
+            // And the collection it is in, folded away as a parent is.
+            if let Some(group) = group_of(groups, index) {
+                if collapsed_groups.remove(&group.name) {
+                    let folded = collapsed_groups.clone();
+                    ui.data_mut(|d| d.insert_temp(collapsed_groups_id, folded));
+                }
+            }
             reveal = Some(index);
         }
     }
-
-    let collapsed_groups_id = ui.id().with("collapsed-groups");
-    let mut collapsed_groups: std::collections::HashSet<String> = ui
-        .data(|d| d.get_temp(collapsed_groups_id))
-        .unwrap_or_default();
-
     let starts: Vec<usize> = groups.iter().map(|g| g.start).collect();
     let rows = visible_rows_grouped_ext(
         depths,
@@ -940,7 +952,15 @@ fn draw_object_row(
                 if keep {
                     if let Some(clean) = normalize_nonempty_name(text) {
                         // The rename acts on the active object, which the click
-                        // that began this made this one.
+                        // that began this made this one — and which something
+                        // else may have changed while the name was typed: an
+                        // undo, a script, the assistant.
+                        if !row.active {
+                            queue.push(Command::SetSelection {
+                                objects: vec![row.id],
+                                active: Some(row.id),
+                            });
+                        }
                         let mut params = kreate_reflect::PropertyMap::new();
                         params.set("name", kreate_reflect::PropertyValue::Text(clean));
                         queue.push(Command::RunOperator {
@@ -1736,6 +1756,118 @@ mod tests {
 
     fn leaf(id: u32) -> OutlinerRow {
         OutlinerRow::new(id, "x", RowKind::Empty)
+    }
+
+    /// Draws three objects, the last two in the collection "Parts", and says
+    /// which were drawn and what was asked for. `before` runs in the same
+    /// interface first, to set what the widget remembers.
+    fn drawn(
+        ctx: &egui::Context,
+        active: Option<u32>,
+        events: Vec<egui::Event>,
+        before: impl Fn(&mut Ui),
+    ) -> (Vec<usize>, Vec<Command>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 400.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let parts = [OutlinerGroup {
+            start: 1,
+            name: "Parts".into(),
+            hidden: false,
+            fixed: false,
+        }];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let mut queue = CommandQueue::default();
+        let _ = ctx.run_ui(raw, |ui| {
+            seen.borrow_mut().clear();
+            before(ui);
+            outliner(
+                ui,
+                &Catalog::new(),
+                &[10, 11, 12],
+                &[0, 1, 1],
+                &parts,
+                &active.map_or(vec![], |a| vec![a]),
+                active,
+                |index| {
+                    seen.borrow_mut().push(index);
+                    let mut row = leaf(10 + index as u32);
+                    row.active = active == Some(row.id);
+                    Some(row)
+                },
+                &mut queue,
+            );
+        });
+        (seen.into_inner(), queue.drain())
+    }
+
+    /// Picked in the viewport, an object in a folded collection is shown: the
+    /// collection opens as a folded parent does, and can be folded again.
+    #[test]
+    fn a_newly_active_object_opens_its_collection() {
+        let ctx = egui::Context::default();
+        let fold = |ui: &mut Ui| {
+            let id = ui.id().with("collapsed-groups");
+            let folded = std::collections::HashSet::from(["Parts".to_string()]);
+            ui.data_mut(|d| d.insert_temp(id, folded));
+        };
+        let (rows, _) = drawn(&ctx, None, vec![], fold);
+        assert!(rows.contains(&0) && !rows.contains(&2), "{rows:?}");
+        let (rows, _) = drawn(&ctx, Some(12), vec![], |_| {});
+        assert!(rows.contains(&2), "{rows:?}");
+        let (rows, _) = drawn(&ctx, Some(12), vec![], fold);
+        assert!(!rows.contains(&2), "still active, not newly: {rows:?}");
+    }
+
+    /// A name typed for one object is that object's, whatever became active
+    /// while it was typed.
+    #[test]
+    fn a_rename_names_the_object_it_was_begun_on() {
+        let enter = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]
+        };
+        let begin = |ui: &mut Ui| {
+            let id = ui.id().with("renaming");
+            ui.data_mut(|d| d.insert_temp(id, Renaming::Object(10, "Lid".into())));
+        };
+        for active in [12, 10] {
+            let ctx = egui::Context::default();
+            drawn(&ctx, Some(active), vec![], begin);
+            drawn(&ctx, Some(active), vec![], |_| {});
+            let (_, asked) = drawn(&ctx, Some(active), enter(), |_| {});
+            let (selects, renames): (Vec<_>, Vec<_>) = asked
+                .iter()
+                .partition(|c| matches!(c, Command::SetSelection { .. }));
+            assert!(
+                matches!(renames[..], [Command::RunOperator { op_id, .. }] if op_id == "object.rename"),
+                "{asked:?}"
+            );
+            if active == 10 {
+                assert!(selects.is_empty(), "already the one: {asked:?}");
+            } else {
+                assert!(
+                    matches!(
+                        &asked[0],
+                        Command::SetSelection {
+                            active: Some(10),
+                            ..
+                        }
+                    ),
+                    "{asked:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -336,7 +336,7 @@ fn write_transform(
     if let Some(track) = track {
         // Each time's whole placement; a step track is held to the next.
         let _ = writeln!(out, "{pad}matrix4d xformOp:transform.timeSamples = {{");
-        for (t, at) in track.times.iter().zip(&track.transforms) {
+        for (t, at) in &track.held() {
             let _ = writeln!(
                 out,
                 "{pad}    {}: {},",
@@ -630,10 +630,15 @@ fn write_mesh(
         );
     }
     let _ = writeln!(out, "{inner}uniform token subdivisionScheme = \"none\"");
-    // The first slot's material for the whole mesh, and where faces use
-    // others, a subset of them each.
+    // One material for the whole mesh: the one every face uses, or the first
+    // slot's with a subset for each of the others. Faces that all use the
+    // second slot were once given the first's.
     let _ = (label, &notes);
-    if let Some(m) = bound(0) {
+    let whole = match used.as_slice() {
+        [only] => (*only).max(0),
+        _ => 0,
+    };
+    if let Some(m) = bound(whole) {
         let _ = writeln!(out, "{inner}rel material:binding = </World/Looks/{m}>");
     }
     if let (Some(slots), true) = (slots, used.len() > 1) {
@@ -706,7 +711,17 @@ fn write_material(
             let _ = writeln!(out, "{deep}color3f inputs:diffuseColor = ({r}, {g}, {b})");
         }
     }
-    let _ = writeln!(out, "{deep}float inputs:opacity = {a}");
+    // By the picture's own alpha only where the material means it, as glTF's
+    // `OPAQUE` has it: a stray alpha channel does not make a wall see-through.
+    if base.is_some() && (m.alpha_clip.is_some() || a < 0.999) {
+        let _ = writeln!(
+            out,
+            "{deep}float inputs:opacity.connect = {}",
+            at("BaseColor", "a")
+        );
+    } else {
+        let _ = writeln!(out, "{deep}float inputs:opacity = {a}");
+    }
     if let Some(clip) = m.alpha_clip {
         let _ = writeln!(out, "{deep}float inputs:opacityThreshold = {clip}");
     }
@@ -779,15 +794,24 @@ fn write_material(
         let _ = writeln!(out, "{inner}}}");
     }
     for (shader, file, space, scale, bias) in [
-        ("BaseColor", &base, "sRGB", None, None),
-        ("MetalRough", &metal_rough, "raw", None, None),
-        // A normal map's colour is a direction: twice, less one.
+        // Each multiplied by the material's own number, which has nowhere
+        // else to be said once a picture is connected.
+        ("BaseColor", &base, "sRGB", Some((r, g, b, a)), None),
+        (
+            "MetalRough",
+            &metal_rough,
+            "raw",
+            Some((1.0, m.roughness, m.metallic, 1.0)),
+            None,
+        ),
+        // A normal map's colour is a direction: twice, less one, and leaning
+        // as far as the material's strength says.
         (
             "Normal",
             &normal,
             "raw",
-            Some((2.0, 2.0, 2.0, 1.0)),
-            Some((-1.0, -1.0, -1.0, 0.0)),
+            Some((2.0 * m.normal_scale, 2.0 * m.normal_scale, 2.0, 1.0)),
+            Some((-m.normal_scale, -m.normal_scale, -1.0, 0.0)),
         ),
         (
             "Emission",
@@ -811,7 +835,7 @@ fn write_material(
         );
         let _ = writeln!(out, "{deep}token inputs:wrapS = \"repeat\"");
         let _ = writeln!(out, "{deep}token inputs:wrapT = \"repeat\"");
-        if let Some((x, y, z, w)) = scale {
+        if let Some((x, y, z, w)) = scale.filter(|s| *s != (1.0, 1.0, 1.0, 1.0)) {
             let _ = writeln!(out, "{deep}float4 inputs:scale = ({x}, {y}, {z}, {w})");
         }
         if let Some((x, y, z, w)) = bias {

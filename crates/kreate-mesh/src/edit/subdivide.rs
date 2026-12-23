@@ -91,15 +91,13 @@ pub fn subdivide_faces(mesh: &mut BMesh, faces: &[FaceId]) -> Result<Subdivision
 
     // Faces outside the region that share a split edge, and will have to be
     // rebuilt around the new midpoint.
-    let mut neighbours: Vec<FaceId> = Vec::new();
-    for &e in &to_split {
-        for g in mesh.edge_faces(e) {
-            if !region.contains(g) && !neighbours.contains(&g) {
-                neighbours.push(g);
-            }
-        }
-    }
+    let mut neighbours: Vec<FaceId> = to_split
+        .iter()
+        .flat_map(|e| mesh.edge_faces(*e))
+        .filter(|g| !region.contains(*g))
+        .collect();
     neighbours.sort_unstable_by_key(|f| f.index());
+    neighbours.dedup();
     let neighbour_rings: Vec<Ring> = neighbours
         .iter()
         .map(|&f| {
@@ -121,6 +119,9 @@ pub fn subdivide_faces(mesh: &mut BMesh, faces: &[FaceId]) -> Result<Subdivision
 
     // --- write --------------------------------------------------------------
     let mut mid_of = vec![None; mesh.slot_count(Domain::Edge)];
+    // Each split edge's two halves, with what the whole one carried: a crease
+    // or a seam runs on through the midpoint.
+    let mut halves: Vec<([VertId; 3], ElementValues)> = Vec::with_capacity(to_split.len());
     let mut out = Subdivision::default();
     for &e in &to_split {
         let Some([a, b]) = mesh.edge_verts(e) else {
@@ -129,7 +130,8 @@ pub fn subdivide_faces(mesh: &mut BMesh, faces: &[FaceId]) -> Result<Subdivision
         let (Some(pa), Some(pb)) = (mesh.position(a), mesh.position(b)) else {
             continue;
         };
-        let m = mesh.add_vert((pa + pb) * 0.5);
+        let m = mesh.add_vert_from((pa + pb) * 0.5, &[(a, 0.5), (b, 0.5)]);
+        halves.push(([a, m, b], mesh.edge_values(e)));
         mid_of[e.index() as usize] = Some(m);
         out.midpoints.push(m);
     }
@@ -145,7 +147,8 @@ pub fn subdivide_faces(mesh: &mut BMesh, faces: &[FaceId]) -> Result<Subdivision
         }
         let centre_pos: Vec3 =
             verts.iter().filter_map(|v| mesh.position(*v)).sum::<Vec3>() / n as f32;
-        let centre = mesh.add_vert(centre_pos);
+        let around: Vec<(VertId, f32)> = verts.iter().map(|v| (*v, 1.0)).collect();
+        let centre = mesh.add_vert_from(centre_pos, &around);
         out.centres.push(centre);
         // Where the centre and the midpoints sit, so are their UVs: the mean
         // of the face's corners, and halfway along each edge — of this face's
@@ -221,6 +224,9 @@ pub fn subdivide_faces(mesh: &mut BMesh, faces: &[FaceId]) -> Result<Subdivision
             mesh.set_face_corner_values(f, &corners);
             out.patched_neighbours += 1;
         }
+    }
+    for (chain, values) in &halves {
+        mesh.set_chain_values(chain, values);
     }
 
     mesh.select_none();

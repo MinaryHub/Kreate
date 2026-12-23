@@ -33,10 +33,9 @@ pub struct Split {
 
 /// Duplicates `v` and moves the given faces' corners onto the copy.
 fn detach(mesh: &mut BMesh, v: VertId, faces: &[FaceId], out: &mut Split) -> Result<(), BmError> {
-    let Some(position) = mesh.position(v) else {
+    let Some(copy) = mesh.duplicate_vert(v) else {
         return Ok(());
     };
-    let copy = mesh.add_vert(position);
     let mut moved = false;
     for &f in faces {
         moved |= mesh.replace_vert_in_face(f, v, copy);

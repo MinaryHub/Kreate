@@ -445,3 +445,21 @@ fn a_second_clip_on_the_same_node_is_said_and_kept_as_a_muted_strip() {
         "the second clip should play now: {x}"
     );
 }
+
+#[test]
+fn a_key_a_thousand_years_in_does_not_sample_every_frame_until_then() {
+    let scene = one_node(vec![ImportChannel {
+        node: 0,
+        times: vec![0.0, 3.0e10],
+        interpolation: ChannelInterpolation::Linear,
+        values: ChannelValues::Rotation(vec![
+            kreate_math::glam::Quat::IDENTITY,
+            kreate_math::glam::Quat::from_rotation_y(1.0),
+        ]),
+    }]);
+    let mut doc = Document::new();
+    build_into(&scene, &mut doc);
+    let action = doc.actions().next().expect("an action").1;
+    let keys = action.curves.iter().map(|c| c.keys.len()).max().unwrap();
+    assert!((2..=100_002).contains(&keys), "{keys}");
+}

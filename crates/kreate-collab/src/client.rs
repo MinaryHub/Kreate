@@ -21,8 +21,11 @@ pub enum Incoming {
 
 /// An open connection to a relay.
 pub struct Connection {
-    tx: Sender<Frame>,
+    /// `None` only while dropping.
+    tx: Option<Sender<Frame>>,
     rx: Receiver<Incoming>,
+    /// Disconnected once the writing thread has sent everything and ended.
+    sent: Receiver<()>,
     stream: TcpStream,
 }
 
@@ -51,9 +54,11 @@ impl Connection {
         .write_to(&mut writer)?;
 
         let (tx, out) = mpsc::channel::<Frame>();
+        let (sending, sent) = mpsc::channel::<()>();
         thread::Builder::new()
             .name("kreate-collab-send".into())
             .spawn(move || {
+                let _sending = sending;
                 for frame in out {
                     if frame.write_to(&mut writer).is_err() {
                         break;
@@ -77,7 +82,12 @@ impl Connection {
                     }
                 }
             })?;
-        Ok(Self { tx, rx, stream })
+        Ok(Self {
+            tx: Some(tx),
+            rx,
+            sent,
+            stream,
+        })
     }
 
     /// Connects over TLS using a caller-supplied `rustls::ClientConfig` (for
@@ -97,8 +107,7 @@ impl Connection {
         let mut stream = TcpStream::connect_timeout(&target, Duration::from_secs(5))?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let mut conn = rustls::ClientConnection::new(tls_config, server_name)
-            .map_err(|e| io::Error::other(format!("tls client init: {e}")))?;
+        let mut conn = crate::tls::client_connection(tls_config, server_name)?;
         while conn.is_handshaking() {
             conn.complete_io(&mut stream)?;
         }
@@ -112,20 +121,25 @@ impl Connection {
         let handle = stream.try_clone()?;
         let (tx, out) = mpsc::channel::<Frame>();
         let (inbox, rx) = mpsc::channel::<Incoming>();
+        let (sending, sent) = mpsc::channel::<()>();
         thread::Builder::new()
             .name("kreate-collab-tls".into())
             .spawn(move || {
+                let _sending = sending;
                 crate::tls::pump_client_tls(stream, conn, out, inbox);
             })?;
         Ok(Self {
-            tx,
+            tx: Some(tx),
             rx,
+            sent,
             stream: handle,
         })
     }
 
     pub fn send(&self, frame: Frame) {
-        let _ = self.tx.send(frame);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(frame);
+        }
     }
 
     /// Everything that has arrived, without waiting.
@@ -152,6 +166,11 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        // The last edit before leaving is still in the queue: closed at once,
+        // the line took it along. A moment, no more — a relay that has gone
+        // must not hold the window up.
+        drop(self.tx.take());
+        let _ = self.sent.recv_timeout(Duration::from_millis(500));
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }

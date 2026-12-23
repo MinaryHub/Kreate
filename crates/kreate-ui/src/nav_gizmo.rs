@@ -40,9 +40,10 @@ pub fn radius_for(viewport: Rect) -> f32 {
     (viewport.width().min(viewport.height()) * 0.075).clamp(28.0, 52.0)
 }
 
-/// Where the widget sits: the top-right corner, inset by its own radius.
+/// Where the widget sits: the top-right corner, inset by its own radius and
+/// the ball that stands on it.
 pub fn centre_for(viewport: Rect, radius: f32) -> Pos2 {
-    let inset = radius + 12.0;
+    let inset = radius + ball_radius(radius) + 4.0;
     Pos2::new(viewport.max.x - inset, viewport.min.y + inset)
 }
 

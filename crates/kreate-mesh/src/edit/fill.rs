@@ -218,7 +218,15 @@ pub fn grid_fill(mesh: &mut BMesh, ring: &[VertId], span: usize) -> Result<Fill,
                             + corners[1] * u * (1.0 - w)
                             + corners[2] * (1.0 - u) * w
                             + corners[3] * u * w);
-                    let v = mesh.add_vert(coons);
+                    let v = mesh.add_vert_from(
+                        coons,
+                        &[
+                            (bottom[i], 1.0 - w),
+                            (top[i], w),
+                            (left[j], 1.0 - u),
+                            (right[j], u),
+                        ],
+                    );
                     out.verts.push(v);
                     v
                 }

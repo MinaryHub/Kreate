@@ -886,6 +886,11 @@ fn enum_variant_label(
 
 fn parse_hex_rgb(text: &str) -> Option<[f64; 3]> {
     let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
+    // Cut by bytes below, which would land inside a Korean letter — three
+    // bytes long, and typed here whenever the keyboard was left in Korean.
+    if !hex.is_ascii() {
+        return None;
+    }
     if hex.len() == 6 {
         let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
         let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
@@ -907,6 +912,52 @@ fn parse_hex_rgb(text: &str) -> Option<[f64; 3]> {
     } else {
         None
     }
+}
+
+/// How `drag` reads what was typed, and that a field opened and left as it
+/// was says nothing: it keeps its number.
+///
+/// egui reads the text back whenever a field loses the focus, typed in or
+/// not, and the text is the number rounded to what the field shows. Clicking
+/// into 45.1234° and out again made it 45.12°, a step to undo and a part
+/// that had moved.
+pub fn read_typed<'a>(
+    ui: &Ui,
+    drag: egui::DragValue<'a>,
+    parse: impl Fn(&str) -> Option<f64> + 'a,
+) -> egui::DragValue<'a> {
+    // The number the field shows, and how: one closure draws it and the
+    // other is asked about it.
+    let shown = std::rc::Rc::new(std::cell::RefCell::new((0.0, String::new())));
+    let drawn = shown.clone();
+    let formatter = ui.style().number_formatter.clone();
+    drag.custom_formatter(move |value, decimals| {
+        let text = formatter.format(value, decimals);
+        *drawn.borrow_mut() = (value, text.clone());
+        text
+    })
+    .custom_parser(move |typed| {
+        let (value, text) = &*shown.borrow();
+        let read = parse(typed)?;
+        // By what they say rather than letter by letter: how many zeroes
+        // follow the point changes with the keys held.
+        Some(if parse(text) == Some(read) {
+            *value
+        } else {
+            read
+        })
+    })
+}
+
+/// A plain number as typed: spaces anywhere, and the typographic minus the
+/// fields are drawn with.
+pub fn parse_plain(text: &str) -> Option<f64> {
+    let text: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| if c == '\u{2212}' { '-' } else { c })
+        .collect();
+    text.parse().ok()
 }
 
 /// Evaluates user-typed numbers, arithmetic (`100/3`, `12+8`), and unit
@@ -1023,7 +1074,7 @@ fn drag_float_inner(
     let step = scrub_speed_for_modifiers(ui, display_scrub_step(desc, &display));
     let unit = desc.unit;
     let to_display = display.to_display;
-    let mut drag = egui::DragValue::new(&mut shown)
+    let drag = egui::DragValue::new(&mut shown)
         .speed(step)
         .suffix(display.suffix)
         .max_decimals(display.decimals)
@@ -1031,8 +1082,8 @@ fn drag_float_inner(
         // Typed, it is the number once it is finished: taken a keystroke at
         // a time, "12.5" was three steps to undo and the object jumped
         // through 1 and 12 on the way.
-        .update_while_editing(false)
-        .custom_parser(move |s| parse_display_float(s, unit, to_display));
+        .update_while_editing(false);
+    let mut drag = read_typed(ui, drag, move |s| parse_display_float(s, unit, to_display));
 
     // Hard bounds apply to both typing and dragging; soft bounds clamp pointer
     // drags below while leaving typed numbers free up to the hard limit.
@@ -1258,6 +1309,111 @@ mod tests {
         assert!((radians * d.to_display - 15.0).abs() < 1e-9);
         assert!((d.from_display(15.0) - radians).abs() < 1e-12);
         assert_eq!(d.suffix, "\u{00B0}");
+    }
+
+    /// Runs one float field a frame at a time.
+    struct Field {
+        ctx: egui::Context,
+        desc: PropertyDesc,
+        value: f64,
+        rect: egui::Rect,
+        time: f64,
+    }
+
+    impl Field {
+        fn new(unit: Unit, value: f64) -> Self {
+            let mut field = Self {
+                ctx: egui::Context::default(),
+                desc: desc("angle", PropertyKind::Float, unit),
+                value,
+                rect: egui::Rect::NOTHING,
+                time: 0.0,
+            };
+            field.frame(vec![]);
+            field.frame(vec![]);
+            field
+        }
+
+        /// Whether the field said it had been changed.
+        fn frame(&mut self, events: Vec<egui::Event>) -> bool {
+            self.time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let mut changed = false;
+            let (desc, value, rect) = (&self.desc, &mut self.value, &mut self.rect);
+            let _ = self.ctx.run_ui(raw, |ui| {
+                let at = ui.cursor().min;
+                (changed, _) = drag_float_with_catalog(ui, None, desc, None, value);
+                *rect = egui::Rect::from_min_max(at, ui.min_rect().max);
+            });
+            changed
+        }
+
+        /// Clicks into the field, types, and presses Enter; whether any of it
+        /// changed the value.
+        fn edit(&mut self, typed: &str) -> bool {
+            let pos = self.rect.min + egui::vec2(12.0, 8.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            let mut changed = self.frame(vec![egui::Event::PointerMoved(pos)]);
+            changed |= self.frame(vec![button(true)]);
+            changed |= self.frame(vec![button(false)]);
+            changed |= self.frame(vec![]);
+            assert!(self.ctx.memory(|m| m.focused()).is_some(), "not opened");
+            if !typed.is_empty() {
+                changed |= self.frame(vec![egui::Event::Text(typed.into())]);
+            }
+            changed |= self.frame(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+            for _ in 0..3 {
+                changed |= self.frame(vec![]);
+            }
+            changed
+        }
+    }
+
+    /// The field shows a rounded number, and only typing makes that the
+    /// value.
+    #[test]
+    fn a_field_opened_and_left_keeps_its_number() {
+        for (unit, value) in [
+            (Unit::Angle, 45.123_456_f64.to_radians()),
+            (Unit::Factor, 1.0 / 3.0),
+            (Unit::Length, -0.123_456_789),
+        ] {
+            let mut field = Field::new(unit, value);
+            assert!(!field.edit(""), "{unit:?} said it changed");
+            assert_eq!(field.value, value, "{unit:?}");
+        }
+        let mut field = Field::new(Unit::Angle, 45.123_456_f64.to_radians());
+        assert!(field.edit("45"));
+        assert!((field.value.to_degrees() - 45.0).abs() < 1e-9);
+    }
+
+    /// A colour code typed with the keyboard in Korean is not a code, and
+    /// was a crash: its letters are three bytes each.
+    #[test]
+    fn a_hex_colour_that_is_not_ascii_is_refused() {
+        for text in ["한글", "가", "#가", "#가나"] {
+            assert_eq!(parse_hex_rgb(text), None, "{text}");
+        }
+        assert_eq!(parse_hex_rgb("#fff"), Some([1.0; 3]));
     }
 
     #[test]

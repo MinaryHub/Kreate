@@ -23,9 +23,11 @@
 //! robustness problems, and the plan defers it. What v1 must not do is fail
 //! silently on the ordinary convex case, and the clamp is what guarantees that.
 
+use std::collections::HashMap;
+
 use kreate_math::Vec3;
 
-use crate::arena::{ArenaIndex, FaceId, VertId};
+use crate::arena::{ArenaIndex, EdgeId, FaceId, VertId};
 use crate::attribute::ElementValues;
 use crate::bmesh::{BMesh, BmError, SelectMode};
 
@@ -77,32 +79,34 @@ fn max_inset(ring: &[Vec3], offsets: &[Vec3]) -> f32 {
 /// the single most common way a hand-rolled inset looks wrong.
 fn bisector_offsets(ring: &[Vec3], normal: Vec3) -> Vec<Vec3> {
     let n = ring.len();
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let prev = ring[(i + n - 1) % n];
-        let next = ring[(i + 1) % n];
-        let into_prev = (ring[i] - prev).normalize_or_zero();
-        let into_next = (next - ring[i]).normalize_or_zero();
-        // `cross(normal, edge)` points into the polygon for a ring wound
-        // counter-clockwise about the normal, which is the winding every face
-        // here has by construction.
-        let inward_prev = normal.cross(into_prev).normalize_or_zero();
-        let inward_next = normal.cross(into_next).normalize_or_zero();
+    (0..n)
+        .map(|i| corner_offset(ring[(i + n - 1) % n], ring[i], ring[(i + 1) % n], normal))
+        .collect()
+}
 
-        let bisector = (inward_prev + inward_next).normalize_or_zero();
-        if bisector.length_squared() < 1e-12 {
-            // A 180° turn: the two edges are antiparallel and there is no
-            // bisector. Either inward direction is as good as the other.
-            out.push(inward_next);
-            continue;
-        }
-        // How far along the bisector reaches an offset of one unit from the
-        // edges. Capped, because a nearly-degenerate spike would otherwise send
-        // its corner to infinity.
-        let sin_half = bisector.dot(inward_next).abs().max(0.05);
-        out.push(bisector / sin_half);
+/// Where the corner `here` between `prev` and `next` goes when both its edges
+/// move into the face by one unit. The bevel places a corner between two
+/// bevelled edges by the same rule.
+pub(super) fn corner_offset(prev: Vec3, here: Vec3, next: Vec3, normal: Vec3) -> Vec3 {
+    let into_prev = (here - prev).normalize_or_zero();
+    let into_next = (next - here).normalize_or_zero();
+    // `cross(normal, edge)` points into the polygon for a ring wound
+    // counter-clockwise about the normal, which is the winding every face
+    // here has by construction.
+    let inward_prev = normal.cross(into_prev).normalize_or_zero();
+    let inward_next = normal.cross(into_next).normalize_or_zero();
+
+    let bisector = (inward_prev + inward_next).normalize_or_zero();
+    if bisector.length_squared() < 1e-12 {
+        // A 180° turn: the two edges are antiparallel and there is no
+        // bisector. Either inward direction is as good as the other.
+        return inward_next;
     }
-    out
+    // How far along the bisector reaches an offset of one unit from the
+    // edges. Capped, because a nearly-degenerate spike would otherwise send
+    // its corner to infinity.
+    let sin_half = bisector.dot(inward_next).abs().max(0.05);
+    bisector / sin_half
 }
 
 /// Insets each face separately.
@@ -147,7 +151,6 @@ pub fn inset_region(
     if region.is_empty() {
         return Ok(out);
     }
-    let normal = mesh.region_normal(&region.faces);
 
     for group in region.components(mesh) {
         let part = Region::new(mesh, &group);
@@ -158,12 +161,15 @@ pub fn inset_region(
             continue;
         };
         let [ring] = &loops[..] else { continue };
-        let group_normal = if normal.length_squared() > 1e-12 {
-            normal
-        } else {
-            mesh.region_normal(&group)
+        // Each piece in its own plane: two faces of a cube inset together lie
+        // in two, and one normal for both would push each out of its own.
+        // Faces that cancel out — a closed fan — have none between them, and
+        // the first stands for the rest.
+        let normal = match mesh.region_normal(&group) {
+            n if n.length_squared() > 1e-12 => n,
+            _ => mesh.face_normal(group[0]).normalize_or_zero(),
         };
-        inset_one_ring(mesh, ring, &group, group_normal, thickness, depth, &mut out)?;
+        inset_one_ring(mesh, ring, &group, normal, thickness, depth, &mut out)?;
     }
     finish(mesh, &mut out);
     Ok(out)
@@ -204,12 +210,7 @@ fn inset_one_ring(
         .iter()
         .map(|&f| (mesh.face_values(f), mesh.face_corner_values(f)))
         .collect();
-    let mut walked: Vec<(
-        (VertId, VertId),
-        ElementValues,
-        ElementValues,
-        ElementValues,
-    )> = Vec::new();
+    let mut walked: HashMap<(VertId, VertId), [ElementValues; 3]> = HashMap::new();
     for &f in faces {
         let values = mesh.face_values(f);
         for l in mesh.face_loops(f) {
@@ -219,22 +220,32 @@ fn inset_one_ring(
             let Some(b) = mesh.loop_vert(next) else {
                 continue;
             };
-            walked.push((
-                (a, b),
-                values.clone(),
-                mesh.loop_values(l),
-                mesh.loop_values(next),
-            ));
+            walked
+                .entry((a, b))
+                .or_insert_with(|| [values.clone(), mesh.loop_values(l), mesh.loop_values(next)]);
         }
     }
+
+    // The edges between the faces, whose crease or seam goes with them where
+    // an end of theirs moves off the outline. The outline's own edges stay.
+    let mut edges: Vec<EdgeId> = faces
+        .iter()
+        .flat_map(|f| mesh.face_loops(*f))
+        .filter_map(|l| mesh.loop_edge(l))
+        .collect();
+    edges.sort_unstable_by_key(|e| e.index());
+    let inside: Vec<([VertId; 2], ElementValues)> = edges
+        .chunk_by(|a, b| a == b)
+        .filter(|uses| uses.len() > 1)
+        .filter_map(|uses| Some((mesh.edge_verts(uses[0])?, mesh.edge_values(uses[0]))))
+        .collect();
 
     let mut inner = Vec::with_capacity(ring.len());
     for (i, &v) in ring.iter().enumerate() {
         let p = positions[i] + offsets[i] * applied + normal * depth;
-        let n = mesh.add_vert(p);
+        let n = mesh.add_vert_from(p, &[(v, 1.0)]);
         inner.push(n);
         out.inner_verts.push(n);
-        let _ = v;
     }
 
     // A map from the outline's vertices to their shrunken copies, so the
@@ -260,6 +271,9 @@ fn inset_one_ring(
         mesh.set_face_corner_values(f, &corners);
         out.inner_faces.push(f);
     }
+    for ([a, b], values) in &inside {
+        mesh.set_chain_values(&[moved_to(*a), moved_to(*b)], values);
+    }
 
     let n = ring.len();
     for i in 0..n {
@@ -270,9 +284,7 @@ fn inset_one_ring(
         let f = mesh.add_face(&[ring[i], ring[j], inner[j], inner[i]])?;
         // The band takes the face whose edge it stands on: its material and
         // smoothing, and that edge's UVs at its outer and inner ends.
-        if let Some((_, values, at_a, at_b)) =
-            walked.iter().find(|(e, ..)| *e == (ring[i], ring[j]))
-        {
+        if let Some([values, at_a, at_b]) = walked.get(&(ring[i], ring[j])) {
             mesh.set_face_values(f, values);
             mesh.set_face_corner_values(
                 f,
@@ -586,6 +598,27 @@ mod tests {
                     m.face_normal(f).length() > 1e-9,
                     "an inset produced a zero-area face"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn two_faces_apart_each_go_in_along_their_own_normal() {
+        // Together they sum to nothing: one normal for both had none to use.
+        let mut m = BMesh::from_mesh_data(&primitives::cube(2.0));
+        let faces: Vec<FaceId> = m
+            .face_ids()
+            .filter(|f| m.face_normal(*f).normalize().z.abs() > 0.9)
+            .collect();
+        assert_eq!(faces.len(), 2);
+        let out = inset_region(&mut m, &faces, 0.25, 0.1).unwrap();
+        m.assert_valid();
+        assert_eq!(out.inner_faces.len(), 2);
+        for f in out.inner_faces {
+            for v in m.face_verts(f) {
+                let p = m.position(v).unwrap();
+                assert!((p.z.abs() - 1.1).abs() < 1e-4, "{p}");
+                assert!((p.x.abs() - 0.75).abs() < 1e-4, "{p}");
             }
         }
     }

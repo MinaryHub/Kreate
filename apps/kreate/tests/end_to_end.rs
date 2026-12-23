@@ -872,8 +872,7 @@ impl MeshCache {
                 continue;
             };
             let cpu = RenderMeshCpu::extract(mesh);
-            if cpu.positions.len() as u32 == gpu_mesh.render_verts {
-                gpu_mesh.update_positions(&gpu.queue, &cpu);
+            if gpu_mesh.update_positions(&gpu.queue, &cpu) {
                 *handle = mesh.clone();
             } else {
                 old[*slot] = None;

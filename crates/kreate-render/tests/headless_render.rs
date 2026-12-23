@@ -476,6 +476,49 @@ fn the_grid_is_drawn_when_the_scene_is_empty() {
     );
 }
 
+/// The floor's lines move with the lens as the model does: the world's X
+/// axis, a red line across the picture, is drawn where the camera puts
+/// points on it.
+#[test]
+fn the_grid_follows_a_shifted_lens() {
+    for projection in [
+        kreate_render::Projection::Perspective,
+        kreate_render::Projection::Orthographic,
+    ] {
+        let setup = move |c: &mut Camera| {
+            c.projection = projection;
+            c.shift_x = 0.15;
+            c.shift_y = -0.2;
+        };
+        let (img, _) = gpu_or_skip!(render_scene(&[], ShadingMode::Studio, setup));
+        let mut camera = Camera::default();
+        setup(&mut camera);
+        let red = |p: [u8; 4]| i32::from(p[0]) > i32::from(p[2]) + 30;
+        let mut seen = 0;
+        for i in 1..=8 {
+            let at = DVec3::X * (i as f64 * 0.25) - camera.eye();
+            let clip = camera.view_projection(1.0) * at.as_vec3().extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            let px = |v: f32| ((v * 0.5 + 0.5) * SIZE as f32) as i32;
+            let (x, y) = (px(ndc.x), px(-ndc.y));
+            // The line is a pixel wide: any of the neighbours will do.
+            let on_line = (-1..=1).any(|dy| {
+                (-1..=1).any(|dx| {
+                    let (x, y) = (x + dx, y + dy);
+                    (0..SIZE as i32).contains(&x)
+                        && (0..SIZE as i32).contains(&y)
+                        && red(img.at(x as u32, y as u32))
+                })
+            });
+            seen += on_line as u32;
+        }
+        assert!(
+            seen >= 6,
+            "{projection:?}: {seen} of 8 points on the X axis"
+        );
+    }
+}
+
 #[test]
 fn geometry_occludes_the_grid() {
     // The grid writes real depth from its ray hit, so a solid object sitting on

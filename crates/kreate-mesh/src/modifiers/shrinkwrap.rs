@@ -3,7 +3,9 @@
 //! meets it — and held off it by an offset. A label wrapped onto a bottle,
 //! a lid fitted to a pot, clothes laid over a body.
 
-use kreate_math::Vec3;
+use std::sync::OnceLock;
+
+use kreate_math::{Bvh, Ray, Vec3};
 
 use crate::MeshData;
 
@@ -49,7 +51,7 @@ impl Default for ShrinkwrapParams {
 }
 
 /// The target's triangles, in `input`'s space, in a grid of cells for the
-/// nearest-point and ray queries.
+/// nearest-point queries, and a tree of them for the rays once one is asked.
 pub struct Surface {
     tris: Vec<[Vec3; 3]>,
     normals: Vec<Vec3>,
@@ -57,6 +59,14 @@ pub struct Surface {
     origin: Vec3,
     dims: [usize; 3],
     cells: Vec<Vec<u32>>,
+    rays: OnceLock<RayTree>,
+}
+
+/// The triangles as [`Bvh`] takes them: three points each, in order.
+struct RayTree {
+    bvh: Bvh,
+    points: Vec<Vec3>,
+    indices: Vec<[u32; 3]>,
 }
 
 impl Surface {
@@ -124,6 +134,7 @@ impl Surface {
             origin: lo,
             dims,
             cells,
+            rays: OnceLock::new(),
         })
     }
 
@@ -197,15 +208,31 @@ impl Surface {
     /// Where a line through `p` along `dir`, either way, first meets the
     /// surface, and the normal there.
     pub fn project(&self, p: Vec3, dir: Vec3) -> Option<(Vec3, Vec3)> {
-        let mut best: Option<(f32, Vec3, Vec3)> = None;
-        for (i, [a, b, c]) in self.tris.iter().enumerate() {
-            if let Some(t) = ray_triangle(p, dir, *a, *b, *c) {
-                if best.is_none_or(|(bt, _, _)| t.abs() < bt.abs()) {
-                    best = Some((t, p + dir * t, self.normals[i]));
-                }
-            }
+        let dir = dir.normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return None;
         }
-        best.map(|(_, q, n)| (q, n))
+        let tree = self.rays.get_or_init(|| {
+            let points: Vec<Vec3> = self.tris.iter().flatten().copied().collect();
+            let indices: Vec<[u32; 3]> = (0..self.tris.len() as u32)
+                .map(|i| [i * 3, i * 3 + 1, i * 3 + 2])
+                .collect();
+            RayTree {
+                bvh: Bvh::build(&points, &indices),
+                points,
+                indices,
+            }
+        });
+        // Forwards, then back no further than what that found.
+        let cast = |dir: Vec3, limit: f32| {
+            let ray = Ray::new_normalized(p, dir);
+            tree.bvh.raycast(&tree.points, &tree.indices, &ray, limit)
+        };
+        let ahead = cast(dir, f32::INFINITY);
+        let behind = cast(-dir, ahead.map_or(f32::INFINITY, |h| h.t));
+        behind
+            .or(ahead)
+            .map(|h| (h.point, self.normals[h.primitive as usize]))
     }
 }
 
@@ -241,28 +268,6 @@ fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     a + ab * (vb * denom) + ac * (vc * denom)
 }
 
-/// The signed distance along `d` from `o` to triangle `abc`, either way.
-fn ray_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
-    let (e1, e2) = (b - a, c - a);
-    let p = d.cross(e2);
-    let det = e1.dot(p);
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    let s = o - a;
-    let u = s.dot(p) * inv;
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-    let q = s.cross(e1);
-    let v = d.dot(q) * inv;
-    if v < 0.0 || u + v > 1.0 {
-        return None;
-    }
-    Some(e2.dot(q) * inv)
-}
-
 /// `input` wrapped onto `target`, both in `input`'s space.
 pub fn shrinkwrap(input: &MeshData, target: &MeshData, params: &ShrinkwrapParams) -> MeshData {
     let Some(surface) = Surface::new(target) else {
@@ -279,6 +284,7 @@ pub fn shrinkwrap(input: &MeshData, target: &MeshData, params: &ShrinkwrapParams
             *p = q + sn * params.offset;
         }
     }
+    super::drop_corner_normals(&mut out);
     out
 }
 
@@ -335,5 +341,43 @@ mod tests {
         for p in out.positions() {
             assert!((p.length() - 2.0).abs() < 0.02, "{p:?}");
         }
+    }
+
+    #[test]
+    fn a_projected_vertex_takes_the_nearer_side_either_way() {
+        // Two sheets, one above and one below, their triangles' edges in the
+        // planes the rays run in: a ray down the seam of a grid still lands.
+        let mut above = primitives::grid(2.0, 8, 8);
+        for p in above.positions_mut() {
+            p.z = 1.0;
+        }
+        let mut below = primitives::grid(2.0, 8, 8);
+        for p in below.positions_mut() {
+            p.z = -0.4;
+        }
+        let both = crate::edit::join::join(&[
+            crate::edit::join::Part {
+                mesh: &above,
+                transform: kreate_math::DAffine3::IDENTITY,
+            },
+            crate::edit::join::Part {
+                mesh: &below,
+                transform: kreate_math::DAffine3::IDENTITY,
+            },
+        ])
+        .0;
+        let surface = Surface::new(&both).unwrap();
+        for x in [-1.0, -0.5, 0.0, 0.3, 1.0] {
+            for dir in [Vec3::Z, -Vec3::Z] {
+                let (q, _) = surface.project(Vec3::new(x, 0.0, 0.0), dir).unwrap();
+                assert!((q - Vec3::new(x, 0.0, -0.4)).length() < 1e-5, "{q:?}");
+            }
+            let (q, _) = surface
+                .project(Vec3::new(x, 0.0, 0.5), Vec3::Z * 3.0)
+                .unwrap();
+            assert!((q.z - 1.0).abs() < 1e-5, "{q:?}");
+        }
+        assert!(surface.project(Vec3::new(5.0, 0.0, 0.0), Vec3::Z).is_none());
+        assert!(surface.project(Vec3::ZERO, Vec3::ZERO).is_none());
     }
 }

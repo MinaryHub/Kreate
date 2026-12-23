@@ -502,14 +502,19 @@ fn pack_occupancy(
     let mut island_tris: Vec<Vec<[Vec2; 3]>> = Vec::with_capacity(placed.len());
     let mut island_areas: Vec<f32> = Vec::with_capacity(placed.len());
     let mut seen_faces: Vec<FaceId> = Vec::new();
+    // By slot, for whether a face is in the list yet: looked for in the list
+    // itself, one island of a hundred thousand faces takes minutes.
+    let mut seen = vec![false; mesh.slot_count(Domain::Face)];
     let mut max_dim = 0.0_f32;
     let mut total_poly_area = 0.0_f32;
 
     for p in placed {
-        seen_faces.clear();
+        for f in seen_faces.drain(..) {
+            seen[f.index() as usize] = false;
+        }
         for &l in &p.corners {
             if let Some(f) = mesh.loop_face(l) {
-                if !seen_faces.contains(&f) {
+                if !std::mem::replace(&mut seen[f.index() as usize], true) {
                     seen_faces.push(f);
                 }
             }

@@ -25,6 +25,8 @@
 //! because a long drag accumulates float error and cancelling has to be a
 //! restore rather than an inverse.
 
+use std::collections::HashMap;
+
 use glam::Vec2;
 
 use crate::arena::{ArenaIndex, FaceId, LoopId};
@@ -300,14 +302,27 @@ pub fn median(mesh: &BMesh, corners: &[LoopId], layer: &str) -> Vec2 {
         return Vec2::ZERO;
     };
     let mut distinct: Vec<Vec2> = Vec::new();
+    // The distinct ones by square, twice as wide as what counts as the same,
+    // so only the squares round a point need looking in.
+    let mut squares: HashMap<(i64, i64), Vec<Vec2>> = HashMap::new();
+    let square = |v: f32| (v as f64 / (2.0 * WELD_EPSILON as f64)).floor() as i64;
     for l in corners {
         let Some(uv) = uvs.get(l.index() as usize).copied() else {
             continue;
         };
-        if !distinct
-            .iter()
-            .any(|p| (*p - uv).abs().max_element() <= WELD_EPSILON)
-        {
+        let (x, y) = (square(uv.x), square(uv.y));
+        let known = (-1..=1).any(|dx| {
+            (-1..=1).any(|dy| {
+                squares
+                    .get(&(x.saturating_add(dx), y.saturating_add(dy)))
+                    .is_some_and(|near| {
+                        near.iter()
+                            .any(|p| (*p - uv).abs().max_element() <= WELD_EPSILON)
+                    })
+            })
+        });
+        if !known {
+            squares.entry((x, y)).or_default().push(uv);
             distinct.push(uv);
         }
     }

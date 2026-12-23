@@ -501,7 +501,9 @@ pub fn nla_editor(
 
     // --- keys ------------------------------------------------------------------------
     if hovered && !ui.ctx().egui_wants_keyboard_input() && state.drag == Drag::None {
-        let pressed = |k: Key| ui.input(|i| i.key_pressed(k));
+        // By the key's place, so it is the same key with the keyboard in
+        // Korean.
+        let pressed = |k: Key| ui.input(|i| crate::text::physical_key_pressed(i, k));
         if let Some((object, index)) = state.picked.clone() {
             if pressed(Key::X) || pressed(Key::Delete) {
                 out.push(NlaEdit::Remove { object, index });
@@ -702,6 +704,21 @@ mod tests {
             }]
         );
         assert!(rig.key(Key::X).is_empty(), "nothing is picked after");
+    }
+
+    /// With the keyboard in Korean the letter that arrives is not X, and the
+    /// key pressed is.
+    #[test]
+    fn the_keys_work_with_the_keyboard_in_korean() {
+        let mut rig = Rig::new();
+        let l = rig.layout();
+        let p = Pos2::new(l.x(20.0), l.row_y(1));
+        rig.drag(p, p);
+        let edits = rig.frame(vec![egui::Event::Text("ㅌ".into())]);
+        assert!(
+            matches!(edits[..], [NlaEdit::Remove { index: 1, .. }]),
+            "{edits:?}"
+        );
     }
 
     #[test]

@@ -42,6 +42,13 @@ pub fn layer(name: &str) -> String {
     format!("shape:{name}")
 }
 
+/// While edit mode has the key, one at every vertex the basis has: a vertex
+/// the edit makes gets nothing here as it gets nothing in any layer, and that
+/// is what tells it from a basis vertex that happens to be at the origin.
+pub fn basis_mark(name: &str) -> String {
+    format!("shape-basis:{name}")
+}
+
 fn offsets(mesh: &MeshData, name: &str) -> Option<Arc<Vec<Vec3>>> {
     match mesh.attributes().get(&layer(name)).map(|l| &l.data) {
         Some(AttrData::F32x3(v)) if v.len() == mesh.num_verts() as usize => Some(v.clone()),
@@ -98,24 +105,45 @@ pub fn trade_in(mesh: &mut MeshData, name: &str) -> bool {
         Domain::Point,
         AttrData::F32x3(Arc::new(basis)),
     );
+    let marks = vec![1.0; mesh.num_verts() as usize];
+    mesh.attributes_mut().insert(
+        &basis_mark(name),
+        Domain::Point,
+        AttrData::F32(Arc::new(marks)),
+    );
     true
 }
 
 /// Out of edit mode on key `name`: what was edited becomes the key's offsets
 /// and the basis comes back. A vertex made during the edit has no basis in the
-/// layer (it reads as the origin): it joins the basis where it was made, with
-/// no offset.
+/// layer (see [`basis_mark`]): it joins the basis where it was made, with no
+/// offset.
 pub fn trade_out(mesh: &mut MeshData, name: &str) -> bool {
     let n = mesh.num_verts() as usize;
     let basis: Vec<Vec3> = match mesh.attributes().get(&layer(name)).map(|l| &l.data) {
         Some(AttrData::F32x3(v)) if v.len() == n => v.to_vec(),
         _ => return false,
     };
+    let marks = match mesh
+        .attributes_mut()
+        .remove(&basis_mark(name))
+        .map(|l| l.data)
+    {
+        Some(AttrData::F32(v)) if v.len() == n => Some(v),
+        _ => None,
+    };
     let edited: Vec<Vec3> = mesh.positions().to_vec();
     let mut d = vec![Vec3::ZERO; n];
     let mut base = basis;
     for i in 0..n {
-        if base[i] == Vec3::ZERO && edited[i] != Vec3::ZERO {
+        let made = match &marks {
+            // Between, it was made on an edge to a vertex the edit made.
+            Some(m) => m[i] < 0.999,
+            // Saved in the middle of an edit by a version without the marks:
+            // the origin is the only sign there is.
+            None => base[i] == Vec3::ZERO,
+        };
+        if made {
             base[i] = edited[i];
         }
         d[i] = edited[i] - base[i];
@@ -163,6 +191,25 @@ mod tests {
         add_layer(&mut m, "Copy", &[key("Tall", 1.0)]);
         let copy = mix(&m, &[key("Copy", 1.0)]).unwrap();
         assert!((copy.bounds().max.z - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_basis_vertex_at_the_origin_is_moved_by_its_key_and_not_for_good() {
+        let mut m = kreate_mesh::primitives::grid(2.0, 2, 2);
+        let middle = m.positions().iter().position(|p| *p == Vec3::ZERO);
+        let middle = middle.expect("a vertex in the middle");
+        let basis = m.positions().to_vec();
+        add_layer(&mut m, "Peak", &[]);
+        assert!(trade_in(&mut m, "Peak"));
+        m.positions_mut()[middle].z = 1.0;
+        assert!(trade_out(&mut m, "Peak"));
+        assert_eq!(m.positions(), basis, "the basis moved");
+        let full = mix(&m, &[key("Peak", 1.0)]).expect("the key does nothing");
+        assert_eq!(full.positions()[middle], Vec3::Z);
+        assert!(
+            !m.attributes().contains(&basis_mark("Peak")),
+            "the mark stays only while the key is edited"
+        );
     }
 
     #[test]

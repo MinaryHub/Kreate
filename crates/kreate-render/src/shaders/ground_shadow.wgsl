@@ -28,6 +28,7 @@ struct GroundGlobals {
     // z: the map's layer, w: the height over which a shadow fades away.
     light: vec4<f32>,
     // x: how far the shadow spreads out from the footprint, in metres.
+    // yz: how far a shifted lens slides the picture, in NDC.
     extra: vec4<f32>,
 };
 
@@ -85,13 +86,15 @@ fn fs_main(in: VsOut) -> FsOut {
     let tan_half = g.eye_and_tan.w;
     let aspect = g.params.x;
     let perspective = g.params.y > 0.5;
+    // Where an unshifted lens would have this pixel: the rays below are its.
+    let at = in.ndc + g.extra.yz;
     var origin = vec3<f32>(0.0);
     var dir: vec3<f32>;
     if (perspective) {
-        dir = normalize(inv_view * vec3<f32>(in.ndc.x * tan_half * aspect, in.ndc.y * tan_half, -1.0));
+        dir = normalize(inv_view * vec3<f32>(at.x * tan_half * aspect, at.y * tan_half, -1.0));
     } else {
         dir = normalize(inv_view * vec3<f32>(0.0, 0.0, -1.0));
-        origin = inv_view * vec3<f32>(in.ndc.x * tan_half * aspect, in.ndc.y * tan_half, 0.0);
+        origin = inv_view * vec3<f32>(at.x * tan_half * aspect, at.y * tan_half, 0.0);
     }
     // Seen from under the floor there is no shadow on it to see.
     if (abs(dir.z) < 1e-7 || origin.z <= g.params.z) {

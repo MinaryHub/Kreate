@@ -869,12 +869,25 @@ impl MeshData {
     /// this kind do, and a non-manifold edge is usually a mistake the user
     /// wants to see rather than have smoothed over.
     /// Returns authored per-corner `CUSTOM_NORMAL` values when present and
-    /// matching the corner count, otherwise computes smooth/sharp corner
+    /// matching the corner count (computed ones where a corner's is zero),
+    /// otherwise computes smooth/sharp corner
     /// normals using `angle_threshold`.
     pub fn resolved_corner_normals(&self, angle_threshold: f32) -> std::borrow::Cow<'_, [Vec3]> {
         if let Some(custom) = self.attributes.get_f32x3(names::CUSTOM_NORMAL) {
             if custom.len() == self.corner_verts.len() {
-                return std::borrow::Cow::Borrowed(custom);
+                if !custom.contains(&Vec3::ZERO) {
+                    return std::borrow::Cow::Borrowed(custom);
+                }
+                // No direction at all is a corner nobody gave one — a new
+                // face's, or one from a mesh joined in without the layer — and
+                // is lit as it would be with no layer, not black.
+                let mut out = self.compute_corner_normals(angle_threshold);
+                for (n, authored) in out.iter_mut().zip(custom) {
+                    if *authored != Vec3::ZERO {
+                        *n = *authored;
+                    }
+                }
+                return std::borrow::Cow::Owned(out);
             }
         }
         std::borrow::Cow::Owned(self.compute_corner_normals(angle_threshold))
@@ -2104,5 +2117,23 @@ mod tests {
             .validate()
             .iter()
             .any(|v| matches!(v, Violation::DuplicateEdge { .. })));
+    }
+
+    #[test]
+    fn a_corner_with_no_authored_normal_is_lit_by_its_face() {
+        let mut cube = crate::primitives::cube(2.0);
+        let mut normals = vec![Vec3::X; cube.num_corners() as usize];
+        normals[4..8].fill(Vec3::ZERO);
+        cube.attributes_mut().insert(
+            names::CUSTOM_NORMAL,
+            Domain::Corner,
+            AttrData::F32x3(Arc::new(normals)),
+        );
+        let threshold = 30f32.to_radians();
+        let computed = cube.compute_corner_normals(threshold);
+        let got = cube.resolved_corner_normals(threshold);
+        assert!(got[..4].iter().all(|n| *n == Vec3::X));
+        assert_eq!(got[4..8], computed[4..8]);
+        assert!(got[4..8].iter().all(|n| *n != Vec3::ZERO));
     }
 }

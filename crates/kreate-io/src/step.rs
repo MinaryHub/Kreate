@@ -192,8 +192,33 @@ fn real(v: f64) -> String {
     }
 }
 
+/// A name as a STEP string holds it: a quote doubled, a backslash doubled,
+/// and everything that is not plain ASCII as `\X2\…\X0\`, UTF-16 in hex —
+/// the format is ASCII, and another program reads raw UTF-8 as noise.
 fn escape(s: &str) -> String {
-    s.replace('\'', "''")
+    let mut out = String::with_capacity(s.len());
+    let mut wide = false;
+    for c in s.chars() {
+        let plain = (' '..='~').contains(&c);
+        if plain == wide {
+            out.push_str(if wide { "\\X0\\" } else { "\\X2\\" });
+            wide = !wide;
+        }
+        match c {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            c if plain => out.push(c),
+            c => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    let _ = write!(out, "{unit:04X}");
+                }
+            }
+        }
+    }
+    if wide {
+        out.push_str("\\X0\\");
+    }
+    out
 }
 
 /// Every corner within a hair of the face's plane.
@@ -258,5 +283,23 @@ mod tests {
         assert_eq!(real(10.0), "10.");
         assert_eq!(real(-0.5), "-0.5");
         assert_eq!(real(0.0), "0.");
+    }
+
+    #[test]
+    fn a_name_of_any_kind_is_plain_ascii_and_reads_back() {
+        let cube = kreate_mesh::primitives::cube(0.02);
+        let name = r"브래킷 'A'\2 é😀";
+        let text = write_step(name, &[(name.to_string(), &cube, DAffine3::IDENTITY)], 1.0);
+        assert!(text.is_ascii());
+        assert!(
+            text.contains(r"\X2\BE0CB798D0B7\X0\ ''A''\\2 \X2\00E9D83DDE00\X0\"),
+            "{text}"
+        );
+        let read = crate::step_read::parse_step(&text, "part").expect("reads back");
+        assert!(
+            read.nodes.iter().any(|n| n.name == name),
+            "{:?}",
+            read.nodes.iter().map(|n| &n.name).collect::<Vec<_>>()
+        );
     }
 }

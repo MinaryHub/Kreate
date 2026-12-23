@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use kreate_math::{Bvh, DVec3, Ray, Vec3};
+use kreate_math::{Bvh, DVec3, Ray};
 use kreate_mesh::MeshData;
 use kreate_scene::document::ObjectId;
 use kreate_scene::Document;
@@ -224,7 +224,9 @@ impl PickCache {
     /// The nearest surface under a normalised device coordinate.
     ///
     /// `ndc` is `-1..1` in both axes with `+y` up, which is what a viewport
-    /// rectangle converts a cursor position into.
+    /// rectangle converts a cursor position into. The distance found is from
+    /// where the view's ray begins, which for an orthographic view is behind
+    /// the eye.
     pub fn raycast_ndc(
         &mut self,
         doc: &Document,
@@ -233,14 +235,8 @@ impl PickCache {
         ndc: glam::Vec2,
         aspect: f64,
     ) -> Option<ScenePick> {
-        let direction: Vec3 = camera.ray_direction(ndc, aspect);
-        self.raycast(
-            doc,
-            scene,
-            camera.eye(),
-            direction.as_dvec3(),
-            f64::INFINITY,
-        )
+        let (origin, direction) = camera.ray(ndc, aspect);
+        self.raycast(doc, scene, origin, direction, f64::INFINITY)
     }
 }
 
@@ -288,6 +284,52 @@ mod tests {
         assert_eq!(hit.object, object);
         assert!((hit.distance - 9.0).abs() < 1e-4, "hit at {}", hit.distance);
         assert!((hit.point.z - 1.0).abs() < 1e-4, "the top, not the bottom");
+    }
+
+    /// What is picked is what is drawn under the pointer: in an orthographic
+    /// view too, near the picture's edge and with the eye already past the
+    /// surface, and with the lens shifted.
+    #[test]
+    fn a_pick_lands_on_the_surface_drawn_there() {
+        use kreate_render::{Camera, Projection};
+        let (doc, object, _) = doc_with_cube();
+        let scene = scene(&doc);
+        let mut cache = PickCache::new();
+        let aspect = 1.6;
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            for (shift_x, pivot_z) in [(0.0, -6.0), (0.2, -6.0), (0.0, 0.0)] {
+                let camera = Camera {
+                    pivot: DVec3::new(0.0, 0.0, pivot_z),
+                    rotation: glam::DQuat::IDENTITY,
+                    // Low enough that, about the floor, the eye is inside
+                    // the cube: only an orthographic view still sees its lid.
+                    distance: if pivot_z == 0.0 { 0.5 } else { 12.0 },
+                    projection,
+                    shift_x,
+                    ..Camera::default()
+                };
+                if pivot_z == 0.0 && projection == Projection::Perspective {
+                    continue;
+                }
+                let on_lid = if pivot_z == 0.0 {
+                    DVec3::new(0.1, 0.05, 1.0)
+                } else {
+                    DVec3::new(0.9, -0.8, 1.0)
+                };
+                let clip =
+                    camera.view_projection(aspect) * (on_lid - camera.eye()).as_vec3().extend(1.0);
+                let ndc = glam::Vec2::new(clip.x, clip.y) / clip.w;
+                let hit = cache
+                    .raycast_ndc(&doc, &scene, &camera, ndc, aspect)
+                    .unwrap_or_else(|| panic!("{projection:?} at {ndc} hit nothing"));
+                assert_eq!(hit.object, object);
+                assert!(
+                    (hit.point - on_lid).length() < 1e-3,
+                    "{projection:?}, shifted {shift_x}: {} for {on_lid}",
+                    hit.point
+                );
+            }
+        }
     }
 
     /// A sculpt stroke moves vertices and nothing else: the tree is refitted

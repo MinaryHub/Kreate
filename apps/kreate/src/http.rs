@@ -208,7 +208,9 @@ pub fn post_stream_with_status(
         .tls_config(tls_config())
         .user_agent(user_agent())
         .timeout_connect(Some(connect_timeout))
-        .timeout_recv_body(Some(read_timeout))
+        // Between reads, not for the whole: a long answer is written for
+        // longer than any one wait should be.
+        .timeout_per_read(Some(read_timeout))
         .http_status_as_error(false)
         .build()
         .into();

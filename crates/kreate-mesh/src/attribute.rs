@@ -265,6 +265,22 @@ impl AttrData {
         }
     }
 
+    /// `len` values of what the layer `name` means where a mesh has none.
+    ///
+    /// Not always the type's zero: a mesh with no `shade_smooth` layer is
+    /// drawn smooth, and one with no `color` layer uncoloured, which is white.
+    /// What is put together from several meshes fills in with this, or the
+    /// ones without the layer turn flat, or black, for joining the others.
+    pub fn absent(name: &str, ty: AttrType, len: usize) -> Self {
+        match (name, ty) {
+            (names::SHADE_SMOOTH, AttrType::Bool) => AttrData::Bool(Arc::new(vec![true; len])),
+            (names::COLOR, AttrType::F32x3) => AttrData::F32x3(Arc::new(vec![Vec3::ONE; len])),
+            (names::COLOR, AttrType::F32x4) => AttrData::F32x4(Arc::new(vec![Vec4::ONE; len])),
+            (names::COLOR, AttrType::U8x4) => AttrData::U8x4(Arc::new(vec![[255; 4]; len])),
+            _ => AttrData::zeroed(ty, len),
+        }
+    }
+
     /// Grows or shrinks to `len`, filling new entries with the type's default.
     /// Copies only if the `Arc` is shared, so a no-op resize is free.
     fn resize(&mut self, len: usize) {
@@ -470,6 +486,16 @@ pub mod names {
     /// `true` for layers that are internal bookkeeping rather than user data.
     pub fn is_internal(name: &str) -> bool {
         name.starts_with('.')
+    }
+
+    /// `true` for a shape key's layers: `shape:<name>`, how far each vertex
+    /// moves in that shape, and `shape-basis:<name>` while it is edited.
+    ///
+    /// Told apart because a vertex an edit makes gets nothing in them, where
+    /// it takes everything else from the vertices it is made from: nothing as
+    /// an offset is "where the basis has it".
+    pub fn is_shape(name: &str) -> bool {
+        name.starts_with("shape:") || name.starts_with("shape-basis:")
     }
 
     /// `true` for the selection layers.
@@ -723,6 +749,11 @@ impl ElementValues {
             values.push((name.clone(), blended));
         }
         ElementValues { values }
+    }
+
+    /// Leaves out every layer whose name `keep` refuses.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.values.retain(|(name, _)| keep(name));
     }
 
     /// The halfway blend of two, or `t` of the way from `a` to `b`.

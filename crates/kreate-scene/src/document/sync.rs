@@ -506,11 +506,7 @@ fn remap_material(
         *slot = slot.and_then(&mut image);
     }
     if let Some(graph) = &mut material.graph {
-        for node in &mut graph.nodes {
-            if let crate::shader::NodeKind::Image { image: i, .. } = &mut node.kind {
-                *i = i.and_then(&mut image);
-            }
-        }
+        graph.remap_images(&mut image);
     }
     material.action = material.action.and_then(&mut action);
 }
@@ -823,6 +819,34 @@ mod tests {
         );
         let slot = b.mesh_slots(mesh)[0].expect("the slot came along");
         assert_eq!(b.material(slot).unwrap().name, "Red");
+    }
+
+    #[test]
+    fn an_image_inside_a_node_group_is_the_peers_own() {
+        use crate::shader::{Node, NodeGroup, NodeKind, ShaderGraph};
+        let (mut a, mut b) = shared();
+        // The peer's first image slot holds something else.
+        b.add_image(crate::Image::new("Mine", 4, 4, crate::PixelFormat::Rgba8));
+        let base = a.clone();
+        let image = a.add_image(crate::Image::new("Bricks", 4, 4, crate::PixelFormat::Rgba8));
+        let mut graph = ShaderGraph::for_material(&Material::default());
+        graph.nodes.push(Node::new(
+            "Group",
+            NodeKind::Group(Box::new(NodeGroup {
+                name: "G".into(),
+                nodes: vec![Node::new("Image", NodeKind::image(Some(image)))],
+                links: Vec::new(),
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+            })),
+        ));
+        let red = a.materials().next().unwrap().0;
+        a.material_mut(red).unwrap().graph = Some(graph);
+        send(&a, &base, &mut b);
+        let (_, there) = b.materials().next().unwrap();
+        let images = there.images();
+        assert_eq!(images.len(), 1);
+        assert_eq!(b.image(images[0]).unwrap().name, "Bricks");
     }
 
     #[test]

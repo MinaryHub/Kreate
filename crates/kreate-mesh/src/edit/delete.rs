@@ -204,17 +204,12 @@ pub fn dissolve_faces(
 /// Edges with fewer than two faces are ignored: there is nothing on the other
 /// side to merge with, and removing them would be a delete, not a dissolve.
 pub fn dissolve_edges(mesh: &mut BMesh, edges: &[EdgeId]) -> Result<Dissolution, BmError> {
-    let mut faces: Vec<FaceId> = Vec::new();
-    for &e in edges {
-        if mesh.edge_face_count(e) < 2 {
-            continue;
-        }
-        for f in mesh.edge_faces(e) {
-            if !faces.contains(&f) {
-                faces.push(f);
-            }
-        }
-    }
+    // Named twice does no harm: the region they make keeps each face once.
+    let faces: Vec<FaceId> = edges
+        .iter()
+        .filter(|e| mesh.edge_face_count(**e) >= 2)
+        .flat_map(|e| mesh.edge_faces(*e))
+        .collect();
     dissolve_faces(mesh, &faces, &[])
 }
 
@@ -225,14 +220,7 @@ pub fn dissolve_edges(mesh: &mut BMesh, edges: &[EdgeId]) -> Result<Dissolution,
 /// merged face) and the corner case (the vertex is dropped from the ring) with
 /// one rule instead of two.
 pub fn dissolve_verts(mesh: &mut BMesh, verts: &[VertId]) -> Result<Dissolution, BmError> {
-    let mut faces: Vec<FaceId> = Vec::new();
-    for &v in verts {
-        for f in mesh.vert_faces(v) {
-            if !faces.contains(&f) {
-                faces.push(f);
-            }
-        }
-    }
+    let faces: Vec<FaceId> = verts.iter().flat_map(|v| mesh.vert_faces(*v)).collect();
     let out = dissolve_faces(mesh, &faces, verts)?;
     // A vertex only used by wire edges after the merge is left over from the
     // dissolve rather than something the user built.

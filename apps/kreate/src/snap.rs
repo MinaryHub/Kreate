@@ -473,15 +473,14 @@ impl FastProjector {
 
 #[inline]
 fn ray_aabb(origin: DVec3, inv_dir: DVec3, min: DVec3, max: DVec3, max_t: f64) -> Option<f64> {
-    let t1 = (min.x - origin.x) * inv_dir.x;
-    let t2 = (max.x - origin.x) * inv_dir.x;
-    let t3 = (min.y - origin.y) * inv_dir.y;
-    let t4 = (max.y - origin.y) * inv_dir.y;
-    let t5 = (min.z - origin.z) * inv_dir.z;
-    let t6 = (max.z - origin.z) * inv_dir.z;
-
-    let tmin = t1.min(t2).max(t3.min(t4)).max(t5.min(t6)).max(0.0);
-    let tmax = t1.max(t2).min(t3.max(t4)).min(t5.max(t6)).min(max_t);
+    let (t0, t1) = ((min - origin) * inv_dir, (max - origin) * inv_dir);
+    // Zero times infinity: the ray runs in the plane of this side, which is
+    // within the slab all the way along.
+    let within = t0.is_nan_mask() | t1.is_nan_mask();
+    let near = DVec3::select(within, DVec3::NEG_INFINITY, t0.min(t1));
+    let far = DVec3::select(within, DVec3::INFINITY, t0.max(t1));
+    let tmin = near.max_element().max(0.0);
+    let tmax = far.min_element().min(max_t);
     (tmax >= tmin).then_some(tmin)
 }
 
@@ -839,9 +838,7 @@ fn cursor_ray(cursor: (f32, f32), camera: &Camera, viewport: (f32, f32)) -> (DVe
         cursor.0 / viewport.0.max(1.0) * 2.0 - 1.0,
         1.0 - cursor.1 / viewport.1.max(1.0) * 2.0,
     );
-    let direction = camera.ray_direction(ndc, aspect);
-    let origin = camera.eye();
-    let dir = DVec3::new(direction.x as f64, direction.y as f64, direction.z as f64);
+    let (origin, dir) = camera.ray(ndc, aspect);
     let inv = DVec3::new(
         if dir.x.abs() > 1e-18 {
             1.0 / dir.x
@@ -1020,5 +1017,27 @@ mod tests {
         let f_hit = resolve(&world, Mode::Face, f_px, &camera, viewport).expect("face hit");
         assert_eq!(f_hit.element, Element::Face);
         assert!((f_hit.point.z - 0.5).abs() < 1e-3);
+    }
+
+    /// A face caught in an orthographic view is caught where the pointer is,
+    /// not where a perspective ray from the eye would have met it.
+    #[test]
+    fn a_face_is_caught_under_the_pointer_in_an_orthographic_view() {
+        let mut world = SnapWorld::default();
+        let cube = kreate_mesh::primitives::cube(4.0);
+        world.add_mesh(&cube, &glam::DAffine3::IDENTITY, &[]);
+        let camera = Camera {
+            projection: kreate_render::Projection::Orthographic,
+            // Well below the face, so that the two kinds of ray part.
+            pivot: DVec3::new(0.0, 0.0, -5.0),
+            rotation: glam::DQuat::IDENTITY,
+            distance: 15.0,
+            ..crate::startup::starting_camera()
+        };
+        let viewport = (1280.0f32, 720.0f32);
+        let on_top = DVec3::new(1.4, -1.1, 2.0);
+        let px = project(on_top, &camera, viewport).expect("in view");
+        let hit = resolve(&world, Mode::Face, px, &camera, viewport).expect("the top");
+        assert!((hit.point - on_top).length() < 1e-3, "{}", hit.point);
     }
 }

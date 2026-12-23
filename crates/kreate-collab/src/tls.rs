@@ -51,6 +51,19 @@ pub fn default_client_config() -> io::Result<Arc<ClientConfig>> {
     Ok(Arc::new(cfg))
 }
 
+/// A client's side of a TLS line, which takes a whole frame at once.
+pub fn client_connection(
+    config: Arc<ClientConfig>,
+    name: ServerName<'static>,
+) -> io::Result<ClientConnection> {
+    let mut conn = ClientConnection::new(config, name)
+        .map_err(|e| io::Error::other(format!("tls client init: {e}")))?;
+    // A frame is written whole before any of it is sent, and a scene is far
+    // more than the 64 KB rustls holds by default.
+    conn.set_buffer_limit(None);
+    Ok(conn)
+}
+
 /// Parses a `tls://host[:port]` address into `(server_name, "host:port")`.
 /// Returns `None` for plain TCP addresses.
 pub fn parse_tls_addr(addr: &str) -> Option<(ServerName<'static>, String)> {
@@ -150,6 +163,8 @@ pub fn server_handshake_and_hello(
 ) -> io::Result<(ServerConnection, Vec<u8>, Frame)> {
     let mut conn = ServerConnection::new(config)
         .map_err(|e| io::Error::other(format!("tls server init: {e}")))?;
+    // As on the client's side: a whole frame is buffered before it goes.
+    conn.set_buffer_limit(None);
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     while conn.is_handshaking() {
         conn.complete_io(stream)?;
@@ -341,5 +356,25 @@ pub fn pump_client_tls(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_larger_than_the_default_buffer_is_taken_whole() {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let name = ServerName::try_from("relay.example").unwrap();
+        let mut conn = client_connection(Arc::new(config), name).unwrap();
+        Frame::with_body(Msg::Patch, vec![7; 1 << 20])
+            .write_to(&mut conn.writer())
+            .expect("a scene's worth of bytes is buffered");
     }
 }

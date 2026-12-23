@@ -94,6 +94,13 @@ pub struct Compiled {
     /// refraction (y): what a renderer reads to know the material is glass,
     /// which decides when it is drawn.
     pub transmission_slot: usize,
+    /// How much light passes when a wire says and not the constant: the
+    /// number itself where the wire comes from one, and a half where what it
+    /// brings varies over the surface — glass, which decides when it is drawn,
+    /// casting neither a full shadow nor none.
+    pub wired_transmission: Option<f32>,
+    /// Whether the index of refraction comes by a wire, over its constant.
+    pub wired_ior: bool,
     /// The function `material_sample(uv, uv_dx, uv_dy, geometry) -> MaterialSample`
     /// and its struct, and nothing else: no entry point, no library. A pass
     /// appends this to the shading library and calls it.
@@ -291,6 +298,8 @@ pub fn compile_with(
         9,
         &format!("material.values[{}].x", surface_slot + 2),
     )?;
+    let wired_transmission = (transmission != format!("material.values[{}].x", surface_slot + 2))
+        .then(|| out.value_behind(output, 9).unwrap_or(0.5).clamp(0.0, 1.0));
     let subsurface = out.input_expr(
         output,
         10,
@@ -306,11 +315,8 @@ pub fn compile_with(
         12,
         &format!("material.values[{}].x", surface_slot + 3),
     )?;
-    let ior = out.input_expr(
-        output,
-        13,
-        &format!("material.values[{}].y", surface_slot + 2),
-    )?;
+    let own_ior = format!("material.values[{}].y", surface_slot + 2);
+    let ior = out.input_expr(output, 13, &own_ior)?;
     let sheen_color = out.input_expr(
         output,
         14,
@@ -367,11 +373,18 @@ pub fn compile_with(
             );
         }
     }
-    // The third slot: how much passes through, and how it bends.
+    // The third slot: how much passes through, and how it bends. A wired
+    // index leaves its constant free to say the sheet is thin, which bends
+    // nothing whatever the wire says: see `make_thin`.
+    let wired_ior = ior != own_ior;
+    let bend = if wired_ior {
+        format!("select(max({ior}, 1.0), 1.0, {own_ior} <= 0.0)")
+    } else {
+        format!("max({own_ior}, 1.0)")
+    };
     let _ = writeln!(
         wgsl,
-        "    out.transmission = clamp({transmission}, 0.0, 1.0);\n    out.ior = max(material.values[{0}].y, 1.0);",
-        surface_slot + 2
+        "    out.transmission = clamp({transmission}, 0.0, 1.0);\n    out.ior = {bend};"
     );
     // Opacity, and below what it is cut away: the constant, times whatever
     // is wired to Alpha — an image's alpha, as glTF multiplies its factor.
@@ -403,6 +416,8 @@ pub fn compile_with(
 
     Ok(Compiled {
         transmission_slot: surface_slot + 2,
+        wired_transmission,
+        wired_ior,
         wgsl,
         constants: out.constants,
         images: out.images,
@@ -1041,6 +1056,16 @@ impl Emitter<'_> {
             .nodes
             .get(link.from_node)
             .ok_or(CompileError::BrokenLink)?;
+        // Muted, a node adds nothing of its own and passes on what is below
+        // it, as `input_expr` does with the normal beside this.
+        if from.muted {
+            return match from.kind {
+                NodeKind::Bump { .. } => self.gradient_expr(link.from_node, 3),
+                NodeKind::Bevel { .. } => self.gradient_expr(link.from_node, 1),
+                NodeKind::Reroute { .. } => self.gradient_expr(link.from_node, 0),
+                _ => Ok("vec3<f32>(0.0)".to_string()),
+            };
+        }
         Ok(match from.kind {
             NodeKind::Bump { .. } => {
                 let below = self.gradient_expr(link.from_node, 3)?;
@@ -1051,8 +1076,25 @@ impl Emitter<'_> {
                 }
             }
             NodeKind::Bevel { .. } => self.gradient_expr(link.from_node, 1)?,
+            NodeKind::Reroute { .. } => self.gradient_expr(link.from_node, 0)?,
             _ => "vec3<f32>(0.0)".to_string(),
         })
+    }
+
+    /// The number a wire brings, when it comes from a Value node — through
+    /// any reroutes on the way.
+    fn value_behind(&self, node: usize, socket: usize) -> Option<f32> {
+        let mut at = (node, socket);
+        // No further than there are nodes: a file can say a loop.
+        for _ in 0..=self.graph.nodes.len() {
+            let link = self.graph.incoming(at.0, at.1)?;
+            match self.graph.nodes.get(link.from_node)?.kind {
+                NodeKind::Value(v) => return Some(v),
+                NodeKind::Reroute { .. } => at = (link.from_node, 0),
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// The CAD bevel rounding radius carried along a normal wire (zero when no
@@ -1627,7 +1669,7 @@ mod tests {
     }
 
     /// Parses and validates, against the stand-in `Surface`.
-    fn validates(compiled: &Compiled) {
+    pub(super) fn validates(compiled: &Compiled) {
         let source = format!(
             "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_roughness: f32, coat_ior: f32, coat_tint: vec3<f32>, iridescence: f32, iridescence_ior: f32, iridescence_thickness: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.coat_ior = 1.5; s.coat_tint = vec3<f32>(1.0); s.iridescence_ior = 1.3; s.iridescence_thickness = 400.0; s.diffuse_weight = 1.0; return s; }}\n{}",
             compiled.wgsl
@@ -1822,6 +1864,42 @@ mod tests {
             .contains(&format!("out.gradient = (n{second}_g + n{bump}_g);")));
         // The normal map's tilt goes through both bumps to the surface.
         assert!(compiled.wgsl.contains(&format!("let n{bump} = n{map};")));
+    }
+
+    #[test]
+    fn a_muted_bump_adds_nothing_and_a_rerouted_one_still_bumps() {
+        let mut g = flat();
+        let add = |g: &mut ShaderGraph, kind| g.add_node(Node::new("n", kind)).expect("added");
+        let noise = add(&mut g, NodeKind::new_of("noise").expect("a kind"));
+        let under = add(&mut g, NodeKind::new_of("bump").expect("a kind"));
+        let over = add(&mut g, NodeKind::new_of("bump").expect("a kind"));
+        let dot = add(&mut g, NodeKind::new_of("reroute").expect("a kind"));
+        for (from, to, ts) in [
+            (noise, under, 2),
+            (noise, over, 2),
+            (under, over, 3),
+            (over, dot, 0),
+            (dot, 0, 3),
+        ] {
+            g.link(Link {
+                from_node: from,
+                from_socket: 0,
+                to_node: to,
+                to_socket: ts,
+            })
+            .unwrap_or_else(|e| panic!("{from}->{to}: {e:?}"));
+        }
+        let gradient = |g: &ShaderGraph| {
+            let c = compile(g).expect("compiles");
+            validates(&c);
+            let from = c.wgsl.find("out.gradient = ").expect("written") + 15;
+            c.wgsl[from..].split(';').next().unwrap().to_string()
+        };
+        assert_eq!(gradient(&g), format!("(n{over}_g + n{under}_g)"));
+        g.nodes[over].muted = true;
+        assert_eq!(gradient(&g), format!("n{under}_g"), "the one below stays");
+        g.nodes[under].muted = true;
+        assert_eq!(gradient(&g), "vec3<f32>(0.0)");
     }
 
     #[test]
@@ -2634,6 +2712,58 @@ mod map_tests {
         assert_eq!(c.transmission(), 1.0);
     }
 
+    /// Wired, the two that make a material glass are read from their wires:
+    /// the bend by the shader, and whether it is glass by the renderer.
+    #[test]
+    fn wired_glass_bends_by_its_wire_and_is_drawn_as_glass() {
+        use kreate_scene::shader::{Link, Node};
+        let mut graph = ShaderGraph::standard(
+            "Glass",
+            kreate_math::SceneRgb::new(1.0, 1.0, 1.0),
+            0.0,
+            0.02,
+        );
+        let plain = compile(&graph).unwrap();
+        assert!(!plain.transmissive());
+        assert!(
+            plain.wgsl.contains(&format!(
+                "out.ior = max(material.values[{}].y, 1.0);",
+                plain.transmission_slot
+            )),
+            "unwired, the text and so the pipeline are what they were"
+        );
+        let mut wire = |kind, socket| {
+            let from_node = graph.add_node(Node::new("n", kind)).unwrap();
+            graph
+                .link(Link {
+                    from_node,
+                    from_socket: 0,
+                    to_node: 0,
+                    to_socket: socket,
+                })
+                .unwrap();
+            from_node
+        };
+        let ior = wire(NodeKind::Value(2.4), 13);
+        let passes = wire(NodeKind::Value(0.75), 9);
+        let mut c = compile(&graph).unwrap();
+        super::tests::validates(&c);
+        assert!(c
+            .wgsl
+            .contains(&format!("out.ior = select(max(n{ior}, 1.0)")));
+        assert_eq!(c.transmission(), 0.75);
+        assert!(c.transmissive());
+        // A pane bends nothing, wired or not.
+        c.make_thin();
+        assert_eq!(c.constants[c.transmission_slot][1], 0.0);
+        // What varies over the surface is glass somewhere.
+        graph.nodes[passes].kind = NodeKind::new_of("noise").unwrap();
+        assert!(compile(&graph).unwrap().transmissive());
+        // Muted, the constant is back, and it says none.
+        graph.nodes[passes].muted = true;
+        assert!(!compile(&graph).unwrap().transmissive());
+    }
+
     #[test]
     fn image_node_uses_wired_mapped_uv_vector() {
         use kreate_scene::shader::{Link, Node, NodeKind, Projection, ShaderGraph};
@@ -2807,12 +2937,16 @@ impl Compiled {
     /// through both faces of the pane and needs it.
     pub fn make_thin(&mut self) {
         if let Some(c) = self.constants.get_mut(self.transmission_slot) {
-            c[1] = 1.0;
+            // Nothing, no index at all, is what tells a wired one to be still.
+            c[1] = if self.wired_ior { 0.0 } else { 1.0 };
         }
     }
 
     /// How much light passes through, zero to one.
     pub fn transmission(&self) -> f32 {
+        if let Some(wired) = self.wired_transmission {
+            return wired;
+        }
         self.constants
             .get(self.transmission_slot)
             .map_or(0.0, |c| c[0].clamp(0.0, 1.0))
@@ -2820,8 +2954,6 @@ impl Compiled {
 
     /// Whether light passes through: drawn after the solids, over them.
     pub fn transmissive(&self) -> bool {
-        self.constants
-            .get(self.transmission_slot)
-            .is_some_and(|c| c[0] > 0.0)
+        self.transmission() > 0.0
     }
 }

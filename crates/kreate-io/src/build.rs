@@ -42,6 +42,8 @@ pub enum BuildNote {
     /// it was parented to the armature instead, and no longer follows the
     /// bone.
     HungFromJoint { node: String },
+    /// What the reader itself could not keep, or had to assume.
+    Read(crate::LossyNote),
 }
 
 /// Adds everything in `scene` to `doc`, placed as the file placed it.
@@ -1183,6 +1185,54 @@ fn rig_pose(
     out
 }
 
+/// The most whole frames a clip is sampled at, over an hour of film. A file
+/// with one key a year in would otherwise be sampled until memory ran out;
+/// past this the samples are spread over the same range.
+const MOST_FRAMES: f64 = 100_000.0;
+
+/// The whole frames between two, neither of them included.
+fn whole_frames(first: f64, last: f64) -> impl Iterator<Item = f64> {
+    let from = first.floor() + 1.0;
+    let count = (last - from).ceil().max(0.0);
+    let step = (count / MOST_FRAMES).ceil().max(1.0);
+    (0..(count / step).ceil() as u64)
+        .map(move |k| from + k as f64 * step)
+        .filter(move |f| *f < last)
+}
+
+/// Adds a key to `curve`: at its end when it is after every other, without
+/// looking through them all for one it replaces, which over a long clip is
+/// most of the time an import takes.
+fn add_key(
+    curve: &mut kreate_scene::animation::FCurve,
+    frame: f64,
+    value: f64,
+    interpolation: kreate_scene::animation::Interpolation,
+) {
+    use kreate_scene::animation::{Keyframe, SAME_FRAME};
+    match curve.keys.last() {
+        Some(last) if frame - last.frame >= SAME_FRAME => curve.keys.push(Keyframe {
+            frame,
+            value,
+            interpolation,
+            selected: true,
+            slope: None,
+            slope_in: None,
+        }),
+        _ => curve.insert(frame, value, interpolation),
+    }
+}
+
+/// `first`, every whole frame after it, and `last`.
+fn every_frame(first: f64, last: f64) -> Vec<f64> {
+    let mut frames = vec![first];
+    frames.extend(whole_frames(first, last));
+    if last > first {
+        frames.push(last);
+    }
+    frames
+}
+
 /// The clips' movement of a skin's joints, as its armature's actions: every
 /// frame of each clip's range, each bone's pose keyed.
 ///
@@ -1220,15 +1270,7 @@ fn build_bone_animation(scene: &ImportScene, rig: &Rig, doc: &mut Document) {
         // Every clip from the scene's start, as the file's seconds are
         // from its own: a strip switched on plays where it was made to.
         let (a, b) = (frame_of(first), frame_of(last));
-        let mut frames = vec![a];
-        let mut f = a.floor() + 1.0;
-        while f < b {
-            frames.push(f);
-            f += 1.0;
-        }
-        if b > a {
-            frames.push(b);
-        }
+        let frames = every_frame(a, b);
         let mut action = Action::new(if scene.animations.len() > 1 {
             format!("{name}|{}", animation.name)
         } else {
@@ -1240,12 +1282,14 @@ fn build_bone_animation(scene: &ImportScene, rig: &Rig, doc: &mut Document) {
             let t = ((frame - start) / fps) as f32;
             for (bone, pose) in rig_pose(scene, rig, doc, Some((clip, t))) {
                 for i in 0..3u8 {
-                    action.curve_mut(&bone_path(&bone, "location"), i).insert(
+                    add_key(
+                        action.curve_mut(&bone_path(&bone, "location"), i),
                         *frame,
                         pose.translation[i as usize],
                         Interpolation::Linear,
                     );
-                    action.curve_mut(&bone_path(&bone, "scale"), i).insert(
+                    add_key(
+                        action.curve_mut(&bone_path(&bone, "scale"), i),
                         *frame,
                         pose.scale[i as usize],
                         Interpolation::Linear,
@@ -1259,9 +1303,12 @@ fn build_bone_animation(scene: &ImportScene, rig: &Rig, doc: &mut Document) {
                 }
                 previous.insert(bone.clone(), q);
                 for (i, v) in [q.w, q.x, q.y, q.z].into_iter().enumerate() {
-                    action
-                        .curve_mut(&bone_path(&bone, "rotation_quaternion"), i as u8)
-                        .insert(*frame, v, Interpolation::Linear);
+                    add_key(
+                        action.curve_mut(&bone_path(&bone, "rotation_quaternion"), i as u8),
+                        *frame,
+                        v,
+                        Interpolation::Linear,
+                    );
                 }
             }
         }
@@ -1365,11 +1412,7 @@ fn build_animations(
             let mut frames: Vec<f64> = times.iter().map(|t| frame_of(*t)).collect();
             if sampled {
                 let (first, last) = (frames[0], frames[frames.len() - 1]);
-                let mut f = first.ceil();
-                while f < last {
-                    frames.push(f);
-                    f += 1.0;
-                }
+                frames.extend(whole_frames(first, last));
                 frames.sort_by(f64::total_cmp);
                 frames.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
             }
@@ -1407,7 +1450,8 @@ fn build_animations(
                 let local = to_transform(scene.place(node, &placed));
                 if moves_t {
                     for i in 0..3u8 {
-                        action.curve_mut("location", i).insert(
+                        add_key(
+                            action.curve_mut("location", i),
                             *frame,
                             local.translation[i as usize],
                             interpolation,
@@ -1418,7 +1462,8 @@ fn build_animations(
                     let euler = continuous_euler(local.rotation, previous_euler);
                     previous_euler = Some(euler);
                     for i in 0..3u8 {
-                        action.curve_mut("rotation_euler", i).insert(
+                        add_key(
+                            action.curve_mut("rotation_euler", i),
                             *frame,
                             euler[i as usize],
                             interpolation,
@@ -1427,7 +1472,8 @@ fn build_animations(
                 }
                 if moves_s {
                     for i in 0..3u8 {
-                        action.curve_mut("scale", i).insert(
+                        add_key(
+                            action.curve_mut("scale", i),
                             *frame,
                             local.scale[i as usize],
                             interpolation,
@@ -1470,7 +1516,7 @@ fn build_animations(
 /// would jump back by a full one between two keys and the curve would play the
 /// long way round. Of the two triples, each unwrapped to the previous one, the
 /// closer wins.
-fn continuous_euler(
+pub(crate) fn continuous_euler(
     q: kreate_math::DQuat,
     previous: Option<kreate_math::DVec3>,
 ) -> kreate_math::DVec3 {
@@ -1987,6 +2033,7 @@ pub fn scene_from_document(doc: &Document) -> (ExportScene<'_>, Vec<LossyNote>) 
             skins,
             morph_targets,
             point_samples,
+            frame_rate: (doc.playback.fps > 0.0).then_some(doc.playback.fps),
         },
         notes,
     )
@@ -2219,11 +2266,7 @@ fn export_animations(
         frames.dedup_by(|a, b| (*a - *b).abs() < kreate_scene::animation::SAME_FRAME);
         if !exact {
             let (first, last) = (frames[0], frames[frames.len() - 1]);
-            let mut f = first.ceil();
-            while f < last {
-                frames.push(f);
-                f += 1.0;
-            }
+            frames.extend(whole_frames(first, last));
             frames.sort_by(f64::total_cmp);
             frames.dedup_by(|a, b| (*a - *b).abs() < kreate_scene::animation::SAME_FRAME);
         }
@@ -2273,15 +2316,7 @@ fn export_animations(
         ) else {
             continue;
         };
-        let mut frames = vec![first];
-        let mut f = first.floor() + 1.0;
-        while f < last {
-            frames.push(f);
-            f += 1.0;
-        }
-        if last > first {
-            frames.push(last);
-        }
+        let frames = every_frame(first, last);
         let poses: Vec<Vec<kreate_math::DAffine3>> = frames
             .iter()
             .map(|frame| {
@@ -2385,15 +2420,7 @@ fn export_animations(
         ) else {
             continue;
         };
-        let mut frames = vec![first];
-        let mut f = first.floor() + 1.0;
-        while f < last {
-            frames.push(f);
-            f += 1.0;
-        }
-        if last > first {
-            frames.push(last);
-        }
+        let frames = every_frame(first, last);
         let values = frames
             .iter()
             .map(|frame| {
@@ -2500,15 +2527,7 @@ fn export_animations(
                 frames.sort_by(f64::total_cmp);
                 frames.dedup();
                 if let (Some(&first), Some(&last)) = (frames.first(), frames.last()) {
-                    let mut sampled = vec![first];
-                    let mut f = first.floor() + 1.0;
-                    while f < last {
-                        sampled.push(f);
-                        f += 1.0;
-                    }
-                    if last > first {
-                        sampled.push(last);
-                    }
+                    let sampled = every_frame(first, last);
                     let transforms: Vec<_> = sampled
                         .iter()
                         .map(|&frame| {
@@ -2552,15 +2571,7 @@ fn export_animations(
                     keyed.iter().copied().reduce(f64::min),
                     keyed.iter().copied().reduce(f64::max),
                 ) {
-                    let mut frames = vec![first];
-                    let mut f = first.floor() + 1.0;
-                    while f < last {
-                        frames.push(f);
-                        f += 1.0;
-                    }
-                    if last > first {
-                        frames.push(last);
-                    }
+                    let frames = every_frame(first, last);
                     let poses: Vec<Vec<kreate_math::DAffine3>> = frames
                         .iter()
                         .map(|frame| {
@@ -2610,15 +2621,7 @@ fn export_animations(
                         keyed.iter().copied().reduce(f64::min),
                         keyed.iter().copied().reduce(f64::max),
                     ) {
-                        let mut frames = vec![first];
-                        let mut f = first.floor() + 1.0;
-                        while f < last {
-                            frames.push(f);
-                            f += 1.0;
-                        }
-                        if last > first {
-                            frames.push(last);
-                        }
+                        let frames = every_frame(first, last);
                         let values = frames
                             .iter()
                             .map(|frame| {

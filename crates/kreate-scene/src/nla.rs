@@ -158,6 +158,9 @@ impl NlaStrip {
             return 0.0;
         }
         let end = self.end();
+        // Held before or after itself, a strip is held as strong as it was
+        // at that end: one that has faded out does not come back.
+        let frame = frame.max(self.start).min(end);
         let mut ramp = 1.0;
         if self.blend_in > 1e-6 && frame >= self.start && frame < self.start + self.blend_in {
             ramp *= ((frame - self.start) / self.blend_in).clamp(0.0, 1.0);
@@ -333,6 +336,19 @@ mod tests {
         assert_eq!(s.action_frame(50.0), Some(1.0));
         assert_eq!(s.action_frame(60.0), Some(6.0));
         assert_eq!(s.action_frame(s.end()), Some(21.0));
+    }
+
+    #[test]
+    fn a_strip_held_past_its_end_keeps_the_strength_it_ended_with() {
+        let mut s = strip();
+        s.extend = NlaExtend::Hold;
+        s.influence = 0.8;
+        assert_eq!(s.effective_influence(40.0), 0.8, "held whole without fades");
+        (s.blend_in, s.blend_out) = (5.0, 10.0);
+        assert!((s.effective_influence(25.0) - 0.4).abs() < 1e-12);
+        assert_eq!(s.effective_influence(30.0), 0.0);
+        assert_eq!(s.effective_influence(31.0), 0.0, "it came back");
+        assert_eq!(s.effective_influence(9.0), 0.0, "shown before it faded in");
     }
 
     #[test]

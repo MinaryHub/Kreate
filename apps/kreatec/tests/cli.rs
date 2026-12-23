@@ -640,3 +640,120 @@ fn json_inspect_validate_and_full_scene_convert() {
     let urdf_text = std::fs::read_to_string(&urdf).unwrap();
     assert!(urdf_text.contains("<robot name=\"scene\">"), "{urdf_text}");
 }
+
+/// Two cubes, one of them grown by a modifier and set aside, and one hidden.
+fn a_scene_that_is_not_its_cages() -> Document {
+    use kreate_mesh::modifiers::SubdivideParams;
+    use kreate_scene::modifier::{ModifierInstance, ModifierKind};
+    let mut doc = Document::new();
+    let mat = doc.add_material(kreate_scene::Material {
+        name: "RedPaint".into(),
+        ..Default::default()
+    });
+    let mesh = doc.add_mesh(cube());
+    doc.set_mesh_slots(mesh, vec![Some(mat)]);
+    let mut round = Object::new("round", ObjectData::Mesh(mesh));
+    round.transform.translation = glam::DVec3::new(100.0, 0.0, 0.0);
+    round
+        .modifiers
+        .push(ModifierInstance::new(ModifierKind::Subdivide(
+            SubdivideParams {
+                levels: 1,
+                ..Default::default()
+            },
+        )));
+    doc.add_object(round);
+    let other = doc.add_mesh(cube());
+    let mut cutter = Object::new("cutter", ObjectData::Mesh(other));
+    cutter.visible = false;
+    doc.add_object(cutter);
+    doc
+}
+
+#[test]
+fn a_scene_is_converted_as_it_looks() {
+    let dir = scratch("convert_evaluated");
+    let src = dir.join("a.kreate");
+    write_document(&src, &a_scene_that_is_not_its_cages(), &[]);
+    for out in ["a.obj", "a.glb", "a.fbx", "a.usda", "a.step", "a.3mf"] {
+        let dst = dir.join(out);
+        let done = run(&["convert", src.to_str().unwrap(), dst.to_str().unwrap()]);
+        assert!(done.ok, "{out}: {}", done.stdout);
+        assert!(done.stdout.contains("hidden"), "{out}: {}", done.stdout);
+        let seen = run(&["inspect", "--json", dst.to_str().unwrap()]);
+        assert!(seen.ok, "{out}: {}", seen.stdout);
+        assert!(!seen.stdout.contains("cutter"), "{out}: {}", seen.stdout);
+        let seen: serde_json::Value = serde_json::from_str(&seen.stdout).unwrap();
+        let faces = seen["meshes"][0]["faces"].as_u64().unwrap();
+        assert!(faces >= 24, "{out}: {faces} faces, so the cage went out");
+    }
+    // Where it stands, for the format that has no transforms, and in colour.
+    let obj = std::fs::read_to_string(dir.join("a.obj")).unwrap();
+    let far = obj
+        .lines()
+        .filter_map(|l| l.strip_prefix("v ")?.split(' ').next()?.parse::<f64>().ok())
+        .fold(f64::MIN, f64::max);
+    assert!(far > 90.0, "the cube is at the origin, its corner at {far}");
+    let seen = run(&["inspect", "--json", dir.join("a.obj").to_str().unwrap()]);
+    let seen: serde_json::Value = serde_json::from_str(&seen.stdout).unwrap();
+    assert_eq!(seen["material_count"], 1);
+    assert!(dir.join("a.mtl").is_file());
+}
+
+#[test]
+fn one_object_goes_out_in_the_format_asked_for() {
+    let dir = scratch("convert_uid_formats");
+    let src = dir.join("a.kreate");
+    let doc = a_scene_that_is_not_its_cages();
+    let uid = doc.objects().next().unwrap().1.uid.raw().to_string();
+    write_document(&src, &doc, &[]);
+    for (out, starts) in [
+        ("a.fbx", "Kaydara FBX Binary"),
+        ("a.usda", "#usda"),
+        ("a.usdz", "PK"),
+        ("a.glb", "glTF"),
+        ("a.urdf", "<?xml"),
+        ("a.kreate2.kreate", "PK"),
+    ] {
+        let dst = dir.join(out);
+        let args = [
+            "convert",
+            "--uid",
+            &uid,
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+        ];
+        let done = run(&args);
+        assert!(done.ok, "{out}: {}", done.stdout);
+        let bytes = std::fs::read(&dst).unwrap();
+        assert!(
+            bytes.starts_with(starts.as_bytes()),
+            "{out} holds something else"
+        );
+    }
+}
+
+#[test]
+fn a_format_nothing_writes_is_refused() {
+    let dir = scratch("convert_refused");
+    let src = dir.join("a.kreate");
+    write_document(&src, &a_scene_that_is_not_its_cages(), &[]);
+    let dst = dir.join("a.ply");
+    assert!(!run(&["convert", src.to_str().unwrap(), dst.to_str().unwrap()]).ok);
+    assert!(!run(&["gen", "cube", dst.to_str().unwrap()]).ok);
+    assert!(!dst.exists());
+}
+
+#[test]
+fn a_gltf_beside_its_buffer_is_read_with_its_scene() {
+    let dir = scratch("convert_gltf_scene");
+    let glb = dir.join("a.glb");
+    let src = dir.join("a.kreate");
+    write_document(&src, &a_scene_that_is_not_its_cages(), &[]);
+    assert!(run(&["convert", src.to_str().unwrap(), glb.to_str().unwrap()]).ok);
+    let seen = run(&["inspect", "--json", glb.to_str().unwrap()]);
+    let seen: serde_json::Value = serde_json::from_str(&seen.stdout).unwrap();
+    assert_eq!(seen["material_count"], 1);
+    let x = seen["objects"][0]["translation"][0].as_f64().unwrap();
+    assert!((x - 100.0).abs() < 1e-3, "it is at {x}");
+}

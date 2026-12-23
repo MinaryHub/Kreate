@@ -726,15 +726,16 @@ impl Material {
         }
     }
 
-    /// Every image the material reaches, through its graph or its maps.
+    /// Every image the material holds, in its graph and in its maps: the maps
+    /// under a graph too, since turning nodes off gives them back.
     pub fn images(&self) -> Vec<ImageId> {
-        match &self.graph {
-            Some(graph) => graph.images(),
-            None => MaterialMap::ALL
-                .iter()
-                .filter_map(|m| self.map(*m))
-                .collect(),
+        let mut out = self.graph.as_ref().map(|g| g.images()).unwrap_or_default();
+        for image in MaterialMap::ALL.iter().filter_map(|m| self.map(*m)) {
+            if !out.contains(&image) {
+                out.push(image);
+            }
         }
+        out
     }
 
     /// The image in one of the material's texture slots.
@@ -1951,6 +1952,124 @@ impl Document {
         }
     }
 
+    /// Renames a shape key everywhere it is named: its layer on the mesh, the
+    /// key of every object that shows that mesh, the curves of those objects'
+    /// actions, and the drivers that turn it or read it.
+    ///
+    /// The layer is the mesh's, so an object sharing it whose key kept the old
+    /// name would lose the shape. Returns false, changing nothing, if `object`
+    /// has no such key, or the new name is taken on the mesh or by any object
+    /// that shares it.
+    pub fn rename_shape_key(&mut self, object: ObjectId, old: &str, new: &str) -> bool {
+        if old == new || new.trim().is_empty() {
+            return false;
+        }
+        let Some(o) = self.object(object) else {
+            return false;
+        };
+        let Some(mesh) = o.mesh() else {
+            return false;
+        };
+        if !o.shape_keys.iter().any(|k| k.name == old) {
+            return false;
+        }
+        let holders: Vec<ObjectId> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| o.mesh() == Some(mesh))
+            .map(|(id, _)| id)
+            .collect();
+        let taken = holders
+            .iter()
+            .any(|id| self.objects[*id].shape_keys.iter().any(|k| k.name == new))
+            || self
+                .mesh(mesh)
+                .is_some_and(|m| m.attributes().contains(&crate::shape::layer(new)));
+        if taken {
+            return false;
+        }
+        // The layer, and the mark beside it while edit mode has the key.
+        for name in [crate::shape::layer, crate::shape::basis_mark] {
+            let (from, to) = (name(old), name(new));
+            if self
+                .mesh(mesh)
+                .is_some_and(|m| m.attributes().contains(&from))
+            {
+                if let Some(m) = self.mesh_mut(mesh) {
+                    if let Some(layer) = m.attributes_mut().remove(&from) {
+                        m.attributes_mut().insert(&to, layer.domain, layer.data);
+                    }
+                }
+            }
+        }
+        // A driver's name for the key, and a curve's.
+        let (old_driven, new_driven) = (format!("shape:{old}"), format!("shape:{new}"));
+        let (old_path, new_path) = (
+            crate::animation::shape_path(old),
+            crate::animation::shape_path(new),
+        );
+        let mut actions: Vec<ActionId> = Vec::new();
+        let mut uids: Vec<Uid> = Vec::new();
+        for id in &holders {
+            let o = Arc::make_mut(&mut self.objects[*id]);
+            uids.push(o.uid);
+            for k in o.shape_keys.iter_mut().filter(|k| k.name == old) {
+                k.name = new.to_string();
+            }
+            for held in [&mut o.active_shape, &mut o.editing_shape] {
+                if held.as_deref() == Some(old) {
+                    *held = Some(new.to_string());
+                }
+            }
+            for d in &mut o.drivers {
+                if *d.property == *old_driven {
+                    d.property = new_driven.as_str().into();
+                }
+            }
+            // Its action, and those its strips play, as for a bone.
+            for action in o.action.into_iter().chain(o.nla.iter().map(|s| s.action)) {
+                if !actions.contains(&action) {
+                    actions.push(action);
+                }
+            }
+        }
+        for action in actions {
+            let named = |a: &crate::animation::Action| {
+                a.curves.iter().any(|c| *c.path.property == *old_path)
+            };
+            if !self.action(action).is_some_and(named) {
+                continue;
+            }
+            if let Some(action) = self.action_mut(action) {
+                for curve in &mut action.curves {
+                    if *curve.path.property == *old_path {
+                        curve.path.property = new_path.as_str().into();
+                    }
+                }
+            }
+        }
+        // Anyone's driver may read the key.
+        let reads = |v: &crate::driver::DriverVariable| {
+            uids.contains(&v.target) && *v.property == *old_driven
+        };
+        let readers: Vec<ObjectId> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| o.drivers.iter().any(|d| d.variables.iter().any(reads)))
+            .map(|(id, _)| id)
+            .collect();
+        for id in readers {
+            let o = Arc::make_mut(&mut self.objects[id]);
+            for v in o.drivers.iter_mut().flat_map(|d| d.variables.iter_mut()) {
+                if reads(v) {
+                    v.property = new_driven.as_str().into();
+                }
+            }
+        }
+        self.touch();
+        true
+    }
+
     /// Renames a bone everywhere it is named: the skeleton, the pose of every
     /// object that holds it, and the curves of those objects' actions.
     ///
@@ -2992,21 +3111,15 @@ impl Document {
         Some(self.add_object(copy))
     }
 
-    /// Bounding box of the whole scene, in world space.
-    ///
-    /// Every visible object counts: a mesh by its vertices, and anything
-    /// without a surface — a lamp, a camera, an empty — by where it is. This
-    /// is what Frame All frames, and Blender's frames the lamp and the camera
-    /// too; a new document whose lamp sat outside the first view read as a
-    /// document with no lamp in it.
-    /// One mesh object's box in world space: its own mesh's vertices,
-    /// carried through its world transform. `None` for anything without a
-    /// mesh, or with an empty one.
+    /// One mesh object's box in world space: its own mesh's vertices — what
+    /// its features or its curve make, for a body or a curve — carried
+    /// through its world transform. `None` for anything without a mesh, or
+    /// with an empty one.
     ///
     /// The base mesh, before modifiers: what a script built and can reason
     /// about. A mirror or an array modifier makes the picture bigger than this.
     pub fn object_world_bounds(&self, id: ObjectId) -> Option<(DVec3, DVec3)> {
-        let mesh = self.mesh(self.objects.get(id)?.mesh()?)?;
+        let mesh = crate::modifier::shown_base(self, id)?;
         let world = self.world_transform(id);
         let mut lo = DVec3::splat(f64::INFINITY);
         let mut hi = DVec3::splat(f64::NEG_INFINITY);
@@ -3018,6 +3131,16 @@ impl Document {
         (lo.x <= hi.x).then_some((lo, hi))
     }
 
+    /// Bounding box of the whole scene, in world space.
+    ///
+    /// Every visible object counts: a mesh by its vertices, and anything
+    /// without a surface — a lamp, a camera, an empty — by where it is. This
+    /// is what Frame All frames, and Blender's frames the lamp and the camera
+    /// too; a new document whose lamp sat outside the first view read as a
+    /// document with no lamp in it.
+    ///
+    /// By the mesh each holds, which for a body is empty: building every body
+    /// here would build them all again for whoever has them evaluated.
     pub fn world_bounds(&self) -> kreate_math::Aabb {
         let mut bounds = kreate_math::Aabb::EMPTY;
         for (id, object) in self.objects.iter() {
@@ -3283,6 +3406,102 @@ mod tests {
             Purged::default(),
             "a second purge finds nothing"
         );
+    }
+
+    #[test]
+    fn a_purge_keeps_the_maps_a_material_goes_back_to_without_its_nodes() {
+        let mut d = Document::new();
+        let cube = d.add_mesh_object("Cube", kreate_mesh::primitives::cube(1.0));
+        let image = d.add_image(crate::Image::new("Wood", 2, 2, crate::PixelFormat::Rgba8));
+        let wood = d.add_material(Material {
+            base_color_image: Some(image),
+            // A graph that shows no image at all.
+            graph: Some(crate::shader::ShaderGraph::for_material(
+                &Material::default(),
+            )),
+            ..Material::default()
+        });
+        let mesh = d.object(cube).unwrap().mesh().unwrap();
+        d.set_mesh_slots(mesh, vec![Some(wood)]);
+        assert_eq!(d.purge_unused(), Purged::default());
+        assert!(d.image(image).is_some());
+    }
+
+    #[test]
+    fn renaming_a_shape_key_renames_it_wherever_it_is_named() {
+        use crate::animation::{shape_path, Action, Interpolation};
+        use crate::driver::{Driver, DriverVariable};
+        let mut d = Document::new();
+        let mut mesh = kreate_mesh::primitives::cube(1.0);
+        crate::shape::add_layer(&mut mesh, "Old", &[]);
+        crate::shape::add_layer(&mut mesh, "Other", &[]);
+        let a = d.add_mesh_object("A", mesh);
+        let shared = d.object(a).unwrap().mesh().unwrap();
+        let b = d.add_object(Object::new("B", ObjectData::Mesh(shared)));
+        let reader = d.add_mesh_object("Reader", kreate_mesh::primitives::cube(1.0));
+        let actions = ["Say", "Laid"].map(|name| {
+            let mut action = Action::new(name);
+            action
+                .curve_mut(&shape_path("Old"), 0)
+                .insert(1.0, 1.0, Interpolation::Linear);
+            d.add_action(action)
+        });
+        for id in [a, b] {
+            let o = d.object_mut(id).unwrap();
+            for name in ["Old", "Other"] {
+                o.shape_keys.push(crate::shape::ShapeKey {
+                    name: name.into(),
+                    value: 0.0,
+                });
+            }
+            o.active_shape = Some("Old".into());
+            o.drivers.push(Driver::new("shape:Old", 0, "0.5"));
+        }
+        // One keys it, the other plays it from a strip.
+        d.object_mut(a).unwrap().action = Some(actions[0]);
+        d.object_mut(b).unwrap().nla.push(crate::nla::NlaStrip::new(
+            "S",
+            actions[1],
+            1.0,
+            (1.0, 2.0),
+        ));
+        let mut reads = DriverVariable::new("x");
+        reads.target = d.object_uid(b).unwrap();
+        reads.property = "shape:Old".into();
+        let mut driver = Driver::new("location", 0, "x");
+        driver.variables.push(reads);
+        d.object_mut(reader).unwrap().drivers.push(driver);
+
+        let before = d.version();
+        assert!(!d.rename_shape_key(a, "Old", "Other"), "taken");
+        assert!(!d.rename_shape_key(a, "Gone", "New"), "not there");
+        assert!(!d.rename_shape_key(a, "Old", " "));
+        assert_eq!(d.version(), before, "a refusal changes nothing");
+
+        // In the middle of an edit of it, too.
+        let traded = d.mesh_mut(shared).unwrap();
+        assert!(crate::shape::trade_in(traded, "Old"));
+        d.object_mut(a).unwrap().editing_shape = Some("Old".into());
+        assert!(d.rename_shape_key(a, "Old", "New"));
+        assert!(crate::shape::trade_out(d.mesh_mut(shared).unwrap(), "New"));
+        let layers = d.mesh(shared).unwrap().attributes();
+        assert!(layers.contains(&crate::shape::layer("New")));
+        assert!(!layers.contains(&crate::shape::layer("Old")));
+        assert!(!layers.contains(&crate::shape::basis_mark("Old")));
+        assert!(!layers.contains(&crate::shape::basis_mark("New")));
+        for id in [a, b] {
+            let o = d.object(id).unwrap();
+            assert_eq!(o.shape_keys[0].name, "New");
+            assert_eq!(o.active_shape.as_deref(), Some("New"));
+            assert_eq!(&*o.drivers[0].property, "shape:New");
+        }
+        assert_eq!(d.object(a).unwrap().editing_shape.as_deref(), Some("New"));
+        for action in actions {
+            let path = &d.action(action).unwrap().curves[0].path.property;
+            assert_eq!(**path, *shape_path("New"));
+        }
+        let read = &d.object(reader).unwrap().drivers[0].variables[0];
+        assert_eq!(&*read.property, "shape:New");
     }
 
     #[test]

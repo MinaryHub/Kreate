@@ -668,6 +668,11 @@ impl Operator for AssemblyJoint {
             // A face-to-face mate is the joint's to keep now.
             o.mate = None;
         }
+        // And the solver's: left there, it would pull the part back out of
+        // the joint the next time the mates are solved.
+        if let Some(uid) = d.object_uid(part) {
+            d.design.assembly_mates.retain(|m| m.body_a != uid);
+        }
         // The joint's frame: its Z the axis, its X along the part's own
         // first direction across it, so a slot's slide is the part's way.
         let world = DTransform {
@@ -1156,7 +1161,9 @@ impl Operator for Explode {
                 (*id, above.inverse().transform_vector3(delta))
             })
             .collect();
-        // A child's own move less what its parent's moves already gave it.
+        // A child's own move less what the part it hangs from already gave it:
+        // the nearest part above that moves, whose move is its own amount
+        // whatever is above that one.
         let given: std::collections::HashMap<ObjectId, DVec3> = middles
             .iter()
             .map(|(id, c)| (*id, (*c - centre) * params.amount))
@@ -1167,7 +1174,8 @@ impl Operator for Explode {
             let mut up = d.object(id).and_then(|o| o.parent);
             while let Some(p) = up {
                 if let Some(m) = given.get(&p) {
-                    inherited += *m;
+                    inherited = *m;
+                    break;
                 }
                 up = d.object(p).and_then(|o| o.parent);
             }

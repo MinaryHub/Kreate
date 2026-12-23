@@ -5,6 +5,8 @@
 //! traced pictures before their display transform, but the path tracer
 //! itself knows nothing of it — the smoke casts no shadow there.
 
+use std::sync::Arc;
+
 use glam::{DVec3, Mat4};
 
 use crate::camera::Camera;
@@ -29,20 +31,27 @@ pub const GLOW: f32 = 4.0;
 pub struct VolumeData<'a> {
     /// Cells along X, Y and Z.
     pub cells: [u32; 3],
-    /// A byte a cell each, X fastest.
-    pub smoke: &'a [u8],
+    /// A byte a cell each, X fastest. The two are baked together, and the
+    /// smoke's handle says which grid this is: the same one is not uploaded
+    /// again. What is uploaded keeps the handle it came from — an address on
+    /// its own goes to another frame's grid once this one's is freed, and the
+    /// old smoke then stays on screen.
+    pub smoke: &'a Arc<[u8]>,
     pub flame: &'a [u8],
     /// The box the cells fill, in the world.
     pub min: DVec3,
     pub max: DVec3,
     /// Linear.
     pub smoke_color: [f32; 3],
-    /// What the grid's bytes are: the same key is not uploaded again.
-    pub key: usize,
     /// How much finer-than-cell wisps carve the smoke, 0 to 1.
     pub detail: f32,
     /// Seconds into the animation, which the wisps drift with.
     pub time: f32,
+}
+
+/// Whether `held`, the grid a texture was filled from, is `smoke`.
+pub(crate) fn is_held(held: &Option<Arc<[u8]>>, smoke: &Arc<[u8]>) -> bool {
+    held.as_ref().is_some_and(|h| Arc::ptr_eq(h, smoke))
 }
 
 #[repr(C)]
@@ -59,7 +68,8 @@ struct Params {
 }
 
 struct Item {
-    key: usize,
+    /// The smoke the texture holds, once it holds any.
+    held: Option<Arc<[u8]>>,
     cells: [u32; 3],
     texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -220,7 +230,7 @@ impl Volumes {
                 Some(i) => kept.swap_remove(i),
                 None => Self::make(device, &self.layout, &self.sampler, depth, v.cells),
             };
-            if item.key != v.key {
+            if !is_held(&item.held, v.smoke) {
                 let mut bytes = Vec::with_capacity(count * 2);
                 for (s, f) in v.smoke.iter().zip(v.flame) {
                     bytes.push(*s);
@@ -245,7 +255,7 @@ impl Volumes {
                         depth_or_array_layers: v.cells[2],
                     },
                 );
-                item.key = v.key;
+                item.held = Some(v.smoke.clone());
             }
             // The depth view is the viewport's current one, which a resize
             // replaces.
@@ -333,7 +343,7 @@ impl Volumes {
             ],
         });
         Item {
-            key: usize::MAX,
+            held: None,
             cells,
             texture,
             view,
