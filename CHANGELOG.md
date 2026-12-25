@@ -14,7 +14,7 @@ use; `scripts/release.sh` turns that section into the next release.
 
 - **Rooms** (Add > Architecture > Room): four walls joined at the corners round the width and length given inside, on a floor. The Architecture panel gives a room's floor area, wall area and perimeter, and the same for walls and slabs.
 - **Doors and windows open the wall** they are added to, or put in with **Set in Wall**. The hole follows when they are moved, resized or deleted.
-- **Sun by Place and Time**: puts the sun where it stands over a place, on a day, at an hour, with the brightness and colour of that height.
+- **Sun by Place and Time**: puts the sun where it stands over a place, on a day, at an hour, with the brightness and colour of that height and a clear sky to go with it. A sky you chose stays.
 - **Look At**: turns a camera, a lamp or any object to face another, several, or everything. **Fit in Picture** moves a camera until all of it is in the frame.
 - **Animation**: Copy Pose, Paste Pose and Paste Pose Mirrored (Ctrl+C, Ctrl+V, Ctrl+Shift+V in pose mode), also from one armature to another; a **Motion Path** overlay; the axis an object goes along its path with; shape keys go out in FBX.
 - **Modelling**: Triangulate Faces (Ctrl+T), Triangles to Quads (Alt+J) and Poke Faces. Bridge joins borders with different numbers of vertices. Add Curve takes points of your own.

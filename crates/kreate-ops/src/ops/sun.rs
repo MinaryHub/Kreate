@@ -1,10 +1,10 @@
 //! The sun where it stands in the sky over a place, on a day, at an hour:
 //! what an architect checks a window, a garden or a neighbour's shade by.
 
-use kreate_math::{DQuat, DVec3, SceneRgb};
+use kreate_math::{DQuat, DVec3, SceneRgb, Srgb};
 use kreate_reflect::{OpParams as _, PropertyMap};
 use kreate_scene::document::{Object, ObjectData};
-use kreate_scene::{DocMut, Document, Light, LightKind, ObjectId};
+use kreate_scene::{Background, DocMut, Document, Light, LightKind, ObjectId, World};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
 use crate::OpParams;
@@ -37,7 +37,8 @@ pub struct SunPositionParams {
     #[param(unit = "angle")]
     pub north: f64,
     /// Sets the brightness and the colour by how high it is: warm and weak
-    /// when low, none at night. Off, both are left as they are.
+    /// when low, none at night; and a clear sky with it, unless another was
+    /// chosen. Off, all of it is left as it is.
     pub daylight: bool,
 }
 
@@ -139,6 +140,43 @@ fn through_air(elevation: f64) -> Option<(f64, SceneRgb)> {
     Some(((-0.21 * more).exp(), color))
 }
 
+/// A clear sky with the sun at a height, all of one colour: the mean of its
+/// blue and its paler rim, daylight of some 13,000 K. On level ground it gives
+/// 800 lux with the sun on the horizon and 16,300 with it overhead, beside the
+/// sun's own 100,000. After sunset it is two hundred times less for every six
+/// degrees, down to what an empty scene has.
+fn clear_sky(elevation: f64) -> World {
+    let color = Srgb::new(0.72, 0.82, 1.0).as_reflectance();
+    let luminance = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    let ground = 800.0 + 15_500.0 * elevation.sin().max(0.0).sqrt();
+    let dusk = (0.9 * elevation.to_degrees().min(0.0)).exp();
+    World {
+        background: Background::Flat(color),
+        strength: (ground * dusk / std::f64::consts::PI).max(0.05) / f64::from(luminance),
+        ..World::default()
+    }
+}
+
+/// Whether nobody has chosen the scene's sky: it has none, a new scene's, or
+/// the one that came with where this sun `was` — with the daylight off since,
+/// the clear sky of any height.
+fn sky_is_free(d: &Document, was: Option<&SunPositionParams>) -> bool {
+    let Some(world) = d.active_world().and_then(|id| d.world(id)) else {
+        return true;
+    };
+    let same = |other: &World| match (world.flat_radiance(), other.flat_radiance()) {
+        (Some(a), Some(b)) => (a.to_array().iter())
+            .zip(b.to_array())
+            .all(|(a, b)| (a - b).abs() <= 1e-3 * b),
+        _ => false,
+    };
+    let its_own = |p: &SunPositionParams| {
+        let sky = clear_sky(p.sky().elevation);
+        same(&sky) || (!p.daylight && world.background == sky.background)
+    };
+    world.linkage.is_editable() && (same(&World::default()) || was.is_some_and(its_own))
+}
+
 fn is_sun(d: &Document, id: ObjectId) -> bool {
     d.object(id).is_some_and(|o| {
         o.linkage.is_editable()
@@ -168,8 +206,8 @@ pub fn sun_params(object: &Object) -> Option<SunPositionParams> {
     Some(SunPositionParams::from_map(&params))
 }
 
-/// Puts the sun where it is over a place at a day and an hour. With no sun
-/// in the scene it adds one.
+/// Puts the sun where it is over a place at a day and an hour, with a clear
+/// sky to go with it. With no sun in the scene it adds one.
 pub struct SunPosition;
 
 impl Operator for SunPosition {
@@ -207,6 +245,7 @@ impl Operator for SunPosition {
             o.transform.translation = DVec3::new(0.0, 0.0, 4.0);
             d.add_object(o)
         });
+        let was = d.object(id).and_then(sun_params);
         let world = DQuat::from_rotation_z(params.north) * params.towards();
         // It shines along its own -Z. Turned in two steps, so its own X stays
         // level and nothing spins as the day goes by.
@@ -230,6 +269,13 @@ impl Operator for SunPosition {
                 through_air(params.sky().elevation).unwrap_or((0.0, SceneRgb::new(1.0, 1.0, 1.0)));
             light.intensity = full * part;
             light.color = color;
+        }
+        if params.daylight && sky_is_free(d, was.as_ref()) {
+            let sky = clear_sky(params.sky().elevation);
+            if let Some(world) = super::object::the_world(d) {
+                world.background = sky.background;
+                world.strength = sky.strength;
+            }
         }
         d.selection.clear();
         d.selection.add(id);
@@ -339,6 +385,59 @@ mod tests {
             &mut doc,
         );
         assert!(shines(&doc).x < -0.5);
+    }
+
+    #[test]
+    fn a_clear_sky_goes_with_the_sun_until_another_is_chosen() {
+        let mut doc = Document::new();
+        let sky = |doc: &Document| {
+            let world = doc.world(doc.active_world().unwrap()).unwrap();
+            world.flat_radiance().unwrap()
+        };
+        // High, it is a blue of thousands of nits: beside a sun, less is black.
+        run("kreate.ops.light.sun_position(hour=12.5)", &mut doc);
+        let noon = sky(&doc);
+        assert!(noon.g > 3_000.0 && noon.g < 10_000.0, "{noon:?}");
+        assert!(noon.b > noon.g && noon.g > noon.r);
+        // It goes down with the sun, and at night it is out; there is one of it.
+        run("kreate.ops.light.sun_position(hour=19)", &mut doc);
+        let low = sky(&doc);
+        assert!(low.g > 100.0 && low.g < 0.6 * noon.g, "{low:?}");
+        run("kreate.ops.light.sun_position(hour=1)", &mut doc);
+        assert!(sky(&doc).b < 0.2);
+        assert_eq!(doc.world_count(), 1);
+        // The brightness left alone, the sky is too, and taken up again with it.
+        let (off, on) = ("hour=12.5, daylight=False", "daylight=True");
+        let put = |with: &str| format!("kreate.ops.light.sun_position({with})");
+        run(&put(off), &mut doc);
+        assert!(sky(&doc).b < 0.2);
+        run(&put(on), &mut doc);
+        assert_eq!(sky(&doc), noon);
+        // One that was chosen stays, if only its strength was.
+        for chosen in ["strength=700", "color=(0.9, 0.5, 0.3)"] {
+            let line = format!("kreate.ops.world.set_properties({chosen})");
+            run(&line, &mut doc);
+            let chosen = sky(&doc);
+            run(&put("hour=17"), &mut doc);
+            assert_eq!(sky(&doc), chosen);
+        }
+        run(&put(off), &mut doc);
+        let chosen = sky(&doc);
+        run(&put(on), &mut doc);
+        assert_eq!(sky(&doc), chosen);
+
+        // A new document's dim grey is nobody's choice; a picture is one.
+        let mut doc = Document::new();
+        let world = doc.add_world(World::new("World"));
+        doc.set_active_world(Some(world));
+        run("kreate.ops.light.sun_position(hour=12.5)", &mut doc);
+        assert_eq!(sky(&doc), noon);
+        let format = kreate_scene::PixelFormat::Rgba8;
+        let picture = doc.add_image(kreate_scene::Image::new("Sky", 4, 4, format));
+        doc.world_mut(world).unwrap().background = Background::Image(picture);
+        run("kreate.ops.light.sun_position(hour=17)", &mut doc);
+        let kept = doc.world(world).unwrap();
+        assert_eq!(kept.background, Background::Image(picture));
     }
 
     #[test]

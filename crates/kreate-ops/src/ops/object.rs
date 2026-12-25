@@ -1181,8 +1181,7 @@ impl Default for SetWorldParams {
 /// The world the scene points at, to be set: a new one, when it points at
 /// none. A document read from another program's file has none, and there was no
 /// way to give it a sky.
-fn the_world<'a>(doc: &'a mut DocMut<'_>) -> Option<&'a mut kreate_scene::World> {
-    let d = doc.document_mut();
+pub(crate) fn the_world(d: &mut Document) -> Option<&mut kreate_scene::World> {
     let id = match d.active_world() {
         Some(id) => id,
         None => {
@@ -1225,7 +1224,7 @@ impl Operator for SetWorld {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let Some(world) = the_world(doc) else {
+        let Some(world) = the_world(doc.document_mut()) else {
             return Ok(OpResult::Cancelled);
         };
         // An image background keeps its image: the panel offers a colour, and
@@ -1325,7 +1324,7 @@ impl Operator for SetWorldImage {
         if image.is_none() && doc.document().active_world().is_none() {
             return Ok(OpResult::Cancelled);
         }
-        let Some(world) = the_world(doc) else {
+        let Some(world) = the_world(doc.document_mut()) else {
             return Ok(OpResult::Cancelled);
         };
         world.background = match image {
@@ -1334,7 +1333,7 @@ impl Operator for SetWorldImage {
             // Not black: a background nobody chose should read as a background
             // and not as a failure, which is the same judgement the archive's
             // fallback makes.
-            None => kreate_scene::Background::Flat(kreate_math::SceneRgb::new(0.05, 0.05, 0.06)),
+            None => kreate_scene::World::default().background,
         };
         Ok(OpResult::Finished)
     }
