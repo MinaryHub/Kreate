@@ -64,7 +64,7 @@ fn preview(app: &mut App, on: bool) {
 }
 
 fn decide(app: &mut App, apply: bool) {
-    app.ui.ai_pending_decision = Some(apply);
+    app.ui.answer_ai(apply);
     app.settle_ai_pending();
     assert!(app.ui.ai_pending.is_none());
 }
@@ -72,7 +72,7 @@ fn decide(app: &mut App, apply: bool) {
 /// A yes to lines that come to something else by now: they are not done, and
 /// wait again as they are now. Nobody has decided about them yet.
 fn shown_again(app: &mut App) -> Vec<String> {
-    app.ui.ai_pending_decision = Some(true);
+    app.ui.answer_ai(true);
     app.settle_ai_pending();
     let note = &app.ui.chat_log.last().expect("a note").text;
     assert!(note.starts_with("Not applied yet"), "{note}");
@@ -606,13 +606,90 @@ fn a_yes_waits_for_a_gesture_to_end() {
     });
     app.drive_sketch_drag(glam::DVec2::new(1.5, 2.0));
     assert!(app.mid_gesture());
-    app.ui.ai_pending_decision = Some(true);
+    app.ui.answer_ai(true);
     app.settle_ai_pending();
     assert!(app.ui.ai_pending.is_some() && !names(&app).contains(&"Cube.001"));
     app.drive_sketch_drag(glam::DVec2::new(1.5, 3.0));
     assert!(app.cancel_sketch_drag());
     app.settle_ai_pending();
     assert!(app.ui.ai_pending.is_none() && names(&app).contains(&"Cube.001"));
+}
+
+/// A yes is to what was on the card when it was given. One that a gesture held
+/// up was followed for whatever the assistant had put there by then.
+#[test]
+fn a_yes_is_to_what_was_on_the_card() {
+    let folder = Folder::new("card");
+    let path = folder.join("gone.kreate");
+    let mut app = asking();
+    held(&mut app, "run", json!({ "script": ADD_A_CUBE }));
+    app.ui.answer_ai(true);
+    let gone = "kreate.ops.object.delete(object=\"Cube\")";
+    held(&mut app, "run", json!({ "script": gone }));
+    app.settle_ai_pending();
+    assert_eq!(names(&app), ["Cube"]);
+    assert_eq!(waiting(&app), ["removed Cube · steps: Delete Objects"]);
+    assert!(app.ui.ai_pending_decision.is_none());
+
+    // Nor is it one to what was added to it.
+    app.ui.answer_ai(true);
+    held(&mut app, "save", json!({ "path": path }));
+    app.settle_ai_pending();
+    assert_eq!((names(&app), waiting(&app).len()), (vec!["Cube"], 2));
+    assert!(!path.exists());
+
+    // What is decided is done before anything else is asked.
+    app.ui.answer_ai(true);
+    app.serve_arrivals();
+    assert!(app.ui.ai_pending.is_none() && path.exists());
+    assert_eq!(app.doc.object_count(), 0);
+}
+
+/// A joint that is played through its travel is only shown there. It goes back
+/// before a yes is followed or anything else is done: a step had it half way,
+/// and played again on its way it stayed where it was then.
+#[test]
+fn a_joint_on_its_way_is_put_back_first() {
+    let mut app = asking();
+    let slide = [
+        ("kind", PropertyValue::Enum(3)),
+        ("lower", PropertyValue::Float(-0.1)),
+        ("upper", PropertyValue::Float(0.1)),
+    ];
+    app.run_op_with("object.add_joint", &slide);
+    let joint = app.doc.selection.active.expect("the joint");
+    let place = |app: &App| app.doc.object(joint).expect("it is there").transform;
+    let was = place(&app);
+    let play = |app: &mut App| {
+        let name = app.doc.object(joint).expect("it is there").name.clone();
+        let mut action = Action::new("app.joint_animate");
+        action.params.set("joint", PropertyValue::Text(name));
+        app.dispatch(&action);
+        let (_, began, _) = app.joint_anim.as_mut().expect("on its way");
+        let earlier = began.checked_sub(std::time::Duration::from_millis(500));
+        *began = earlier.expect("this computer is on for longer");
+        app.advance_joint_animation();
+        assert_ne!(place(app), was);
+    };
+    held(&mut app, "run", json!({ "script": ADD_A_CUBE }));
+    let things = app.doc.object_count();
+    play(&mut app);
+    decide(&mut app, true);
+    assert_eq!((app.doc.object_count(), place(&app)), (things + 1, was));
+    app.undo();
+    assert_eq!((app.doc.object_count(), place(&app)), (things, was));
+
+    held(&mut app, "run", json!({ "script": ADD_A_CUBE }));
+    play(&mut app);
+    preview(&mut app, true);
+    assert_eq!((app.doc.object_count(), place(&app)), (things + 1, was));
+    preview(&mut app, false);
+
+    play(&mut app);
+    play(&mut app);
+    app.run_op_with("object.add_empty", &[]);
+    assert_eq!((app.doc.object_count(), place(&app)), (things + 1, was));
+    assert!(app.joint_anim.is_none());
 }
 
 /// Nothing that was only tried has an identity in a shared session, where one

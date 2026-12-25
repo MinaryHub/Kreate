@@ -37,7 +37,7 @@ impl App {
             return;
         };
         for request in bridge.pending() {
-            self.leave_ai_preview();
+            self.leave_preview();
             if let Some(held) = self.held_for_approval(&request.method, &request.params) {
                 let since = self.news_for_assistant();
                 self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
@@ -298,7 +298,7 @@ impl App {
                 .map(str::to_string)
         };
         // Every answer is about the document, and every edit goes to it.
-        self.leave_ai_preview();
+        self.leave_preview();
         match method {
             "scene" => {
                 let names = |key: &str| -> Vec<String> {

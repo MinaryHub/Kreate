@@ -946,7 +946,7 @@ struct App {
     ai_stopped: Option<scripting::StoppedScript>,
     /// What came of the lines that wait for the person's yes, when they were
     /// tried. While it is on show, `doc` is a picture and not the document:
-    /// see `leave_ai_preview`.
+    /// see `leave_preview`.
     ai_tried: Option<approval::Tried>,
     /// The release the update check downloaded, once it has; said in the
     /// status bar, then forgotten. See `kreate::update`.
@@ -1654,7 +1654,7 @@ impl App {
     }
 
     fn run_op(&mut self, op_id: &str, mut params: PropertyMap) {
-        self.leave_ai_preview();
+        self.leave_preview();
         // With a wall or a room selected, a new door or window goes in it, at
         // the place nearest the cursor.
         if matches!(op_id, "object.add_door" | "object.add_window")
@@ -1963,7 +1963,7 @@ impl App {
     /// the interface's copy of the mode, the tooltips and a redraw. There were
     /// three callers before this and each remembered a different subset.
     fn set_mode(&mut self, mode: OpMode) {
-        self.leave_ai_preview();
+        self.leave_preview();
         // The decision is `kreate::mode::plan`, where it can be tested: this
         // function needs a window, a GPU and an event loop, so nothing written
         // inside it can be. A sweep proved the point — the guard that used to
@@ -6091,6 +6091,17 @@ impl App {
         self.joint_tool = None;
     }
 
+    /// Puts a joint that is being played through its travel back where it was.
+    fn end_joint_animation(&mut self) {
+        let Some((id, _, was)) = self.joint_anim.take() else {
+            return;
+        };
+        if let Some(o) = self.doc.object_mut(id) {
+            o.transform = was;
+        }
+        self.redraw.set(RedrawReason::SCENE_CHANGED);
+    }
+
     /// A joint being played through its travel: a swing out to one end,
     /// across to the other and back in three seconds, its first way of
     /// moving only — then put back where it was, nothing kept, no step.
@@ -6109,11 +6120,7 @@ impl App {
             }
         };
         if t >= SECONDS || joint.kind.dofs().is_empty() {
-            self.joint_anim = None;
-            if let Some(o) = self.doc.object_mut(id) {
-                o.transform = was;
-            }
-            self.redraw.set(RedrawReason::SCENE_CHANGED);
+            self.end_joint_animation();
             return;
         }
         let slides = joint.kind.dofs()[0].slides();
@@ -7154,6 +7161,11 @@ impl App {
         self.arrivals_waiting = busy;
         if busy {
             return;
+        }
+        // What the person has decided is done before they are asked anything
+        // else in its place.
+        if self.ui.ai_pending_decision.is_some() {
+            self.settle_ai_pending();
         }
         self.serve_bridge();
         self.serve_resolved_assets();
@@ -10305,7 +10317,7 @@ impl App {
                     | Command::FrameSelection
                     | Command::Dispatch { .. }
             ) {
-                self.leave_ai_preview();
+                self.leave_preview();
             }
             match command {
                 // A boolean from a menu or the ribbon is chosen in the
@@ -11376,7 +11388,7 @@ impl App {
     /// Saves to `path`, which becomes the document's file. Says what happened.
     fn save_to(&mut self, path: std::path::PathBuf) -> Result<String, String> {
         let path = as_a_document(path);
-        self.leave_ai_preview();
+        self.leave_preview();
         kreate::korchestra::ensure_entity_uids(&mut self.doc);
         self.file.set_view(&self.camera);
         match self.file.save(&path, &self.doc) {
@@ -12926,7 +12938,7 @@ impl App {
     fn confirm_discarding_changes(&mut self, what: &str) -> bool {
         // Asked of the document. A proposal to delete everything has nothing
         // in it to lose, and what it was shown over went without a word.
-        self.leave_ai_preview();
+        self.leave_preview();
         if !self.file.is_modified(&self.doc) {
             return true;
         }
@@ -13095,8 +13107,9 @@ impl App {
         // The view goes with an autosave too, so a recovered document opens
         // where it was being looked at.
         self.file.set_view(&self.camera);
-        // Not a proposal being shown: a crash would recover it as the work.
-        if !self.ai_preview_shown() {
+        // Not a proposal being shown, or a joint on its way: a crash would
+        // recover it as the work.
+        if !self.ai_preview_shown() && self.joint_anim.is_none() {
             self.file.maybe_autosave(&self.doc);
         }
         if let Some(err) = self.file.take_autosave_error() {
@@ -13119,7 +13132,7 @@ impl App {
     /// The keyboard route to the adjust panel. It needs no per-operator support:
     /// restore, then run again with edited values — the same path redo takes.
     fn adjust_last(&mut self, factor: f64) {
-        self.leave_ai_preview();
+        self.leave_preview();
         let Some(entry) = self.history.last() else {
             println!("  nothing to adjust");
             return;
@@ -13174,7 +13187,7 @@ impl App {
     }
 
     fn undo(&mut self) {
-        self.leave_ai_preview();
+        self.leave_preview();
         self.forget_sketch_picks();
         if self.history.undo(&mut self.doc) {
             self.collab_after_undo();
@@ -13186,7 +13199,7 @@ impl App {
     }
 
     fn redo(&mut self) {
-        self.leave_ai_preview();
+        self.leave_preview();
         self.forget_sketch_picks();
         match self
             .history
@@ -18352,7 +18365,7 @@ impl App {
 
     fn dispatch_action(&mut self, action: &Action) {
         if !action.op_id.starts_with("view.") {
-            self.leave_ai_preview();
+            self.leave_preview();
         }
         match action.op_id.as_str() {
             // The three transforms start a gesture rather than running an
@@ -18832,12 +18845,8 @@ impl App {
                     .objects()
                     .find(|(_, o)| o.name == name)
                     .map(|(id, o)| (id, o.transform));
-                // One at a time: a second press puts the first back.
-                if let Some((id, _, was)) = self.joint_anim.take() {
-                    if let Some(o) = self.doc.object_mut(id) {
-                        o.transform = was;
-                    }
-                }
+                // One at a time: one that is on its way still has been put
+                // back by now, as before anything else that is done.
                 if let Some((id, was)) = found {
                     self.joint_anim = Some((id, std::time::Instant::now(), was));
                     self.redraw.set(RedrawReason::PLAYING);
@@ -19722,6 +19731,7 @@ impl ApplicationHandler for App {
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
         self.suspended = true;
         self.cancel_all_drags();
+        self.leave_preview();
         let _ = self.file.autosave_now(&self.doc);
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.surface = None;
@@ -20099,13 +20109,10 @@ impl ApplicationHandler for App {
                 self.mouse_seen();
                 self.flush_coalesced_pointer();
                 let pressed = state == ElementState::Pressed;
-                // A press on a proposal is on what is not there yet.
-                if pressed
-                    && button == MouseButton::Left
-                    && self.ai_preview_shown()
-                    && self.press_belongs_to_viewport()
-                {
-                    self.leave_ai_preview();
+                // A press on a proposal is on what is not there yet, and one
+                // on a joint that shows how it moves on where it is not.
+                if pressed && button == MouseButton::Left && self.press_belongs_to_viewport() {
+                    self.leave_preview();
                 }
                 let slot = match button {
                     MouseButton::Left => Some(0),
@@ -23253,7 +23260,7 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
         assert_eq!(out["changes"]["added"].as_array().unwrap().len(), 1);
         assert_eq!(app.doc.objects().count(), 0, "not made yet");
         assert!(app.ui.ai_pending.as_ref().unwrap().summary.contains("Cube"));
-        app.ui.ai_pending_decision = Some(true);
+        app.ui.answer_ai(true);
         app.settle_ai_pending();
         assert_eq!(app.doc.objects().count(), 1);
         assert!(app.ui.ai_pending.is_none());
@@ -23275,7 +23282,7 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
             1,
             "toggling off restores Before state"
         );
-        app.ui.ai_pending_decision = Some(false);
+        app.ui.answer_ai(false);
         app.settle_ai_pending();
         assert_eq!(app.doc.objects().count(), 1);
 
@@ -23287,7 +23294,7 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
             app.history.can_redo(),
             "AI dry-run proposal must not wipe out the user's Redo stack"
         );
-        app.ui.ai_pending_decision = Some(false);
+        app.ui.answer_ai(false);
         app.settle_ai_pending();
         assert!(app
             .history
@@ -23324,7 +23331,7 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
         app.ui.ai_pending.as_mut().unwrap().previewing = true;
         app.settle_ai_pending();
         assert_eq!(app.doc.object_count(), 3);
-        app.ui.ai_pending_decision = Some(false);
+        app.ui.answer_ai(false);
         app.settle_ai_pending();
         assert_eq!(app.doc.object_count(), 2);
         app.undo();

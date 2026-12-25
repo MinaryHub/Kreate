@@ -196,8 +196,9 @@ pub struct ShellState {
     pub chat_approve: bool,
     /// The assistant's change waiting for a yes or a no.
     pub ai_pending: Option<AiPending>,
-    /// The answer given this frame: apply (true) or discard (false).
-    pub ai_pending_decision: Option<bool>,
+    /// The answer that was given, until it is followed: see
+    /// [`ShellState::answer_ai`].
+    pub ai_pending_decision: Option<AiDecision>,
     /// Which assistant the chat panel talks to: an index into
     /// `kreate::claude::Provider::ALL`.
     pub chat_provider: usize,
@@ -875,6 +876,12 @@ impl ShellState {
                 .floating()
                 .iter()
                 .any(|f| f.editor == kreate_ui::EditorId::CLAUDE)
+    }
+
+    /// Takes the person's answer to what waits, as they have it before them.
+    pub fn answer_ai(&mut self, apply: bool) {
+        let to = self.ai_pending.as_ref().map(|pending| pending.serial);
+        self.ai_pending_decision = to.map(|to| AiDecision { to, apply });
     }
 
     /// Toggles the docked right-side AI Chat drawer (or closes a floating/Scripting AI Chat view).
@@ -11962,6 +11969,9 @@ fn draw_assets(ui: &mut Ui, state: &mut ShellState) {
 /// of a script with what trying them came to, and calls that are no script.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AiPending {
+    /// Which it is: no two have the same number, and it is another with
+    /// everything that is added to it or comes to something else.
+    pub serial: u64,
     /// Empty when there is none.
     pub script: String,
     /// What the lines came to when they were tried, in a line or a few, in
@@ -11974,6 +11984,16 @@ pub struct AiPending {
     pub calls: Vec<AiCall>,
     /// How many of `calls` were asked for before the script.
     pub before_script: usize,
+}
+
+/// The person's answer to what waited.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AiDecision {
+    /// What they had before them when they gave it: its
+    /// [`AiPending::serial`].
+    pub to: u64,
+    /// Whether it is to be done, or dropped.
+    pub apply: bool,
 }
 
 /// One of the connector's calls, waiting for a yes.
@@ -12013,6 +12033,44 @@ impl AiPending {
     }
 }
 
+/// How long, in seconds, what waits is there to be read before it can be
+/// applied.
+const AI_READ_FOR: f64 = 0.7;
+
+/// Apply and Discard for the proposal with the number `serial`, and whether
+/// one of them was pressed.
+///
+/// An assistant may put another in its place at any moment, under a hand that
+/// is on its way. The buttons are this one's alone, so that a press aimed at
+/// the last one's is on neither; and Apply wakes when this one has been there
+/// for a moment.
+fn draw_ai_answer(ui: &mut Ui, catalog: &Catalog, serial: u64, small: bool) -> Option<bool> {
+    let now = ui.input(|input| input.time);
+    let since = egui::Id::new(("ai-pending-since", serial));
+    let since = ui.data_mut(|data| *data.get_temp_mut_or(since, now));
+    let left = since + AI_READ_FOR - now;
+    if left > 0.0 {
+        let left = std::time::Duration::from_secs_f64(left);
+        ui.ctx().request_repaint_after(left);
+    }
+    let button = |text: egui::RichText| {
+        let button = egui::Button::new(text);
+        match small {
+            true => button.small(),
+            false => button,
+        }
+    };
+    let apply = egui::RichText::new(catalog.get("chat-apply"));
+    let discard = egui::RichText::new(catalog.get("chat-discard"));
+    let answer = ui.push_id(("ai-pending", serial), |ui| {
+        let apply = button(if small { apply } else { apply.strong() });
+        let apply = ui.add_enabled(left <= 0.0, apply).clicked();
+        let discard = ui.add(button(discard)).clicked();
+        (apply || discard).then_some(apply)
+    });
+    answer.inner
+}
+
 /// Over the chat: whether the assistant's changes wait for a yes, and the
 /// one waiting, with Apply, Discard, and live 3D Preview.
 fn draw_ai_approval(ui: &mut Ui, state: &mut ShellState) {
@@ -12022,8 +12080,7 @@ fn draw_ai_approval(ui: &mut Ui, state: &mut ShellState) {
     let Some(mut pending) = state.ai_pending.take() else {
         return;
     };
-    let apply_label = state.catalog.get("chat-apply");
-    let discard_label = state.catalog.get("chat-discard");
+    let mut answer = None;
     let preview_label = state.catalog.get("chat-preview");
     let preview_hint = state.catalog.get("chat-preview-hint");
     let proposal_label = state.catalog.get("chat-proposal");
@@ -12057,15 +12114,7 @@ fn draw_ai_approval(ui: &mut Ui, state: &mut ShellState) {
                     });
             }
             ui.horizontal(|ui| {
-                if ui
-                    .button(egui::RichText::new(apply_label).strong())
-                    .clicked()
-                {
-                    state.ai_pending_decision = Some(true);
-                }
-                if ui.button(discard_label).clicked() {
-                    state.ai_pending_decision = Some(false);
-                }
+                answer = draw_ai_answer(ui, &state.catalog, pending.serial, false);
                 // A picture of what the lines make: the rest cannot be tried.
                 if pending.has_script() {
                     ui.toggle_value(&mut pending.previewing, preview_label)
@@ -12074,6 +12123,9 @@ fn draw_ai_approval(ui: &mut Ui, state: &mut ShellState) {
             });
         });
     state.ai_pending = Some(pending);
+    if let Some(apply) = answer {
+        state.answer_ai(apply);
+    }
 }
 
 fn draw_chat(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
@@ -22292,6 +22344,7 @@ fn draw_ai_preview_banner(ui: &Ui, state: &mut ShellState, viewport: egui::Rect)
     if lines.len() > 4 {
         waits.push_str(&format!("\n+{}", lines.len() - 4)); // i18n-exempt: how many more
     }
+    let serial = pending.serial;
     let theme = kreate_ui::theme::from_ui(ui);
     let shown = egui::Area::new(egui::Id::new("ai-preview-banner"))
         .order(egui::Order::Foreground)
@@ -22313,11 +22366,8 @@ fn draw_ai_preview_banner(ui: &Ui, state: &mut ShellState, viewport: egui::Rect)
                         .max_height(140.0)
                         .show(ui, |ui| ui.label(waits));
                     ui.horizontal(|ui| {
-                        if ui.small_button(state.catalog.get("chat-apply")).clicked() {
-                            state.ai_pending_decision = Some(true);
-                        }
-                        if ui.small_button(state.catalog.get("chat-discard")).clicked() {
-                            state.ai_pending_decision = Some(false);
+                        if let Some(apply) = draw_ai_answer(ui, &state.catalog, serial, true) {
+                            state.answer_ai(apply);
                         }
                         if ui.small_button(state.catalog.get("ai-open-chat")).clicked() {
                             state.ai_drawer_open = true;
@@ -28164,6 +28214,112 @@ mod mobile_layout {
         }
     }
 
+    const SCREEN: egui::Rect =
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1280.0, 720.0));
+
+    /// Draws what waits for a yes, over the chat or in the banner over the
+    /// view, `time` seconds after the start and with `events` since the last
+    /// frame. Each text there is in it, with the middle of it.
+    fn what_waits(
+        ctx: &egui::Context,
+        state: &mut ShellState,
+        banner: bool,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        let input = egui::RawInput {
+            screen_rect: Some(SCREEN),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| {
+            if banner {
+                draw_ai_preview_banner(ui, state, SCREEN);
+                return;
+            }
+            ui.set_max_width(300.0);
+            draw_ai_approval(ui, state);
+        });
+        let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => {
+                let middle = t.pos + t.galley.rect.center().to_vec2();
+                Some((t.galley.text().to_string(), middle))
+            }
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    /// A press on Apply is for the proposal it was aimed at. Another that the
+    /// assistant puts in its place, under the hand, is not applied by it, nor
+    /// is one that nobody can have read yet.
+    #[test]
+    fn a_press_is_on_the_proposal_it_was_aimed_at() {
+        let proposal = |serial: u64| {
+            Some(AiPending {
+                serial,
+                script: "kreate.ops.object.add_primitive()".into(),
+                summary: "added Cube".into(),
+                ..Default::default()
+            })
+        };
+        let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let down = |at| vec![egui::Event::PointerMoved(at), button(at, true)];
+        let click = |at| [down(at), vec![button(at, false)]].concat();
+        for banner in [false, true] {
+            let ctx = egui::Context::default();
+            let mut state = ShellState::default();
+            let labels = ["chat-apply", "chat-discard"].map(|key| state.catalog.get(key));
+            let mut time = 0.0;
+            let mut after = |later: f64, state: &mut ShellState, events: Vec<egui::Event>| {
+                time += later;
+                let seen = what_waits(&ctx, state, banner, time, events);
+                labels.each_ref().map(|label| {
+                    let at = seen.iter().find(|(text, _)| text == label);
+                    at.map_or(egui::Pos2::ZERO, |(_, at)| *at)
+                })
+            };
+            state.ai_pending = proposal(1);
+            after(0.0, &mut state, Vec::new());
+            let [apply, discard] = after(0.1, &mut state, Vec::new());
+            assert!(apply != egui::Pos2::ZERO && discard != egui::Pos2::ZERO);
+            after(0.1, &mut state, click(apply));
+            assert_eq!(state.ai_pending_decision, None, "it has only just come");
+
+            after(1.0, &mut state, Vec::new());
+            state.ai_pending = proposal(2);
+            after(0.1, &mut state, click(apply));
+            assert_eq!(state.ai_pending_decision, None, "aimed at the first");
+
+            after(1.0, &mut state, Vec::new());
+            after(0.1, &mut state, down(apply));
+            state.ai_pending = proposal(3);
+            after(0.1, &mut state, vec![button(apply, false)]);
+            assert_eq!(state.ai_pending_decision, None, "aimed at the second");
+
+            after(1.0, &mut state, Vec::new());
+            after(0.1, &mut state, click(apply));
+            let yes = AiDecision { to: 3, apply: true };
+            assert_eq!(state.ai_pending_decision.take(), Some(yes));
+
+            // It can be dropped at once.
+            state.ai_pending = proposal(4);
+            after(0.1, &mut state, Vec::new());
+            after(0.1, &mut state, click(discard));
+            let no = AiDecision {
+                to: 4,
+                apply: false,
+            };
+            assert_eq!(state.ai_pending_decision.take(), Some(no));
+        }
+    }
+
     /// However much an assistant wants to do, Apply and Discard are where they
     /// can be pressed: over the chat, and over the view while that is away.
     #[test]
@@ -28183,34 +28339,17 @@ mod mobile_layout {
             ..Default::default()
         });
         assert!(state.ai_pending.as_ref().unwrap().lines()[3].starts_with("added a_long"));
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         for banner in [false, true] {
             let ctx = egui::Context::default();
             let mut seen = Vec::new();
-            for _ in 0..3 {
-                let input = egui::RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                };
-                let out = ctx.run_ui(input, |ui| {
-                    if banner {
-                        draw_ai_preview_banner(ui, &mut state, screen);
-                        return;
-                    }
-                    ui.set_max_width(300.0);
-                    draw_ai_approval(ui, &mut state);
-                });
-                let texts = out.shapes.iter().filter_map(|s| match &s.shape {
-                    egui::epaint::Shape::Text(t) => Some((t.galley.text().to_string(), t.pos)),
-                    _ => None,
-                });
-                seen = texts.collect();
+            for time in 0..3 {
+                seen = what_waits(&ctx, &mut state, banner, time.into(), Vec::new());
             }
             for key in ["chat-apply", "chat-discard"] {
                 let label = state.catalog.get(key);
                 let at = seen.iter().find(|(text, _)| *text == label);
                 let at = at.unwrap_or_else(|| panic!("no {label}: {seen:?}")).1;
-                assert!(at.y < 420.0 && screen.contains(at), "{label} at {at:?}");
+                assert!(at.y < 420.0 && SCREEN.contains(at), "{label} at {at:?}");
             }
             let first = seen.iter().any(|(t, _)| t.contains("0.obj"));
             assert!(first, "what waits is not said: {seen:?}");

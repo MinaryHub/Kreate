@@ -117,7 +117,7 @@ impl App {
         ready: kreate::assets::Ready,
     ) {
         use kreate::assets::Ready;
-        self.leave_ai_preview();
+        self.leave_preview();
         let mut wishes = self.asset_wishes.remove(&entry.id).unwrap_or_default();
         if wishes.is_empty() {
             wishes.push(ImportWish::default());

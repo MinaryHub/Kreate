@@ -80,6 +80,7 @@ use; `scripts/release.sh` turns that section into the next release.
 - **Shader Editor**: Bevel, Diffuse Roughness, Iridescence and Radius were shown as code words.
 - **Setting one value** of a material with nodes reset its glass, coat and glow.
 - **An animated model** played where its file had it, whatever place and size it was imported to.
+- **Animate on a joint**: pressed again while the joint was on its way, or with something edited, saved or undone meanwhile, the joint could stay half way. It goes back to where it was first.
 - **FBX files with animation or a character in them**: Blender's newer importer refused every file with anything moving in it, and characters with bones came out twisted. They open and move as they do here, with a bind pose.
 - **Animation strips that add, subtract or multiply** are laid on the pose of the bones under them, so that a breath or a look round goes on top of a walk; they took its place. On shape keys they left out the frames where both had the same value.
 - **Renaming a bone** is followed by the drivers that read it.

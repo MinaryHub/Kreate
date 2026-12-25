@@ -12,7 +12,8 @@
 //! if something has been done to the document since do its lines run again, and
 //! if they come to something else by now, that is undone and shown in its turn.
 //! No file is written over that the card did not tell of, and no step is undone
-//! but the ones it named.
+//! but the ones it named. And a yes is to what was on the card when it was
+//! given, never to what an assistant has put there since.
 //!
 //! What only reads, or moves nothing but the view and the clock, is not asked
 //! about.
@@ -30,6 +31,7 @@ use scripting::{AsItWas, Before, Ran, Stay};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The most calls that wait together: more than anybody reads before saying
 /// yes to them.
@@ -147,17 +149,26 @@ impl App {
             Ok(call) => call?,
             Err(why) => return Some(Err(why)),
         };
-        let waiting = self.ui.ai_pending.get_or_insert_with(AiPending::default);
-        if waiting.calls.len() >= MOST_WAITING {
+        let mut waits = self.ui.ai_pending.clone().unwrap_or_default();
+        if waits.calls.len() >= MOST_WAITING {
             return Some(Err(format!(
                 "{MOST_WAITING} things wait for the person's yes already: wait until they have decided"
             )));
         }
-        waiting.calls.push(call);
-        self.redraw.set(RedrawReason::UI);
+        waits.calls.push(call);
+        self.ask_the_person(waits);
         Some(Ok(json!({
             "pending_approval": "the person asked to approve each change: this is shown to them with Apply and Discard, and nothing is done until they apply it. Say briefly what you proposed and wait for them."
         })))
+    }
+
+    /// Puts what waits for a yes before the person. An answer to what was
+    /// there before is none to this.
+    fn ask_the_person(&mut self, waits: AiPending) {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let serial = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+        self.ui.ai_pending = Some(AiPending { serial, ..waits });
+        self.redraw.set(RedrawReason::UI);
     }
 
     /// A call as it waits, with what it would do in a line in the person's
@@ -326,12 +337,12 @@ impl App {
                 " What you proposed before and they had not decided is not shown any more.",
             );
         }
-        self.ui.ai_pending = Some(AiPending {
+        self.ask_the_person(AiPending {
             script,
             summary: self.in_words(&tried.outcome),
-            previewing: false,
             before_script: calls.len(),
             calls,
+            ..Default::default()
         });
         self.ai_tried = Some(tried);
         said["pending_approval"] = json!(told);
@@ -381,7 +392,7 @@ impl App {
         let Some(tried) = ran.tried else {
             return false;
         };
-        self.ui.ai_pending = Some(AiPending {
+        self.ask_the_person(AiPending {
             summary: self.in_words(&tried.outcome),
             ..waits
         });
@@ -394,12 +405,14 @@ impl App {
         self.ai_tried.as_ref().is_some_and(|tried| tried.shown)
     }
 
-    /// Puts the document back if a proposal is being shown in its place.
+    /// Puts the document back if something else is being shown in its place:
+    /// a proposal, or a joint on its way through what it can do.
     ///
     /// Called before anything that edits, saves or answers for the document:
     /// an edit made to the picture went into the history as a step of a
     /// document that never was, and was lost when the preview ended.
-    pub(super) fn leave_ai_preview(&mut self) {
+    pub(super) fn leave_preview(&mut self) {
+        self.end_joint_animation();
         let Some(tried) = self.ai_tried.as_mut().filter(|tried| tried.shown) else {
             return;
         };
@@ -420,6 +433,7 @@ impl App {
     /// Shows the proposal in the viewport, tried again first if anything has
     /// been done to the document since.
     fn show_ai_preview(&mut self) {
+        self.end_joint_animation();
         let still = self.ai_tried.as_ref().is_some_and(|t| t.is_still(self));
         if !still && !self.try_ai_pending() {
             if let Some(pending) = &mut self.ui.ai_pending {
@@ -641,38 +655,39 @@ impl App {
     /// viewport preview, and applies or discards the proposal when decided.
     pub(super) fn settle_ai_pending(&mut self) {
         // Not in the middle of a gesture, as nothing from outside is: see
-        // `App::serve_arrivals`. Nor while a joint shows how it moves, and is
-        // put back where it was after it.
-        if self.mid_gesture() || self.joint_anim.is_some() {
+        // `App::serve_arrivals`.
+        if self.mid_gesture() {
             return;
         }
-        if self.ui.ai_pending_decision.is_none() {
+        let Some(decision) = self.ui.ai_pending_decision.take() else {
             let want = self.ui.ai_pending.as_ref().is_some_and(|p| p.previewing);
             if want != self.ai_preview_shown() {
                 if want {
                     self.show_ai_preview();
                 } else {
-                    self.leave_ai_preview();
+                    self.leave_preview();
                 }
             }
             return;
-        }
-        let Some(apply) = self.ui.ai_pending_decision.take() else {
+        };
+        self.leave_preview();
+        // If something else waits by now, nobody has said anything to that.
+        let decided = |pending: &mut AiPending| pending.serial == decision.to;
+        let Some(pending) = self.ui.ai_pending.take_if(decided) else {
             return;
         };
-        self.leave_ai_preview();
         let tried = self.ai_tried.take();
-        let Some(pending) = self.ui.ai_pending.take() else {
-            return;
-        };
-        let (text, told) = match apply.then(|| self.done_as_approved(&pending, tried)) {
+        let done = decision
+            .apply
+            .then(|| self.done_as_approved(&pending, tried));
+        let (text, told) = match done {
             Some(Ok(None)) => (
                 self.ui.catalog.get("chat-applied"),
                 "applied by the person".to_string(),
             ),
             // It is not decided yet.
             Some(Ok(Some(rest))) => {
-                self.ui.ai_pending = Some(rest);
+                self.ask_the_person(rest);
                 let late = self.ui.catalog.get("chat-script-late");
                 self.status(&late);
                 self.note_in_chat(late);
