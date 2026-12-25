@@ -947,6 +947,8 @@ pub fn write_urdf_with_options(
             if !collision {
                 if let Some(m) = doc.material_at(id, 0) {
                     let c = m.base_color;
+                    let colour = Vec3::new(c.r, c.g, c.b);
+                    let (solid, _) = crate::ir::solidity(colour, m.alpha, m.transmission);
                     let mat_name = escape(&m.name);
                     if materials_written.insert(mat_name.clone()) {
                         let _ = writeln!(
@@ -955,7 +957,7 @@ pub fn write_urdf_with_options(
                             tidy(c.r as f64),
                             tidy(c.g as f64),
                             tidy(c.b as f64),
-                            tidy(m.alpha as f64)
+                            tidy(solid as f64)
                         );
                     } else {
                         let _ = writeln!(out, "      <material name=\"{mat_name}\"/>");

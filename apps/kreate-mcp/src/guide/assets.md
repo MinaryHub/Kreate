@@ -39,5 +39,5 @@ kreate.ops.object.delete(objects=["Chair", "Plate"])
 ## Files
 - import_file(path, name, location, height) puts a file into the scene as add_asset does a model: glTF, FBX, OBJ, STL, USD, STEP, DXF and others.
 - open_file closes the document that is open: only when the user asks for it.
-- export_file(path) writes by the ending: .glb for the web and games, .usdz for phones, .fbx for other 3D programs, .step for CAD, .stl or .3mf for printing.
+- export_file(path) writes by the ending: .glb for the web and games, .usdz for phones, .fbx for other 3D programs, .step for CAD, .stl or .3mf for printing. Glass is glass in .glb and .fbx; .usdz and .obj say how far it is seen through.
 - A picture is no scene: kreate.ops.image.open(path=...), guide("materials").

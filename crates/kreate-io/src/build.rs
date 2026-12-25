@@ -1854,11 +1854,17 @@ pub fn scene_from_document(doc: &Document) -> (ExportScene<'_>, Vec<LossyNote>) 
                                 .map(|k| k.name.clone())
                                 .collect(),
                         );
-                        let slots = doc
+                        let mut slots: Vec<Option<usize>> = doc
                             .mesh_slots(mesh)
                             .iter()
                             .map(|slot| slot.and_then(|id| material_index.get(&id).copied()))
                             .collect();
+                        // One slot with nothing in it: with no slots at all a
+                        // face's number is taken for the material's, and a
+                        // plain desk was written in the scene's first one.
+                        if slots.is_empty() {
+                            slots.push(None);
+                        }
                         mesh_slots.push(slots);
                         meshes.push((object.name.clone(), data));
                         meshes.len() - 1

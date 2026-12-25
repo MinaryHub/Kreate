@@ -846,6 +846,11 @@ const METALS: &[&str] = &[
     "3dsMax|Parameters|metalness",
     "3dsMax|main|metalness",
 ];
+// What only they have words for: how much of a surface is glass, the colour of
+// what goes through it, and how far that is bent.
+const GLASSES: &[&str] = &["Maya|transmission", "3dsMax|Parameters|transparency"];
+const GLASS_COLOURS: &[&str] = &["Maya|transmissionColor", "3dsMax|Parameters|trans_color"];
+const BENDS: &[&str] = &["Maya|specularIOR", "3dsMax|Parameters|trans_ior"];
 
 /// How a texture lies on what wears it: its `Scaling` times over, turned, and
 /// moved, or by the `ModelUV…` records of an older file.
@@ -1058,15 +1063,26 @@ pub fn parse_fbx(
             true => Vec3::ONE,
             false => colour(COLOURS).unwrap_or(Vec3::splat(0.8)),
         } * number(&["Maya|base", "DiffuseFactor"]).unwrap_or(1.0);
-        // Three properties say how solid it is, and programs that mean the
-        // same fill them in with opposites. Between none and all, the factor
-        // is meant; at either end of it, the others say which. A colour left
-        // at white does not: nobody makes a thing to be nowhere.
+        // Of glass, the colour is that of what goes through.
+        let glass = number(GLASSES).unwrap_or(0.0).clamp(0.0, 1.0);
+        let base = match colour(GLASS_COLOURS).filter(|_| base_map.is_none()) {
+            Some(through) => base.lerp(through, glass),
+            None => base,
+        };
+        // A standard surface says how solid it is, and one that is glass is
+        // there all the same. In FBX's own words there are three properties
+        // for it, and programs that mean the same fill them in with
+        // opposites. Between none and all, the factor is meant; at either end
+        // of it, the others say which. A colour left at white does not:
+        // nobody makes a thing to be nowhere.
         let opacity_map = map(OPACITY_MAPS);
+        let solid = colour(&["Maya|opacity"]).map(|c| c.element_sum() / 3.0);
+        let solid = solid.or((glass > 0.0).then_some(1.0));
         let clear = number(&["TransparencyFactor"]);
-        let opacity = match (opacity_map, clear) {
-            (Some(_), _) if !ours => 1.0,
-            (_, Some(clear)) if clear > 0.0 && clear < 1.0 => 1.0 - clear,
+        let opacity = match (opacity_map, solid, clear) {
+            (Some(_), ..) if !ours => 1.0,
+            (_, Some(solid), _) => solid,
+            (.., Some(clear)) if clear > 0.0 && clear < 1.0 => 1.0 - clear,
             _ => number(&["Opacity"]).unwrap_or_else(|| {
                 let colour = colour(&["TransparentColor"]).map_or(0.0, |c| c.x);
                 let clear = colour * clear.unwrap_or(1.0);
@@ -1077,8 +1093,8 @@ pub fn parse_fbx(
         let glow_map = map(GLOW_MAPS);
         let glow = match glow_map.is_some() && !ours {
             true => Vec3::ONE,
-            false => colour(&["EmissiveColor"]).unwrap_or(Vec3::ZERO),
-        } * number(&["EmissiveFactor"]).unwrap_or(1.0);
+            false => colour(&["EmissiveColor", "Maya|emissionColor"]).unwrap_or(Vec3::ZERO),
+        } * number(&["EmissiveFactor", "Maya|emission"]).unwrap_or(1.0);
 
         let mut bumps = map(BUMP_MAPS);
         if let Some((_, i)) = bumps {
@@ -1144,6 +1160,8 @@ pub fn parse_fbx(
             normal_texture,
             normal_scale,
             emissive_texture,
+            transmission: glass,
+            ior: number(BENDS).filter(|n| *n >= 1.0).unwrap_or(1.5),
             ..Default::default()
         };
         let channel = |i: Option<usize>| i.map(|i| (i, 0));
@@ -2399,6 +2417,49 @@ Connections:  {{
             let got = scene.materials[0].base_color[3];
             assert!((got - solid).abs() < 1e-6, "{said:?} is {got}, not {solid}");
         }
+    }
+
+    /// As Maya and 3ds Max say it of their own materials, which have words
+    /// for it. In FBX's words the same glass is hardly there.
+    #[test]
+    fn glass_is_glass_where_its_program_has_a_word_for_it() {
+        let read = |said: &[(&str, &[f64])]| {
+            let lines = said.iter().map(|(name, v)| {
+                let v: Vec<String> = v.iter().map(f64::to_string).collect();
+                format!("\t\t\tP: \"{name}\", \"\", \"\", \"\",{}", v.join(","))
+            });
+            let lines: Vec<String> = lines.collect();
+            furnished("Test", &lines.join("\n"), "", "").materials[0].clone()
+        };
+        let maya = read(&[
+            ("Maya|baseColor", &[0.8, 0.8, 0.8]),
+            ("Maya|transmission", &[1.0]),
+            ("Maya|transmissionColor", &[0.25, 0.75, 0.5]),
+            ("Maya|specularIOR", &[1.33]),
+            ("Maya|emission", &[2.0]),
+            ("Maya|emissionColor", &[1.0, 0.5, 0.25]),
+            ("Maya|opacity", &[1.0, 1.0, 1.0]),
+            ("Opacity", &[0.1]),
+        ]);
+        assert_eq!((maya.transmission, maya.ior), (1.0, 1.33));
+        assert_eq!(maya.base_color, [0.25, 0.75, 0.5, 1.0], "of its glass");
+        let glow = maya.emissive * maya.emissive_strength;
+        assert!((glow - Vec3::new(2.0, 1.0, 0.5)).length() < 1e-6, "{glow}");
+
+        // Half of it glass, and its colour between the two.
+        let max = read(&[
+            ("3dsMax|Parameters|base_color", &[1.0, 0.0, 0.0, 1.0]),
+            ("3dsMax|Parameters|transparency", &[0.5]),
+            ("3dsMax|Parameters|trans_color", &[0.0, 0.0, 1.0, 1.0]),
+            ("3dsMax|Parameters|trans_ior", &[1.6]),
+            ("TransparencyFactor", &[0.5]),
+        ]);
+        assert_eq!((max.transmission, max.ior), (0.5, 1.6));
+        assert_eq!(max.base_color, [0.5, 0.0, 0.5, 1.0]);
+
+        // A veil is there in part, and no glass at all.
+        let veil = read(&[("Maya|transmission", &[0.0]), ("Maya|opacity", &[0.25; 3])]);
+        assert_eq!((veil.transmission, veil.base_color[3]), (0.0, 0.25));
     }
 
     #[test]

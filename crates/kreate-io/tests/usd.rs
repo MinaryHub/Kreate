@@ -68,6 +68,24 @@ fn the_stage_is_balanced_z_up_and_has_everything() {
     }
 }
 
+/// In tenths of the stage's unit, as USD has them: of a metre here.
+#[test]
+fn a_camera_has_the_lens_and_the_film_it_had() {
+    let text = usda(&scene());
+    let said = |key: &str| -> f64 {
+        let at = text.find(key).unwrap_or_else(|| panic!("no {key}")) + key.len();
+        text[at..].lines().next().unwrap().parse().unwrap()
+    };
+    let camera = kreate_scene::Camera::new("");
+    for (key, mm) in [
+        ("float focalLength = ", camera.focal_length_mm),
+        ("float horizontalAperture = ", camera.sensor_width_mm),
+        ("float verticalAperture = ", camera.sensor_height_mm),
+    ] {
+        assert!((said(key) * 100.0 - mm).abs() < 1e-3, "{key}{}", said(key));
+    }
+}
+
 #[test]
 fn a_mesh_s_arrays_add_up() {
     let text = usda(&scene());

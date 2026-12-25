@@ -193,10 +193,26 @@ pub(crate) fn png_of(image: &ImportImage) -> Option<Vec<u8>> {
     }
     let (w, h) = (image.width, image.height);
     let mut out = Vec::new();
-    PngEncoder::new(&mut out)
-        .write_image(&image.pixels, w, h, ExtendedColorType::Rgba8)
-        .ok()?;
+    let png = PngEncoder::new(&mut out);
+    let done = match is_solid(image) {
+        // Without the fourth number, which says nothing here. Where there is
+        // one Blender goes by it, and not by what the material says: a
+        // curtain with a pattern was as solid as its picture.
+        true => {
+            let texels = image.pixels.as_chunks::<4>().0.iter();
+            let colours: Vec<u8> = texels.flat_map(|&[r, g, b, _]| [r, g, b]).collect();
+            png.write_image(&colours, w, h, ExtendedColorType::Rgb8)
+        }
+        false => png.write_image(&image.pixels, w, h, ExtendedColorType::Rgba8),
+    };
+    done.ok()?;
     Some(out)
+}
+
+/// Whether a picture is there all over, and nowhere to be seen through.
+pub(crate) fn is_solid(image: &ImportImage) -> bool {
+    let mut texels = image.pixels.as_chunks::<4>().0.iter();
+    texels.all(|p| p[3] == 255)
 }
 
 /// The same for those of `images` that `used` names, each at its own place,
@@ -227,6 +243,23 @@ pub(crate) fn is_grey(image: &ImportImage) -> bool {
 fn all_grey(pixels: &[u8]) -> bool {
     let mut texels = pixels.as_chunks::<4>().0.iter();
     texels.all(|p| p[0].abs_diff(p[1]) < 4 && p[1].abs_diff(p[2]) < 4)
+}
+
+/// The colour a picture is on the whole, to the eye: linear, as a material
+/// has its own.
+pub(crate) fn mean_colour(image: &ImportImage) -> glam::Vec3 {
+    let texels = image.pixels.as_chunks::<4>().0;
+    if texels.is_empty() {
+        return glam::Vec3::ONE;
+    }
+    let mut sum = [0u64; 3];
+    for texel in texels {
+        for (to, from) in sum.iter_mut().zip(texel) {
+            *to += u64::from(*from);
+        }
+    }
+    let mean = |s: u64| (s as f64 / texels.len() as f64 / 255.0) as f32;
+    glam::Vec3::from_array(sum.map(|s| kreate_math::srgb_to_linear(mean(s))))
 }
 
 /// Whether a document's picture has no colour in it: one number a texel, and

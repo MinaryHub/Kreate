@@ -2006,6 +2006,11 @@ impl<'a> Reader<'a> {
         if let Some(ior) = shader.num("inputs:ior") {
             out.ior = ior as f32;
         }
+        // Which of how solid it looks is glass, where Kreate wrote it.
+        if let Some(t) = material.num("kreate:transmission") {
+            out.transmission = (t as f32).clamp(0.0, 1.0);
+            out.base_color[3] = material.num("kreate:alpha").map_or(1.0, |a| a as f32);
+        }
         if let Some(lie) = lie {
             self.lies.insert(self.scene.materials.len(), lie);
         }

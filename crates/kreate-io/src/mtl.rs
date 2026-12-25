@@ -5,7 +5,9 @@
 //! program most of these files come from and go to: `Ns` as a roughness,
 //! `map_Bump` as a normal map, and a picture in `map_Kd` in place of the plain
 //! colour rather than multiplied by it. Roughness and metal are its extension's
-//! too: `Pr` and `Pm`, and a picture of each in `map_Pr` and `map_Pm`.
+//! too: `Pr` and `Pm`, and a picture of each in `map_Pr` and `map_Pm`. Glass is
+//! a surface that is hardly there, by `d`; how much of it is glass is in `Pt`,
+//! which is Kreate's own: its transmission, and how solid it is beside that.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -124,6 +126,8 @@ struct Making {
     metal: Option<(Affine2, usize)>,
     glow: Option<(Affine2, usize)>,
     mask: Option<(Affine2, usize)>,
+    /// Its transmission, and its opacity in place of `d`.
+    glass: Option<(f32, f32)>,
 }
 
 impl Making {
@@ -152,6 +156,10 @@ impl Making {
         }
         let grey = |i: Option<usize>| i.map(|i| (i, 0));
         m.wear_metal_and_rough(grey(metal), grey(rough), &mut pictures.images);
+        if let Some((transmission, alpha)) = self.glass {
+            m.transmission = transmission;
+            m.base_color[3] = alpha;
+        }
         if let Some((_, mask)) = self.mask {
             cut_out(&mut m, mask, &mut pictures.images, &mut pictures.notes);
         }
@@ -254,6 +262,10 @@ pub(crate) fn read(
             // The physically based extension, where a file has it.
             "pr" => m.roughness = unit().unwrap_or(m.roughness),
             "pm" => m.metallic = unit().unwrap_or(m.metallic),
+            "pt" => {
+                let alpha = numbers.get(1).map_or(1.0, |a| a.clamp(0.0, 1.0));
+                making.glass = unit().map(|t| (t, alpha));
+            }
             "map_pr" => making.rough = picture(pictures),
             "map_pm" => making.metal = picture(pictures),
             "map_kd" => making.colour = picture(pictures),
@@ -348,12 +360,13 @@ pub(crate) fn plain_name(name: &str) -> String {
     }
 }
 
-/// Writes one material, its pictures by the paths they were written to, and
-/// its roughness and metal as they are by themselves.
+/// Writes one material, its pictures by the paths they were written to, its
+/// roughness and metal as they are by themselves, and how `solid` it looks.
 pub(crate) fn write(
     out: &mut String,
     name: &str,
     m: &ImportMaterial,
+    solid: f32,
     [rough, metal]: [Amount; 2],
     pictures: &[Option<String>],
     notes: &mut Vec<LossyNote>,
@@ -370,7 +383,10 @@ pub(crate) fn write(
     let _ = writeln!(out, "Kd {r} {g} {b}");
     let _ = writeln!(out, "Ke {} {} {}", e.x, e.y, e.z);
     let _ = writeln!(out, "Ni {}", m.ior);
-    let _ = writeln!(out, "d {a}");
+    let _ = writeln!(out, "d {solid}");
+    if m.transmission > 0.0 {
+        let _ = writeln!(out, "Pt {} {a}", m.transmission);
+    }
     let _ = writeln!(out, "Pr {}", rough.0);
     let _ = writeln!(out, "Pm {}", metal.0);
     if let Some(p) = picture(m.base_color_texture) {

@@ -17,6 +17,10 @@
 //! the stage rather than every point. Transforms are written as matrices, the
 //! one form every reader agrees on.
 //!
+//! Glass is a surface that is hardly there, `UsdPreviewSurface` having one
+//! number for how solid one is; the material's `kreate:transmission` beside it
+//! is for Kreate, where it is glass again.
+//!
 //! What is lost is said, as every writer here says it: an area light goes
 //! out as the point the IR made of it, a light's units are translated into
 //! UsdLux's, a camera keeps its angle and not its lens.
@@ -212,7 +216,7 @@ fn stage(scene: &ExportScene<'_>, y_up: bool) -> UsdPackage {
         let _ = writeln!(out, "    def Scope \"Looks\"");
         let _ = writeln!(out, "    {{");
         for (m, name) in scene.materials.iter().zip(&material_names) {
-            write_material(&mut out, m, name, 2, &texture_paths);
+            write_material(&mut out, m, name, 2, &texture_paths, &scene.images);
         }
         let _ = writeln!(out, "    }}");
     }
@@ -505,15 +509,17 @@ fn write_node(
             let _ = writeln!(out, "{pad}{{");
             write_transform(out, node, &inner, track);
             if let Some(camera) = scene.cameras.get(c) {
-                // A 36 × 24 mm back, and the lens that gives the angle on it.
-                let aperture = 24.0f32;
+                // A 36 × 24 mm back, and the lens that gives the angle on it,
+                // in tenths of a unit: of a metre. In millimetres they are the
+                // same angle, and a lens five metres long.
+                let aperture = 0.24f32;
                 match (camera.fov_y, camera.ortho_width) {
                     (Some(fov), _) => {
                         let focal = (aperture * 0.5) / (fov * 0.5).tan();
                         let _ = writeln!(out, "{inner}token projection = \"perspective\"");
                         let _ = writeln!(out, "{inner}float focalLength = {focal}");
                         let _ = writeln!(out, "{inner}float verticalAperture = {aperture}");
-                        let _ = writeln!(out, "{inner}float horizontalAperture = 36");
+                        let _ = writeln!(out, "{inner}float horizontalAperture = 0.36");
                     }
                     (None, Some(width)) => {
                         // USD's apertures are tenths of a scene unit for an
@@ -692,6 +698,7 @@ fn write_material(
     name: &str,
     depth: usize,
     textures: &[Option<String>],
+    images: &[crate::ir::ImportImage],
 ) {
     let pad = "    ".repeat(depth);
     let inner = "    ".repeat(depth + 1);
@@ -711,10 +718,16 @@ fn write_material(
         "{inner}token outputs:surface.connect = {}",
         at("Surface", "surface")
     );
+    if m.transmission > 0.0 {
+        for (own, value) in [("transmission", m.transmission), ("alpha", m.base_color[3])] {
+            let _ = writeln!(out, "{inner}custom float kreate:{own} = {value}");
+        }
+    }
     let _ = writeln!(out, "{inner}def Shader \"Surface\"");
     let _ = writeln!(out, "{inner}{{");
     let _ = writeln!(out, "{deep}uniform token info:id = \"UsdPreviewSurface\"");
-    let [r, g, b, a] = m.base_color;
+    let [r, g, b, alpha] = m.base_color;
+    let a = m.solidity(images).0;
     match &base {
         Some(_) => {
             let _ = writeln!(
@@ -729,7 +742,11 @@ fn write_material(
     }
     // By the picture's own alpha only where the material means it, as glTF's
     // `OPAQUE` has it: a stray alpha channel does not make a wall see-through.
-    if base.is_some() && (m.alpha_clip.is_some() || a < 0.999) {
+    // And only of a picture that has any, a plain number being for everyone:
+    // Blender takes the picture's and leaves what it is multiplied by.
+    let solid = m.base_color_texture.and_then(|i| images.get(i));
+    let solid = solid.is_none_or(crate::image_import::is_solid);
+    if base.is_some() && (m.alpha_clip.is_some() || alpha < 0.999 && !solid) {
         let _ = writeln!(
             out,
             "{deep}float inputs:opacity.connect = {}",

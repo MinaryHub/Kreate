@@ -599,6 +599,7 @@ pub fn write_obj_package(
     // roughness and the metal of each that packs the two.
     let wearing = || worn.iter().map(|m| &materials[*m]);
     let (amounts, greys) = crate::image_import::rough_and_metal(wearing(), images);
+    let solid: Vec<f32> = wearing().map(|m| m.solidity(images).0).collect();
     let images: Vec<&crate::ir::ImportImage> = images.iter().chain(&greys).collect();
     let used: Vec<usize> = wearing()
         .zip(&amounts)
@@ -625,11 +626,12 @@ pub fn write_obj_package(
     let _ = writeln!(package.text, "# Written by Kreate");
     if !worn.is_empty() {
         let mut mtl = String::from("# Written by Kreate\n");
-        for (m, amounts) in worn.iter().zip(&amounts) {
+        for ((m, amounts), solid) in worn.iter().zip(&amounts).zip(solid) {
             crate::mtl::write(
                 &mut mtl,
                 &material_names[m],
                 &materials[*m],
+                solid,
                 *amounts,
                 &paths,
                 &mut package.notes,

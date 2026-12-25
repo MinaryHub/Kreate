@@ -188,6 +188,49 @@ impl Default for ImportMaterial {
     }
 }
 
+/// The most of what is behind it that glass is written to show, by a format
+/// with one number for how solid a surface is. The programs that go by such a
+/// number fade a surface's reflections with it, and would draw nothing at all
+/// of a clear pane that is wholly gone.
+const CLEAREST: f32 = 0.9;
+
+/// How solid a surface looks, one being a wall, for a format that has one
+/// number for that and no word for glass; and the colour of what shows
+/// through it, white being all that the number lets through.
+///
+/// `colour` is linear, as a material has it, and what it keeps back is
+/// counted on the eye's scale, which most programs blend by.
+pub(crate) fn solidity(colour: Vec3, alpha: f32, transmission: f32) -> (f32, Vec3) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    let clear = transmission.clamp(0.0, 1.0) * CLEAREST;
+    if clear <= 0.0 {
+        return (alpha, Vec3::ONE);
+    }
+    let seen = colour.clamp(Vec3::ZERO, Vec3::ONE).to_array();
+    let glass = clear * Vec3::from_array(seen.map(kreate_math::linear_to_srgb));
+    let solid = alpha * (1.0 - glass.element_sum() / 3.0);
+    // To the thousandth, which nobody sees: 0.1 and not 0.10000002.
+    let solid = (solid * 1000.0).round() / 1000.0;
+    // What goes past the surface has no colour from it.
+    let through = Vec3::splat(1.0 - alpha) + alpha * glass;
+    let through = (through / (1.0 - solid).max(1e-3)).min(Vec3::ONE);
+    (solid, through)
+}
+
+impl ImportMaterial {
+    /// [`solidity`] of it, `images` being its scene's.
+    pub(crate) fn solidity(&self, images: &[ImportImage]) -> (f32, Vec3) {
+        let [r, g, b, alpha] = self.base_color;
+        // One that is cut to a shape has its number for that.
+        if self.transmission <= 0.0 || self.alpha_clip.is_some() {
+            return solidity(Vec3::ONE, alpha, 0.0);
+        }
+        let picture = self.base_color_texture.and_then(|i| images.get(i));
+        let stain = picture.map_or(Vec3::ONE, crate::image_import::mean_colour);
+        solidity(Vec3::new(r, g, b) * stain, alpha, self.transmission)
+    }
+}
+
 /// One mesh, in source coordinates, before conversion.
 ///
 /// Corner-domain arrays are flat over every corner of every face, in face order —

@@ -8,7 +8,10 @@
 //!   as embedded PNGs (`Video` + `Texture`), each connected to the property that
 //!   Blender has it at: `DiffuseColor`, `NormalMap`, `EmissiveColor`,
 //!   `Shininess` for the roughness and `ReflectionFactor` for the metal, and
-//!   `TransparentColor` for a colour cut to the shape of its opacity.
+//!   `TransparentColor` for a colour cut to the shape of its opacity. FBX has
+//!   no word of its own for metal, nor for glass, which is a surface that is
+//!   hardly there. Both are written a second time as Maya writes its standard
+//!   surface, for the programs that read it.
 //! - **Hierarchy**: full parent-child `Model` tree (`Mesh`, `LimbNode`, `Camera`,
 //!   `Light`, `Null`) with XYZ Euler rotations matching FBX `RotationOrder = 0`.
 //! - **Skinning**: `Deformer` (`Skin` + `Cluster`) with vertex weights and bind
@@ -23,7 +26,10 @@ use flate2::{write::ZlibEncoder, Compression};
 use glam::{DMat4, DQuat, EulerRot, Vec3};
 use kreate_mesh::{attribute::names, MeshData};
 
-use crate::ir::{ExportNode, ExportScene, ImportImage, ImportLightKind, ImportNodeData, LossyNote};
+use crate::ir::{
+    ExportNode, ExportScene, ImportImage, ImportLightKind, ImportMaterial, ImportNodeData,
+    LossyNote,
+};
 
 /// FBX binary format version written (7.4 — 32-bit record offsets, universally
 /// supported by Autodesk FBX SDK, Unity, Unreal, Maya, 3ds Max, and Blender).
@@ -55,6 +61,16 @@ const FBX_FILE_ID: [u8; 16] = [
 /// Who writes it.
 const CREATOR: &str = concat!("Kreate ", env!("CARGO_PKG_VERSION"));
 
+/// What Maya knows its standard surface by, among its kinds of material.
+const STANDARD_SURFACE: i32 = i32::from_be_bytes(*b"STDS");
+
+/// The film a camera's lens is told on, in millimetres: an ordinary one, since
+/// the scene that is written has an angle and no film. USD's says the same.
+const FILM_MM: [f64; 2] = [36.0, 24.0];
+
+/// The `ApertureMode` in which the angle is what the lens gives on the film.
+const BY_THE_LENS: i32 = 3;
+
 /// FBX clock ticks per second.
 const TICKS: f64 = 46_186_158_000.0;
 
@@ -68,6 +84,7 @@ enum Prop {
     Bool(u8),
     I32(i32),
     I64(i64),
+    F32(f32),
     F64(f64),
     Str(String),
     Raw(Vec<u8>),
@@ -90,6 +107,10 @@ impl Prop {
             }
             Prop::I64(v) => {
                 out.push(b'L');
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            Prop::F32(v) => {
+                out.push(b'F');
                 out.extend_from_slice(&v.to_le_bytes());
             }
             Prop::F64(v) => {
@@ -352,6 +373,122 @@ fn time_mode(fps: f64) -> (i32, f64) {
     }
 }
 
+/// Whether a material is one that FBX's own words cannot say: there is none
+/// for metal, and what they have for a surface that is seen through is not
+/// read by all. One that is cut to a shape is, by its picture.
+fn wants_more_words(m: &ImportMaterial, metal: f32) -> bool {
+    let veil = m.alpha_clip.is_none() && m.base_color[3] < 1.0;
+    veil || metal > 0.0 || m.transmission > 0.0
+}
+
+/// A material a second time, as a standard surface and the way Maya writes
+/// its own: the numbers, under Maya's names, for the material to have beside
+/// FBX's; and the two objects that say what each of them is to a shader.
+///
+/// Blender's importer goes by these, and with FBX's words alone made plastic
+/// of a chrome and a wall of a window. What it takes otherwise than Maya
+/// means it, the weight of the highlight, is left at what both have by
+/// themselves.
+fn standard_surface(
+    m: &ImportMaterial,
+    [rough, metal]: [f32; 2],
+    [shader, table]: [i64; 2],
+) -> (Vec<Rec>, [Rec; 2]) {
+    let [r, g, b, alpha] = m.base_color;
+    let number = |v: f32| vec![Prop::F32(v)];
+    let colour = |c: [f32; 3]| c.map(|c| Prop::F64(c.into())).to_vec();
+    let said = [
+        ("Maya|base", "base", number(1.0)),
+        ("Maya|baseColor", "base_color", colour([r, g, b])),
+        (
+            "Maya|specularRoughness",
+            "specular_roughness",
+            number(rough),
+        ),
+        ("Maya|specularIOR", "specular_IOR", number(m.ior)),
+        ("Maya|metalness", "metalness", number(metal)),
+        ("Maya|transmission", "transmission", number(m.transmission)),
+        (
+            "Maya|transmissionColor",
+            "transmission_color",
+            colour([r, g, b]),
+        ),
+        ("Maya|emission", "emission", number(m.emissive_strength)),
+        (
+            "Maya|emissionColor",
+            "emission_color",
+            colour(m.emissive.to_array()),
+        ),
+        ("Maya|opacity", "opacity", colour([alpha; 3])),
+        ("Maya|normalCamera", "normalCamera", colour([1.0; 3])),
+    ];
+
+    let object = |kind: &'static str, id: i64, name: &str, words: &[(&str, &str)]| {
+        let mut made = Rec::with_props(
+            kind,
+            vec![
+                Prop::I64(id),
+                Prop::Str(fbx_name(name, kind)),
+                Prop::Str(String::new()),
+            ],
+        );
+        made.push(Rec::with_props("Version", vec![Prop::I32(100)]));
+        let mut props = Rec::block("Properties70");
+        for (name, word) in words {
+            let word = vec![Prop::Str((*word).into())];
+            props.push(p70(name, "KString", "", "", word));
+        }
+        made.push(props);
+        made
+    };
+    let implementation = object(
+        "Implementation",
+        shader,
+        &format!("{}_Implementation", m.name),
+        &[
+            ("ShaderLanguage", "StandardSSL"),
+            ("ShaderLanguageVersion", "1.0.1"),
+            ("RenderAPI", "OSL"),
+            ("RootBindingName", "root"),
+        ],
+    );
+    let mut bindings = object(
+        "BindingTable",
+        table,
+        "root",
+        &[("TargetName", "root"), ("TargetType", "shader")],
+    );
+
+    let whole = |name: &str, n: i32| p70(name, "int", "Integer", "", vec![Prop::I32(n)]);
+    let mut props = vec![
+        p70("Maya", "Compound", "", "", Vec::new()),
+        whole("Maya|TypeId", STANDARD_SURFACE),
+    ];
+    for (name, parameter, value) in said {
+        let entry = [name, "FbxPropertyEntry", parameter, "FbxSemanticEntry"];
+        let entry = entry.map(|s| Prop::Str(s.into()));
+        bindings.push(Rec::with_props("Entry", entry.into()));
+        let (kind, class) = match value.len() {
+            1 => ("float", ""),
+            _ => ("Vector3D", "Vector"),
+        };
+        props.push(p70(name, kind, class, "", value));
+    }
+    if m.normal_texture.is_some() {
+        // Of directions, and not of heights.
+        props.push(whole("Maya|normalCameraUsedAs", 1));
+        let strength = vec![Prop::F64(m.normal_scale.into())];
+        props.push(p70(
+            "Maya|normalCameraFactor",
+            "double",
+            "Number",
+            "",
+            strength,
+        ));
+    }
+    (props, [implementation, bindings])
+}
+
 /// What a picture's file is called where a program writes it out beside the
 /// scene: a name that every system takes, and no other picture has.
 fn picture_file(name: &str, taken: &mut HashSet<String>) -> String {
@@ -491,9 +628,12 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
         crate::image_import::rough_and_metal(scene.materials.iter(), &scene.images);
     let images: Vec<&ImportImage> = scene.images.iter().chain(&greys).collect();
     let maps = scene.materials.iter().zip(&amounts);
-    let maps: Vec<[(&str, Option<usize>); 7]> = maps
+    let maps: Vec<[(&str, Option<usize>); 14]> = maps
         .map(|(m, [rough, metal])| {
             let cut_out = m.base_color_texture.filter(|_| m.alpha_clip.is_some());
+            let more = wants_more_words(m, metal.0);
+            let again = |image: Option<usize>| image.filter(|_| more);
+            let stain = m.base_color_texture.filter(|_| m.transmission > 0.0);
             [
                 ("DiffuseColor", m.base_color_texture),
                 ("TransparentColor", cut_out),
@@ -502,6 +642,14 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
                 ("Shininess", rough.1),
                 ("ShininessExponent", rough.1),
                 ("ReflectionFactor", metal.1),
+                // The same ones, for the standard surface.
+                ("Maya|baseColor", again(m.base_color_texture)),
+                ("Maya|transmissionColor", again(stain)),
+                ("Maya|normalCamera", again(m.normal_texture)),
+                ("Maya|emissionColor", again(m.emissive_texture)),
+                ("Maya|specularRoughness", again(rough.1)),
+                ("Maya|metalness", again(metal.1)),
+                ("Maya|opacity", again(cut_out)),
             ]
         })
         .collect();
@@ -518,7 +666,8 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
         mat_ids.push(mat_id);
         counts.material += 1;
 
-        let opacity = mat.base_color[3].clamp(0.0, 1.0) as f64;
+        let (opacity, through) = mat.solidity(&scene.images);
+        let opacity = opacity as f64;
         // Exact inverse of `fbx::parse_fbx` roughness formula:
         // roughness = 1 - sqrt(shininess) / 10  =>  shininess = ((1 - roughness) * 10)^2
         let shininess = ((1.0 - rough.0.clamp(0.0, 1.0) as f64) * 10.0).powi(2);
@@ -550,6 +699,12 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
             "A",
             vec![Prop::F64(1.0 - opacity)],
         ));
+        // Some programs go by this colour times the number above, and where
+        // it is not said it is black: solid, whatever the number.
+        if opacity < 1.0 && mat.alpha_clip.is_none() {
+            let through = through.to_array().map(|c| Prop::F64(c as f64));
+            props.push(p70("TransparentColor", "Color", "", "A", through.into()));
+        }
         props.push(p70(
             "EmissiveColor",
             "Color",
@@ -603,6 +758,15 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
                 what: format!("{}: FBX has nowhere for an occlusion picture", mat.name),
             });
         }
+        let shader = wants_more_words(mat, metal.0).then(|| {
+            let ids = [alloc_id(), alloc_id()];
+            counts.shader += 1;
+            connections.push(joined(mat_id, ids[0]));
+            connections.push(joined(ids[1], ids[0]));
+            let (more, objects) = standard_surface(mat, [rough.0, metal.0], ids);
+            props.children.extend(more);
+            objects
+        });
 
         let mut mrec = Rec::with_props(
             "Material",
@@ -620,6 +784,7 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
         mrec.push(Rec::with_props("MultiLayer", vec![Prop::I32(0)]));
         mrec.push(props);
         objects.push(mrec);
+        objects.children.extend(shader.into_iter().flatten());
 
         for (property, image) in maps {
             let Some(i) = image.filter(|i| *i < images.len()) else {
@@ -973,6 +1138,34 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
                             vec![Prop::F64((fov as f64).to_degrees())],
                         ));
                     }
+                    // The same angle as a lens before a film, which is what
+                    // most programs take: Blender had a lens of nothing, and
+                    // saw only sky. An orthographic camera has no angle, and
+                    // gets an ordinary lens for a program that keeps one.
+                    let [wide, high] = FILM_MM;
+                    let lens = cam
+                        .fov_y
+                        .map_or(50.0, |fov| high * 0.5 / (fov as f64 * 0.5).tan());
+                    let film = |name: &str, mm: f64| {
+                        p70(name, "double", "Number", "", vec![Prop::F64(mm / 25.4)])
+                    };
+                    cprops.push(film("FilmWidth", wide));
+                    cprops.push(film("FilmHeight", high));
+                    cprops.push(p70(
+                        "FilmAspectRatio",
+                        "double",
+                        "Number",
+                        "",
+                        vec![Prop::F64(wide / high)],
+                    ));
+                    cprops.push(p70(
+                        "ApertureMode",
+                        "enum",
+                        "",
+                        "",
+                        vec![Prop::I32(BY_THE_LENS)],
+                    ));
+                    cprops.push(p70("FocalLength", "Number", "", "A", vec![Prop::F64(lens)]));
                     if let Some(w) = cam.ortho_width {
                         cprops.push(p70(
                             "OrthoZoom",
@@ -1780,6 +1973,8 @@ struct ObjectCounts {
     model: i32,
     geometry: i32,
     material: i32,
+    /// Standard surfaces, each an `Implementation` and its `BindingTable`.
+    shader: i32,
     texture: i32,
     video: i32,
     node_attribute: i32,
@@ -1799,6 +1994,7 @@ impl ObjectCounts {
             + self.model
             + self.geometry
             + self.material
+            + 2 * self.shader
             + self.texture
             + self.video
             + self.node_attribute
@@ -1815,6 +2011,8 @@ impl ObjectCounts {
             ("Model", self.model),
             ("Geometry", self.geometry),
             ("Material", self.material),
+            ("Implementation", self.shader),
+            ("BindingTable", self.shader),
             ("Texture", self.texture),
             ("Video", self.video),
             ("NodeAttribute", self.node_attribute),
@@ -1950,6 +2148,52 @@ mod tests {
             .find(|n| n.name == "Root")
             .expect("Root node");
         assert!((root_node.transform.translation - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-4);
+    }
+
+    /// Blender takes a camera from its lens and its film. With neither said,
+    /// its lens was nothing at all and the room in front of it only sky.
+    #[test]
+    fn a_camera_says_its_lens_and_its_film() {
+        let mut scene = ExportScene::new(Vec::new());
+        let angle = 2.0 * (12.0f32 / 85.0).atan();
+        for (name, fov_y, ortho_width) in
+            [("Portrait", Some(angle), None), ("Plan", None, Some(4.0))]
+        {
+            let mut node = ExportNode::new(name);
+            node.data = ImportNodeData::Camera(scene.cameras.len());
+            scene.nodes.push(node);
+            scene.cameras.push(ImportCamera {
+                name: name.into(),
+                fov_y,
+                ortho_width,
+                clip_near: 0.1,
+                clip_far: Some(100.0),
+            });
+        }
+        let (bytes, _) = write_fbx(&scene);
+        let tree = crate::fbx::parse_tree(&bytes).unwrap();
+        let objects = tree.iter().find(|n| n.name == "Objects").unwrap();
+        let cameras = objects
+            .children
+            .iter()
+            .filter(|o| o.name == "NodeAttribute");
+        for (camera, lens) in cameras.zip([85.0, 50.0]) {
+            let said = &camera.child("Properties70").unwrap().children;
+            let number = |key: &str| {
+                let one = said
+                    .iter()
+                    .find(|p| p.value(0).unwrap().as_str() == Some(key));
+                one.unwrap().value(4).unwrap().floats()[0]
+            };
+            assert!((number("FocalLength") - lens).abs() < 1e-4);
+            assert!((number("FilmWidth") * 25.4 - 36.0).abs() < 1e-9);
+            assert!((number("FilmHeight") * 25.4 - 24.0).abs() < 1e-9);
+            assert_eq!(number("ApertureMode"), 3.0, "by the lens");
+        }
+        let back = parse_fbx(&bytes, &|_| None).unwrap();
+        assert!((back.cameras[0].fov_y.unwrap() - angle).abs() < 1e-6);
+        assert_eq!(back.cameras[1].fov_y, None);
+        assert_eq!(back.cameras[1].ortho_width, Some(4.0));
     }
 
     /// A picture of two texels.

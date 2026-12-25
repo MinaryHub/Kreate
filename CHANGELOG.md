@@ -10,6 +10,16 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Glass is seen through in FBX, USD, USDZ, OBJ and URDF files.** It was written as a solid surface: a window came out as a wall, and a room opened again from one of them was dark. Tinted and stained glass keep back as much more as their colour does. In Kreate it is glass again, with its transmission and, from an FBX too, its index of refraction.
+- **Metal and glass from an FBX are metal and glass in Blender 5.** Its importer takes neither from the format's own words, and metal came in as plastic, glass as a wall. An FBX now says them a second time, as Maya says its standard surface: with their roughness, their refraction and their pictures.
+- **A camera from an FBX has its lens.** In Blender it had none, and showed nothing but sky. One from a USD showed the right view by a lens of the wrong length, 50 mm being read as 5000.
+- **A thing with no material has none in FBX, USD and USDZ files.** It was given the first material of the scene, so a plain table could come out in the glass of a window.
+- **A see-through surface with a picture on it is seen through in Blender**, from an FBX or a USD. A curtain with a pattern came in solid.
+- **Glass is read from the FBX files of Maya and 3ds Max**, where the material is a standard surface or a physical one, and so is the glow of Maya's.
+- **An FBX also gives the colour that shows through a transparent surface**, which is what some programs go by.
+
 ## [0.29.0] - 2026-12-25
 
 ### Added
