@@ -16,6 +16,7 @@
 //! are spread across a dozen places.
 
 use crate::capability::Capabilities;
+use std::sync::{Mutex, PoisonError};
 use wgpu::{Adapter, Device, Instance, Queue, Surface, SurfaceConfiguration};
 
 /// Depth buffer format.
@@ -210,12 +211,28 @@ pub struct Gpu {
 }
 
 impl Gpu {
+    /// The instance for these backends: the one there is, or the first.
+    ///
+    /// One for the whole program. `wgpu` tells two devices apart by the number
+    /// each has in its instance, and every instance counts from nought: the
+    /// first devices of two of them are `==`. What is kept for a device and
+    /// found by it — its pictures, the shaders built for it — was handed to
+    /// the other, which has none of that number, and ended the program.
     pub fn create_instance(opts: &GpuOptions) -> Instance {
+        static MADE: Mutex<Vec<(wgpu::Backends, Instance)>> = Mutex::new(Vec::new());
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = opts.backends;
         // Honour WGPU_BACKEND and friends, so a support case can be told to set
         // one environment variable rather than rebuild.
-        Instance::new(desc.with_env())
+        let desc = desc.with_env();
+        let wanted = desc.backends;
+        let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, instance)) = made.iter().find(|(of, _)| of.contains(wanted)) {
+            return instance.clone();
+        }
+        let instance = Instance::new(desc);
+        made.push((wanted, instance.clone()));
+        instance
     }
 
     /// Brings a device up, and the surface `surface` makes of its instance to
@@ -730,6 +747,23 @@ mod tests {
             ..both
         };
         assert!(named.preferred_alone().is_none());
+    }
+
+    /// Two devices at once, as tests beside one another have them, are not
+    /// taken for one: what is kept for a device is found by it.
+    #[test]
+    fn two_devices_are_told_apart() {
+        let open = || {
+            let opts = GpuOptions::default();
+            let instance = Gpu::create_instance(&opts);
+            pollster::block_on(Gpu::new(instance, &opts, None)).ok()
+        };
+        let (Some(one), Some(other)) = (open(), open()) else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        assert!(one.device != other.device, "one device, and there are two");
+        assert!(one.device == one.device.clone());
     }
 
     #[test]

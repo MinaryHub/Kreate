@@ -19,19 +19,46 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const SIZE: (u32, u32) = (108, 84);
 
 struct Gpu {
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// One test at a time on the device: see `rendered.rs`.
     _turn: std::sync::MutexGuard<'static, ()>,
 }
 
+impl Gpu {
+    fn keeps_time(&self) -> bool {
+        let clock = wgpu::Features::TIMESTAMP_QUERY;
+        self.device.features().contains(clock)
+    }
+
+    /// Another device on the same card, one that keeps no time: what a Mac in
+    /// a virtual machine has, GitHub's among them.
+    fn without_a_clock(self) -> Self {
+        let (device, queue) =
+            pollster::block_on(self.adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("a device without a clock"),
+                required_features: self.device.features() - wgpu::Features::TIMESTAMP_QUERY,
+                // SAFETY: as `kreate_render::Gpu` has it, for ray queries.
+                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+                required_limits: self.device.limits(),
+                ..Default::default()
+            }))
+            .expect("a second device");
+        Self {
+            device,
+            queue,
+            ..self
+        }
+    }
+}
+
 /// The device, or none where the path tracer is not to be tried: see
 /// `traced_gpu_or_skip!` in `rendered.rs`.
 fn gpu() -> Option<Gpu> {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    static SHARED: std::sync::OnceLock<Option<(wgpu::Device, wgpu::Queue)>> =
-        std::sync::OnceLock::new();
-    let (device, queue) = SHARED
+    static SHARED: std::sync::OnceLock<Option<kreate_render::Gpu>> = std::sync::OnceLock::new();
+    let shared = SHARED
         .get_or_init(|| {
             let opts = GpuOptions::default();
             let instance = kreate_render::Gpu::create_instance(&opts);
@@ -41,13 +68,14 @@ fn gpu() -> Option<Gpu> {
                 eprintln!("a software device; the path tracer is not run on it");
                 return None;
             }
-            Some((gpu.device.clone(), gpu.queue.clone()))
+            Some(gpu)
         })
         .clone()?;
     let turn = TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     Some(Gpu {
-        device,
-        queue,
+        adapter: shared.adapter,
+        device: shared.device,
+        queue: shared.queue,
         _turn: turn,
     })
 }
@@ -426,6 +454,9 @@ fn a_picture_traced_in_slices_is_the_whole_one() {
 #[test]
 fn a_frame_traces_what_there_is_time_for() {
     let gpu = gpu_or_skip!();
+    if !gpu.keeps_time() {
+        return;
+    }
     let room = Room::new();
     let mut view = view(&gpu);
     hand_over(&gpu, &mut view, &room.meshes(to(0.0, 0.0, 0.5)));
@@ -445,15 +476,8 @@ fn a_frame_traces_what_there_is_time_for() {
     for _ in 0..3 {
         next(&mut view, 60.0);
     }
-    let Some(took) = view.path_trace_sample_time() else {
-        let keeps_time = gpu
-            .device
-            .features()
-            .contains(wgpu::Features::TIMESTAMP_QUERY);
-        assert!(!keeps_time, "the device has a clock, and does not say");
-        assert_eq!(view.path_trace_samples(), 4);
-        return;
-    };
+    let took = view.path_trace_sample_time();
+    let took = took.expect("the device has a clock, and does not say");
     assert!(took > 0.0 && took < 60.0, "{took} s a sample");
     // Time to spare is as many as a frame ever takes; hardly any is a few
     // rows, and the sample is whole in the end.
@@ -479,29 +503,65 @@ fn a_frame_traces_what_there_is_time_for() {
     );
 }
 
+/// Where nothing says how long a sample takes, a frame traces as many pixels
+/// as are never too many, whatever time there is: a small view over and over,
+/// a large one in parts.
+#[test]
+fn a_device_without_a_clock_traces_so_many_pixels_a_frame() {
+    let gpu = gpu_or_skip!().without_a_clock();
+    let room = Room::new();
+    let mut view = view(&gpu);
+    hand_over(&gpu, &mut view, &room.meshes(to(0.0, 0.0, 0.5)));
+    let most = kreate_render::pathtrace::MAX_BATCH;
+    for (turn, seconds) in [60.0, 1e-12, 60.0].into_iter().enumerate() {
+        view.path_trace_seconds = Some(seconds);
+        frame(&gpu, &mut view);
+        assert_eq!(view.path_trace_share(), most as f32);
+        assert_eq!(view.path_trace_samples(), most * (turn as u32 + 1));
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("the frame is done");
+        assert_eq!(view.path_trace_sample_time(), None);
+    }
+    view.resize(&gpu.device, 1024, 1024);
+    view.set_render_size(1024, 1024);
+    for samples in [0, 0, 0, 1] {
+        frame(&gpu, &mut view);
+        assert_eq!(view.path_trace_share(), 0.25);
+        assert_eq!(view.path_trace_samples(), samples);
+    }
+}
+
 /// A device too slow to trace a view in one go keeps the rasterised picture on
 /// show while it traces the first sample, a few rows a frame: no half of a
 /// picture is seen, and what is gathered is what any other gathers.
 #[test]
 fn a_slow_device_traces_behind_the_picture_on_show() {
     let gpu = gpu_or_skip!();
+    traces_behind(&gpu);
+    if gpu.keeps_time() {
+        traces_behind(&gpu.without_a_clock());
+    }
+}
+
+fn traces_behind(gpu: &Gpu) {
     let room = Room::new();
     let meshes = room.meshes(to(0.0, 0.0, 0.5));
-    let mut render = view(&gpu);
-    hand_over(&gpu, &mut render, &meshes);
-    let mut window = view_of(&gpu, false);
+    let mut render = view(gpu);
+    hand_over(gpu, &mut render, &meshes);
+    let mut window = view_of(gpu, false);
     window.path_trace_seconds = Some(1e-12);
     window.path_trace_patience = 0.0;
-    hand_over(&gpu, &mut window, &meshes);
+    hand_over(gpu, &mut window, &meshes);
     let aside = Camera {
         rotation: DQuat::from_rotation_z(0.4) * camera().rotation,
         ..camera()
     };
-    let samples_of = |view: &mut Viewport, camera: &Camera| {
-        while view.path_trace_samples() < 4 {
-            frame_from(&gpu, view, camera);
+    let samples_of = |view: &mut Viewport, camera: &Camera, samples: u32| {
+        while view.path_trace_samples() < samples {
+            frame_from(gpu, view, camera);
         }
-        read(&gpu, view)
+        read(gpu, view)
     };
     // The first view of the scene, and one turned to when it is known how long
     // the first took.
@@ -509,12 +569,12 @@ fn a_slow_device_traces_behind_the_picture_on_show() {
         let mut shown: Vec<Vec<u8>> = Vec::new();
         let mut frames = 0;
         let first = loop {
-            let frame = frame_from(&gpu, &mut window, &camera);
+            let frame = frame_from(gpu, &mut window, &camera);
             if window.path_trace_samples() > 0 {
-                break pixels(&gpu, &frame);
+                break pixels(gpu, &frame);
             }
             if window.path_trace_preparing() {
-                shown.push(pixels(&gpu, &frame));
+                shown.push(pixels(gpu, &frame));
             }
             assert!(window.accumulating(), "nobody would draw it again");
             frames += 1;
@@ -522,15 +582,15 @@ fn a_slow_device_traces_behind_the_picture_on_show() {
         };
         // Where nothing says how fast a device is, it is given the whole of so
         // small a view.
-        let clock = wgpu::Features::TIMESTAMP_QUERY;
-        if turned && gpu.device.features().contains(clock) {
+        if turned && gpu.keeps_time() {
             assert!(shown.len() > 9, "traced in {} frames", shown.len());
         }
         assert!(shown.iter().all(|s| *s == shown[0]), "half of a picture");
         assert_ne!(first, shown[0], "the traced picture is never shown");
         assert!(!window.path_trace_preparing());
-        let behind = samples_of(&mut window, &camera);
-        let whole = samples_of(&mut render, &camera);
+        let behind = samples_of(&mut window, &camera, 4);
+        // As many: without a clock there are several more a frame.
+        let whole = samples_of(&mut render, &camera, window.path_trace_samples());
         render.restart_accumulation();
         let off = apart(&whole.color, &behind.color);
         assert!(off < 1e-6, "{off} off, turned: {turned}");
@@ -544,8 +604,7 @@ fn a_slow_device_traces_behind_the_picture_on_show() {
 #[test]
 fn a_scene_not_met_before_is_begun_with_a_little() {
     let gpu = gpu_or_skip!();
-    let clock = wgpu::Features::TIMESTAMP_QUERY;
-    if !gpu.device.features().contains(clock) {
+    if !gpu.keeps_time() {
         return;
     }
     let room = Room::new();
