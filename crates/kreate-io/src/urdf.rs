@@ -414,7 +414,7 @@ fn add_visual(
 /// Where a mesh file is: beside the description, under a ROS package found
 /// by walking up from it (or on `ROS_PACKAGE_PATH`), or a `file://` path.
 pub fn resolve(filename: &str, base: &Path) -> Option<PathBuf> {
-    // Looking is enough to be signed in to a share: see `read_beside`.
+    // Looking is enough to be signed in to a share: see `scene_file::Named`.
     let bare = filename.strip_prefix("file://").unwrap_or(filename);
     if !crate::scene_file::stays_here(base, bare) {
         return None;

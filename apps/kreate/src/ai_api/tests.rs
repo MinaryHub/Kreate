@@ -289,6 +289,27 @@ fn a_call_of_claudes_cut_off_at_the_limit_is_not_run() {
     assert_eq!(answer.messages[0]["content"][0]["input"], json!({}));
 }
 
+/// Room for as many blocks as the number says would be more than any memory.
+#[test]
+fn a_block_of_claudes_may_have_any_number() {
+    let far = u64::MAX;
+    let mut pieces = vec![
+        json!({ "type": "content_block_start", "index": far,
+                "content_block": { "type": "text", "text": "And " } }),
+        json!({ "type": "content_block_delta", "index": far,
+                "delta": { "type": "text_delta", "text": "a cup." } }),
+        begins(3, json!({ "type": "text", "text": "One." })),
+        // One that never began.
+        adds(9, json!({ "type": "text_delta", "text": "lost" })),
+    ];
+    pieces.extend(ends("end_turn"));
+    let answer = claude_says(&pieces).0.expect("an answer");
+    let content = &answer.messages[0]["content"];
+    assert_eq!(content[0]["text"], "One.");
+    assert_eq!(content[1]["text"], "And a cup.");
+    assert_eq!(content.as_array().map(Vec::len), Some(2));
+}
+
 #[test]
 fn what_claude_will_not_answer_is_told_and_what_another_took_over_is_not_done() {
     let mut pieces = vec![begins(0, json!({ "type": "text", "text": "" }))];

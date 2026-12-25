@@ -51,12 +51,13 @@ pub fn parse_dae_file(path: &Path) -> Result<ImportScene, DaeError> {
             "this is an Apple SceneKit archive with a .dae name, not COLLADA".into(),
         ));
     }
-    let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-    parse_dae(&String::from_utf8_lossy(&text), &|name: &str| {
+    let named = crate::scene_file::Named::by(path.parent().unwrap_or(Path::new(".")));
+    let mut scene = parse_dae(&String::from_utf8_lossy(&text), &|name: &str| {
         let name = name.strip_prefix("file://").unwrap_or(name);
-        let name = crate::scene_file::percent_decode(name);
-        crate::scene_file::read_beside(&base, &name)
-    })
+        named.read(&crate::scene_file::percent_decode(name))
+    })?;
+    scene.source.notes.extend(named.outside_note());
+    Ok(scene)
 }
 
 /// A document; `file` reads a picture it names.

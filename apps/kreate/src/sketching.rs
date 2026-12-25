@@ -1154,7 +1154,7 @@ pub fn typed_with_unit(text: &str, unit: f64) -> Option<f64> {
         "mil" | "thou" => 2.54e-5,
         _ => return None,
     };
-    (unit > 0.0).then(|| v * metres / unit)
+    (unit > 0.0).then_some(v * metres / unit)
 }
 
 /// `3.start`: a reference as the drafting operators read it.

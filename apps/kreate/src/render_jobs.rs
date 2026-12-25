@@ -566,7 +566,8 @@ impl App {
         };
         if camera.is_none()
             && self.scene_camera(None).is_none()
-            && self.align_or_create_camera_to_view().is_none()
+            // One made of the view is a change to the scene.
+            && (self.ui.chat_approve || self.align_or_create_camera_to_view().is_none())
         {
             return Err("the scene has no camera; add one with object.add_camera".into());
         }

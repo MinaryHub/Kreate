@@ -1078,7 +1078,7 @@ fn cut_by_picture(m: &kreate_scene::Material) -> Option<(f32, kreate_scene::docu
         }
     };
     // The surface's alpha is the picture's times the material's own.
-    (clip > 0.0 && alpha >= clip).then(|| (clip / alpha, image))
+    (clip > 0.0 && alpha >= clip).then_some((clip / alpha, image))
 }
 
 /// Whether the material (or its compiled shader graph) may transmit or pass

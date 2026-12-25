@@ -5,11 +5,12 @@
 //! makes the table, or moves it, has to be the table as that line left it.
 
 use super::parse::{Argument, Clause, Expr, Function, How, Op, Part, Stmt, Target, Test, What};
-use super::value::{find, put, Value};
+use super::value::{find, first, put, Room, Value};
 use super::{builtins, check, Host, Mistake, MOST_LINES};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 /// Steps it will not work past: loops in loops that make no lines would
 /// otherwise never meet [`MOST_LINES`] and hold the application still.
@@ -18,6 +19,10 @@ const MOST_STEPS: usize = 2_000_000;
 /// And how much it may put into lists and texts, for one that doubles a list a
 /// hundred times.
 const MOST_CELLS: usize = 5_000_000;
+
+/// How many letters of a line, or of what is printed, take the memory of one
+/// thing in a list.
+const LETTERS: usize = 32;
 
 /// A value this small is read as often as it likes: only copying long ones
 /// again and again is worth counting.
@@ -89,6 +94,9 @@ pub(super) struct Machine<'a> {
     lines: usize,
     depth: usize,
     chance: u64,
+    started: Instant,
+    /// How much of the time since then was the host's.
+    waited: Duration,
 }
 
 impl<'a> Machine<'a> {
@@ -106,6 +114,8 @@ impl<'a> Machine<'a> {
             lines: 0,
             depth: 0,
             chance: 0,
+            started: Instant::now(),
+            waited: Duration::ZERO,
         }
     }
 
@@ -142,8 +152,12 @@ impl<'a> Machine<'a> {
             What::Do(value) => drop(self.value(value)?),
             What::Set(targets, value) => {
                 let value = self.value(value)?;
-                for target in targets {
-                    self.give(target, value.clone())?;
+                if let Some((last, others)) = targets.split_last() {
+                    for target in others {
+                        let copy = self.read(value.clone())?;
+                        self.give(target, copy)?;
+                    }
+                    self.give(last, value)?;
                 }
             }
             What::Change(target, op, by) => self.change(target, *op, by)?,
@@ -207,11 +221,13 @@ impl<'a> Machine<'a> {
 
     fn items(&mut self, over: &Expr) -> Going<Vec<Value>> {
         let over = self.value(over)?;
-        let items = over
-            .items()
+        let count = over
+            .count()
             .ok_or_else(|| format!("a for goes over range(...) or a list, not {}", over.kind()))?;
-        self.grow(items.len())?;
-        Ok(items)
+        // By how many there are, and where those are long by what a copy of
+        // them takes.
+        self.grow(count.max(over.apart() / 4))?;
+        Ok(over.items().unwrap_or_default())
     }
 
     // --- names --------------------------------------------------------------
@@ -245,12 +261,13 @@ impl<'a> Machine<'a> {
             Target::Name(name) => self.set(name, value),
             Target::Parts(targets) => {
                 let wanted = targets.len();
-                let parts = value
-                    .items()
+                let count = value
+                    .count()
                     .ok_or_else(|| format!("{} is one thing, for {wanted} names", value.kind()))?;
-                if parts.len() != wanted {
-                    return Err(format!("{} values for {wanted} names", parts.len()).into());
+                if count != wanted {
+                    return Err(format!("{count} values for {wanted} names").into());
                 }
+                let parts = value.items().unwrap_or_default();
                 for (target, part) in targets.iter().zip(parts) {
                     self.give(target, part)?;
                 }
@@ -296,13 +313,20 @@ impl<'a> Machine<'a> {
     /// What `old` becomes. `None` for a list added to: it grows where it is,
     /// for every name it has.
     fn changed(&mut self, op: Op, old: Value, by: Value) -> Going<Option<Value>> {
-        if let (Op::Add, Value::List(xs), Some(more)) = (op, &old, by.items()) {
-            self.grow(more.len())?;
-            xs.change().extend(more);
-            return Ok(None);
+        if let (Op::Add, Value::List(xs)) = (op, &old) {
+            if by.count().is_some() {
+                self.grow(by.apart())?;
+                let more = by.items().unwrap_or_default();
+                xs.change().extend(more);
+                return Ok(None);
+            }
         }
-        let new = combine(op, old, by)?;
-        self.made(new).map(Some)
+        self.combined(op, old, by).map(Some)
+    }
+
+    fn combined(&mut self, op: Op, a: Value, b: Value) -> Going<Value> {
+        let made = combine(op, a, b, self.room())?;
+        self.made(made)
     }
 
     // --- bounds -------------------------------------------------------------
@@ -314,6 +338,7 @@ impl<'a> Machine<'a> {
                 format!("the loops run more than {MOST_STEPS} steps: make fewer at once").into(),
             );
         }
+        self.room().has_time(self.steps)?;
         if self.depth >= DEEPEST {
             return Err("this calls itself too many times over: is there an end to it?".into());
         }
@@ -323,18 +348,45 @@ impl<'a> Machine<'a> {
         out
     }
 
+    /// What it may still do.
+    fn room(&self) -> Room {
+        let left = MOST_CELLS.saturating_sub(self.cells);
+        Room::new(left, self.started + self.waited)
+    }
+
     fn grow(&mut self, by: usize) -> Going<()> {
-        self.cells = self.cells.saturating_add(by);
-        if self.cells > MOST_CELLS {
-            return Err("the lists and texts it makes are too long: make fewer at once".into());
-        }
+        self.room().holds(by)?;
+        self.cells += by;
         Ok(())
     }
 
     /// `value`, just made, with what it took counted.
     fn made(&mut self, value: Value) -> Going<Value> {
-        self.grow(value.made())?;
+        self.made_of(value, 0)
+    }
+
+    /// The same, of which `counted` was counted while it was made.
+    fn made_of(&mut self, value: Value, counted: usize) -> Going<Value> {
+        self.grow(value.made().saturating_sub(counted))?;
         Ok(value)
+    }
+
+    /// `value`, copied from where it stays: a short one as often as it likes,
+    /// and a long one counted, for what is made of the copies adds up.
+    fn read(&mut self, value: Value) -> Going<Value> {
+        let cells = value.cells();
+        if cells > SMALL {
+            self.grow(cells)?;
+        }
+        Ok(value)
+    }
+
+    /// What the host answers, the time it takes for that left out.
+    fn asked<T>(&mut self, ask: impl FnOnce(&mut dyn Host) -> T) -> T {
+        let since = Instant::now();
+        let answer = ask(&mut *self.host);
+        self.waited += since.elapsed();
+        answer
     }
 
     // --- values -------------------------------------------------------------
@@ -350,19 +402,22 @@ impl<'a> Machine<'a> {
             .ok_or_else(|| Halt::Wrong(format!("a number is wanted, not {}", v.kind())))
     }
 
-    /// What is in a list or a tuple as it is written.
-    fn values(&mut self, xs: &[Expr]) -> Going<Vec<Value>> {
-        let mut values = Vec::new();
+    /// What is in a list or a tuple as it is written, and how much of that is
+    /// counted.
+    fn values(&mut self, xs: &[Expr]) -> Going<(Vec<Value>, usize)> {
+        let (mut values, mut counted) = (Vec::new(), 0);
         for x in xs {
             match x {
                 Expr::Spread(e) => {
                     let of = self.value(e)?;
+                    self.grow(of.apart())?;
+                    counted += of.apart();
                     values.extend(spread(&of)?);
                 }
                 x => values.push(self.value(x)?),
             }
         }
-        Ok(values)
+        Ok((values, counted))
     }
 
     /// The longer of its branches are functions of their own: all in one, every
@@ -372,16 +427,16 @@ impl<'a> Machine<'a> {
             Expr::None => Ok(Value::None),
             Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Number(x, _) => Ok(Value::Number(*x)),
-            Expr::Text(t) => Ok(Value::Text(t.clone())),
+            Expr::Text(t) => self.read(Value::Text(t.clone())),
             Expr::Name(name) => self.named(name),
             Expr::Format(parts) => self.format(parts),
             Expr::Tuple(xs) => {
-                let xs = self.values(xs)?;
-                self.made(Value::Tuple(xs))
+                let (xs, counted) = self.values(xs)?;
+                self.made_of(Value::Tuple(xs), counted)
             }
             Expr::List(xs) => {
-                let xs = self.values(xs)?;
-                self.made(Value::list(xs))
+                let (xs, counted) = self.values(xs)?;
+                self.made_of(Value::list(xs), counted)
             }
             Expr::Dict(pairs) => self.dict(pairs),
             Expr::Each(key, make, clauses) => self.each(key.as_deref(), make, clauses),
@@ -407,13 +462,12 @@ impl<'a> Machine<'a> {
             }
             Expr::Binary(op, a, b) => {
                 let (a, b) = (self.value(a)?, self.value(b)?);
-                let made = combine(*op, a, b)?;
-                self.made(made)
+                self.combined(*op, a, b)
             }
             Expr::Compare(first, rest) => self.compare(first, rest),
             Expr::At(base, index) => {
                 let (base, index) = (self.value(base)?, self.value(index)?);
-                Ok(element(&base, &index)?)
+                self.read(element(&base, &index)?)
             }
             Expr::Slice(base, bounds) => self.slice(base, bounds),
             Expr::Member(base, name) => self.member(base, name),
@@ -424,11 +478,8 @@ impl<'a> Machine<'a> {
 
     fn named(&mut self, name: &str) -> Going<Value> {
         if let Some(value) = self.look(name) {
-            let (value, cells) = (value.clone(), value.cells());
-            if cells > SMALL {
-                self.grow(cells)?;
-            }
-            return Ok(value);
+            let value = value.clone();
+            return self.read(value);
         }
         if let Some(x) = constant(name) {
             return Ok(Value::Number(x));
@@ -444,7 +495,10 @@ impl<'a> Machine<'a> {
         for part in parts {
             match part {
                 Part::Text(t) => text.push_str(t),
-                Part::Value(e, spec) => text.push_str(&self.value(e)?.formatted(spec)?),
+                Part::Value(e, spec) => {
+                    text.push_str(&self.value(e)?.formatted(spec)?);
+                    self.room().holds_text(text.len())?;
+                }
             }
         }
         self.made(Value::Text(text))
@@ -454,7 +508,7 @@ impl<'a> Machine<'a> {
         let mut held = Vec::new();
         for (key, value) in pairs {
             let (key, value) = (self.value(key)?, self.value(value)?);
-            put(&mut held, key, value);
+            put(&mut held, key, value)?;
         }
         self.made(Value::Dict(held.into()))
     }
@@ -473,7 +527,7 @@ impl<'a> Machine<'a> {
         let mut left = self.value(first)?;
         for (test, right) in rest {
             let right = self.value(right)?;
-            if !passes(*test, &left, &right)? {
+            if !passes(*test, &left, &right, self.room())? {
                 return Ok(Value::Bool(false));
             }
             left = right;
@@ -553,7 +607,7 @@ impl<'a> Machine<'a> {
             let value = self.value(make)?;
             self.grow(value.cells())?;
             match key {
-                Some(key) => put(into, key, value),
+                Some(key) => put(into, key, value)?,
                 None => into.push(value),
             }
             return Ok(());
@@ -589,8 +643,14 @@ impl<'a> Machine<'a> {
             Expr::Member(base, name) => {
                 let base = self.value(base)?;
                 let (places, named) = self.arguments(args)?;
-                self.grow(places.iter().map(Value::cells).sum())?;
-                let made = builtins::method(&base, name, places, &named)?;
+                // What it is given it may keep: a list as it is, or all that is
+                // in it.
+                let kept = |v: &Value| match name.as_str() {
+                    "extend" | "update" => v.apart(),
+                    _ => v.cells(),
+                };
+                self.grow(places.iter().map(kept).fold(0, usize::saturating_add))?;
+                let made = builtins::method(&base, name, places, &named, self.room())?;
                 self.made(made)
             }
             _ => Err("only a def, a function or an operator can be called".into()),
@@ -605,8 +665,14 @@ impl<'a> Machine<'a> {
             match &a.how {
                 How::Place => places.push(value),
                 How::Name(name) => named.push((name.clone(), value)),
-                How::Places => places.extend(spread(&value)?),
-                How::Names => named.extend(by_name(&value)?),
+                How::Places => {
+                    self.grow(value.apart())?;
+                    places.extend(spread(&value)?);
+                }
+                How::Names => {
+                    self.grow(value.made())?;
+                    named.extend(by_name(&value)?);
+                }
             }
         }
         Ok((places, named))
@@ -614,7 +680,7 @@ impl<'a> Machine<'a> {
 
     /// One operator line, as it would have been written out by hand.
     fn operator(&mut self, id: &str, args: &[Argument]) -> Going<Value> {
-        let at = self.line;
+        let (at, before) = (self.line, self.cells);
         let mut parts = Vec::new();
         for a in args {
             match &a.how {
@@ -624,9 +690,11 @@ impl<'a> Machine<'a> {
                     }
                 }
                 How::Names => {
-                    for (name, value) in by_name(&self.value(&a.value)?)? {
+                    let all = self.value(&a.value)?;
+                    self.grow(all.made())?;
+                    for (name, value) in by_name(&all)? {
                         if !matches!(value, Value::None) {
-                            parts.push(format!("{name}={}", value.script()?));
+                            parts.push(format!("{name}={}", self.written(&value)?));
                         }
                     }
                 }
@@ -640,7 +708,19 @@ impl<'a> Machine<'a> {
             return Err(too_many_lines());
         }
         let line = format!("kreate.ops.{id}({})", parts.join(", "));
-        self.host.line(at, &line).map_err(|_| Halt::Stopped)
+        // The history keeps it, and the console. What its values took has been
+        // counted.
+        let counted = self.cells - before;
+        self.grow((line.len() / LETTERS).saturating_sub(counted))?;
+        self.asked(|host| host.line(at, &line))
+            .map_err(|_| Halt::Stopped)
+    }
+
+    /// A value worked out, as a line has it.
+    fn written(&mut self, value: &Value) -> Going<String> {
+        let text = value.script()?;
+        self.grow(text.len() / LETTERS)?;
+        Ok(text)
     }
 
     /// A parameter's value as the line has it: a plain one as it was written,
@@ -657,7 +737,7 @@ impl<'a> Machine<'a> {
             _ => {
                 return Ok(match self.value(e)? {
                     Value::None => None,
-                    value => Some(value.script()?),
+                    value => Some(self.written(&value)?),
                 });
             }
         };
@@ -694,7 +774,7 @@ impl<'a> Machine<'a> {
             if !frame.names.contains_key(name) {
                 let default = default.clone();
                 let value = default.ok_or_else(|| format!("{} needs `{name}`", f.name))?;
-                frame.names.insert(name.clone(), value);
+                frame.names.insert(name.clone(), self.read(value)?);
             }
         }
         let line = self.line;
@@ -717,17 +797,20 @@ impl<'a> Machine<'a> {
             if !named.is_empty() {
                 return Err(format!("{name} takes a name alone: {name}(\"Cube\")").into());
             }
-            let answer = self.host.ask(name, &places)?;
+            let answer = self.asked(|host| host.ask(name, &places))?;
             return self.made(answer);
         }
         if name == "print" {
-            let text: Vec<String> = places.iter().map(Value::display).collect();
-            self.host.say(self.line, &text.join(" "));
+            let text = builtins::joined(&places, " ", self.room())?;
+            // Kept as a line is, for whoever reads what the script did.
+            self.grow(1 + text.len() / LETTERS)?;
+            let at = self.line;
+            self.asked(|host| host.say(at, &text));
             return Ok(Value::None);
         }
         let made = match self.random(name, &places)? {
             Some(value) => value,
-            None => builtins::call(name, places, named)?,
+            None => builtins::call(name, places, named, self.room())?,
         };
         self.made(made)
     }
@@ -770,12 +853,17 @@ impl<'a> Machine<'a> {
                 Value::Number(middle + spread * r * (std::f64::consts::TAU * self.chance()).cos())
             }
             ("choice", [from], _) => {
-                let items = from.items().filter(|i| !i.is_empty());
-                let mut items = items.ok_or("choice takes a list with something in it")?;
-                let at = self.pick(items.len());
-                items.swap_remove(at)
+                let count = from.count().filter(|n| *n > 0);
+                let count = count.ok_or("choice takes a list with something in it")?;
+                let at = self.pick(count);
+                match from {
+                    // One of its keys.
+                    Value::Dict(pairs) => pairs.get()[2 * at].clone(),
+                    _ => element(from, &Value::Number(at as f64))?,
+                }
             }
             ("sample", [from, _], _) => {
+                self.room().holds(from.apart())?;
                 let mut items = from.items().ok_or("sample takes a list and a number")?;
                 let wanted = args[1].number().unwrap_or(0.0).max(0.0) as usize;
                 let mut out = Vec::new();
@@ -896,8 +984,10 @@ fn place(into: &Value, index: Value, value: Value) -> Result<(), String> {
             std::mem::replace(&mut xs[at], value)
         }
         Value::Dict(pairs) => {
+            index.is_key()?;
+            let at = find(&pairs.get(), &index);
             let mut pairs = pairs.change();
-            match find(&pairs, &index) {
+            match at {
                 Some(at) => std::mem::replace(&mut pairs[at], value),
                 None => {
                     pairs.extend([index, value]);
@@ -916,10 +1006,10 @@ fn place(into: &Value, index: Value, value: Value) -> Result<(), String> {
 }
 
 fn slice(from: &Value, bounds: [Option<f64>; 3]) -> Result<Value, String> {
-    let items = from
-        .items()
+    let count = from
+        .count()
         .ok_or_else(|| format!("{} has no places in it", from.kind()))?;
-    let count = items.len() as f64;
+    let count = count as f64;
     let step = bounds[2].unwrap_or(1.0);
     if step == 0.0 || step != step.trunc() {
         return Err("a slice's step is a whole number, and not zero".into());
@@ -936,29 +1026,37 @@ fn slice(from: &Value, bounds: [Option<f64>; 3]) -> Result<Value, String> {
     // Backwards, from the last down to the first and with it.
     let (first, last) = if backwards { (high, low) } else { (low, high) };
     let (mut at, end) = (bound(bounds[0], first), bound(bounds[1], last));
-    let mut out = Vec::new();
+    // Which of them, and only those copied: a long list is taken apart three
+    // things at a time.
+    let mut places: Vec<usize> = Vec::new();
     while (backwards && at > end) || (!backwards && at < end) {
         // A bound that is no whole number is as good as the one below it.
-        out.push(items[at as usize].clone());
+        places.push(at as usize);
         at += step;
     }
+    let of = |xs: &[Value]| -> Vec<Value> { places.iter().map(|i| xs[*i].clone()).collect() };
     Ok(match from {
-        Value::Text(_) => Value::Text(out.iter().filter_map(Value::text).collect()),
-        Value::Vector(_) => Value::Vector(out.iter().filter_map(Value::number).collect()),
-        Value::Tuple(_) => Value::Tuple(out),
-        _ => Value::list(out),
+        Value::Text(t) => {
+            let letters: Vec<char> = t.chars().collect();
+            Value::Text(places.iter().map(|i| letters[*i]).collect())
+        }
+        Value::Vector(xs) => Value::Vector(places.iter().map(|i| xs[*i]).collect()),
+        Value::Tuple(xs) => Value::Tuple(of(xs)),
+        Value::List(xs) => Value::list(of(&xs.get())),
+        _ => Value::list(of(&from.items().unwrap_or_default())),
     })
 }
 
-fn passes(test: Test, a: &Value, b: &Value) -> Result<bool, String> {
+fn passes(test: Test, a: &Value, b: &Value, room: Room) -> Result<bool, String> {
     let inside = || -> Result<bool, String> {
-        if let (Value::Text(all), Some(part)) = (b, a.text()) {
-            return Ok(all.contains(part));
-        }
-        let items = b
-            .items()
-            .ok_or_else(|| format!("nothing can be in {}", b.kind()))?;
-        Ok(items.iter().any(|x| x.same(a)))
+        Ok(match b {
+            Value::Text(all) => a.text().is_some_and(|part| all.contains(part)),
+            Value::Vector(xs) => a.number().is_some_and(|x| xs.contains(&x)),
+            Value::Tuple(xs) => first(xs, a, room)?.is_some(),
+            Value::List(xs) => first(&xs.get(), a, room)?.is_some(),
+            Value::Dict(pairs) => find(&pairs.get(), a).is_some(),
+            _ => return Err(format!("nothing can be in {}", b.kind())),
+        })
     };
     let ordered = |wanted: &[Ordering]| -> Result<bool, String> {
         a.order(b)
@@ -977,8 +1075,9 @@ fn passes(test: Test, a: &Value, b: &Value) -> Result<bool, String> {
     }
 }
 
-/// `a op b`, for numbers, vectors, texts and lists.
-pub(super) fn combine(op: Op, a: Value, b: Value) -> Result<Value, String> {
+/// `a op b`, for numbers, vectors, texts and lists, where there is room for
+/// what it comes to.
+pub(super) fn combine(op: Op, a: Value, b: Value, room: Room) -> Result<Value, String> {
     if let (Some(x), Some(y)) = (a.number(), b.number()) {
         return arithmetic(op, x, y).map(Value::Number);
     }
@@ -990,13 +1089,15 @@ pub(super) fn combine(op: Op, a: Value, b: Value) -> Result<Value, String> {
     let (kinds, times) = ((a.kind(), b.kind()), a.number().or(b.number()));
     match (op, a, b) {
         // `"Leg_%02d" % i`.
-        (Op::Rem, Value::Text(t), with) => builtins::percent(&t, with).map(Value::Text),
+        (Op::Rem, Value::Text(t), with) => builtins::percent(&t, with, room).map(Value::Text),
         // Any one text makes all of it one: `"Bolt_" + i`.
         (Op::Add, Value::Text(a), b) => Ok(Value::Text(a + &b.display())),
         (Op::Add, a, Value::Text(b)) => Ok(Value::Text(a.display() + &b)),
         (Op::Add, Value::List(a), Value::List(b)) => {
-            let mut all = a.get().clone();
-            all.extend(b.get().iter().cloned());
+            room.holds(a.copied().saturating_add(b.copied()))?;
+            let more = b.taken();
+            let mut all = a.taken();
+            all.extend(more);
             Ok(Value::list(all))
         }
         (Op::Add, Value::Tuple(mut a), Value::Tuple(b)) => {
@@ -1004,14 +1105,19 @@ pub(super) fn combine(op: Op, a: Value, b: Value) -> Result<Value, String> {
             Ok(Value::Tuple(a))
         }
         (Op::Mul, Value::List(xs), _) | (Op::Mul, _, Value::List(xs)) if times.is_some() => {
+            // By all that is in it, and not by how many things: each time is a
+            // copy of each of them.
+            let n = repeats(times);
+            room.holds(n.saturating_mul(xs.made()))?;
             let xs = xs.get();
-            let n = repeats(times, xs.len())?;
             Ok(Value::list(
                 xs.iter().cycle().take(n * xs.len()).cloned().collect(),
             ))
         }
         (Op::Mul, Value::Text(t), _) | (Op::Mul, _, Value::Text(t)) if times.is_some() => {
-            Ok(Value::Text(t.repeat(repeats(times, t.len())?)))
+            let n = repeats(times);
+            room.holds_text(n.saturating_mul(t.len()))?;
+            Ok(Value::Text(t.repeat(n)))
         }
         // What a tuple times a number is in Python, nobody laying out a scene
         // means.
@@ -1028,13 +1134,9 @@ pub(super) fn combine(op: Op, a: Value, b: Value) -> Result<Value, String> {
     }
 }
 
-/// How often a text or a list so long is repeated.
-fn repeats(times: Option<f64>, long: usize) -> Result<usize, String> {
-    let n = times.unwrap_or(0.0).max(0.0) as usize;
-    match n.saturating_mul(long) > MOST_CELLS / 5 {
-        true => Err("that many of them is too long".into()),
-        false => Ok(n),
-    }
+/// How often a text or a list times a number is repeated.
+fn repeats(times: Option<f64>) -> usize {
+    times.unwrap_or(0.0).max(0.0) as usize
 }
 
 /// `a op b` with a vector in it: number by number with as many others, or each

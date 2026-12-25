@@ -587,6 +587,53 @@ fn a_script_cannot_take_the_application_with_it() {
     says("a = [1]\nfor i in range(100): a = a + a".into(), "too long");
     says("a = 'x' * 1000000000".into(), "too long");
     says("a = (1,)\nwhile True: a = (a,)".into(), "too long");
+    // Told before it is made: each of these is larger than any memory, or
+    // doubles until it is.
+    let t = "t = 'x' * 1000000\nxs = list(range(1000))\n";
+    for far_too_much in [
+        "[t] * 100000",
+        "t.join([''] * 100000)",
+        "t.replace('x', t)",
+        "('{0}' * 100000).format(t)",
+        "('%1000s' * 100000) % tuple([1] * 100000)",
+        "sum([xs] * 100000, [])",
+        "sum(['x' * 500] * 10000 * 9, '')",
+        "list(zip(*[xs] * 100000))",
+        "max(*[*xs, *xs] * 1000, *[t] * 1000)",
+        "list(t * 9)",
+        "(t * 9).split('x')",
+        "str([t] * 1000) + str([t] * 1000)",
+    ] {
+        says(format!("{t}a = {far_too_much}"), "too long");
+    }
+    for doubles in [
+        "xs.extend(xs)",
+        "xs += xs",
+        "xs = [*xs, *xs]",
+        "xs = xs + xs",
+        "t = f'{t}{t}'",
+        "t = '%s%s' % (t, t)",
+        "t = t.replace('x', 'xx')",
+        "a = b = c = t",
+        "print(t)",
+        "kreate.ops.a(v=t)",
+        "xs.append(('y' * 9000, [t]))",
+    ] {
+        let source = format!("{t}for i in range(1000): {doubles}");
+        says(source, "too long");
+    }
+    // Written out in the script, and so never made: kept all the same.
+    let long = "y".repeat(10_000);
+    says(
+        format!("xs = [0] * 100000\nfor i in range(100000): xs[i] = '{long}'"),
+        "too long",
+    );
+    says(
+        format!(
+            "xs = []\ndef f(i, t='{long}'):\n    xs.append((i, t))\nfor i in range(100000): f(i)"
+        ),
+        "too long",
+    );
     says(
         "for i in range(5001): kreate.ops.a()".into(),
         "more than 5000 lines",
@@ -601,7 +648,8 @@ fn a_script_cannot_take_the_application_with_it() {
             "a = []\na.append(a)\nb = []\nfor i in range(60000): b = [b]",
             "a => [...]
              b => [...]
-             a == b, a in [1] => False False",
+             a == b, a in [1] => False False
+             a == a, a in [1, a], [a].index(a) => True True 0",
         );
         let deep =
             "c = []\nroot = c\nfor i in range(60000):\n    d = []\n    c.append((d,))\n    c = d";
@@ -623,6 +671,122 @@ def tree(n):
 tree(7)";
         assert_eq!(lines(s).len(), 254);
     });
+}
+
+/// One step can go through as much as a script may make, and is stopped too.
+#[test]
+fn no_step_takes_longer_than_there_is_time() {
+    use super::value::{first, Room};
+    use std::time::{Duration, Instant};
+    let long_ago = Instant::now().checked_sub(Duration::from_secs(60));
+    let long_ago = long_ago.expect("the machine has been on for a minute");
+    let (over, going) = (Room::new(9999, long_ago), Room::new(9999, Instant::now()));
+    let xs: Vec<Value> = (0..100).map(|i| Value::Number(f64::from(i))).collect();
+    let (list, wanted) = (Value::list(xs.clone()), Value::Number(99.0));
+    assert_eq!(first(&xs, &wanted, going), Ok(Some(99)));
+    assert!(first(&xs, &wanted, over).is_err());
+    let call = |name: &str, room| builtins::call(name, vec![list.clone()], Vec::new(), room);
+    for name in ["set", "max", "min"] {
+        assert!(call(name, going).is_ok(), "{name}");
+        let why = call(name, over).unwrap_err();
+        assert!(why.contains("worked out for 20 seconds"), "{name}: {why}");
+    }
+    let count = |room| builtins::method(&list, "count", vec![wanted.clone()], &[], room);
+    assert_eq!(count(going), Ok(Value::Number(1.0)));
+    assert!(count(over).is_err());
+}
+
+/// What is taken from a list is copied, and nothing else of it: the answers
+/// are those Python has.
+#[test]
+fn parts_of_lists_and_texts_are_what_they_are_in_python() {
+    prints(
+        "xs = [1, 2, 3, 4]\nd = {'a': 1, 'b': [2]}\ns = 'a,b,c'",
+        "'abcdef'[1:4], 'abcdef'[::-1], 'abcdef'[-2:], 'äöü'[1] => bcd fedcba ef ö
+         xs[1:3], (1, 2, 3)[::2], vec(1, 2, 3)[:2], xs[::-2] => [2, 3] (1, 3) (1, 2) [4, 2]
+         xs[9:], [''[1:], 'abc'[2:1]] => [] [\"\", \"\"]
+         2 in (1, 2), 'bc' in 'abc', 3 in vec(1, 2), 'a' in d => True True False True
+         [1] in [[1], 2], (1, 2) in [[1, 2]], [2] in d.values() => True False True
+         s.split(','), s.split(',', 1), s.split(',', 0) => [\"a\", \"b\", \"c\"] [\"a\", \"b,c\"] [\"a,b,c\"]
+         ' a  b '.split(), 'a\\nb'.splitlines(), ''.split() => [\"a\", \"b\"] [\"a\", \"b\"] []
+         [','.join([])], '-'.join(s), '-'.join([1, 'b']) => [\"\"] a-,-b-,-c 1-b
+         s.replace(',', ''), s.replace(',', '--'), s.replace('x', 'y') => abc a--b--c a,b,c
+         sorted([(2, 'b'), (1, 'z'), (2, 'a'), (2,)]) => [(1, \"z\"), (2,), (2, \"a\"), (2, \"b\")]
+         sorted([[2, [1]], [2, [0, 5]], vec(1, 9)]) => [(1, 9), [2, [0, 5]], [2, [1]]]
+         min((3, 'a'), (3, 'B')), max([[1, 2], [1, 3]]), min([], default=7) => (3, \"B\") [1, 3] 7
+         sum([[1], [2, 3]], []), sum(['a', 'b'], ''), sum([]) => [1, 2, 3] ab 0
+         sum([vec(1, 2), vec(3, 4)]), sum([1, 2], start=10) => (4, 6) 13
+         list(zip(xs, 'ab')), list(enumerate('ab', 1)) => [(1, \"a\"), (2, \"b\")] [(1, \"a\"), (2, \"b\")]
+         dict([('x', 1), ('y', 2)]), dict({'x': 1}, x=3) => {\"x\": 1, \"y\": 2} {\"x\": 3}
+         [*xs[:2], *'ab', *(5,)], max(*xs, 9) => [1, 2, \"a\", \"b\", 5] 9",
+    );
+    let s = "\
+import random
+a = [1]
+b = a
+a += 'xy'
+a += (2, 3)
+b.extend(b)
+t = 'p'
+t += 'q'
+t += 1
+u = (1,)
+u += (2,)
+d = {'k': 1}
+d.update(d)
+d.update({'j': 2}, )
+d.update([('i', 3)])
+print(a is b, a, t, u, d)
+print(random.choice('zzz'), random.choice({'k': 1}), random.choice((4, 4)))
+print(sorted(random.sample('abc', 3)), len(random.sample([1, 2, 3], 2)))";
+    let s = s.replace("a is b", "a == b");
+    let (scene, done) = run(&s);
+    done.unwrap();
+    assert_eq!(
+        scene.said,
+        [
+            "True [1, \"x\", \"y\", 2, 3, 1, \"x\", \"y\", 2, 3] pq1 (1, 2) {\"k\": 1, \"j\": 2, \"i\": 3}",
+            "z k 4",
+            "[\"a\", \"b\", \"c\"] 2",
+        ]
+    );
+}
+
+/// A dict that is its own key would be looked through while it is changed.
+#[test]
+fn a_list_is_no_key_and_may_hold_itself() {
+    for source in [
+        "d = {}\nd[d] = 1",
+        "d = {'a': 1}\nd.setdefault(d, 1)",
+        "d = {'a': 1}\nd.update({(1, [2]): 3})",
+        "d = {[1]: 2}",
+        "d = dict([([1], 2)])",
+        "d = {x: 1 for x in [[1], [2]]}",
+    ] {
+        let why = wrong(source);
+        assert!(why.contains("cannot be the key"), "{source}: {why}");
+    }
+    let s = "\
+d = {'a': 1}
+d['b'] = d
+print(d.pop(d, 5), d.get(d, 6), d in d, d in d.values(), d.setdefault('a', 9))
+d.update(d)
+d.update([('c', d)])
+del_ = d.pop('b')
+print(len(d), del_ == d)
+xs = [3, 1]
+xs.sort()
+xs.append(xs)
+print(xs.index(xs), xs.count(xs), xs in xs)
+xs.remove(xs)
+xs.add(xs)
+xs.add(xs)
+print(len(xs))";
+    let (scene, done) = run(s);
+    done.unwrap();
+    assert_eq!(scene.said, ["5 6 False True 1", "2 True", "2 1 True", "3"]);
+    let why = wrong("xs = [1]\nxs.append(xs)\nxs.sort()");
+    assert!(why.contains("cannot be sorted"), "{why}");
 }
 
 fn checked(source: &str) -> Vec<String> {

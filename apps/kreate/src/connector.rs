@@ -6,6 +6,7 @@
 
 use super::*;
 use kreate_math::DAffine3;
+use kreate_ops::ops::anim::NlaStripParams;
 use kreate_ops::program::Value as Called;
 use kreate_ops::script::{fits, objects_called};
 use kreate_reflect::OpParams as _;
@@ -35,8 +36,19 @@ impl App {
         let Some(bridge) = self.bridge.as_ref() else {
             return;
         };
-        for request in bridge.pending() {
+        for mut request in bridge.pending() {
             self.leave_ai_preview();
+            // Whether the person said yes is known here, and not from whoever
+            // asks.
+            if let Some(params) = request.params.as_object_mut() {
+                params.remove("approved");
+            }
+            if let Some(held) = self.held_for_approval(&request.method, &request.params) {
+                let since = self.news_for_assistant();
+                self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
+                finish_bridge_request(request, since, held);
+                continue;
+            }
             // A search may wait on a slow source and on pictures: answered
             // from a thread of its own, the window going on meanwhile.
             // A height map takes Z-Image some seconds: answered from a
@@ -96,6 +108,10 @@ impl App {
                     finish_bridge_request(request, since, Err("`path` is required".into()));
                     continue;
                 };
+                if let Err(why) = self.may_write(std::path::Path::new(&path)) {
+                    finish_bridge_request(request, since, Err(why));
+                    continue;
+                }
                 let number = |key: &str, default: u64| {
                     request
                         .params
@@ -136,27 +152,8 @@ impl App {
             if request.method == "add_asset" {
                 match self.prepare_add_asset(&request.params) {
                     Ok(asked) => {
-                        let folders = self.ui.asset_folders.clone();
-                        let tx = self.resolved_assets.0.clone();
-                        let wake = self.import_wake.clone();
                         self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
-                        std::thread::spawn(move || {
-                            let entry = kreate::assets::find_now(
-                                asked.source,
-                                asked.kind,
-                                &folders,
-                                &asked.id,
-                            );
-                            let _ = tx.send(ResolvedAsset {
-                                request,
-                                since,
-                                asked,
-                                entry,
-                            });
-                            if let Some(wake) = wake {
-                                wake();
-                            }
-                        });
+                        self.look_up_asset(asked, Some((request, since)));
                     }
                     Err(e) => finish_bridge_request(request, since, Err(e)),
                 }
@@ -233,6 +230,29 @@ impl App {
         }
     }
 
+    /// Looks up what `asked` names, on a thread of its own, to be fetched when
+    /// it is found: see `serve_resolved_assets`.
+    pub(super) fn look_up_asset(
+        &self,
+        asked: AssetAsked,
+        reply: Option<(kreate::bridge::Request, Option<serde_json::Value>)>,
+    ) {
+        let folders = self.ui.asset_folders.clone();
+        let tx = self.resolved_assets.0.clone();
+        let wake = self.import_wake.clone();
+        std::thread::spawn(move || {
+            let entry = kreate::assets::find_now(asked.source, asked.kind, &folders, &asked.id);
+            let _ = tx.send(ResolvedAsset {
+                reply,
+                asked,
+                entry,
+            });
+            if let Some(wake) = wake {
+                wake();
+            }
+        });
+    }
+
     /// Completes background HTTP lookups spawned for bridge `"add_asset"` calls.
     pub(super) fn serve_resolved_assets(&mut self) {
         let mut arrived = Vec::new();
@@ -243,20 +263,26 @@ impl App {
             return;
         }
         for item in arrived {
-            let entry = match item.entry {
-                Ok(entry) => entry,
-                Err(why) => {
-                    finish_bridge_request(item.request, item.since, Err(why));
-                    continue;
-                }
-            };
             let mut asked = item.asked;
-            if asked.waiting {
-                asked.wish.reply = Some((item.request, item.since));
-                self.fetch_asset(entry, asked.resolution, asked.wish);
-            } else {
-                let told = self.fetch_asset(entry, asked.resolution, asked.wish);
-                finish_bridge_request(item.request, item.since, Ok(told));
+            match (item.entry, item.reply) {
+                (Err(why), Some((request, since))) => {
+                    finish_bridge_request(request, since, Err(why));
+                }
+                // The person pressed Apply for it, and looks for it to come.
+                (Err(why), None) => {
+                    self.note_in_chat(why.clone());
+                    self.tell(asked.wish, Err(why));
+                }
+                (Ok(entry), Some(reply)) if asked.waiting => {
+                    asked.wish.reply = Some(reply);
+                    self.fetch_asset(entry, asked.resolution, asked.wish);
+                }
+                (Ok(entry), reply) => {
+                    let told = self.fetch_asset(entry, asked.resolution, asked.wish);
+                    if let Some((request, since)) = reply {
+                        finish_bridge_request(request, since, Ok(told));
+                    }
+                }
             }
         }
         if let Some(w) = &self.window {
@@ -311,27 +337,7 @@ impl App {
             // settings kept, which a script line naming only `mute` would
             // reset.
             "timeline" => {
-                if let (Some(object), Some(strip)) =
-                    (text("object"), params.get("strip").and_then(|v| v.as_u64()))
-                {
-                    let mute = params
-                        .get("mute")
-                        .and_then(|v| v.as_bool())
-                        .ok_or("`mute` says whether the strip is switched off")?;
-                    let id = self
-                        .doc
-                        .objects()
-                        .find(|(_, o)| o.name == object)
-                        .map(|(id, _)| id)
-                        .ok_or_else(|| format!("no object called `{object}`"))?;
-                    let current = self
-                        .doc
-                        .object(id)
-                        .and_then(|o| o.nla.get(strip as usize))
-                        .map(|s| kreate_ops::ops::anim::nla_strip_params(strip as usize, s))
-                        .ok_or_else(|| format!("`{object}` has no strip {strip}"))?;
-                    let mut changed = current;
-                    changed.mute = mute;
+                if let Some((id, changed)) = self.strip_asked(params)? {
                     self.doc.selection.clear();
                     self.doc.selection.add(id);
                     self.doc.selection.active = Some(id);
@@ -424,11 +430,7 @@ impl App {
             }
             "render_status" => Ok(self.render_status()),
             "undo" | "redo" => {
-                let steps = params
-                    .get("steps")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(1)
-                    .clamp(1, 1000);
+                let steps = steps_of(params);
                 for _ in 0..steps {
                     if method == "undo" {
                         self.undo();
@@ -444,13 +446,7 @@ impl App {
             // The studio the views and renders are lit and backed by.
             "environment" => {
                 use kreate_render::studio::Preset;
-                if let Some(name) = text("name") {
-                    let room = Preset::from_name(&name).ok_or_else(|| {
-                        format!(
-                            "no environment {name:?}; one of {}",
-                            Preset::ALL.map(|p| p.name()).join(", ")
-                        )
-                    })?;
+                if let Some(room) = studio_asked(params)? {
                     kreate::shell::choose_environment(&mut self.ui, room);
                 }
                 Ok(json!({
@@ -480,19 +476,7 @@ impl App {
             }
             // A model made by AI, added when it arrives — as an asset is.
             "generate" => {
-                let request = match (text("prompt"), text("image")) {
-                    (Some(words), _) if !words.trim().is_empty() => {
-                        kreate::generate::Request::Text(words)
-                    }
-                    (_, Some(path)) => {
-                        let path = std::path::PathBuf::from(path);
-                        if !path.is_file() {
-                            return Err(format!("no picture at {}", path.display()));
-                        }
-                        kreate::generate::Request::Image(path)
-                    }
-                    _ => return Err("give `prompt` (words) or `image` (a picture's path)".into()),
-                };
+                let request = Self::prepare_generate(params)?;
                 if self.ui.asset_generating {
                     return Err("a model is being made already; one at a time".into());
                 }
@@ -511,6 +495,12 @@ impl App {
             }
             "open" => {
                 let path = text("path").ok_or("`path` is required")?;
+                // The person is asked about this at File > Open; whoever asks
+                // from outside has to have asked them.
+                let known = params.get("discard_unsaved") == Some(&json!(true));
+                if !known && self.file.is_modified(&self.doc) && self.doc.object_count() > 0 {
+                    return Err("what is open has changes that are not saved, and opening another document loses them: save_file first, or ask the user and pass discard_unsaved=true".into());
+                }
                 self.load_from(std::path::Path::new(&path));
                 let said = self.ui.status.clone().unwrap_or_default();
                 if said.starts_with("cannot") {
@@ -528,14 +518,7 @@ impl App {
                 Ok(self.fetch_asset(entry, asked.resolution, asked.wish))
             }
             "save" => {
-                let path = match text("path") {
-                    Some(p) => std::path::PathBuf::from(p),
-                    None => self
-                        .file
-                        .path()
-                        .map(|p| p.to_path_buf())
-                        .ok_or("the document has never been saved; give a path")?,
-                };
+                let path = self.path_to_save(params)?;
                 self.save_to(path).map(|m| json!({ "message": m }))
             }
             "export" => {
@@ -585,6 +568,7 @@ impl App {
             .filter(|s| !s.is_empty())
             .ok_or("`out_path` is required")?;
         let out_path = std::path::PathBuf::from(out_path_str);
+        self.may_write(&out_path)?;
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -728,6 +712,7 @@ impl App {
             .filter(|s| !s.is_empty())
             .ok_or("`out_path` is required")?;
         let out_path = std::path::PathBuf::from(out_path_str);
+        self.may_write(&out_path)?;
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -980,7 +965,11 @@ impl App {
                 1 => std::path::PathBuf::from(path),
                 _ => numbered(std::path::Path::new(path), &called.join("-")),
             });
-            match self.capture_shot(size, file.as_deref()) {
+            let shot = match &file {
+                Some(file) => self.may_write(file),
+                None => Ok(()),
+            };
+            match shot.and_then(|()| self.capture_shot(size, file.as_deref())) {
                 Ok((w, h, png)) => {
                     let mut shot = json!({
                         "width": w,
@@ -1364,8 +1353,69 @@ impl App {
         }
     }
 
+    /// What a `generate` call wants made.
+    pub(super) fn prepare_generate(
+        params: &serde_json::Value,
+    ) -> Result<kreate::generate::Request, String> {
+        use kreate::generate::Request;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str());
+        match (text("prompt"), text("image")) {
+            (Some(words), _) if !words.trim().is_empty() => Ok(Request::Text(words.to_string())),
+            (_, Some(path)) => {
+                let path = std::path::PathBuf::from(path);
+                if !path.is_file() {
+                    return Err(format!("no picture at {}", path.display()));
+                }
+                Ok(Request::Image(path))
+            }
+            _ => Err("give `prompt` (words) or `image` (a picture's path)".into()),
+        }
+    }
+
+    /// The file a `save` call saves into: the document's own if it names none.
+    pub(super) fn path_to_save(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<std::path::PathBuf, String> {
+        let named = params.get("path").and_then(|v| v.as_str());
+        let path = named.map(std::path::PathBuf::from);
+        let own = || self.file.path().map(std::path::Path::to_path_buf);
+        let path = path.or_else(own);
+        let path = path.ok_or("the document has never been saved; give a path")?;
+        Ok(as_a_document(path))
+    }
+
+    /// The strip a `timeline` call switches on or off, with all it is set to:
+    /// a script line naming only `mute` would reset the rest.
+    pub(super) fn strip_asked(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<Option<(kreate_scene::ObjectId, NlaStripParams)>, String> {
+        let object = params.get("object").and_then(|v| v.as_str());
+        let strip = params.get("strip").and_then(|v| v.as_u64());
+        let (Some(object), Some(strip)) = (object, strip) else {
+            return Ok(None);
+        };
+        let mute = params
+            .get("mute")
+            .and_then(|v| v.as_bool())
+            .ok_or("`mute` says whether the strip is switched off")?;
+        let (id, o) = self
+            .doc
+            .objects()
+            .find(|(_, o)| o.name == object)
+            .ok_or_else(|| format!("no object called `{object}`"))?;
+        let mut strip = o
+            .nla
+            .get(strip as usize)
+            .map(|s| kreate_ops::ops::anim::nla_strip_params(strip as usize, s))
+            .ok_or_else(|| format!("`{object}` has no strip {strip}"))?;
+        strip.mute = mute;
+        Ok(Some((id, strip)))
+    }
+
     /// The file an `import` call names, and how what is in it is to land.
-    fn prepare_import(
+    pub(super) fn prepare_import(
         &self,
         params: &serde_json::Value,
     ) -> Result<(std::path::PathBuf, ImportWish), String> {
@@ -1385,7 +1435,10 @@ impl App {
         Ok((file, wish))
     }
 
-    fn prepare_add_asset(&self, params: &serde_json::Value) -> Result<AssetAsked, String> {
+    pub(super) fn prepare_add_asset(
+        &self,
+        params: &serde_json::Value,
+    ) -> Result<AssetAsked, String> {
         use kreate::assets::{Kind, Source};
         let text = |name: &str| {
             params
@@ -2422,12 +2475,18 @@ impl App {
             ("removed", "chat-change-removed"),
             ("changed", "chat-change-changed"),
         ] {
+            /// More than that is a number: a script may make a thousand.
+            const NAMED: usize = 12;
             let list = names(key);
             if !list.is_empty() {
+                let mut said = list[..list.len().min(NAMED)].join(", ");
+                if list.len() > NAMED {
+                    said.push_str(&format!(" +{}", list.len() - NAMED));
+                }
                 parts.push(self.ui.catalog.format(
                     label,
                     kreate_i18n::TextKind::Ui,
-                    &[("names", &list.join(", "))],
+                    &[("names", &said)],
                 ));
             }
         }
@@ -2517,7 +2576,7 @@ impl App {
 
     /// Shows the proposal in the viewport, tried again first if the document
     /// has changed since it was made.
-    fn show_ai_preview(&mut self) {
+    pub(super) fn show_ai_preview(&mut self) {
         let Some((before, _, _)) = &self.ai_preview_docs else {
             return;
         };
@@ -2547,58 +2606,29 @@ impl App {
             self.redraw.set(RedrawReason::SCENE_CHANGED);
         }
     }
+}
 
-    /// The assistant's change waiting in the chat: syncs live 3D Before/After
-    /// viewport preview, and applies or discards the proposal when decided.
-    pub(super) fn settle_ai_pending(&mut self) {
-        use kreate_ui::chat::{ChatMessage, ChatRole};
-        if self.ui.ai_pending_decision.is_none() {
-            let want = self.ui.ai_pending.as_ref().is_some_and(|p| p.previewing);
-            if want != self.ai_preview_shown() {
-                if want {
-                    self.show_ai_preview();
-                } else {
-                    self.leave_ai_preview();
-                }
-            }
-            return;
-        }
-        let Some(apply) = self.ui.ai_pending_decision.take() else {
-            return;
-        };
-        self.leave_ai_preview();
-        self.ai_preview_docs = None;
-        let Some(pending) = self.ui.ai_pending.take() else {
-            return;
-        };
-        let text = if apply {
-            let done = self.bridge_call(
-                "run",
-                &serde_json::json!({
-                    "script": pending.script,
-                    "atomic": pending.atomic,
-                    "approved": true,
-                }),
-            );
-            // The scene may have moved on since it was tried: what failed is
-            // said, not covered with "applied".
-            let failed = match done {
-                Err(why) => Some(why),
-                Ok(out) => out["lines"].as_array().and_then(|lines| {
-                    let line = lines.iter().find(|l| l["ok"] == false)?;
-                    Some(line["error"].as_str().unwrap_or_default().to_string())
-                }),
-            };
-            failed.unwrap_or_else(|| self.ui.catalog.get("chat-applied"))
-        } else {
-            self.ui.catalog.get("chat-discarded")
-        };
-        self.ui.chat_log.push(ChatMessage {
-            role: ChatRole::Note,
-            text,
-        });
-        self.redraw.set(RedrawReason::SCENE_CHANGED);
-    }
+/// How many steps an `undo` or a `redo` call means.
+pub(super) fn steps_of(params: &serde_json::Value) -> u64 {
+    let steps = params.get("steps").and_then(|v| v.as_u64());
+    steps.unwrap_or(1).clamp(1, 1000)
+}
+
+/// The studio an `environment` call changes to, if it names one.
+pub(super) fn studio_asked(
+    params: &serde_json::Value,
+) -> Result<Option<kreate_render::studio::Preset>, String> {
+    use kreate_render::studio::Preset;
+    let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
+    let room = Preset::from_name(name).ok_or_else(|| {
+        format!(
+            "no environment {name:?}; one of {}",
+            Preset::ALL.map(|p| p.name()).join(", ")
+        )
+    })?;
+    Ok(Some(room))
 }
 
 /// What changed between two snapshots, said briefly: objects added and

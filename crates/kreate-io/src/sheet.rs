@@ -1628,6 +1628,235 @@ pub fn flat_pattern(p: &kreate_mesh::mech::Plate, metres_per_unit: f64, unit: &s
     d
 }
 
+/// ISO 1101 / ASME Y14.5 material condition modifier inside a GD&T tolerance cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaterialCondition {
+    #[default]
+    None,
+    /// Maximum Material Condition (`(M)`).
+    Mmc,
+    /// Least Material Condition (`(L)`).
+    Lmc,
+}
+
+impl MaterialCondition {
+    pub fn suffix(self) -> &'static str {
+        match self {
+            MaterialCondition::None => "",
+            MaterialCondition::Mmc => " (M)",
+            MaterialCondition::Lmc => " (L)",
+        }
+    }
+}
+
+/// ISO 1101 / ASME Y14.5 geometric tolerancing characteristic symbol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GdtSymbol {
+    Flatness,
+    Perpendicularity,
+    Parallelism,
+    Concentricity,
+    Position,
+    Runout,
+    Cylindricity,
+    ProfileSurface,
+}
+
+impl GdtSymbol {
+    pub fn glyph(self) -> &'static str {
+        match self {
+            GdtSymbol::Flatness => "⏥",
+            GdtSymbol::Perpendicularity => "⊥",
+            GdtSymbol::Parallelism => "∥",
+            GdtSymbol::Concentricity => "◎",
+            GdtSymbol::Position => "⌖",
+            GdtSymbol::Runout => "↗",
+            GdtSymbol::Cylindricity => "⌭",
+            GdtSymbol::ProfileSurface => "⌓",
+        }
+    }
+}
+
+/// A position-independent GD&T specification that [`add_gdt_frames_on_front`]
+/// places cleanly beside the Front view with non-overlapping leader arrows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GdtCallout {
+    pub symbol: GdtSymbol,
+    pub tolerance: f64,
+    pub diameter: bool,
+    pub material_condition: MaterialCondition,
+    pub datums: Vec<String>,
+}
+
+/// One ISO 1101 / ASME Y14.5 GD&T feature control frame placed on a drawing
+/// sheet (coordinates in millimetres of paper).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GdtFrame {
+    pub symbol: GdtSymbol,
+    pub tolerance: f64,
+    /// Prefix tolerance with `⌀` (cylindrical tolerance zone).
+    pub diameter: bool,
+    /// Optional MMC/LMC material condition modifier.
+    pub material_condition: MaterialCondition,
+    /// Datum references (e.g. `["A", "B", "C"]`).
+    pub datums: Vec<String>,
+    /// Bottom-left corner of the frame in millimetres.
+    pub at_mm: [f64; 2],
+    /// Optional arrowhead target point in millimetres.
+    pub leader_to_mm: Option<[f64; 2]>,
+}
+
+/// Places a list of GD&T callouts stacked cleanly to the left of the Front view
+/// (or lower-left margin if no Front view box exists) with leader arrows
+/// pointing to distinct edges of the Front view.
+pub fn add_gdt_frames_on_front(sheet: &mut Sheet, callouts: &[GdtCallout]) {
+    if callouts.is_empty() {
+        return;
+    }
+    let front = sheet
+        .views
+        .iter()
+        .find(|(v, _, _)| *v == View::Front)
+        .map(|(_, lo, hi)| (*lo, *hi));
+    let spacing_y = 9.5;
+    for (idx, c) in callouts.iter().enumerate() {
+        let (at_mm, leader_to_mm) = if let Some((lo, hi)) = front {
+            let fy_t = (idx as f64 + 1.0) / (callouts.len() as f64 + 1.0);
+            let target = [lo.x, lo.y + (hi.y - lo.y) * fy_t];
+            let frame_x = (lo.x - 44.0).max(MARGIN_LEFT + 3.0);
+            let frame_y = (lo.y + idx as f64 * spacing_y).min(sheet.height_mm - MARGIN - 10.0);
+            ([frame_x, frame_y], Some(target))
+        } else {
+            (
+                [MARGIN_LEFT + 4.0, MARGIN + 8.0 + idx as f64 * spacing_y],
+                None,
+            )
+        };
+        add_gdt_frame(
+            &mut sheet.drawing,
+            &GdtFrame {
+                symbol: c.symbol,
+                tolerance: c.tolerance,
+                diameter: c.diameter,
+                material_condition: c.material_condition,
+                datums: c.datums.clone(),
+                at_mm,
+                leader_to_mm,
+            },
+        );
+    }
+}
+
+/// Draws a boxed GD&T feature control frame onto `drawing` (in paper metres).
+pub fn add_gdt_frame(drawing: &mut Drawing, frame: &GdtFrame) {
+    let layer = drawing
+        .layers
+        .iter()
+        .find(|l| l.name == "DIM")
+        .map(|l| l.id)
+        .unwrap_or_else(|| drawing.add_layer("DIM"));
+    let prev = drawing.current_layer;
+    drawing.current_layer = layer;
+
+    let h = 7.0 * 1e-3;
+    let x0 = frame.at_mm[0] * 1e-3;
+    let y0 = frame.at_mm[1] * 1e-3;
+    let base_tol = if frame.diameter {
+        format!("Ø{:.3}", frame.tolerance)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    } else {
+        format!("{:.3}", frame.tolerance)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    };
+    let tol_str = format!("{base_tol}{}", frame.material_condition.suffix());
+    let mut cells: Vec<(f64, String)> = vec![
+        (h, frame.symbol.glyph().to_string()),
+        (
+            (tol_str.chars().count().max(4) as f64) * 2.4 * 1e-3 + 3.0 * 1e-3,
+            tol_str,
+        ),
+    ];
+    for datum in &frame.datums {
+        cells.push((h, datum.clone()));
+    }
+    let total_w: f64 = cells.iter().map(|(w, _)| *w).sum();
+
+    // Outer rectangle
+    let rect = [
+        DVec2::new(x0, y0),
+        DVec2::new(x0 + total_w, y0),
+        DVec2::new(x0 + total_w, y0 + h),
+        DVec2::new(x0, y0 + h),
+    ];
+    for i in 0..4 {
+        drawing.add_curve(Curve2D::Line {
+            a: rect[i],
+            b: rect[(i + 1) % 4],
+        });
+    }
+    // Cell dividers + centred labels
+    let mut cx = x0;
+    for (idx, (w, label)) in cells.iter().enumerate() {
+        if idx > 0 {
+            drawing.add_curve(Curve2D::Line {
+                a: DVec2::new(cx, y0),
+                b: DVec2::new(cx, y0 + h),
+            });
+        }
+        drawing.add(EntityKind::Text(Text {
+            at: DVec2::new(cx + w * 0.5, y0 + h * 0.25),
+            height: 3.0 * 1e-3,
+            rotation: 0.0,
+            content: label.clone(),
+            align: TextAlign::Center,
+            font: String::new(),
+        }));
+        cx += w;
+    }
+
+    // Optional leader line + filled-style V-arrow pointing to target feature
+    if let Some([tx_mm, ty_mm]) = frame.leader_to_mm {
+        let target = DVec2::new(tx_mm * 1e-3, ty_mm * 1e-3);
+        let attach = if target.x < x0 + total_w * 0.5 {
+            DVec2::new(x0, y0 + h * 0.5)
+        } else {
+            DVec2::new(x0 + total_w, y0 + h * 0.5)
+        };
+        let shoulder = DVec2::new(
+            attach.x + if target.x < attach.x { -4.0e-3 } else { 4.0e-3 },
+            attach.y,
+        );
+        drawing.add_curve(Curve2D::Line {
+            a: attach,
+            b: shoulder,
+        });
+        drawing.add_curve(Curve2D::Line {
+            a: shoulder,
+            b: target,
+        });
+        let dir = (shoulder - target).normalize_or_zero();
+        if dir != DVec2::ZERO {
+            let perp = DVec2::new(-dir.y, dir.x);
+            let arrow_len = 2.5e-3;
+            let arrow_w = 0.8e-3;
+            drawing.add_curve(Curve2D::Line {
+                a: target,
+                b: target + dir * arrow_len + perp * arrow_w,
+            });
+            drawing.add_curve(Curve2D::Line {
+                a: target,
+                b: target + dir * arrow_len - perp * arrow_w,
+            });
+        }
+    }
+
+    drawing.current_layer = prev;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2051,233 +2280,4 @@ mod tests {
         assert!(labels.iter().any(|t| t == "1"));
         assert!(labels.iter().any(|t| t == "2"));
     }
-}
-
-/// ISO 1101 / ASME Y14.5 material condition modifier inside a GD&T tolerance cell.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MaterialCondition {
-    #[default]
-    None,
-    /// Maximum Material Condition (`(M)`).
-    Mmc,
-    /// Least Material Condition (`(L)`).
-    Lmc,
-}
-
-impl MaterialCondition {
-    pub fn suffix(self) -> &'static str {
-        match self {
-            MaterialCondition::None => "",
-            MaterialCondition::Mmc => " (M)",
-            MaterialCondition::Lmc => " (L)",
-        }
-    }
-}
-
-/// ISO 1101 / ASME Y14.5 geometric tolerancing characteristic symbol.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GdtSymbol {
-    Flatness,
-    Perpendicularity,
-    Parallelism,
-    Concentricity,
-    Position,
-    Runout,
-    Cylindricity,
-    ProfileSurface,
-}
-
-impl GdtSymbol {
-    pub fn glyph(self) -> &'static str {
-        match self {
-            GdtSymbol::Flatness => "⏥",
-            GdtSymbol::Perpendicularity => "⊥",
-            GdtSymbol::Parallelism => "∥",
-            GdtSymbol::Concentricity => "◎",
-            GdtSymbol::Position => "⌖",
-            GdtSymbol::Runout => "↗",
-            GdtSymbol::Cylindricity => "⌭",
-            GdtSymbol::ProfileSurface => "⌓",
-        }
-    }
-}
-
-/// A position-independent GD&T specification that [`add_gdt_frames_on_front`]
-/// places cleanly beside the Front view with non-overlapping leader arrows.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GdtCallout {
-    pub symbol: GdtSymbol,
-    pub tolerance: f64,
-    pub diameter: bool,
-    pub material_condition: MaterialCondition,
-    pub datums: Vec<String>,
-}
-
-/// One ISO 1101 / ASME Y14.5 GD&T feature control frame placed on a drawing
-/// sheet (coordinates in millimetres of paper).
-#[derive(Clone, Debug, PartialEq)]
-pub struct GdtFrame {
-    pub symbol: GdtSymbol,
-    pub tolerance: f64,
-    /// Prefix tolerance with `⌀` (cylindrical tolerance zone).
-    pub diameter: bool,
-    /// Optional MMC/LMC material condition modifier.
-    pub material_condition: MaterialCondition,
-    /// Datum references (e.g. `["A", "B", "C"]`).
-    pub datums: Vec<String>,
-    /// Bottom-left corner of the frame in millimetres.
-    pub at_mm: [f64; 2],
-    /// Optional arrowhead target point in millimetres.
-    pub leader_to_mm: Option<[f64; 2]>,
-}
-
-/// Places a list of GD&T callouts stacked cleanly to the left of the Front view
-/// (or lower-left margin if no Front view box exists) with leader arrows
-/// pointing to distinct edges of the Front view.
-pub fn add_gdt_frames_on_front(sheet: &mut Sheet, callouts: &[GdtCallout]) {
-    if callouts.is_empty() {
-        return;
-    }
-    let front = sheet
-        .views
-        .iter()
-        .find(|(v, _, _)| *v == View::Front)
-        .map(|(_, lo, hi)| (*lo, *hi));
-    let spacing_y = 9.5;
-    for (idx, c) in callouts.iter().enumerate() {
-        let (at_mm, leader_to_mm) = if let Some((lo, hi)) = front {
-            let fy_t = (idx as f64 + 1.0) / (callouts.len() as f64 + 1.0);
-            let target = [lo.x, lo.y + (hi.y - lo.y) * fy_t];
-            let frame_x = (lo.x - 44.0).max(MARGIN_LEFT + 3.0);
-            let frame_y = (lo.y + idx as f64 * spacing_y).min(sheet.height_mm - MARGIN - 10.0);
-            ([frame_x, frame_y], Some(target))
-        } else {
-            (
-                [MARGIN_LEFT + 4.0, MARGIN + 8.0 + idx as f64 * spacing_y],
-                None,
-            )
-        };
-        add_gdt_frame(
-            &mut sheet.drawing,
-            &GdtFrame {
-                symbol: c.symbol,
-                tolerance: c.tolerance,
-                diameter: c.diameter,
-                material_condition: c.material_condition,
-                datums: c.datums.clone(),
-                at_mm,
-                leader_to_mm,
-            },
-        );
-    }
-}
-
-/// Draws a boxed GD&T feature control frame onto `drawing` (in paper metres).
-pub fn add_gdt_frame(drawing: &mut Drawing, frame: &GdtFrame) {
-    let layer = drawing
-        .layers
-        .iter()
-        .find(|l| l.name == "DIM")
-        .map(|l| l.id)
-        .unwrap_or_else(|| drawing.add_layer("DIM"));
-    let prev = drawing.current_layer;
-    drawing.current_layer = layer;
-
-    let h = 7.0 * 1e-3;
-    let x0 = frame.at_mm[0] * 1e-3;
-    let y0 = frame.at_mm[1] * 1e-3;
-    let base_tol = if frame.diameter {
-        format!("Ø{:.3}", frame.tolerance)
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
-    } else {
-        format!("{:.3}", frame.tolerance)
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
-    };
-    let tol_str = format!("{base_tol}{}", frame.material_condition.suffix());
-    let mut cells: Vec<(f64, String)> = vec![
-        (h, frame.symbol.glyph().to_string()),
-        (
-            (tol_str.chars().count().max(4) as f64) * 2.4 * 1e-3 + 3.0 * 1e-3,
-            tol_str,
-        ),
-    ];
-    for datum in &frame.datums {
-        cells.push((h, datum.clone()));
-    }
-    let total_w: f64 = cells.iter().map(|(w, _)| *w).sum();
-
-    // Outer rectangle
-    let rect = [
-        DVec2::new(x0, y0),
-        DVec2::new(x0 + total_w, y0),
-        DVec2::new(x0 + total_w, y0 + h),
-        DVec2::new(x0, y0 + h),
-    ];
-    for i in 0..4 {
-        drawing.add_curve(Curve2D::Line {
-            a: rect[i],
-            b: rect[(i + 1) % 4],
-        });
-    }
-    // Cell dividers + centred labels
-    let mut cx = x0;
-    for (idx, (w, label)) in cells.iter().enumerate() {
-        if idx > 0 {
-            drawing.add_curve(Curve2D::Line {
-                a: DVec2::new(cx, y0),
-                b: DVec2::new(cx, y0 + h),
-            });
-        }
-        drawing.add(EntityKind::Text(Text {
-            at: DVec2::new(cx + w * 0.5, y0 + h * 0.25),
-            height: 3.0 * 1e-3,
-            rotation: 0.0,
-            content: label.clone(),
-            align: TextAlign::Center,
-            font: String::new(),
-        }));
-        cx += w;
-    }
-
-    // Optional leader line + filled-style V-arrow pointing to target feature
-    if let Some([tx_mm, ty_mm]) = frame.leader_to_mm {
-        let target = DVec2::new(tx_mm * 1e-3, ty_mm * 1e-3);
-        let attach = if target.x < x0 + total_w * 0.5 {
-            DVec2::new(x0, y0 + h * 0.5)
-        } else {
-            DVec2::new(x0 + total_w, y0 + h * 0.5)
-        };
-        let shoulder = DVec2::new(
-            attach.x + if target.x < attach.x { -4.0e-3 } else { 4.0e-3 },
-            attach.y,
-        );
-        drawing.add_curve(Curve2D::Line {
-            a: attach,
-            b: shoulder,
-        });
-        drawing.add_curve(Curve2D::Line {
-            a: shoulder,
-            b: target,
-        });
-        let dir = (shoulder - target).normalize_or_zero();
-        if dir != DVec2::ZERO {
-            let perp = DVec2::new(-dir.y, dir.x);
-            let arrow_len = 2.5e-3;
-            let arrow_w = 0.8e-3;
-            drawing.add_curve(Curve2D::Line {
-                a: target,
-                b: target + dir * arrow_len + perp * arrow_w,
-            });
-            drawing.add_curve(Curve2D::Line {
-                a: target,
-                b: target + dir * arrow_len - perp * arrow_w,
-            });
-        }
-    }
-
-    drawing.current_layer = prev;
 }

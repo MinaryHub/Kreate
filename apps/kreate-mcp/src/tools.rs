@@ -358,10 +358,13 @@ pub fn tools() -> Value {
         },
         {
             "name": "open_file",
-            "description": "Opens a .kreate document, or one of the files import_file takes, IN PLACE of what is open: changes that were not saved are lost. To add a file to what is open, import_file.",
+            "description": "Opens a .kreate document, or one of the files import_file takes, IN PLACE of what is open; refused while that has changes that are not saved. To add a file to what is open, import_file.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "path": { "type": "string", "description": "An absolute path." } },
+                "properties": {
+                    "path": { "type": "string", "description": "An absolute path." },
+                    "discard_unsaved": { "type": "boolean", "description": "true: the user said the changes not saved may be lost." }
+                },
                 "required": ["path"]
             },
             "annotations": { "destructiveHint": true }

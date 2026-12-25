@@ -141,10 +141,7 @@ impl App {
                         kreate_i18n::TextKind::Ui,
                         &[("credit", credit.as_str())],
                     );
-                    self.ui.console_log.push(kreate_ui::console::ConsoleLine {
-                        text: line.clone(),
-                        kind: kreate_ui::console::LineKind::Note,
-                    });
+                    self.say_in_console(kreate_ui::console::LineKind::Note, &line);
                     self.status(&line);
                 }
             }

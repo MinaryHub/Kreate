@@ -249,7 +249,9 @@ fn packed<'a>(
                     true => named,
                     false => named.rsplit(['/', '\\', ':']).next()?,
                 };
-                crate::scene_file::read_beside(folder?, named).map(Cow::Owned)
+                crate::scene_file::Named::by(folder?)
+                    .read(named)
+                    .map(Cow::Owned)
             };
             read(&crate::scene_file::percent_decode(uri)).or_else(|| read(uri))
         }

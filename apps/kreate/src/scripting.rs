@@ -217,12 +217,22 @@ impl Host for Running<'_> {
 }
 
 impl App {
-    fn say_in_console(&mut self, kind: LineKind, text: &str) {
+    pub(super) fn say_in_console(&mut self, kind: LineKind, text: &str) {
+        /// What is kept. All of it is laid out for every picture of the
+        /// console, and a script may print without end.
+        const LETTERS: usize = 4_000;
+        const LINES: usize = 1_000;
         // Said by an operator or a script, and so as it is in every language.
-        self.ui.console_log.push(ConsoleLine {
-            text: text.to_string(),
-            kind,
-        });
+        let text = match text.char_indices().nth(LETTERS) {
+            Some((at, _)) => format!("{}… (+{})", &text[..at], text[at..].chars().count()),
+            None => text.to_string(),
+        };
+        let log = &mut self.ui.console_log;
+        // The oldest go, many at a time.
+        if log.len() >= LINES + LINES / 4 {
+            log.drain(..log.len() - LINES);
+        }
+        log.push(ConsoleLine { text, kind });
     }
 
     fn active_name(&self) -> Option<String> {
@@ -646,7 +656,6 @@ impl App {
         // in the chat with Apply and Discard, and made only when applied
         // (which runs them again with `approved`).
         if self.ui.chat_approve && !dry_run && !flag("approved") {
-            self.ai_preview_docs = None;
             let tried = json!({ "script": script, "atomic": atomic, "dry_run": true });
             let mut out = self.bridge_run(&tried)?;
             // Nothing to approve in what does not run: it is the assistant's
@@ -661,19 +670,34 @@ impl App {
             if let Some(o) = out.as_object_mut() {
                 o.remove("rolled_back");
             }
+            // It only looked: there is nothing to say yes to, and nothing was
+            // undone.
+            let Some(after_doc) = self.ai_trial_after.take() else {
+                return Ok(out);
+            };
             let summary = self.change_summary(&out["changes"]);
-            if let Some(after_doc) = self.ai_trial_after.take() {
-                self.ai_preview_docs = Some((self.doc.clone(), after_doc, false));
-            }
+            self.ai_preview_docs = Some((self.doc.clone(), after_doc, false));
+            let mut said = "the person asked to approve each change: these lines were tried and undone, and are shown to them with Apply and Discard. Nothing is made until they apply it. Say briefly what you proposed and wait for them.".to_string();
+            // After what waits already, unless that is a script: one of the
+            // two was tried without what the other makes.
+            let calls = match self.ui.ai_pending.take() {
+                Some(waits) if waits.has_script() => {
+                    said.push_str(
+                        " What you proposed before and they had not decided is not shown any more.",
+                    );
+                    Vec::new()
+                }
+                waits => waits.unwrap_or_default().calls,
+            };
             self.ui.ai_pending = Some(kreate::shell::AiPending {
                 script,
                 atomic,
                 summary,
                 previewing: false,
+                before_script: calls.len(),
+                calls,
             });
-            out["pending_approval"] = json!(
-                "the person asked to approve each change: these lines were tried and undone, and are shown to them with Apply and Discard. Nothing is made until they apply it. Say briefly what you proposed and wait for them."
-            );
+            out["pending_approval"] = json!(said);
             return Ok(out);
         }
         // Where the history and the mode stand, to come back to; and what the
@@ -713,7 +737,9 @@ impl App {
             "changes": changes,
         });
         if dry_run {
-            self.ai_trial_after = Some(self.doc.clone());
+            // Nothing to show of lines that took no step.
+            let stepped = self.history.state() != start || self.op_ctx.mode != mode;
+            self.ai_trial_after = stepped.then(|| self.doc.clone());
         }
         // A trial, or an all-or-nothing batch that failed: every step these
         // lines took is undone, and the mode and redo tail put back.
@@ -922,6 +948,26 @@ mod tests {
         ] {
             assert_eq!(fits(pattern, name), does, "{pattern} {name}");
         }
+    }
+
+    /// A script may print without end, and all that is kept is laid out for
+    /// every picture of the console.
+    #[test]
+    fn the_console_keeps_what_can_be_read() {
+        let mut app = crate::tests::app();
+        app.say_in_console(LineKind::Note, "가나다");
+        app.say_in_console(LineKind::Note, &"가".repeat(5_000));
+        let log = &app.ui.console_log;
+        assert_eq!(log[0].text, "가나다");
+        assert!(log[1].text.ends_with("가… (+1000)"));
+        assert!(log[1].text.chars().count() < 4_020);
+        for i in 0..5_000 {
+            app.say_in_console(LineKind::Note, &i.to_string());
+        }
+        let log = &app.ui.console_log;
+        assert!((1_000..=1_250).contains(&log.len()), "{}", log.len());
+        assert_eq!(log[log.len() - 1].text, "4999");
+        assert_eq!(log[log.len() - 1_000].text, "4000");
     }
 
     #[test]

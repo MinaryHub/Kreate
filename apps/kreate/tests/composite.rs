@@ -2066,6 +2066,44 @@ fn shot_claude() {
     }
 }
 
+/// What the assistant asked for, waiting for a yes: over the chat, and over
+/// the view while the chat is closed.
+#[test]
+fn shot_claude_asks() {
+    use kreate::shell::{AiCall, AiPending};
+    let doc = doc_with_cube();
+    let call = |says: &str| AiCall {
+        method: "save".into(),
+        params: serde_json::Value::Null,
+        says: says.into(),
+    };
+    for (label, chat) in [("claude-asks", true), ("claude-asks-banner", false)] {
+        let Some(shot) = composite_with(&doc, "en", false, |state| {
+            if chat {
+                state.switch_workspace(5);
+            }
+            state.chat_approve = true;
+            state.ai_pending = Some(AiPending {
+                script: "kreate.ops.object.add_primitive(shape=\"uv_sphere\", name=\"Ball\")"
+                    .into(),
+                summary: "Added: Ball".into(),
+                before_script: 1,
+                calls: vec![
+                    call("Undo, steps: 2"),
+                    call("Export over the file C:/Models/chair.glb"),
+                    call("Save this document as C:/Models/chair.kreate"),
+                    call("Add the file C:/Models/a folder with a long name/another one/table.obj"),
+                ],
+                ..Default::default()
+            });
+        }) else {
+            eprintln!("no GPU; skipping");
+            return;
+        };
+        shot.dump(&format!("workspace-{label}"));
+    }
+}
+
 /// The Claude panel before an account is signed in, and while one is.
 #[test]
 fn shot_claude_sign_in() {

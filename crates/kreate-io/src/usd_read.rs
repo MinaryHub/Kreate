@@ -187,12 +187,23 @@ impl std::error::Error for UsdError {}
 // --- where the files are ------------------------------------------------------
 
 /// Where layers and pictures are read from: the disk, or a `.usdz`'s zip.
+#[derive(Default)]
 pub struct Assets {
     /// A `.usdz`'s files, by their names inside it.
     zip: Option<HashMap<String, Vec<u8>>>,
+    /// The folder the stage is in, on the disk.
+    folder: String,
+    outside: crate::scene_file::Outside,
 }
 
 impl Assets {
+    fn packed(files: HashMap<String, Vec<u8>>) -> Self {
+        Self {
+            zip: Some(files),
+            ..Default::default()
+        }
+    }
+
     /// `name` relative to `base`, as a path with its `.` and `..` resolved.
     fn join(base: &str, name: &str) -> String {
         let base = &crate::scene_file::plain_path(base);
@@ -266,7 +277,9 @@ impl Assets {
         if !crate::scene_file::stays_here(std::path::Path::new(base), &path) {
             return None;
         }
-        std::fs::read(&path).ok().map(|b| (b, folder))
+        let stage = std::path::Path::new(&self.folder);
+        let bytes = self.outside.read(stage, std::path::Path::new(&path))?;
+        Some((bytes, folder))
     }
 }
 
@@ -566,18 +579,22 @@ pub fn parse_usd_file(path: &Path) -> Result<ImportScene, UsdError> {
             files.insert(inner, data);
         }
         let first = first.ok_or_else(|| UsdError("the archive holds no stage".into()))?;
-        let assets = Assets { zip: Some(files) };
-        return read_stage(&assets, "", &first);
+        return read_stage(&Assets::packed(files), "", &first);
     }
-    let assets = Assets { zip: None };
-    read_stage(&assets, &folder, &name)
+    let assets = Assets {
+        folder: folder.clone(),
+        ..Default::default()
+    };
+    let mut scene = read_stage(&assets, &folder, &name)?;
+    scene.source.notes.extend(assets.outside.note());
+    Ok(scene)
 }
 
 /// A stage's text, read with nothing around it to reference.
 pub fn parse_usda_text(text: &str) -> Result<ImportScene, UsdError> {
     let mut files = HashMap::new();
     files.insert("stage.usda".to_string(), text.as_bytes().to_vec());
-    read_stage(&Assets { zip: Some(files) }, "", "stage.usda")
+    read_stage(&Assets::packed(files), "", "stage.usda")
 }
 
 fn read_stage(assets: &Assets, base: &str, name: &str) -> Result<ImportScene, UsdError> {
@@ -2737,7 +2754,7 @@ def Material "Paint"
         let mut files = HashMap::new();
         files.insert("stage.usda".to_string(), text.into_bytes());
         files.insert("grain.png".to_string(), png);
-        read_stage(&Assets { zip: Some(files) }, "", "stage.usda").unwrap()
+        read_stage(&Assets::packed(files), "", "stage.usda").unwrap()
     }
 
     #[test]

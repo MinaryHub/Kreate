@@ -4,6 +4,8 @@
 //! on from there at a twentieth of the price: the tools and what it is told of
 //! Kreate for an hour, the conversation for five minutes ([`marked`]).
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Value};
 
 use crate::attach::Said;
@@ -199,7 +201,9 @@ impl Service for Claude {
 /// An answer as it comes: its blocks, each begun, added to and ended.
 #[derive(Default)]
 pub(super) struct Reading {
-    blocks: Vec<Block>,
+    /// By the number each is given. Kept by it and not in a row as long as the
+    /// largest: whatever answers at an address that was typed in may say any.
+    blocks: BTreeMap<u64, Block>,
     /// Why it ended, and what is said of a refusal.
     ended: String,
     declined: String,
@@ -218,7 +222,7 @@ struct Block {
 impl Reading {
     /// Takes the next piece; true when it was the last.
     pub fn take(&mut self, piece: &Value, wire: &Wire) -> bool {
-        let at = piece["index"].as_u64().unwrap_or(0) as usize;
+        let at = piece["index"].as_u64().unwrap_or(0);
         match piece["type"].as_str().unwrap_or("") {
             "message_start" => self.count(&piece["message"]["usage"]),
             "content_block_start" => self.begin(at, &piece["content_block"], wire),
@@ -231,12 +235,12 @@ impl Reading {
                     // empty.
                     "thinking_delta" => self.say(at, of("thinking"), wire),
                     "input_json_delta" => {
-                        if let Some(block) = self.blocks.get_mut(at) {
+                        if let Some(block) = self.blocks.get_mut(&at) {
                             block.words.push_str(of("partial_json"));
                         }
                     }
                     "signature_delta" => {
-                        if let Some(block) = self.blocks.get_mut(at) {
+                        if let Some(block) = self.blocks.get_mut(&at) {
                             block.signature.push_str(of("signature"));
                         }
                     }
@@ -250,12 +254,8 @@ impl Reading {
             "message_stop" => return true,
             // From a server that does not write as it goes, all at once.
             "message" => {
-                for (at, block) in piece["content"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
-                {
+                let content = piece["content"].as_array();
+                for (at, block) in (0..).zip(content.into_iter().flatten()) {
                     self.begin(at, block, wire);
                 }
                 self.end(piece);
@@ -267,11 +267,8 @@ impl Reading {
         false
     }
 
-    fn begin(&mut self, at: usize, block: &Value, wire: &Wire) {
-        if at >= self.blocks.len() {
-            self.blocks.resize_with(at + 1, Block::default);
-        }
-        self.blocks[at].value = block.clone();
+    fn begin(&mut self, at: u64, block: &Value, wire: &Wire) {
+        self.blocks.entry(at).or_default().value = block.clone();
         if block["type"] == "tool_use" {
             wire.calling(block["name"].as_str().unwrap_or(""));
         }
@@ -280,8 +277,8 @@ impl Reading {
         }
     }
 
-    fn say(&mut self, at: usize, words: &str, wire: &Wire) {
-        let Some(block) = self.blocks.get_mut(at).filter(|_| !words.is_empty()) else {
+    fn say(&mut self, at: u64, words: &str, wire: &Wire) {
+        let Some(block) = self.blocks.get_mut(&at).filter(|_| !words.is_empty()) else {
             return;
         };
         if block.words.is_empty() {
@@ -327,13 +324,12 @@ impl Reading {
         };
         // Where another model took over from one that declined, what the first
         // was about to do is not done, and its thoughts are not the other's.
-        let taken_over = self
-            .blocks
-            .iter()
-            .rposition(|b| b.value["type"] == "fallback");
-        let last = self.blocks.len().saturating_sub(1);
+        let mut backwards = self.blocks.iter().rev();
+        let taken_over = backwards.find(|(_, b)| b.value["type"] == "fallback");
+        let taken_over = taken_over.map(|(i, _)| *i);
+        let last = self.blocks.keys().next_back().copied();
         let mut content: Vec<Value> = Vec::new();
-        for (i, block) in self.blocks.into_iter().enumerate() {
+        for (i, block) in self.blocks {
             let Block {
                 mut value,
                 words,
@@ -359,7 +355,8 @@ impl Reading {
                         true => value["input"].to_string(),
                         false => words,
                     };
-                    let call = Call::written(of("id"), of("name"), &input, cut_off && i == last);
+                    let at_the_end = Some(i) == last;
+                    let call = Call::written(of("id"), of("name"), &input, cut_off && at_the_end);
                     value["input"] = call.input.clone().unwrap_or_else(|_| json!({}));
                     answer.calls.push(call);
                 }

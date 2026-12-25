@@ -155,15 +155,14 @@ pub fn read_scene_file_with(
         return Ok((doc, unreadable.then(garbled).into_iter().collect()));
     }
     progress.start(ReadStage::Parsing, 0);
+    let named = Named::by(dir);
     let scene = match lower.as_str() {
-        // A texture an FBX names but does not carry is looked for beside it:
-        // where it says, then by its file name alone — what a model copied
-        // from another machine still has.
-        "fbx" => crate::parse_fbx(&bytes, &|named: &str| {
+        // A texture an FBX names but does not carry is looked for beside it.
+        "fbx" => crate::parse_fbx(&bytes, &|name: &str| {
             if progress.cancelled() {
                 return None;
             }
-            read_beside(dir, named)
+            named.read(name)
         })
         .map_err(|e| e.to_string())?,
         "3mf" => crate::parse_3mf(&bytes).map_err(|e| e.to_string())?,
@@ -210,6 +209,7 @@ pub fn read_scene_file_with(
     let (made, mut notes) = crate::build::build_into(&scene, &mut doc);
     notes.extend(unreadable.then(garbled));
     notes.extend(scene.source.notes.into_iter().map(BuildNote::Read));
+    notes.extend(named.outside_note().map(BuildNote::Read));
     if let Some(first) = made.first() {
         doc.selection.add(*first);
     }
@@ -239,8 +239,11 @@ fn obj_beside(
     opts: crate::obj::ObjOptions,
     progress: &ReadProgress,
 ) -> Result<crate::ir::ImportScene, String> {
-    crate::obj::parse_obj_beside(text, opts, progress, &|named| read_beside(dir, named))
-        .map_err(|e| e.to_string())
+    let named = Named::by(dir);
+    let mut scene = crate::obj::parse_obj_beside(text, opts, progress, &|name| named.read(name))
+        .map_err(|e| e.to_string())?;
+    scene.source.notes.extend(named.outside_note());
+    Ok(scene)
 }
 
 fn in_a_code_page() -> crate::LossyNote {
@@ -270,26 +273,129 @@ pub fn text_of<'a>(bytes: &'a [u8], unreadable: &mut bool) -> std::borrow::Cow<'
     out.into()
 }
 
-/// A file a model names, from beside it: where it says, then by its file name
-/// alone — what a model copied from another machine still has.
+/// The files a model names, read for it: each from where it says, or else by
+/// its file name alone from beside the model — what one copied from another
+/// machine still has.
 ///
 /// Never from another computer. A name that starts with two slashes is a
 /// network share, and Windows signs in to whichever one it is asked for: a
 /// model from a stranger could collect the user's credentials by naming its
 /// own. One on the share the model itself is on is no news to anybody.
-pub(crate) fn read_beside(dir: &Path, named: &str) -> Option<Vec<u8>> {
-    let named = named.replace('\\', "/");
-    let bare = named.rsplit('/').next().filter(|n| !n.is_empty())?;
-    let at = if stays_here(dir, &named) {
-        std::fs::read(dir.join(&named)).ok()
-    } else {
-        None
+pub(crate) struct Named<'a> {
+    dir: &'a Path,
+    outside: Outside,
+}
+
+impl<'a> Named<'a> {
+    /// By a model in `dir`.
+    pub(crate) fn by(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            outside: Outside::default(),
+        }
+    }
+
+    pub(crate) fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let name = name.replace('\\', "/");
+        let bare = name.rsplit('/').next().filter(|n| !n.is_empty())?;
+        let at = stays_here(self.dir, &name).then(|| self.dir.join(&name));
+        at.and_then(|at| self.outside.read(self.dir, &at))
+            .or_else(|| self.outside.read(self.dir, &self.dir.join(bare)))
+    }
+
+    /// What was read from anywhere but the model's folder, for its report.
+    pub(crate) fn outside_note(&self) -> Option<crate::LossyNote> {
+        self.outside.note()
+    }
+}
+
+/// What a model may have from outside its folder, by the file's ending: a
+/// picture, or a part of the model itself.
+const FROM_OUTSIDE: [&str; 21] = [
+    "png", "jpg", "jpeg", "jpe", "jfif", "hdr", "pic", "exr", "tga", "tif", "tiff", "bmp", "gif",
+    "webp", "dds", "psd", "mtl", "usd", "usda", "usdc", "usdz",
+];
+
+/// The files read for a model from outside the folder it is in.
+///
+/// They have to be read: 3ds Max and Maya write whole paths, and keep their
+/// pictures anywhere on the disk. But a model may come from a stranger and
+/// name any file there is, so it is given a picture and nothing else, and
+/// what it was given is told.
+#[derive(Default)]
+pub(crate) struct Outside(std::cell::RefCell<Vec<String>>);
+
+impl Outside {
+    /// The file at `path`, for a model in `dir`, if it may have it.
+    pub(crate) fn read(&self, dir: &Path, path: &Path) -> Option<Vec<u8>> {
+        let inside = is_below(dir, path);
+        let ending = path.extension().unwrap_or_default().to_string_lossy();
+        let picture = || FROM_OUTSIDE.iter().any(|e| ending.eq_ignore_ascii_case(e));
+        if !inside && !picture() {
+            return None;
+        }
+        // A device or a pipe is no file, and reading one may never end.
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let path = path.to_string_lossy();
+        let mut given = self.0.borrow_mut();
+        if !inside && !given.iter().any(|p| *p == path) {
+            given.push(path.into_owned());
+        }
+        Some(bytes)
+    }
+
+    pub(crate) fn note(&self) -> Option<crate::LossyNote> {
+        /// More than that is a number.
+        const TOLD: usize = 8;
+        let given = self.0.borrow();
+        if given.is_empty() {
+            return None;
+        }
+        let mut what = format!(
+            "read from outside the model's folder: {}",
+            given[..given.len().min(TOLD)].join(", ")
+        );
+        if given.len() > TOLD {
+            what.push_str(&format!(" and {} more", given.len() - TOLD));
+        }
+        Some(crate::LossyNote::Unsupported { what })
+    }
+}
+
+/// Whether `path` is in `dir` or in a folder below it, by how they are
+/// written.
+fn is_below(dir: &Path, path: &Path) -> bool {
+    use std::path::Component;
+    let plain = |path: &Path| {
+        let path = plain_path(&path.to_string_lossy());
+        // One name, however it is written.
+        if cfg!(windows) {
+            path.to_lowercase()
+        } else {
+            path
+        }
     };
-    at.or_else(|| std::fs::read(dir.join(bare)).ok())
+    let (dir, path) = (plain(dir), plain(path));
+    let Ok(rest) = Path::new(&path).strip_prefix(&dir) else {
+        return false;
+    };
+    let mut depth = 0;
+    rest.components().all(|part| {
+        depth += match part {
+            Component::Normal(_) => 1,
+            Component::CurDir => 0,
+            Component::ParentDir => -1,
+            _ => return false,
+        };
+        depth >= 0
+    })
 }
 
 /// Whether a file named by a model in `dir` is on this computer, or on the
-/// computer the model is on. See [`read_beside`].
+/// computer the model is on. See [`Named`].
 pub(crate) fn stays_here(dir: &Path, named: &str) -> bool {
     elsewhere(dir, named).is_none()
 }
@@ -413,16 +519,15 @@ pub fn read_part(path: &Path) -> Result<crate::ir::ImportScene, String> {
             },
         )
         .map_err(|e| e.to_string())?,
-        "obj" => crate::obj::parse_obj_beside(
+        "obj" => obj_beside(
+            path.parent().unwrap_or(Path::new(".")),
             &text_of(&bytes()?, &mut false),
             crate::obj::ObjOptions {
                 axis: kreate_math::AxisConvention::KREATE,
                 unit_scale: 1.0,
             },
             &ReadProgress::default(),
-            &|named| read_beside(path.parent().unwrap_or(Path::new(".")), named),
-        )
-        .map_err(|e| e.to_string())?,
+        )?,
         "ply" => crate::parse_ply(&bytes()?, &name).map_err(|e| e.to_string())?,
         "dae" => crate::dae::parse_dae_file(path).map_err(|e| e.to_string())?,
         "gltf" | "glb" => crate::gltf_import::parse_gltf_file(path, &Default::default())
@@ -681,6 +786,97 @@ mod robots_and_stages {
         assert_eq!(drawn.len(), 2, "both lines are on one layer");
         assert_eq!(notes.len(), 1, "{notes:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_holds_what_is_below_it() {
+        let dir = Path::new("C:/models/car");
+        let here = |name: &str| is_below(dir, &dir.join(name));
+        for inside in ["a.png", "tex/a.png", "./a.png", "tex/../a.png"] {
+            assert!(here(inside), "{inside}");
+        }
+        for outside in [
+            "../a.png",
+            "tex/../../a.png",
+            "tex/../../car/a.png",
+            "..",
+            "/a.png",
+        ] {
+            assert!(!here(outside), "{outside}");
+        }
+        assert!(!is_below(dir, Path::new("C:/models/cart/a.png")));
+        assert!(is_below(Path::new(""), Path::new("tex/a.png")));
+        assert!(is_below(Path::new("."), Path::new("./tex/a.png")));
+        // However the same folder is written.
+        #[cfg(windows)]
+        for same in [r"c:\Models\Car\a.png", r"\\?\C:\models\car\tex\a.png"] {
+            assert!(is_below(dir, Path::new(same)), "{same}");
+        }
+    }
+
+    /// A model gets the picture it names by its whole path, and it is said
+    /// that it did; it gets no other file from outside its folder.
+    #[test]
+    fn a_model_has_pictures_from_elsewhere_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("kreate-outside-{}", std::process::id()));
+        let (dir, far) = (root.join("models"), root.join("textures"));
+        std::fs::create_dir_all(dir.join("tex")).expect("made");
+        std::fs::create_dir_all(far.join("folder.png")).expect("made");
+        let png = {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 90, 40, 255]))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .expect("encoded");
+            bytes.into_inner()
+        };
+        for at in [
+            far.join("wood.png"),
+            far.join("secret.txt"),
+            dir.join("tex/oak.png"),
+        ] {
+            std::fs::write(at, &png).expect("written");
+        }
+        let named = Named::by(&dir);
+        let whole = |name: &str| far.join(name).display().to_string();
+        assert!(named.read("tex/oak.png").is_some());
+        assert!(named.read(r"tex\..\tex\oak.png").is_some());
+        assert!(named.outside_note().is_none(), "all of it from its folder");
+        for refused in [
+            whole("secret.txt"),
+            "../textures/secret.txt".into(),
+            whole("folder.png"),
+            whole("nothing.png"),
+            "..".into(),
+        ] {
+            assert!(named.read(&refused).is_none(), "{refused}");
+        }
+        assert!(named.outside_note().is_none());
+        assert!(named.read(&whole("wood.png")).is_some());
+        assert!(named.read("../textures/wood.png").is_some());
+
+        // Through a whole model: what it was given is in the report.
+        let path = dir.join("chair.obj");
+        let mtl = format!(
+            "newmtl Wood\nmap_Kd {}\nnewmtl Sly\nmap_Kd {}\n",
+            whole("wood.png"),
+            whole("secret.txt")
+        );
+        std::fs::write(dir.join("chair.mtl"), mtl).expect("written");
+        let obj = "mtllib chair.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nusemtl Wood\nf 1/1 2/2 3/3\nusemtl Sly\nf 1/1 3/3 4/2\n";
+        std::fs::write(&path, obj).expect("written");
+        let (doc, notes) = read_scene_file(&path).expect("read");
+        assert_eq!(doc.images().count(), 1, "the wood, and not the text file");
+        let told: Vec<&str> = notes
+            .iter()
+            .filter_map(|n| match n {
+                BuildNote::Read(crate::LossyNote::Unsupported { what }) => Some(what.as_str()),
+                _ => None,
+            })
+            .filter(|what| what.contains("outside the model's folder"))
+            .collect();
+        assert_eq!(told.len(), 1, "{notes:?}");
+        assert!(told[0].contains("wood.png") && !told[0].contains("secret"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

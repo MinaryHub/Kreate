@@ -1,0 +1,529 @@
+use super::*;
+use crate::tests::app;
+use std::path::PathBuf;
+
+/// A folder of a test's own, gone when the test is over.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let dir = format!("kreate-approval-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(dir);
+        std::fs::create_dir_all(&dir).expect("made");
+        Self(dir)
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One step in the history: a name of its own would be another.
+const ADD_A_CUBE: &str = "kreate.ops.object.add_primitive(shape=\"cube\")";
+
+/// What the connector asks for, answered as it is over the bridge.
+fn ask(app: &mut App, method: &str, params: Value) -> Result<Value, String> {
+    match app.held_for_approval(method, &params) {
+        Some(held) => held,
+        None => app.bridge_call(method, &params),
+    }
+}
+
+/// The same, of a call that has to wait for the person.
+fn held(app: &mut App, method: &str, params: Value) {
+    let out = ask(app, method, params).unwrap_or_else(|e| panic!("{method}: {e}"));
+    assert!(out["pending_approval"].is_string(), "{method}: {out}");
+}
+
+fn waiting(app: &App) -> Vec<String> {
+    let lines = app.ui.ai_pending.iter().flat_map(|p| p.lines());
+    lines.map(str::to_string).collect()
+}
+
+fn decide(app: &mut App, apply: bool) {
+    app.ui.ai_pending_decision = Some(apply);
+    app.settle_ai_pending();
+    assert!(app.ui.ai_pending.is_none());
+}
+
+/// An application with one cube in it, whose person wants to be asked.
+fn asking() -> App {
+    let mut app = app();
+    app.run_script_reporting(ADD_A_CUBE);
+    app.ui.chat_approve = true;
+    app
+}
+
+fn a_model(folder: &Folder) -> PathBuf {
+    let path = folder.join("chair.obj");
+    let mesh = kreate_mesh::primitives::cube(1.0);
+    let text = kreate_io::write_obj(&[("Chair".to_string(), &mesh)], Default::default());
+    std::fs::write(&path, text).expect("written");
+    path
+}
+
+/// A file an assistant adds is not read before the person says yes, and is
+/// there when they did; the assistant hears of both.
+#[test]
+fn a_file_an_assistant_adds_waits_for_the_person() {
+    let folder = Folder::new("import");
+    let chair = a_model(&folder);
+    let mut app = asking();
+    // What cannot be done is told at once: there is nothing to ask about.
+    let nothing = json!({ "path": folder.join("nothing.obj") });
+    assert!(ask(&mut app, "import", nothing).is_err());
+    assert!(waiting(&app).is_empty());
+
+    held(&mut app, "import", json!({ "path": chair }));
+    assert!(
+        waiting(&app)[0].contains("chair.obj"),
+        "{:?}",
+        waiting(&app)
+    );
+    decide(&mut app, false);
+    assert!(app.importing.is_empty(), "discarded, and read all the same");
+    let news = app.news_for_assistant().expect("a decision").to_string();
+    assert!(news.contains("discarded"), "{news}");
+
+    held(&mut app, "import", json!({ "path": chair, "name": "Seat" }));
+    assert!(app.importing.is_empty(), "read before they said yes");
+    decide(&mut app, true);
+    let start = Instant::now();
+    while app.doc.object_count() < 2 && start.elapsed().as_secs() < 10 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.serve_imports();
+    }
+    assert!(app.doc.objects().any(|(_, o)| o.name == "Seat"));
+    let news = app.news_for_assistant().expect("it came").to_string();
+    assert!(news.contains("applied") && news.contains("Seat"), "{news}");
+}
+
+/// An asset is looked for and fetched only then; one that is not there is said
+/// to the person who pressed Apply.
+#[test]
+fn an_asset_waits_and_one_that_is_not_there_is_told() {
+    let folder = Folder::new("asset");
+    let chair = a_model(&folder);
+    let mut app = asking();
+    app.assets = Some(kreate::assets::Library::new(|| {}));
+    app.ui.asset_folders = vec![folder.0.clone()];
+    let of = |id: &Path| json!({ "kind": "model", "source": "local", "id": id });
+    let serve = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+        let start = Instant::now();
+        while !done(app) && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.serve_resolved_assets();
+            app.serve_assets();
+            app.serve_imports();
+        }
+        assert!(done(app), "nothing came of it");
+    };
+    held(&mut app, "add_asset", of(&chair));
+    assert!(waiting(&app)[0].contains("chair.obj"));
+    decide(&mut app, true);
+    serve(&mut app, &|app| app.doc.object_count() == 2);
+
+    held(&mut app, "add_asset", of(Path::new("nope")));
+    decide(&mut app, true);
+    let notes = app.ui.chat_log.len();
+    serve(&mut app, &|app| app.ui.chat_log.len() > notes);
+    assert_eq!(app.doc.object_count(), 2);
+}
+
+/// Steps back and forward are the person's to say yes to, unless there are
+/// none to take.
+#[test]
+fn undo_and_redo_wait_when_there_is_something_to_undo() {
+    let mut app = asking();
+    app.run_script_reporting(ADD_A_CUBE);
+    held(&mut app, "undo", json!({ "steps": 2 }));
+    assert_eq!(app.doc.object_count(), 2, "undone before they said yes");
+    assert_eq!(waiting(&app), ["Undo, steps: 2"]);
+    decide(&mut app, true);
+    assert_eq!(app.doc.object_count(), 0);
+    let out = ask(&mut app, "undo", json!({})).expect("answered");
+    assert!(out.get("pending_approval").is_none(), "{out}");
+
+    held(&mut app, "redo", json!({}));
+    decide(&mut app, false);
+    assert_eq!(app.doc.object_count(), 0);
+    held(&mut app, "redo", json!({}));
+    decide(&mut app, true);
+    assert_eq!(app.doc.object_count(), 1);
+}
+
+/// What is open is not thrown away for another document: not over work that is
+/// not saved unless that was said, and with approval not before the yes.
+#[test]
+fn opening_another_document_loses_nothing_without_a_word() {
+    let folder = Folder::new("open");
+    let first = folder.join("first.kreate");
+    let mut app = app();
+    app.run_script_reporting(ADD_A_CUBE);
+    app.bridge_call("save", &json!({ "path": first }))
+        .expect("saved");
+    app.run_script_reporting(ADD_A_CUBE);
+    let open = json!({ "path": first });
+    let why = app.bridge_call("open", &open).unwrap_err();
+    assert!(why.contains("discard_unsaved"), "{why}");
+    assert_eq!(app.doc.object_count(), 2);
+    let anyway = json!({ "path": first, "discard_unsaved": true });
+    app.bridge_call("open", &anyway).expect("opened");
+    assert_eq!(app.doc.object_count(), 1);
+
+    // Nothing is lost now, but it is theirs to say yes to all the same.
+    app.ui.chat_approve = true;
+    let was = app.doc_generation;
+    held(&mut app, "open", anyway);
+    assert_eq!(app.doc_generation, was, "opened before they said yes");
+    decide(&mut app, true);
+    assert!(app.doc_generation > was);
+    assert!(ask(
+        &mut app,
+        "open",
+        json!({ "path": folder.join("no.kreate") })
+    )
+    .is_err());
+    assert!(waiting(&app).is_empty());
+}
+
+/// Files are written when they said yes, and one that is written over is
+/// called that.
+#[test]
+fn a_file_is_saved_and_exported_when_they_said_yes() {
+    let folder = Folder::new("write");
+    let (file, model) = (folder.join("room"), folder.join("room.obj"));
+    let mut app = asking();
+    assert!(ask(&mut app, "save", json!({})).is_err(), "never saved");
+    held(&mut app, "save", json!({ "path": file }));
+    held(&mut app, "export", json!({ "path": model }));
+    let [save, export] = &waiting(&app)[..] else {
+        panic!("{:?}", waiting(&app));
+    };
+    assert!(save.starts_with("Save this document as") && save.contains("room.kreate"));
+    assert!(export.starts_with("Export to"), "{export}");
+    let saved = folder.join("room.kreate");
+    assert!(!saved.exists() && !model.exists(), "before they said yes");
+    decide(&mut app, true);
+    assert!(saved.is_file() && model.is_file());
+
+    held(&mut app, "export", json!({ "path": model }));
+    held(&mut app, "save", json!({}));
+    std::fs::copy(&saved, folder.join("other.kreate")).expect("copied");
+    held(
+        &mut app,
+        "save",
+        json!({ "path": folder.join("other.kreate") }),
+    );
+    let lines = waiting(&app);
+    assert!(lines[0].starts_with("Export over the file"), "{lines:?}");
+    assert!(lines[1].starts_with("Save this document as"), "{lines:?}");
+    assert!(lines[2].contains("over another file"), "{lines:?}");
+}
+
+/// A call that needs its answer cannot wait, and so writes over nothing that
+/// was there before; what it made itself it may make again.
+#[test]
+fn a_picture_is_not_written_over_a_file_of_the_persons() {
+    let folder = Folder::new("over");
+    let (theirs, new) = (folder.join("theirs.step"), folder.join("new.step"));
+    std::fs::write(&theirs, "theirs").expect("written");
+    let mut app = asking();
+    let export = |path: &Path| json!({ "out_path": path, "format": "step" });
+    let why = ask(&mut app, "mhub_artifact_export", export(&theirs)).unwrap_err();
+    assert!(why.contains("is there already"), "{why}");
+    let why = ask(&mut app, "mhub_snapshot", export(&theirs)).unwrap_err();
+    assert!(why.contains("is there already"), "{why}");
+    let why = ask(&mut app, "capture", json!({ "path": theirs })).unwrap_err();
+    assert!(why.contains("is there already"), "{why}");
+    let kept = std::fs::read_to_string(&theirs).expect("still there");
+    assert_eq!(kept, "theirs");
+    for _ in 0..2 {
+        ask(&mut app, "mhub_artifact_export", export(&new)).expect("written");
+    }
+    // Not asked to be asked: as before.
+    app.ui.chat_approve = false;
+    ask(&mut app, "mhub_artifact_export", export(&theirs)).expect("written over");
+}
+
+/// What is asked for together waits together: a script after the calls that
+/// wait and before those that follow it. Another script takes its place, and
+/// the assistant is told.
+#[test]
+fn what_is_asked_for_together_is_decided_together() {
+    let folder = Folder::new("together");
+    let model = folder.join("both.obj");
+    let mut app = asking();
+    held(&mut app, "undo", json!({}));
+    held(
+        &mut app,
+        "run",
+        json!({ "script": "kreate.ops.object.add_primitive(shape=\"cone\", name=\"Hat\")" }),
+    );
+    held(&mut app, "export", json!({ "path": model }));
+    let lines = waiting(&app);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].starts_with("Undo") && lines[1].contains("Hat"));
+    assert!(lines[2].starts_with("Export"));
+    decide(&mut app, true);
+    let names: Vec<&str> = app.doc.objects().map(|(_, o)| o.name.as_str()).collect();
+    assert_eq!(names, ["Hat"], "the cube undone, then the hat made");
+    let written = std::fs::read_to_string(&model).expect("exported");
+    assert!(written.contains("Hat") && !written.contains("Cube"));
+
+    held(&mut app, "run", json!({ "script": ADD_A_CUBE }));
+    held(&mut app, "save", json!({ "path": folder.join("a.kreate") }));
+    let ball = "kreate.ops.object.add_primitive(shape=\"uv_sphere\", name=\"Ball\")";
+    let out = ask(&mut app, "run", json!({ "script": ball })).expect("tried");
+    let said = out["pending_approval"].as_str().expect("it waits");
+    assert!(said.contains("not shown any more"), "{said}");
+    let lines = waiting(&app);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("Ball"));
+}
+
+/// A script that only looks has nothing to be asked about, and one that only
+/// selects has: it would be undone, and the next one build on it.
+#[test]
+fn a_script_that_only_looks_is_answered_at_once() {
+    let mut app = asking();
+    let look = json!({ "script": "print(bbox(\"Cube\").max.z)" });
+    let out = ask(&mut app, "run", look).expect("run");
+    assert!(out.get("pending_approval").is_none(), "{out}");
+    assert!(out.get("rolled_back").is_none(), "{out}");
+    assert!(waiting(&app).is_empty() && app.ai_preview_docs.is_none());
+    held(
+        &mut app,
+        "run",
+        json!({ "script": "kreate.ops.object.mode_set(mode=\"edit\")" }),
+    );
+}
+
+/// What waits can still be looked at after a script that only looked, and
+/// after one that failed.
+#[test]
+fn what_waits_keeps_its_picture() {
+    let mut app = asking();
+    held(&mut app, "run", json!({ "script": ADD_A_CUBE }));
+    let look = json!({ "script": "print(bbox(\"Cube\").max.z)" });
+    ask(&mut app, "run", look).expect("run");
+    let wrong = json!({ "script": "kreate.ops.object.add_primitive(shape=\"nothing\")" });
+    let out = ask(&mut app, "run", wrong).expect("tried");
+    assert!(out.get("pending_approval").is_none(), "{out}");
+    assert_eq!(waiting(&app).len(), 1);
+    app.ui.ai_pending.as_mut().expect("it waits").previewing = true;
+    app.settle_ai_pending();
+    assert!(app.ai_preview_shown());
+    assert_eq!(app.doc.object_count(), 2);
+    decide(&mut app, false);
+    assert_eq!(app.doc.object_count(), 1);
+}
+
+/// The clock, the views and every question are answered at once; what is kept
+/// is asked about.
+#[test]
+fn only_what_changes_something_is_asked_about() {
+    /// The first call each tool makes.
+    struct Asked(Option<String>);
+    impl kreate_mcp::App for Asked {
+        fn call(&mut self, method: &str, _: Value) -> Result<Value, String> {
+            self.0.get_or_insert(method.to_string());
+            Err("only the method is wanted".into())
+        }
+    }
+    const LOOK: [&str; 21] = [
+        "guide",
+        "get_scene",
+        "list_operators",
+        "capture_viewport",
+        "get_context",
+        "get_history",
+        "get_mesh",
+        "get_sketch",
+        "get_drawing",
+        "measure",
+        "check_overlaps",
+        "check_proportions",
+        "compare_silhouette",
+        "analyze_mesh",
+        "check_rig",
+        "search_assets",
+        "generate_height_map",
+        "render_image",
+        "mhub.info",
+        "mhub.artifact_export",
+        "mhub.snapshot",
+    ];
+    let folder = Folder::new("tools");
+    let chair = a_model(&folder);
+    let mut app = asking();
+    app.run_script_reporting(ADD_A_CUBE);
+    app.undo();
+    app.assets = Some(kreate::assets::Library::new(|| {}));
+    let mut tools: Vec<String> = kreate_mcp::tools()
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|t| t["name"].as_str().expect("a name").to_string())
+        .collect();
+    for tool in LOOK {
+        tools.retain(|t| t != tool);
+        let mut asked = Asked(None);
+        let message = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": tool, "arguments": {} },
+        });
+        kreate_mcp::handle(&message, &mut asked);
+        if let Some(method) = asked.0 {
+            let said = app.held_for_approval(&method, &json!({}));
+            assert!(said.is_none(), "{tool}: {said:?}");
+        }
+    }
+    for (tool, method, params) in [
+        ("import_file", "import", json!({ "path": chair })),
+        ("open_file", "open", json!({ "path": chair })),
+        (
+            "save_file",
+            "save",
+            json!({ "path": folder.join("x.kreate") }),
+        ),
+        (
+            "export_file",
+            "export",
+            json!({ "path": folder.join("x.glb") }),
+        ),
+        (
+            "add_asset",
+            "add_asset",
+            json!({ "kind": "model", "source": "local", "id": chair }),
+        ),
+        ("generate_model", "generate", json!({ "prompt": "a stool" })),
+        ("undo", "undo", json!({})),
+        ("redo", "redo", json!({})),
+        ("environment", "environment", json!({ "name": "sunset" })),
+        ("run_script", "run", json!({ "script": ADD_A_CUBE })),
+    ] {
+        tools.retain(|t| t != tool);
+        app.ui.ai_pending = None;
+        held(&mut app, method, params);
+        assert_eq!(waiting(&app).len(), 1, "{tool}");
+        assert!(!waiting(&app)[0].contains("chat-"), "{:?}", waiting(&app));
+    }
+    // The clock is moved at once, and a strip of an animation is not
+    // switched; of either, one that is not there is told.
+    tools.retain(|t| t != "timeline");
+    for free in [json!({}), json!({ "frame": 3.0 }), json!({ "play": false })] {
+        assert!(app.held_for_approval("timeline", &free).is_none());
+    }
+    let strip = json!({ "object": "Cube", "strip": 0, "mute": true });
+    let said = app.held_for_approval("timeline", &strip);
+    assert!(matches!(said, Some(Err(_))), "{said:?}");
+    assert!(ask(&mut app, "environment", json!({ "name": "moon" })).is_err());
+    assert!(
+        tools.is_empty(),
+        "whether the person is asked about these is not said: {tools:?}"
+    );
+}
+
+/// An animation's strip is switched when they said yes, its other settings
+/// kept.
+#[test]
+fn a_strip_is_switched_when_they_said_yes() {
+    let mut app = asking();
+    let id = app.doc.objects().next().expect("the cube").0;
+    let walk = app.doc.add_action(Default::default());
+    let mut strip = kreate_scene::nla::NlaStrip::new("Walk", walk, 1.0, (1.0, 25.0));
+    strip.influence = 0.5;
+    app.doc.object_mut(id).expect("the cube").nla.push(strip);
+    let off = json!({ "object": "Cube", "strip": 0, "mute": true });
+    held(&mut app, "timeline", off);
+    assert_eq!(waiting(&app), ["Switch off an animation strip of Cube (0)"]);
+    assert!(!app.doc.object(id).expect("the cube").nla[0].mute);
+    decide(&mut app, true);
+    let strip = &app.doc.object(id).expect("the cube").nla[0];
+    assert!(strip.mute && strip.influence == 0.5);
+}
+
+/// No more waits than is read, and what is read is of a length to read.
+#[test]
+fn what_waits_is_of_a_length_that_is_read() {
+    let mut app = asking();
+    let long = "chair ".repeat(100_000);
+    for _ in 0..MOST_WAITING {
+        held(&mut app, "generate", json!({ "prompt": long }));
+    }
+    assert!(ask(&mut app, "generate", json!({ "prompt": "one more" })).is_err());
+    assert_eq!(waiting(&app).len(), MOST_WAITING);
+    assert!(waiting(&app).iter().all(|l| l.chars().count() < 300));
+
+    assert_eq!(shown("a\nb\u{7}c"), "a b c");
+    let path = format!("C:/{}/chair.obj", "folder/".repeat(50));
+    let said = shown(&path);
+    assert!(said.starts_with("C:/folder") && said.ends_with("chair.obj"));
+
+    // Many things made are a number, after the first few.
+    app.ui.ai_pending = None;
+    let many = "for i in range(40):\n    kreate.ops.object.add_primitive(shape=\"cube\")";
+    held(&mut app, "run", json!({ "script": many }));
+    assert!(waiting(&app)[0].contains("+28"), "{:?}", waiting(&app));
+}
+
+/// Whether the person said yes is known here, and not from who asks: through
+/// the socket itself, with everything a program on this computer can send.
+#[test]
+fn nobody_outside_can_say_that_the_person_said_yes() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let folder = Folder::new("socket");
+    let info = folder.join("bridge.json");
+    let bridge = kreate::bridge::start(&info, || {}).expect("the socket opens");
+    let record = std::fs::read_to_string(&info).expect("written");
+    let record: Value = serde_json::from_str(&record).expect("json");
+    let port = bridge.port;
+    let mut app = asking();
+    app.bridge = Some(bridge);
+    let send = |app: &mut App, method: &str, params: Value| -> Value {
+        let line = json!({ "token": record["token"], "method": method, "params": params });
+        let asker = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            writeln!(stream, "{line}").expect("sent");
+            let mut answer = String::new();
+            let _ = BufReader::new(stream).read_line(&mut answer);
+            answer
+        });
+        while !asker.is_finished() {
+            app.serve_bridge();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        serde_json::from_str(&asker.join().expect("asked")).expect("an answer")
+    };
+    let theirs = folder.join("theirs.png");
+    std::fs::write(&theirs, "theirs").expect("written");
+    for (method, params) in [
+        ("run", json!({ "script": ADD_A_CUBE, "approved": true })),
+        ("undo", json!({ "approved": true })),
+        (
+            "import",
+            json!({ "path": a_model(&folder), "approved": true }),
+        ),
+    ] {
+        let answer = send(&mut app, method, params);
+        assert!(answer["ok"]["pending_approval"].is_string(), "{answer}");
+        assert_eq!(app.doc.object_count(), 1, "{method}");
+    }
+    assert!(app.importing.is_empty());
+    let answer = send(
+        &mut app,
+        "render",
+        json!({ "path": theirs, "approved": true }),
+    );
+    let why = answer["error"].as_str().expect("refused");
+    assert!(why.contains("is there already"), "{why}");
+    let answer = send(&mut app, "scene", json!({}));
+    assert_eq!(answer["ok"]["objects"].as_array().map(Vec::len), Some(1));
+}

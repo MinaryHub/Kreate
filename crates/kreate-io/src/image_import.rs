@@ -818,7 +818,6 @@ mod tests {
             .encode(
                 pixels
                     .as_raw()
-                    .as_slice()
                     .chunks(3)
                     .map(|c| image::Rgb([c[0], c[1], c[2]]))
                     .collect::<Vec<_>>()

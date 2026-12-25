@@ -3,7 +3,7 @@
 
 use super::parse::Op;
 use super::run::{combine, position};
-use super::value::{find, put, Value};
+use super::value::{find, first, put, Room, Value};
 use std::cmp::Ordering;
 
 type Done = Result<Value, String>;
@@ -159,10 +159,29 @@ fn finite(name: &str, x: f64) -> Done {
 }
 
 /// What `value` holds, or why `name` cannot go through it.
-fn things(name: &str, value: &Value) -> Result<Vec<Value>, String> {
+fn things(name: &str, value: &Value, room: Room) -> Result<Vec<Value>, String> {
+    room.holds(value.apart())?;
+    counted(name, value)
+}
+
+/// The same, of what has been counted already.
+fn counted(name: &str, value: &Value) -> Result<Vec<Value>, String> {
     value
         .items()
         .ok_or_else(|| format!("{name} takes a list, not {}", value.kind()))
+}
+
+/// `xs` as they are written, with `between` between them.
+pub(super) fn joined(xs: &[Value], between: &str, room: Room) -> Result<String, String> {
+    let mut out = String::new();
+    for (i, x) in xs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(between);
+        }
+        out.push_str(&x.display());
+        room.holds_text(out.len())?;
+    }
+    Ok(out)
 }
 
 fn vector(xs: Vec<f64>) -> Done {
@@ -174,14 +193,14 @@ fn vector(xs: Vec<f64>) -> Done {
     }
 }
 
-pub(super) fn call(name: &str, args: Vec<Value>, named: Vec<(String, Value)>) -> Done {
+pub(super) fn call(name: &str, args: Vec<Value>, named: Vec<(String, Value)>, room: Room) -> Done {
     if name == "dict" {
         let mut pairs = Vec::new();
         for arg in &args {
-            merge(&mut pairs, arg)?;
+            merge(&mut pairs, arg, room)?;
         }
         for (key, value) in named {
-            put(&mut pairs, Value::Text(key), value);
+            put(&mut pairs, Value::Text(key), value)?;
         }
         return Ok(Value::Dict(pairs.into()));
     }
@@ -237,13 +256,13 @@ pub(super) fn call(name: &str, args: Vec<Value>, named: Vec<(String, Value)>) ->
         }
         "pow" => {
             wants(&[2])?;
-            combine(Op::Pow, args[0].clone(), args[1].clone())
+            combine(Op::Pow, args[0].clone(), args[1].clone(), room)
         }
         "divmod" => {
             wants(&[2])?;
             Ok(Value::Tuple(vec![
-                combine(Op::Whole, args[0].clone(), args[1].clone())?,
-                combine(Op::Rem, args[0].clone(), args[1].clone())?,
+                combine(Op::Whole, args[0].clone(), args[1].clone(), room)?,
+                combine(Op::Rem, args[0].clone(), args[1].clone(), room)?,
             ]))
         }
         "clamp" => {
@@ -252,7 +271,7 @@ pub(super) fn call(name: &str, args: Vec<Value>, named: Vec<(String, Value)>) ->
         }
         "lerp" => {
             wants(&[3])?;
-            blend(&args[0], &args[1], number(2)?)
+            blend(&args[0], &args[1], number(2)?, room)
         }
         "hypot" => {
             let xs = (0..args.len()).map(number).collect::<Result<Vec<_>, _>>()?;
@@ -366,19 +385,20 @@ pub(super) fn call(name: &str, args: Vec<Value>, named: Vec<(String, Value)>) ->
             _ => vector((0..args.len()).map(number).collect::<Result<_, _>>()?),
         },
         "min" | "max" => {
-            let xs = match args.as_slice() {
-                [one] => things(name, one)?,
-                _ => args.clone(),
+            let held = match args.as_slice() {
+                [one] => Some(things(name, one, room)?),
+                _ => None,
             };
             let wanted = match name {
                 "min" => Ordering::Less,
                 _ => Ordering::Greater,
             };
-            let mut best: Option<Value> = None;
-            for x in xs {
+            let mut best: Option<&Value> = None;
+            for (i, x) in held.as_ref().unwrap_or(&args).iter().enumerate() {
+                room.has_time(i)?;
                 best = Some(match best {
                     None => x,
-                    Some(b) => match x.order(&b) {
+                    Some(b) => match x.order(b) {
                         None => {
                             let kinds = (x.kind(), b.kind());
                             return Err(format!("{} and {} cannot be compared", kinds.0, kinds.1));
@@ -388,20 +408,28 @@ pub(super) fn call(name: &str, args: Vec<Value>, named: Vec<(String, Value)>) ->
                     },
                 });
             }
-            best.or(option("default").cloned())
+            best.or(option("default"))
+                .cloned()
                 .ok_or_else(|| format!("{name} of nothing"))
         }
         "sum" => {
             wants(&[1, 2])?;
-            let mut xs = things(name, &args[0])?.into_iter();
+            let mut xs = things(name, &args[0], room)?.into_iter();
             // From its first, so that vectors add up too.
             let start = args.get(1).or(option("start")).cloned();
             let start = start.or_else(|| xs.next()).unwrap_or(Value::Number(0.0));
-            xs.try_fold(start, |all, x| combine(Op::Add, all, x))
+            // A list may hold a long one many times over, and lists and texts
+            // are as long together as one after another.
+            let mut long = start.made();
+            xs.try_fold(start, |all, x| {
+                long = long.saturating_add(x.made());
+                room.holds(long)?;
+                combine(Op::Add, all, x, room)
+            })
         }
         "any" | "all" => {
             wants(&[1])?;
-            let xs = things(name, &args[0])?;
+            let xs = things(name, &args[0], room)?;
             Ok(Value::Bool(match name {
                 "any" => xs.iter().any(Value::truthy),
                 _ => xs.iter().all(Value::truthy),
@@ -410,7 +438,7 @@ pub(super) fn call(name: &str, args: Vec<Value>, named: Vec<(String, Value)>) ->
         "list" | "tuple" | "set" | "reversed" | "sorted" => {
             wants(&[0, 1])?;
             let mut xs = match args.first() {
-                Some(one) => things(name, one)?,
+                Some(one) => things(name, one, room)?,
                 None => Vec::new(),
             };
             match name {
@@ -420,8 +448,9 @@ pub(super) fn call(name: &str, args: Vec<Value>, named: Vec<(String, Value)>) ->
                 // Each of them once, in the order they came.
                 "set" => {
                     let mut once: Vec<Value> = Vec::new();
-                    for x in xs {
-                        if !once.iter().any(|o| o.same(&x)) {
+                    for (i, x) in xs.into_iter().enumerate() {
+                        room.has_time(i)?;
+                        if first(&once, &x, room)?.is_none() {
                             once.push(x);
                         }
                     }
@@ -435,16 +464,19 @@ pub(super) fn call(name: &str, args: Vec<Value>, named: Vec<(String, Value)>) ->
             wants(&[1, 2])?;
             let from = args.get(1).or(option("start")).and_then(Value::number);
             let from = from.unwrap_or(0.0);
-            let xs = things(name, &args[0])?.into_iter().enumerate();
+            let xs = things(name, &args[0], room)?.into_iter().enumerate();
             Ok(Value::list(
                 xs.map(|(i, x)| Value::Tuple(vec![Value::Number(from + i as f64), x]))
                     .collect(),
             ))
         }
         "zip" => {
+            // All of them together: they may be one list, many times over.
+            let all = args.iter().map(Value::apart);
+            room.holds(all.fold(0, usize::saturating_add))?;
             let rows: Vec<Vec<Value>> = args
                 .iter()
-                .map(|a| things(name, a))
+                .map(|a| counted(name, a))
                 .collect::<Result<_, _>>()?;
             let count = rows.iter().map(Vec::len).min().unwrap_or(0);
             Ok(Value::list(
@@ -458,26 +490,34 @@ pub(super) fn call(name: &str, args: Vec<Value>, named: Vec<(String, Value)>) ->
 }
 
 /// `t` of the way from one number or vector to another.
-fn blend(a: &Value, b: &Value, t: f64) -> Done {
-    let part = |v: &Value, by: f64| combine(Op::Mul, v.clone(), Value::Number(by));
-    combine(Op::Add, part(a, 1.0 - t)?, part(b, t)?)
+fn blend(a: &Value, b: &Value, t: f64, room: Room) -> Done {
+    let part = |v: &Value, by: f64| combine(Op::Mul, v.clone(), Value::Number(by), room);
+    combine(Op::Add, part(a, 1.0 - t)?, part(b, t)?, room)
 }
 
 /// Adds to a dict's keys and values those of another dict, or of a list of
 /// pairs.
-fn merge(pairs: &mut Vec<Value>, from: &Value) -> Result<(), String> {
-    if let Value::Dict(more) = from {
-        let more = more.get().clone();
-        for pair in more.chunks(2) {
-            put(pairs, pair[0].clone(), pair[1].clone());
+fn merge(pairs: &mut Vec<Value>, from: &Value, room: Room) -> Result<(), String> {
+    let mut more = Vec::new();
+    match from {
+        Value::Dict(held) => {
+            room.holds(held.made())?;
+            more.extend(held.get().iter().cloned());
         }
-        return Ok(());
+        _ => {
+            for pair in things("dict", from, room)? {
+                match pair.count() {
+                    Some(2) => more.extend(pair.items().unwrap_or_default()),
+                    _ => return Err("a dict is made of (key, value) pairs".into()),
+                }
+            }
+        }
     }
-    for pair in things("dict", from)? {
-        match pair.items().as_deref() {
-            Some([key, value]) => put(pairs, key.clone(), value.clone()),
-            _ => return Err("a dict is made of (key, value) pairs".into()),
-        }
+    let (mut more, mut i) = (more.into_iter(), 0);
+    while let (Some(key), Some(value)) = (more.next(), more.next()) {
+        room.has_time(i)?;
+        put(pairs, key, value)?;
+        i += 1;
     }
     Ok(())
 }
@@ -488,6 +528,7 @@ pub(super) fn method(
     name: &str,
     mut args: Vec<Value>,
     named: &[(String, Value)],
+    room: Room,
 ) -> Done {
     let missing = || {
         Err(match METHODS.contains(&name) {
@@ -505,13 +546,13 @@ pub(super) fn method(
         Value::List(xs) => match (name, args.len()) {
             ("append", 1) => xs.change().append(&mut args),
             ("add", 1) => {
-                let held = xs.get().iter().any(|x| x.same(&args[0]));
-                if !held {
+                let held = first(&xs.get(), &args[0], room)?;
+                if held.is_none() {
                     xs.change().append(&mut args);
                 }
             }
             ("extend" | "update", 1) => {
-                let more = things(name, &args[0])?;
+                let more = counted(name, &args[0])?;
                 xs.change().extend(more);
             }
             ("insert", 2) => {
@@ -531,7 +572,7 @@ pub(super) fn method(
                 return Ok(xs.remove(at));
             }
             ("remove", 1) => {
-                let at = xs.get().iter().position(|x| x.same(&args[0]));
+                let at = first(&xs.get(), &args[0], room)?;
                 let at = at.ok_or_else(|| format!("{} is not in the list", args[0].display()))?;
                 drop(xs.change().remove(at));
             }
@@ -539,11 +580,13 @@ pub(super) fn method(
             ("reverse", 0) => xs.change().reverse(),
             ("sort", 0) => {
                 let backwards = named.first().is_some_and(|(_, v)| v.truthy());
-                let sorted = Value::sorted(xs.get().clone(), backwards)?;
+                // Out of it meanwhile: what is in it may hold it.
+                let things = std::mem::take(&mut *xs.change());
+                let sorted = Value::sorted(things, backwards)?;
                 *xs.change() = sorted;
             }
             ("copy", 0) => return Ok(Value::list(xs.get().clone())),
-            ("index" | "count", 1) => return among(&xs.get(), name, &args[0]),
+            ("index" | "count", 1) => return among(&xs.get(), name, &args[0], room),
             _ => return missing(),
         },
         Value::Dict(xs) => match (name, args.len()) {
@@ -563,28 +606,31 @@ pub(super) fn method(
                 return Ok(held.unwrap_or(args.get(1).cloned().unwrap_or(Value::None)));
             }
             ("setdefault", 2) => {
-                let mut xs = xs.change();
-                if let Some(at) = find(&xs, &args[0]) {
-                    return Ok(xs[at].clone());
+                let held = find(&xs.get(), &args[0]);
+                if let Some(at) = held {
+                    return Ok(xs.get()[at].clone());
                 }
+                args[0].is_key()?;
                 let value = args[1].clone();
-                xs.append(&mut args);
+                xs.change().append(&mut args);
                 return Ok(value);
             }
             ("pop", 1 | 2) => {
-                let mut xs = xs.change();
-                let Some(at) = find(&xs, &args[0]) else {
+                let held = find(&xs.get(), &args[0]);
+                let Some(at) = held else {
                     return match args.len() {
                         2 => Ok(args.remove(1)),
                         _ => Err(format!("nothing is under {}", args[0].display())),
                     };
                 };
+                let mut xs = xs.change();
                 xs.remove(at - 1);
                 return Ok(xs.remove(at - 1));
             }
             ("update", 1) => {
-                let mut pairs = xs.get().clone();
-                merge(&mut pairs, &args[0])?;
+                // Out of it meanwhile, too: given itself, it stays as it is.
+                let mut pairs = std::mem::take(&mut *xs.change());
+                merge(&mut pairs, &args[0], room)?;
                 *xs.change() = pairs;
             }
             ("clear", 0) => drop(std::mem::take(&mut *xs.change())),
@@ -592,7 +638,7 @@ pub(super) fn method(
             _ => return missing(),
         },
         Value::Tuple(xs) => match (name, args.len()) {
-            ("index" | "count", 1) => return among(xs, name, &args[0]),
+            ("index" | "count", 1) => return among(xs, name, &args[0], room),
             _ => return missing(),
         },
         Value::Vector(xs) => {
@@ -617,31 +663,40 @@ pub(super) fn method(
                 ])),
                 ("lerp", 2, Some(_)) => {
                     let t = args[1].number().ok_or("lerp takes how far, from 0 to 1")?;
-                    blend(on, &args[0], t)
+                    blend(on, &args[0], t, room)
                 }
                 _ => missing(),
             };
         }
-        Value::Text(t) => return of_text(t, name, &args, named).unwrap_or_else(missing),
+        Value::Text(t) => return of_text(t, name, &args, named, room).unwrap_or_else(missing),
         _ => return missing(),
     }
     Ok(Value::None)
 }
 
 /// Where in `xs` the first `wanted` is, or how many of it there are.
-fn among(xs: &[Value], name: &str, wanted: &Value) -> Done {
+fn among(xs: &[Value], name: &str, wanted: &Value, room: Room) -> Done {
     if name == "count" {
-        let count = xs.iter().filter(|x| x.same(wanted)).count();
+        let mut count = 0;
+        for (i, x) in xs.iter().enumerate() {
+            room.has_time(i)?;
+            count += usize::from(x.same(wanted));
+        }
         return Ok(Value::Number(count as f64));
     }
-    xs.iter()
-        .position(|x| x.same(wanted))
+    first(xs, wanted, room)?
         .map(|i| Value::Number(i as f64))
         .ok_or_else(|| format!("{} is not in it", wanted.display()))
 }
 
 /// What a text can be asked. `None` for what it cannot.
-fn of_text(t: &str, name: &str, args: &[Value], named: &[(String, Value)]) -> Option<Done> {
+fn of_text(
+    t: &str,
+    name: &str,
+    args: &[Value],
+    named: &[(String, Value)],
+    room: Room,
+) -> Option<Done> {
     let text = |s: String| Some(Ok(Value::Text(s)));
     let arg = |i: usize| args.get(i).and_then(Value::text);
     let of = |letters: Option<&str>, c: char| match letters {
@@ -671,7 +726,13 @@ fn of_text(t: &str, name: &str, args: &[Value], named: &[(String, Value)]) -> Op
             }
             text(out)
         }
-        ("replace", 2) if arg(0) != Some("") => text(t.replace(arg(0)?, arg(1)?)),
+        ("replace", 2) if arg(0) != Some("") => {
+            let (old, new) = (arg(0)?, arg(1)?);
+            let by = new.len().saturating_sub(old.len());
+            let longer = t.matches(old).count().saturating_mul(by);
+            let fits = room.holds_text(t.len().saturating_add(longer));
+            Some(fits.map(|()| Value::Text(t.replace(old, new))))
+        }
         ("startswith", 1) => Some(Ok(Value::Bool(t.starts_with(arg(0)?)))),
         ("endswith", 1) => Some(Ok(Value::Bool(t.ends_with(arg(0)?)))),
         ("isdigit", 0) => {
@@ -689,20 +750,20 @@ fn of_text(t: &str, name: &str, args: &[Value], named: &[(String, Value)]) -> Op
                 _ => Err(format!("{} is not in it", args[0].display())),
             })
         }
-        ("split" | "splitlines", _) => {
-            let parts: Vec<&str> = match (name, arg(0)) {
-                ("splitlines", _) => t.lines().collect(),
-                (_, Some("")) => return None,
-                (_, Some(by)) => t.split(by).collect(),
-                _ => t.split_whitespace().collect(),
-            };
-            Some(Ok(Value::list(
-                parts.into_iter().map(Value::from).collect(),
-            )))
+        ("splitlines", 0) => Some(parted(t, t.lines(), room)),
+        ("split", 0) => Some(parted(t, t.split_whitespace(), room)),
+        ("split", 1) if arg(0) != Some("") => Some(parted(t, t.split(arg(0)?), room)),
+        // Parted so many times at most.
+        ("split", 2) if arg(0) != Some("") => {
+            let most = args[1].number().filter(|n| *n >= 0.0);
+            let most = most.map_or(usize::MAX, |n| (n as usize).saturating_add(1));
+            Some(parted(t, t.splitn(most, arg(0)?), room))
         }
         ("join", 1) => {
-            let parts = args[0].items()?;
-            text(parts.iter().map(Value::display).collect::<Vec<_>>().join(t))
+            args[0].count()?;
+            let parts = things(name, &args[0], room);
+            let all = parts.and_then(|parts| joined(&parts, t, room));
+            Some(all.map(Value::Text))
         }
         ("zfill" | "rjust" | "ljust" | "center", 1 | 2) => {
             let width = args[0].number()?.clamp(0.0, 1000.0) as usize;
@@ -724,14 +785,27 @@ fn of_text(t: &str, name: &str, args: &[Value], named: &[(String, Value)]) -> Op
             let filled = Value::from(digits).formatted(&format!("{fill}{side}{width}"));
             Some(filled.map(|f| Value::Text(format!("{sign}{f}"))))
         }
-        ("format", _) => Some(format(t, args, named).map(Value::Text)),
+        ("format", _) => Some(format(t, args, named, room).map(Value::Text)),
         _ => None,
     }
 }
 
+/// The parts of `t` as a list. Counted first: each is a text of its own, and
+/// those of a long one take far more than it did.
+fn parted<'t>(t: &str, parts: impl Iterator<Item = &'t str> + Clone, room: Room) -> Done {
+    let count = parts.clone().count();
+    room.holds(count.saturating_add(t.len() / 8))?;
+    Ok(Value::list(parts.map(Value::from).collect()))
+}
+
 /// `"Leg_{:02d}".format(i)`: each `{}`, `{0}` or `{name}` with its value in
 /// its place.
-fn format(t: &str, args: &[Value], named: &[(String, Value)]) -> Result<String, String> {
+fn format(
+    t: &str,
+    args: &[Value],
+    named: &[(String, Value)],
+    room: Room,
+) -> Result<String, String> {
     let mut out = String::new();
     let mut rest = t;
     let mut next = 0;
@@ -759,13 +833,14 @@ fn format(t: &str, args: &[Value], named: &[(String, Value)]) -> Result<String, 
         };
         let value = value.ok_or_else(|| format!("nothing is given for `{{{which}}}`"))?;
         out.push_str(&value.formatted(spec)?);
+        room.holds_text(out.len())?;
     }
     out.push_str(rest);
     Ok(out)
 }
 
 /// `"Leg_%02d" % i`, the older way to say the same.
-pub(super) fn percent(t: &str, with: Value) -> Result<String, String> {
+pub(super) fn percent(t: &str, with: Value, room: Room) -> Result<String, String> {
     let mut values = match with {
         Value::Tuple(xs) => xs,
         one => vec![one],
@@ -795,6 +870,7 @@ pub(super) fn percent(t: &str, with: Value) -> Result<String, String> {
             _ => value,
         };
         out.push_str(&value.formatted(spec)?);
+        room.holds_text(out.len())?;
     }
     out.push_str(rest);
     match values.next() {

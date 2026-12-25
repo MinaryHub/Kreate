@@ -995,7 +995,7 @@ fn lit_centroid_x(pixels: &[[u8; 4]]) -> Option<f32> {
             count += 1;
         }
     }
-    (count > 0).then(|| (total / count as f64) as f32)
+    (count > 0).then_some((total / count as f64) as f32)
 }
 
 #[test]

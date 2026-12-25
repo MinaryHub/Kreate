@@ -48,6 +48,7 @@ use winit::window::{Window, WindowId};
 #[cfg(target_os = "android")]
 use kreate::android::{arboard, rfd};
 
+mod approval;
 mod collab;
 mod connector;
 mod headless;
@@ -983,6 +984,9 @@ struct App {
     /// What came of what an assistant asked for and did not wait for: told
     /// with its next answer.
     ai_arrived: Vec<serde_json::Value>,
+    /// The pictures and exports an assistant wrote here, which it may write
+    /// again without asking. See `App::may_write`.
+    ai_files: std::collections::HashSet<std::path::PathBuf>,
     /// What goes with the next chat message: files picked or pasted. The
     /// panel shows `ui.chat_attachments`, made from this.
     chat_attachments: Vec<kreate::attach::Attachment>,
@@ -1494,6 +1498,7 @@ impl App {
             chat_turns: Vec::new(),
             asset_wishes: std::collections::HashMap::new(),
             ai_arrived: Vec::new(),
+            ai_files: Default::default(),
             chat_attachments: Vec::new(),
             imports: std::sync::mpsc::channel(),
             import_wake: None,
@@ -11349,21 +11354,7 @@ impl App {
 
     /// Saves to `path`, which becomes the document's file. Says what happened.
     fn save_to(&mut self, path: std::path::PathBuf) -> Result<String, String> {
-        // The dialog may hand back a name with no extension, and a document
-        // called `model` is one the shell will not associate with anything.
-        // A name with some other dot in it (`chair.v2`) gets the extension
-        // added rather than replaced: a document saved under any other
-        // extension is one that opening takes for a scene to import.
-        let is_document = path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("kreate"));
-        let path = if is_document {
-            path
-        } else {
-            let mut name = path.into_os_string();
-            name.push(".kreate");
-            std::path::PathBuf::from(name)
-        };
+        let path = as_a_document(path);
         self.leave_ai_preview();
         kreate::korchestra::ensure_entity_uids(&mut self.doc);
         self.file.set_view(&self.camera);
@@ -13022,7 +13013,11 @@ impl App {
         self.ai_preview_docs = None;
         self.ai_trial_after = None;
         self.ai_stopped = None;
-        self.ui.ai_pending = None;
+        if self.ui.ai_pending.take().is_some() {
+            self.ai_arrived.push(serde_json::json!({
+                "your_proposal": "gone, and not decided: another document was opened"
+            }));
+        }
         self.ui.ai_pending_decision = None;
         self.chat_turns.clear();
         for m in &mut self.ui.chat_log {
@@ -17094,8 +17089,9 @@ impl App {
                 // In edit mode the object-level highlight stands down: the
                 // whole wireframe going orange would drown out the element
                 // selection, which is the only thing the user is looking at.
+                let world = self.doc.design.exploded.world_transform(&self.doc, *id);
                 draws.push(
-                    Draw::new(gpu_mesh, self.doc.design.exploded.world_transform(&self.doc, *id))
+                    Draw::new(gpu_mesh, world)
                         // The painted mesh, by its weights.
                         .weights(
                             self.op_ctx.mode.acts_on() == kreate_ops::mode::ActsOn::Weights
@@ -19587,6 +19583,25 @@ struct ChatTurn {
 type ImportReady =
     Result<(std::path::PathBuf, kreate_math::Aabb, bool, usize), (std::path::PathBuf, String)>;
 
+/// The file a document asked to be saved as `path` goes into.
+///
+/// The dialog may hand back a name with no extension, and a document called
+/// `model` is one the shell will not associate with anything. A name with some
+/// other dot in it (`chair.v2`) gets the extension added rather than replaced:
+/// a document saved under any other extension is one that opening takes for a
+/// scene to import.
+fn as_a_document(path: std::path::PathBuf) -> std::path::PathBuf {
+    let is_document = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("kreate"));
+    if is_document {
+        return path;
+    }
+    let mut name = path.into_os_string();
+    name.push(".kreate");
+    std::path::PathBuf::from(name)
+}
+
 /// That a file did not come through whole, for the end of the line that says
 /// it came: which picture was missing, which names were unreadable, is said
 /// in the log.
@@ -20666,8 +20681,9 @@ impl ApplicationHandler for App {
 
 /// Completed background HTTP lookup for a bridge `"add_asset"` call.
 struct ResolvedAsset {
-    request: kreate::bridge::Request,
-    since: Option<serde_json::Value>,
+    /// The call, with what is news to it; none for one the person applied,
+    /// which was answered when it was asked for.
+    reply: Option<(kreate::bridge::Request, Option<serde_json::Value>)>,
     asked: AssetAsked,
     entry: Result<kreate::assets::Entry, String>,
 }
@@ -23294,6 +23310,8 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
         app.ai_mark = Some((7, app.scene_snapshot()));
         app.adopt(Document::new());
         assert!(app.ui.ai_pending.is_none() && app.ai_preview_docs.is_none());
+        let news = app.news_for_assistant().expect("it is told").to_string();
+        assert!(news.contains("another document was opened"), "{news}");
         assert!(app.chat_turns.is_empty());
         assert!(!app
             .ui
