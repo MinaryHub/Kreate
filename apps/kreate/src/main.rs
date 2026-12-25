@@ -944,8 +944,6 @@ struct App {
     /// Its last script, if it stopped on a mistake, to be mended and run
     /// again. See `App::bridge_run`.
     ai_stopped: Option<scripting::StoppedScript>,
-    /// Structural snapshot captured at the end of a dry-run trial for 3D preview.
-    ai_trial_after: Option<Document>,
     /// `(before, after, currently_showing_after)` for live Before/After AI 3D
     /// preview. While it is showing, `doc` is a picture and not the document:
     /// see `leave_ai_preview`.
@@ -1484,7 +1482,6 @@ impl App {
             bridge: None,
             ai_mark: None,
             ai_stopped: None,
-            ai_trial_after: None,
             ai_preview_docs: None,
             update_ready: None,
             update_check: None,
@@ -12998,7 +12995,6 @@ impl App {
         // history that is going, and Revert took back that many of the new
         // document's.
         self.ai_preview_docs = None;
-        self.ai_trial_after = None;
         self.ai_stopped = None;
         if self.ui.ai_pending.take().is_some() {
             self.ai_arrived.push(serde_json::json!({

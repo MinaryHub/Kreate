@@ -1,21 +1,32 @@
 //! What an assistant wants to do, while the person wants to be asked first.
 //!
 //! With "Ask before the assistant changes anything" on, a script is tried,
-//! undone, and shown by what it would change: that part is `App::bridge_run`'s.
-//! What is no script cannot be tried — a file or an asset to add, steps to
-//! undo, a document to open or to save, a file to write — and is shown by what
-//! it is. All of it waits in the card over the chat, and is done in the order
-//! it was asked for when Apply is pressed. What is done then is what was shown:
-//! no file is written over that the card did not tell of, and no step is undone
-//! that was taken since.
+//! undone, and shown by what it would change. What is no script cannot be
+//! tried — a file or an asset to add, steps to undo, a document to open or to
+//! save, a file to write — and is shown by what it is. All of it waits in the
+//! card over the chat, and is done in the order it was asked for when Apply is
+//! pressed.
+//!
+//! What is done then is what was shown, though the person has gone on working:
+//! no file is written over that the card did not tell of, no step is undone but
+//! the ones it named, and a script that comes to something else by now is
+//! undone and shown again as it is.
 //!
 //! What only reads, or moves nothing but the view and the clock, is not asked
 //! about.
 
 use super::*;
+use kreate::assets::Kind;
 use kreate::generate::Request as Wanted;
-use kreate::shell::{AiCall, AiPending};
+use kreate::shell::{AiCall, AiPending, Outcome};
+use kreate_ops::program::Value as Called;
+use kreate_ops::script::objects_called;
+use kreate_ops::{HistoryEntry, HistoryState};
+use kreate_reflect::DatablockKind;
+use kreate_scene::{Object, ObjectData};
+use scripting::{Ran, Stay};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// The most calls that wait together: more than anybody reads before saying
@@ -77,13 +88,15 @@ impl App {
     /// language, when that is theirs to say yes to. An error is the call's
     /// own: what it names is not there, and there is nothing to ask about.
     fn asked_first(&mut self, method: &str, params: &Value) -> Result<Option<AiCall>, String> {
-        let params = &with_whole_path(params);
+        let params = &with_whole_paths(params);
         let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default();
         let mut call = AiCall {
             method: method.to_string(),
             params: params.clone(),
             ..Default::default()
         };
+        // What it is done to, where that is a list.
+        let mut names = String::new();
         let (key, what) = match method {
             "import" => {
                 let (path, _) = self.prepare_import(params)?;
@@ -91,11 +104,20 @@ impl App {
             }
             "add_asset" => {
                 let asked = self.prepare_add_asset(params)?;
+                let mut key = "chat-call-asset";
+                if asked.kind == Kind::Material {
+                    // Another object may be the active one by then, and more
+                    // of them may be called as it was asked.
+                    let onto = self.to_be_painted(&asked.wish.onto)?;
+                    if onto.is_empty() {
+                        return Err("a material goes on a mesh, and the person, who asked to approve each change, is told which: name it in `objects`".into());
+                    }
+                    call.params["objects"] = json!(onto);
+                    key = "chat-call-asset-on";
+                    names = some_of(&onto, 12);
+                }
                 let (source, kind) = (asked.source.tag(), asked.kind.tag());
-                (
-                    "chat-call-asset",
-                    format!("{} ({source}, {kind})", asked.id),
-                )
+                (key, format!("{} ({source}, {kind})", asked.id))
             }
             "generate" => {
                 let what = match Self::prepare_generate(params)? {
@@ -141,6 +163,7 @@ impl App {
                     [one] if one == Path::new(path) => "chat-call-export-over",
                     _ => "chat-call-export-files",
                 };
+                names = names_of(&call.over);
                 (key, path.to_string())
             }
             "undo" | "redo" => {
@@ -153,12 +176,13 @@ impl App {
                 if self.ui.ai_pending.is_some() {
                     return Err("what you asked for before waits for the person's yes still, and this would take that back instead of what is there now: wait until they have decided. `steps` takes several at once".into());
                 }
-                call.asked_at = Some(self.history.state());
+                let labels: Vec<String> = steps.iter().map(|s| s.label.clone()).collect();
+                call.steps = steps.iter().map(|s| s.serial()).collect();
                 let key = match method {
                     "undo" => "chat-call-undo",
                     _ => "chat-call-redo",
                 };
-                (key, format!("{} ({})", steps.len(), some_of(&steps, 4)))
+                (key, format!("{} ({})", labels.len(), some_of(&labels, 4)))
             }
             // The clock moved or let run changes nothing that is kept.
             "timeline" => match self.strip_asked(params)? {
@@ -175,27 +199,242 @@ impl App {
                 Some(room) => ("chat-call-environment", room.name().to_string()),
                 None => return Ok(None),
             },
-            // As pressing its key is, whatever that does.
-            "action" => ("chat-call-action", text("id").to_string()),
+            // It does what its key does by then, which nobody can be shown.
+            "action" => {
+                return Err("the person asked to approve each change, and what a command would do cannot be shown to them: use run, undo, redo, save, export or render".into());
+            }
             _ => return Ok(None),
         };
         call.says = self.ui.catalog.format(
             key,
             kreate_i18n::TextKind::Ui,
-            &[("what", &shown(&what)), ("files", &names_of(&call.over))],
+            &[("what", &shown(&what)), ("names", &names)],
         );
         Ok(Some(call))
     }
 
-    /// The steps an `undo` or a `redo` call would take, by name, in the order
-    /// it would take them.
-    fn steps_meant(&self, method: &str, params: &Value) -> Vec<String> {
+    /// An assistant's lines while the person wants to be asked: tried, undone
+    /// again, and shown to them with Apply and Discard. Lines that only look
+    /// are answered at once.
+    pub(super) fn propose(&mut self, script: String) -> Result<Value, String> {
+        // After what waits already, unless that is a script: one of the two
+        // was tried without what the other makes.
+        let waits = self.ui.ai_pending.clone().unwrap_or_default();
+        let instead = waits.has_script();
+        if !instead && self.steps_are_as_shown(&waits).is_err() {
+            return Err("the person has taken steps since you asked to undo or redo some, so that will not be done, and these lines come after it: wait until they have decided".into());
+        }
+        let calls = if instead { Vec::new() } else { waits.calls };
+        if calls.iter().any(|call| call.method == "open") {
+            return Err("the document you asked to open waits for the person's yes still, and these lines would be tried on the one that is open now: wait until they have decided".into());
+        }
+        let ran = self.try_lines(&script, &calls);
+        let mut said = ran.said;
+        // Nothing to approve in what does not run: it is the assistant's to
+        // put right first.
+        if ran.failed.is_some() {
+            said["rolled_back"] = json!("a line failed, so what ran was undone, and nothing is shown to the person: put it right first");
+            return Ok(said);
+        }
+        if let Some(said) = said.as_object_mut() {
+            said.remove("rolled_back");
+        }
+        // It only looked: there is nothing to say yes to, and nothing was
+        // undone.
+        let Some(left) = ran.left else {
+            return Ok(said);
+        };
+        self.ai_preview_docs = Some((self.doc.clone(), left, false));
+        let mut told = "the person asked to approve each change: these lines were tried and undone, and are shown to them with Apply and Discard. Nothing is made until they apply it. Say briefly what you proposed and wait for them.".to_string();
+        if instead {
+            told.push_str(
+                " What you proposed before and they had not decided is not shown any more.",
+            );
+        }
+        self.ui.ai_pending = Some(AiPending {
+            script,
+            summary: self.in_words(&ran.outcome),
+            outcome: ran.outcome,
+            previewing: false,
+            before_script: calls.len(),
+            calls,
+        });
+        said["pending_approval"] = json!(told);
+        Ok(said)
+    }
+
+    /// Lines run to see what comes of them once `calls`, which wait before
+    /// them, are done: after the steps back or forward among those. All of it
+    /// is put back.
+    fn try_lines(&mut self, script: &str, calls: &[AiCall]) -> Ran {
+        let (was, stood) = (self.doc.clone(), self.history.cursor() as isize);
+        for call in calls {
+            for _ in &call.steps {
+                match call.method.as_str() {
+                    "undo" => self.undo(),
+                    _ => self.redo(),
+                }
+            }
+        }
+        let moved = self.history.cursor() as isize - stood;
+        let ran = self.run_lines(script, Stay::No);
+        if moved != 0 {
+            self.history.skip(-moved);
+            self.doc.adopt(was);
+            if let Some(stopped) = &mut self.ai_stopped {
+                stopped.starts_at(self.history.state());
+            }
+        }
+        ran
+    }
+
+    /// Tries the lines that wait again, on the document as it is by now, for
+    /// the words and the picture they are shown by. Says whether they run.
+    pub(super) fn try_ai_pending(&mut self) -> bool {
+        let Some(waits) = self.ui.ai_pending.clone() else {
+            return false;
+        };
+        if !waits.has_script() || self.steps_are_as_shown(&waits).is_err() {
+            return false;
+        }
+        let ran = self.try_lines(&waits.script, waits.split().0);
+        let (None, Some(left)) = (ran.failed, ran.left) else {
+            return false;
+        };
+        self.ai_preview_docs = Some((self.doc.clone(), left, false));
+        self.ui.ai_pending = Some(AiPending {
+            summary: self.in_words(&ran.outcome),
+            outcome: ran.outcome,
+            ..waits
+        });
+        true
+    }
+
+    /// What lines did, by name, since the document was as in `was` and the
+    /// history stood at `then`. `changes` is what the assistant hears of it:
+    /// the objects' places and shapes.
+    pub(super) fn outcome_since(
+        &self,
+        was: &Document,
+        then: HistoryState,
+        changes: &Value,
+    ) -> Outcome {
+        let names = |key: &str| -> Vec<String> {
+            let list = changes[key].as_array().into_iter().flatten();
+            let names = list.filter_map(|v| v.as_str().or_else(|| v["name"].as_str()));
+            names.map(str::to_string).collect()
+        };
+        let (added, mut changed) = (names("added"), names("changed"));
+        let known: HashSet<String> = added.iter().chain(&changed).cloned().collect();
+        let others = self.touched_since(was).into_iter();
+        changed.extend(others.filter(|name| !known.contains(name)));
+        // What was selected on the way to something is not worth a word.
+        let selects = |step: &&HistoryEntry| {
+            let name = step.op_id.split_once('.').map_or("", |(_, name)| name);
+            name.starts_with("select") || name.starts_with("keys_select")
+        };
+        let mut taken: Vec<&HistoryEntry> = self.history.since(then).iter().collect();
+        if !taken.iter().all(selects) {
+            taken.retain(|step| !selects(step));
+        }
+        let mut steps: Vec<String> = Vec::new();
+        for step in taken {
+            if !steps.contains(&step.label) {
+                steps.push(step.label.clone());
+            }
+        }
+        Outcome {
+            added,
+            removed: names("removed"),
+            changed,
+            steps,
+        }
+    }
+
+    /// The objects that are otherwise than in `was`, or have a mesh, a
+    /// material, a lamp or keys that are.
+    fn touched_since(&self, was: &Document) -> Vec<String> {
+        use DatablockKind as K;
+        let (doc, now) = (&self.doc, self.doc.changes_since(was));
+        let differs =
+            |kind: K, uid: Option<kreate_reflect::Uid>| uid.is_some_and(|uid| now.has(kind, uid));
+        let keyed = |action| differs(K::Action, doc.action_uid(action));
+        let painted: HashSet<_> = doc
+            .materials()
+            .filter(|(id, material)| {
+                let mut images = material.images().into_iter();
+                differs(K::Material, doc.material_uid(*id))
+                    || images.any(|image| differs(K::Image, doc.image_uid(image)))
+                    || material.action.is_some_and(keyed)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let touched = |id: ObjectId, o: &Object| {
+            let data = match o.data {
+                ObjectData::Empty => false,
+                ObjectData::Mesh(mesh) => differs(K::Mesh, doc.mesh_uid(mesh)),
+                ObjectData::Camera(camera) => differs(K::Camera, doc.camera_uid(camera)),
+                ObjectData::Light(light) => differs(K::Light, doc.light_uid(light)),
+                ObjectData::Armature(bones) => differs(K::Armature, doc.armature_uid(bones)),
+            };
+            let slots = o.mesh().map_or(&[][..], |mesh| doc.mesh_slots(mesh));
+            let mut paint = slots.iter().chain(&o.material_overrides).flatten();
+            let mut keys = o.action.into_iter().chain(o.nla.iter().map(|s| s.action));
+            data || differs(K::Object, doc.object_uid(id))
+                || paint.any(|material| painted.contains(material))
+                || keys.any(keyed)
+        };
+        let touched = doc.objects().filter(|(id, o)| touched(*id, o));
+        touched.map(|(_, o)| o.name.clone()).collect()
+    }
+
+    /// An outcome as the person reads it, in their language.
+    fn in_words(&self, outcome: &Outcome) -> String {
+        let mut parts = Vec::new();
+        for (list, key) in [
+            (&outcome.added, "chat-change-added"),
+            (&outcome.removed, "chat-change-removed"),
+            (&outcome.changed, "chat-change-changed"),
+            (&outcome.steps, "chat-change-steps"),
+        ] {
+            if !list.is_empty() {
+                // A script may make a thousand.
+                let names = some_of(list, 12);
+                parts.push(self.ui.catalog.format(
+                    key,
+                    kreate_i18n::TextKind::Ui,
+                    &[("names", &names)],
+                ));
+            }
+        }
+        match parts.is_empty() {
+            true => self.ui.catalog.get("chat-change-none"),
+            false => parts.join(" · "),
+        }
+    }
+
+    /// The names of the objects a material goes on that is asked for on
+    /// `onto`: on the active one, if that says none.
+    fn to_be_painted(&self, onto: &[String]) -> Result<Vec<String>, String> {
+        let called: Vec<_> = onto.iter().cloned().map(Called::Text).collect();
+        let ids = match called.is_empty() {
+            true => self.doc.selection.active.into_iter().collect(),
+            false => objects_called(&self.doc, &called)?,
+        };
+        let objects = ids.into_iter().filter_map(|id| self.doc.object(id));
+        let with_mesh = objects.filter(|o| o.mesh().is_some());
+        Ok(with_mesh.map(|o| o.name.clone()).collect())
+    }
+
+    /// The steps an `undo` or a `redo` call would take, in the order it would
+    /// take them.
+    fn steps_meant(&self, method: &str, params: &Value) -> Vec<&HistoryEntry> {
         let (all, here) = (self.history.entries(), self.history.cursor());
         let most = connector::steps_of(params) as usize;
-        let name = |step: &kreate_ops::HistoryEntry| step.label.clone();
         match method {
-            "undo" => all[..here].iter().rev().take(most).map(name).collect(),
-            _ => all[here..].iter().take(most).map(name).collect(),
+            "undo" => all[..here].iter().rev().take(most).collect(),
+            "redo" => all[here..].iter().take(most).collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -288,11 +527,21 @@ impl App {
             return;
         };
         let (text, told) = match apply.then(|| self.done_as_approved(&pending)) {
-            Some(Ok(())) => (
+            Some(Ok(None)) => (
                 self.ui.catalog.get("chat-applied"),
                 "applied by the person".to_string(),
             ),
+            // It is not decided yet.
+            Some(Ok(Some(rest))) => {
+                self.ui.ai_pending = Some(rest);
+                let late = self.ui.catalog.get("chat-script-late");
+                self.status(&late);
+                self.note_in_chat(late);
+                self.redraw.set(RedrawReason::SCENE_CHANGED);
+                return;
+            }
             Some(Err(why)) => {
+                self.status(&why);
                 let told = format!("applied by the person, but it failed: {why}");
                 (why, told)
             }
@@ -307,56 +556,63 @@ impl App {
     }
 
     /// Does what waited, in the order it was asked for. Stops at the first of
-    /// it that fails, and says why.
-    fn done_as_approved(&mut self, pending: &AiPending) -> Result<(), String> {
+    /// it that fails, and says why. Lines that come to something else by now
+    /// than was shown are not done, nor what follows them: they are given back
+    /// as they are now, to be shown to the person once more.
+    fn done_as_approved(&mut self, pending: &AiPending) -> Result<Option<AiPending>, String> {
         self.steps_are_as_shown(pending)?;
         // What this writes it may write again: two stages in one folder have
         // the same pictures beside them.
         let mut written = Vec::new();
-        let (before, after) = pending
-            .calls
-            .split_at(pending.before_script.min(pending.calls.len()));
+        let (before, after) = pending.split();
         for call in before {
             self.call_approved(call, &mut written)?;
         }
         if pending.has_script() {
-            let out = self.bridge_call(
-                "run",
-                &json!({
-                    "script": pending.script,
-                    "atomic": pending.atomic,
-                    "approved": true,
-                }),
-            )?;
-            // The scene may have moved on since it was tried: what failed is
-            // said, not covered with "applied".
-            let lines = out["lines"].as_array();
-            if let Some(line) = lines.and_then(|l| l.iter().find(|l| l["ok"] == false)) {
-                return Err(line["error"].as_str().unwrap_or_default().to_string());
+            let ran = self.run_lines(&pending.script, Stay::IfThis(&pending.outcome));
+            if let Some(why) = ran.failed {
+                return Err(self.ui.catalog.format(
+                    "chat-script-failed",
+                    kreate_i18n::TextKind::Ui,
+                    &[("why", &why)],
+                ));
+            }
+            if !ran.stays {
+                let mut calls = Vec::new();
+                for call in after {
+                    calls.extend(self.asked_first(&call.method, &call.params)?);
+                }
+                let here = self.doc.clone();
+                self.ai_preview_docs = ran.left.map(|left| (here, left, false));
+                return Ok(Some(AiPending {
+                    script: pending.script.clone(),
+                    summary: self.in_words(&ran.outcome),
+                    outcome: ran.outcome,
+                    calls,
+                    ..Default::default()
+                }));
             }
         }
         for call in after {
             self.call_approved(call, &mut written)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Whether what waits to be undone and done again is what it was when it
     /// was shown. The person goes on working meanwhile, and it would be their
     /// own last steps that were taken back.
-    fn steps_are_as_shown(&mut self, pending: &AiPending) -> Result<(), String> {
-        for call in &pending.calls {
-            let Some(then) = call.asked_at else {
-                continue;
-            };
-            let now = self.history.state();
-            let stands = !now.is_past(then) && !then.is_past(now);
-            let again = self.asked_first(&call.method, &call.params);
-            if !stands || !matches!(again, Ok(Some(again)) if again.says == call.says) {
-                return Err(self.ui.catalog.get("chat-undo-late"));
-            }
+    fn steps_are_as_shown(&self, pending: &AiPending) -> Result<(), String> {
+        let as_shown = |call: &AiCall| {
+            let now = self.steps_meant(&call.method, &call.params);
+            now.iter()
+                .map(|step| step.serial())
+                .eq(call.steps.iter().copied())
+        };
+        match pending.calls.iter().all(as_shown) {
+            true => Ok(()),
+            false => Err(self.ui.catalog.get("chat-undo-late")),
         }
-        Ok(())
     }
 
     /// That no file of `files` is written over that the person was not told
@@ -436,24 +692,28 @@ impl App {
     }
 }
 
-/// What a call was asked with, and its path in whole: from a short one nobody
-/// sees where the file is.
-fn with_whole_path(params: &Value) -> Value {
+/// What a call was asked with, and the paths in it in whole: from a short one
+/// nobody sees where the file is.
+fn with_whole_paths(params: &Value) -> Value {
     let mut params = match params.is_object() {
         true => params.clone(),
         false => json!({}),
     };
-    let path = params["path"].as_str().filter(|path| !path.is_empty());
-    let whole = path.and_then(|path| std::path::absolute(path).ok());
-    if let Some(whole) = whole.as_deref().and_then(Path::to_str) {
-        params["path"] = json!(whole);
+    for key in ["path", "image"] {
+        let path = params[key].as_str().filter(|path| !path.is_empty());
+        let whole = path.and_then(|path| std::path::absolute(path).ok());
+        if let Some(whole) = whole.as_deref().and_then(Path::to_str) {
+            params[key] = json!(whole);
+        }
     }
     params
 }
 
-/// The first of many names, and how many more there are.
-pub(super) fn some_of(names: &[String], most: usize) -> String {
-    let mut said = names[..names.len().min(most)].join(", ");
+/// The first of many names, as they go into a line of the card, and how many
+/// more there are.
+fn some_of(names: &[String], most: usize) -> String {
+    let first: Vec<String> = names.iter().take(most).map(|name| shown(name)).collect();
+    let mut said = first.join(", ");
     if names.len() > most {
         said.push_str(&format!(" +{}", names.len() - most));
     }
@@ -462,8 +722,8 @@ pub(super) fn some_of(names: &[String], most: usize) -> String {
 
 /// Files by their names, as they go into a line of the card.
 fn names_of(files: &[PathBuf]) -> String {
-    let name = |file: &PathBuf| shown(&file.file_name().unwrap_or_default().to_string_lossy());
-    let names: Vec<String> = files.iter().map(name).collect();
+    let names = files.iter().filter_map(|file| file.file_name());
+    let names: Vec<String> = names.map(|n| n.to_string_lossy().into_owned()).collect();
     some_of(&names, 4)
 }
 

@@ -52,10 +52,35 @@ fn waiting(app: &App) -> Vec<String> {
     lines.map(str::to_string).collect()
 }
 
+/// What there is, in the document or in the proposal on show in its place.
+fn names(app: &App) -> Vec<&str> {
+    app.doc.objects().map(|(_, o)| o.name.as_str()).collect()
+}
+
+fn preview(app: &mut App, on: bool) {
+    app.ui.ai_pending.as_mut().expect("it waits").previewing = on;
+    app.settle_ai_pending();
+    assert_eq!(app.ai_preview_shown(), on);
+}
+
 fn decide(app: &mut App, apply: bool) {
     app.ui.ai_pending_decision = Some(apply);
     app.settle_ai_pending();
     assert!(app.ui.ai_pending.is_none());
+}
+
+/// A yes to lines that come to something else by now: they are not done, and
+/// wait again as they are now. Nobody has decided about them yet.
+fn shown_again(app: &mut App) -> Vec<String> {
+    app.ui.ai_pending_decision = Some(true);
+    app.settle_ai_pending();
+    let note = &app.ui.chat_log.last().expect("a note").text;
+    assert!(note.starts_with("Not applied yet"), "{note}");
+    assert_eq!(app.ui.status.as_ref(), Some(note));
+    let news = app.news_for_assistant();
+    let news = news.map(|news| news.to_string()).unwrap_or_default();
+    assert!(!news.contains("your_proposal"), "{news}");
+    waiting(app)
 }
 
 /// The same with a yes to what cannot be done any more: what the person is
@@ -185,8 +210,16 @@ fn an_undo_does_not_take_what_was_done_since() {
     app.run_script_reporting("kreate.ops.object.add_primitive(shape=\"cone\")");
     let told = too_late(&mut app);
     assert!(told.starts_with("Nothing was done"), "{told}");
-    let names: Vec<&str> = app.doc.objects().map(|(_, o)| o.name.as_str()).collect();
-    assert_eq!(names, ["Cube", "Cone"], "neither undone nor added to");
+    assert_eq!(names(&app), ["Cube", "Cone"], "neither undone nor added to");
+
+    // Nor are lines tried after steps back that will not be taken.
+    held(&mut app, "undo", json!({}));
+    app.run_script_reporting(ADD_A_CUBE);
+    let why = ask(&mut app, "run", json!({ "script": ADD_A_CUBE })).unwrap_err();
+    assert!(why.contains("wait until they have decided"), "{why}");
+    assert_eq!(names(&app), ["Cube", "Cone", "Cube.001"]);
+    app.undo();
+    app.ui.ai_pending = None;
 
     // One done and undone again is no step, and neither is a script that was
     // tried.
@@ -200,16 +233,310 @@ fn an_undo_does_not_take_what_was_done_since() {
     assert!(why.contains("wait until they have decided"), "{why}");
     assert_eq!(waiting(&app).len(), 2);
     decide(&mut app, true);
-    let names: Vec<&str> = app.doc.objects().map(|(_, o)| o.name.as_str()).collect();
-    assert_eq!(names, ["Cube", "Cube.001"]);
+    assert_eq!(names(&app), ["Cube", "Cube.001"]);
 
     // Nor does a redo that waits do another step than it was shown to.
     app.undo();
     held(&mut app, "redo", json!({}));
     app.run_script_reporting("kreate.ops.object.add_primitive(shape=\"cone\")");
     too_late(&mut app);
-    let names: Vec<&str> = app.doc.objects().map(|(_, o)| o.name.as_str()).collect();
-    assert_eq!(names, ["Cube", "Cone"]);
+    assert_eq!(names(&app), ["Cube", "Cone"]);
+
+    // One of the same kind in its place is another step all the same.
+    held(&mut app, "undo", json!({}));
+    let line = waiting(&app);
+    app.undo();
+    let mine = "kreate.ops.object.add_primitive(shape=\"cone\", location=(5, 0, 0))";
+    app.run_script_reporting(mine);
+    too_late(&mut app);
+    let (_, last) = app.doc.objects().last().expect("the cone");
+    assert_eq!(
+        (names(&app), last.transform.translation.x),
+        (vec!["Cube", "Cone"], 5.0)
+    );
+    held(&mut app, "undo", json!({}));
+    assert_eq!(waiting(&app), line, "nothing in its words tells them apart");
+}
+
+/// Lines are run again when the person says yes, and they have gone on working
+/// meanwhile. What comes of it is what they were shown, or they are shown what
+/// it is now.
+#[test]
+fn a_script_does_what_was_shown_or_is_shown_again() {
+    let folder = Folder::new("again");
+    let mut app = asking();
+    app.run_script_reporting(PAINT_IT);
+    app.run_script_reporting("kreate.ops.object.add_primitive(shape=\"cone\")");
+    let select = |app: &mut App, name: &str| {
+        let line = format!("kreate.ops.object.select(name=\"{name}\")");
+        assert!(app.run_script_reporting(&line)[0].result.is_ok());
+    };
+    // What is selected: another object by then.
+    select(&mut app, "Cone");
+    let delete = json!({ "script": "kreate.ops.object.delete()" });
+    held(
+        &mut app,
+        "export",
+        json!({ "path": folder.join("one.usda") }),
+    );
+    held(&mut app, "run", delete);
+    held(
+        &mut app,
+        "export",
+        json!({ "path": folder.join("two.usda") }),
+    );
+    assert_eq!(waiting(&app)[1], "removed Cone · steps: Delete Objects");
+    select(&mut app, "Cube");
+    app.run_script_reporting(ADD_A_CUBE);
+    select(&mut app, "Cube.001");
+    let line = shown_again(&mut app);
+    assert_eq!(
+        names(&app),
+        ["Cube", "Cone", "Cube.001"],
+        "done all the same"
+    );
+    assert_eq!(line[0], "removed Cube.001 · steps: Delete Objects");
+    // What came before it is done, and what comes after it waits with it, with
+    // the files that are there by now.
+    assert!(folder.join("one.usda").is_file() && !folder.join("two.usda").exists());
+    let over = "two.usda, over files that are there: Grain.png";
+    assert!(line.len() == 2 && line[1].ends_with(over), "{line:?}");
+    preview(&mut app, true);
+    assert_eq!(names(&app), ["Cube", "Cone"]);
+    preview(&mut app, false);
+    decide(&mut app, true);
+    assert_eq!(names(&app), ["Cube", "Cone"]);
+    assert!(folder.join("two.usda").is_file());
+
+    // What has nothing to do with it does not hold it up.
+    let up = "kreate.ops.object.set_transform(object=\"Cube\", location=(0, 0, 2))";
+    held(&mut app, "run", json!({ "script": up }));
+    app.run_script_reporting("kreate.ops.object.add_primitive(shape=\"cone\", name=\"Mine\")");
+    decide(&mut app, true);
+    let (_, cube) = app.doc.objects().next().expect("the cube");
+    assert_eq!(cube.transform.translation.z, 2.0);
+
+    // A line that does not work any more: nothing is left of those before it.
+    let ball = "kreate.ops.object.add_primitive(shape=\"uv_sphere\", name=\"Ball\")";
+    let lines = format!("{ball}\nkreate.ops.object.delete(object=\"Mine\")");
+    held(&mut app, "run", json!({ "script": lines }));
+    app.run_script_reporting("kreate.ops.object.delete(object=\"Mine\")");
+    let told = too_late(&mut app);
+    assert!(
+        told.starts_with("Nothing of the assistant's script"),
+        "{told}"
+    );
+    assert!(told.contains("Mine"), "{told}");
+    assert_eq!(names(&app), ["Cube", "Cone"]);
+}
+
+/// A picture is of what a yes would do now, whatever has been selected since.
+#[test]
+fn what_is_shown_in_the_view_is_what_is_said() {
+    let mut app = asking();
+    app.run_script_reporting("kreate.ops.object.add_primitive(shape=\"cone\")");
+    held(
+        &mut app,
+        "run",
+        json!({ "script": "kreate.ops.object.delete()" }),
+    );
+    assert_eq!(waiting(&app), ["removed Cone · steps: Delete Objects"]);
+    let (cube, _) = app.doc.objects().next().expect("the cube");
+    app.doc.selection.objects = vec![cube];
+    app.doc.selection.active = Some(cube);
+    preview(&mut app, true);
+    assert_eq!(names(&app), ["Cone"]);
+    assert_eq!(waiting(&app), ["removed Cube · steps: Delete Objects"]);
+    decide(&mut app, true);
+    assert_eq!(names(&app), ["Cone"]);
+
+    // One that cannot be done any more is not shown.
+    held(
+        &mut app,
+        "run",
+        json!({ "script": "kreate.ops.object.delete(object=\"Cone\")" }),
+    );
+    app.undo();
+    app.run_script_reporting("kreate.ops.object.delete(object=\"Cone\")");
+    app.ui.ai_pending.as_mut().expect("it waits").previewing = true;
+    app.settle_ai_pending();
+    assert!(!app.ai_preview_shown() && !app.ui.ai_pending.as_ref().expect("still").previewing);
+    assert_eq!(names(&app), ["Cube"]);
+}
+
+/// A colour, a lamp and a key are in no object's place or shape. It was said of
+/// them that nothing would change.
+#[test]
+fn what_is_in_no_shape_is_named_too() {
+    let mut app = asking();
+    app.run_script_reporting(PAINT_IT);
+    let setup = r#"
+kreate.ops.object.add_primitive(shape="cone")
+kreate.ops.material.link(objects=["Cube", "Cone"], uid=UID)
+kreate.ops.object.add_primitive(shape="uv_sphere", name="Bare")
+kreate.ops.object.add_light(kind="point", name="Lamp", location=(0, 0, 3))"#;
+    let (paint, _) = app.doc.materials().next().expect("Paint");
+    let uid = app.doc.material_uid(paint).expect("its uid").raw();
+    let done = app.run_script_reporting(&setup.replace("UID", &format!("\"{uid}\"")));
+    assert!(done.iter().all(|l| l.result.is_ok()));
+    let was = names(&app).len();
+    for (line, says) in [
+        (
+            "kreate.ops.material.set_properties(object=\"Cube\", color=\"#3B2416\")",
+            "changed Cube, Cone · steps: Set Material",
+        ),
+        (
+            "kreate.ops.light.set_properties(object=\"Lamp\", intensity=600)",
+            "changed Lamp · steps: Set Light",
+        ),
+        (
+            "kreate.ops.anim.keyframe_insert(object=\"Bare\")",
+            "changed Bare · steps: Insert Keyframe",
+        ),
+        (
+            "kreate.ops.object.select(name=\"Cone\")",
+            "steps: Select Object",
+        ),
+    ] {
+        app.ui.ai_pending = None;
+        held(&mut app, "run", json!({ "script": line }));
+        assert_eq!(waiting(&app), [says]);
+    }
+    assert_eq!(names(&app).len(), was);
+    // Whatever things are called, it is a line to read.
+    app.ui.ai_pending = None;
+    let long = format!("a\\n\\nb{}", "c".repeat(5000));
+    let line = format!("kreate.ops.object.add_primitive(shape=\"cube\", name=\"{long}\")");
+    held(&mut app, "run", json!({ "script": line }));
+    let line = &waiting(&app)[0];
+    assert!(line.chars().count() < 300 && !line.contains('\n'), "{line}");
+}
+
+/// Lines that are asked for after an undo are tried as if it were done, and
+/// everything is where it was afterwards: the person can still redo what they
+/// had undone.
+#[test]
+fn a_script_is_tried_after_the_undo_that_waits_before_it() {
+    let mut app = asking();
+    app.run_script_reporting("kreate.ops.object.add_primitive(shape=\"cone\")");
+    app.undo();
+    let steps = |app: &App| -> Vec<u64> {
+        let steps = app.history.entries().iter();
+        steps.map(|step| step.serial()).collect()
+    };
+    let (was, all) = (app.doc.clone(), steps(&app));
+    let as_it_was = |app: &App| {
+        assert!(app.doc.changes_since(&was).is_empty());
+        assert_eq!((app.history.cursor(), steps(app)), (1, all.clone()));
+    };
+    held(&mut app, "undo", json!({}));
+    held(&mut app, "run", json!({ "script": ADD_A_CUBE }));
+    let undo = "Undo, steps: 1 (Add Primitive)";
+    let lines = [undo, "added Cube · steps: Add Primitive"];
+    assert_eq!(waiting(&app), lines, "tried beside the cube that goes");
+    as_it_was(&app);
+    // The picture is of both, and made again it is the same.
+    preview(&mut app, true);
+    assert_eq!(names(&app), ["Cube"]);
+    preview(&mut app, false);
+    as_it_was(&app);
+    app.doc.selection.clear();
+    preview(&mut app, true);
+    assert_eq!(
+        (names(&app), waiting(&app)),
+        (vec!["Cube"], lines.map(String::from).to_vec())
+    );
+    preview(&mut app, false);
+    // One that fails can be mended, here as anywhere.
+    decide(&mut app, false);
+    held(&mut app, "undo", json!({}));
+    let wrong = json!({ "script": "kreate.ops.object.add_primitive(shape=\"nothing\")" });
+    let out = ask(&mut app, "run", wrong).expect("tried");
+    assert!(out.get("pending_approval").is_none(), "{out}");
+    as_it_was(&app);
+    held(
+        &mut app,
+        "run",
+        json!({ "fix": [{ "line": 1, "text": ADD_A_CUBE }] }),
+    );
+    assert_eq!(waiting(&app), lines);
+    decide(&mut app, true);
+    assert_eq!(names(&app), ["Cube"]);
+    assert_eq!(app.history.cursor(), 1);
+    assert!(!steps(&app).contains(&all[0]), "it is the new one");
+
+    // And after a redo that waits.
+    app.undo();
+    held(&mut app, "redo", json!({}));
+    held(&mut app, "run", json!({ "script": ADD_A_CUBE }));
+    assert_eq!(waiting(&app)[1], "added Cube.001 · steps: Add Primitive");
+    assert!(names(&app).is_empty() && app.history.can_redo());
+    decide(&mut app, true);
+    assert_eq!(names(&app), ["Cube", "Cube.001"]);
+}
+
+/// What an assistant did before the person asked to be asked is not taken back
+/// unasked either, nor are lines tried on another document than they are for.
+#[test]
+fn what_cannot_be_tried_as_it_would_be_done_is_refused() {
+    let folder = Folder::new("refused");
+    let mut app = asking();
+    app.ui.chat_approve = false;
+    let half = format!("{ADD_A_CUBE}\nkreate.ops.object.delete(object=\"Nobody\")");
+    ask(&mut app, "run", json!({ "script": half })).expect("run");
+    assert_eq!(names(&app), ["Cube", "Cube.001"]);
+    app.ui.chat_approve = true;
+    let fix = json!({ "fix": [{ "line": 2, "text": "" }] });
+    let why = ask(&mut app, "run", fix.clone()).unwrap_err();
+    assert!(why.contains("send it whole"), "{why}");
+    assert_eq!(names(&app), ["Cube", "Cube.001"]);
+    app.ui.chat_approve = false;
+    ask(&mut app, "run", fix).expect("mended");
+    assert_eq!(names(&app), ["Cube", "Cube.001"]);
+    app.ui.chat_approve = true;
+
+    let other = folder.join("other.kreate");
+    app.save_to(other.clone()).expect("saved");
+    held(&mut app, "open", json!({ "path": other }));
+    let why = ask(&mut app, "run", json!({ "script": ADD_A_CUBE })).unwrap_err();
+    assert!(why.contains("wait until they have decided"), "{why}");
+    assert_eq!(waiting(&app).len(), 1);
+    app.ui.ai_pending = None;
+
+    // Nor is a key pressed for them: nobody can say what it does.
+    let undo = json!({ "id": "edit.undo" });
+    let why = ask(&mut app, "action", undo.clone()).unwrap_err();
+    assert!(why.contains("cannot be shown"), "{why}");
+    assert_eq!(names(&app), ["Cube", "Cube.001"]);
+    app.ui.chat_approve = false;
+    assert!(app.held_for_approval("action", &undo).is_none());
+}
+
+/// A material of the library is put on something, and that is said: it is not
+/// what is active when it comes.
+#[test]
+fn a_material_is_shown_with_what_it_goes_on() {
+    let mut app = asking();
+    app.assets = Some(kreate::assets::Library::new(|| {}));
+    let oak = |objects: Value| json!({ "kind": "material", "id": "oak", "objects": objects });
+    let goes_on = |app: &mut App, objects: Value| -> Value {
+        app.ui.ai_pending = None;
+        held(app, "add_asset", oak(objects));
+        app.ui.ai_pending.as_ref().expect("it waits").calls[0].params["objects"].clone()
+    };
+    assert_eq!(goes_on(&mut app, Value::Null), json!(["Cube"]));
+    let line = "Add oak (polyhaven, material) from the asset library, onto: Cube";
+    assert_eq!(waiting(&app), [line]);
+    app.run_script_reporting("kreate.ops.object.add_primitive(shape=\"cone\")");
+    assert_eq!(goes_on(&mut app, json!(["Cube"])), json!(["Cube"]));
+    assert_eq!(waiting(&app), [line]);
+    // Those that are called so now, and not what is called so by then.
+    assert_eq!(goes_on(&mut app, json!(["C*"])), json!(["Cube", "Cone"]));
+    assert!(waiting(&app)[0].ends_with("onto: Cube, Cone"));
+    assert!(ask(&mut app, "add_asset", oak(json!(["Nobody"]))).is_err());
+    app.doc.selection.clear();
+    let why = ask(&mut app, "add_asset", oak(Value::Null)).unwrap_err();
+    assert!(why.contains("name it in `objects`"), "{why}");
 }
 
 /// What is open is not thrown away for another document: not over work that is
@@ -460,8 +787,7 @@ fn what_is_asked_for_together_is_decided_together() {
     assert!(lines[0].starts_with("Undo") && lines[1].contains("Hat"));
     assert!(lines[2].starts_with("Export"));
     decide(&mut app, true);
-    let names: Vec<&str> = app.doc.objects().map(|(_, o)| o.name.as_str()).collect();
-    assert_eq!(names, ["Hat"], "the cube undone, then the hat made");
+    assert_eq!(names(&app), ["Hat"], "the cube undone, then the hat made");
     let written = std::fs::read_to_string(&model).expect("exported");
     assert!(written.contains("Hat") && !written.contains("Cube"));
 
@@ -695,6 +1021,10 @@ fn nobody_outside_can_say_that_the_person_said_yes() {
     for (method, params) in [
         ("undo", json!({ "approved": true })),
         ("run", json!({ "script": ADD_A_CUBE, "approved": true })),
+        (
+            "run",
+            json!({ "script": ADD_A_CUBE, "approved": "added Cube.001 · steps: Add Primitive" }),
+        ),
         (
             "import",
             json!({ "path": a_model(&folder), "approved": true }),

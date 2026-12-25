@@ -9,6 +9,7 @@
 
 use super::*;
 use glam::{DAffine3, DVec3};
+use kreate::shell::Outcome;
 use kreate_ops::mode::ActsOn;
 use kreate_ops::program::{Host, Mistake, Program, Stop, Stopped, Value};
 use kreate_ops::script::{did_you_mean, fits, object_called, objects_called, take_apart};
@@ -99,6 +100,40 @@ pub(super) struct StoppedScript {
     before: HistoryState,
     after: HistoryState,
     mode: OpMode,
+}
+
+impl StoppedScript {
+    /// It left nothing behind, and is to be run again from here.
+    pub fn starts_at(&mut self, here: HistoryState) {
+        (self.before, self.after) = (here, here);
+    }
+}
+
+/// Whether what an assistant's lines do is kept.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Stay<'a> {
+    /// Up to a line that fails.
+    Yes,
+    /// If none of them fails.
+    IfAll,
+    /// They are run to see what comes of it.
+    No,
+    /// If none of them fails and they come to this: the person said yes to it.
+    IfThis(&'a Outcome),
+}
+
+/// What running an assistant's lines came to.
+pub(super) struct Ran {
+    /// What the assistant is answered.
+    pub said: serde_json::Value,
+    /// Why the first line that failed did.
+    pub failed: Option<String>,
+    /// Whether what they did was kept.
+    pub stays: bool,
+    /// Of lines the person is asked about: what they did, and the document as
+    /// they left it, if they did anything.
+    pub outcome: Outcome,
+    pub left: Option<Document>,
 }
 
 /// The last identities handed out before a line, to find what it made by.
@@ -639,78 +674,44 @@ impl App {
     ///
     /// `atomic` undoes all of it when a line fails, `dry_run` undoes it
     /// whatever happens, and `fix` mends lines of the last one that failed
-    /// instead of sending all of it again.
+    /// instead of sending all of it again. While the person wants to be asked
+    /// it is only proposed to them: see `App::propose`.
     pub(super) fn bridge_run(
         &mut self,
         params: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let flag = |name: &str| params.get(name).and_then(|v| v.as_bool()) == Some(true);
-        let (atomic, dry_run) = (flag("atomic"), flag("dry_run"));
         let fixes = params.get("fix").filter(|v| !v.is_null());
         let script = match (params.get("script").and_then(|v| v.as_str()), fixes) {
             (_, Some(fixes)) => self.mended_script(fixes)?,
             (Some(script), None) => script.to_string(),
             (None, None) => return Err("`script` is required".into()),
         };
-        // The person asked to approve the assistant's changes: tried, shown
-        // in the chat with Apply and Discard, and made only when applied
-        // (which runs them again with `approved`).
-        if self.ui.chat_approve && !dry_run && !flag("approved") {
-            let tried = json!({ "script": script, "atomic": atomic, "dry_run": true });
-            let mut out = self.bridge_run(&tried)?;
-            // Nothing to approve in what does not run: it is the assistant's
-            // to put right first.
-            if self.ai_stopped.is_some() {
-                self.ai_trial_after = None;
-                out["rolled_back"] = json!(
-                    "a line failed, so what ran was undone, and nothing is shown to the person: put it right first"
-                );
-                return Ok(out);
-            }
-            if let Some(o) = out.as_object_mut() {
-                o.remove("rolled_back");
-            }
-            // It only looked: there is nothing to say yes to, and nothing was
-            // undone.
-            let Some(after_doc) = self.ai_trial_after.take() else {
-                return Ok(out);
-            };
-            let summary = self.change_summary(&out["changes"]);
-            self.ai_preview_docs = Some((self.doc.clone(), after_doc, false));
-            let mut said = "the person asked to approve each change: these lines were tried and undone, and are shown to them with Apply and Discard. Nothing is made until they apply it. Say briefly what you proposed and wait for them.".to_string();
-            // After what waits already, unless that is a script: one of the
-            // two was tried without what the other makes.
-            let calls = match self.ui.ai_pending.take() {
-                Some(waits) if waits.has_script() => {
-                    said.push_str(
-                        " What you proposed before and they had not decided is not shown any more.",
-                    );
-                    Vec::new()
-                }
-                waits => waits.unwrap_or_default().calls,
-            };
-            self.ui.ai_pending = Some(kreate::shell::AiPending {
-                script,
-                atomic,
-                summary,
-                previewing: false,
-                before_script: calls.len(),
-                calls,
-            });
-            out["pending_approval"] = json!(said);
-            return Ok(out);
+        let stay = match (flag("dry_run"), flag("atomic")) {
+            (true, _) => Stay::No,
+            (false, true) => Stay::IfAll,
+            (false, false) => Stay::Yes,
+        };
+        if self.ui.chat_approve && stay != Stay::No {
+            return self.propose(script);
         }
+        Ok(self.run_lines(&script, stay).said)
+    }
+
+    /// Runs an assistant's lines, and keeps what they did or undoes it.
+    pub(super) fn run_lines(&mut self, script: &str, stay: Stay) -> Ran {
         // Where the history and the mode stand, to come back to; and what the
         // scene is, to say afterwards what the lines changed.
         let start = self.history.state();
         let saved_redo = self.history.take_redo_tail();
         let mode = self.op_ctx.mode;
+        self.evaluate_scene();
         let untouched = self.doc.clone();
         let before = self.scene_snapshot();
         // Said, so a person reading the console knows whose lines these are.
         let whose = self.ui.catalog.get("console-from-assistant");
         self.say_in_console(LineKind::Note, &whose);
-        let lines = self.run_script_reporting(&script);
+        let lines = self.run_script_reporting(script);
         // What the picture now shows that the lines did not say: a boolean
         // modifier that gave up leaves its object uncut, and only the status
         // bar knew.
@@ -727,53 +728,67 @@ impl App {
             })
             .collect();
         let changes = connector::scene_changes(&before, &self.scene_snapshot());
-        let failed = lines.iter().any(|l| l.result.is_err());
-        if !failed {
+        let failed = lines.iter().find_map(|l| l.result.as_ref().err()).cloned();
+        if failed.is_none() {
             warnings.extend(self.materials_on_nothing(&lines));
         }
-        let mut out = json!({
+        let (outcome, left) = match stay {
+            Stay::Yes | Stay::IfAll => Default::default(),
+            Stay::No | Stay::IfThis(_) => {
+                let stepped = self.history.state() != start || self.op_ctx.mode != mode;
+                let outcome = self.outcome_since(&untouched, start, &changes);
+                (outcome, stepped.then(|| self.doc.clone()))
+            }
+        };
+        let stays = match stay {
+            Stay::Yes => true,
+            Stay::IfAll => failed.is_none(),
+            Stay::No => false,
+            Stay::IfThis(shown) => failed.is_none() && outcome == *shown,
+        };
+        let mut said = json!({
             "lines": lines.iter().map(ScriptLine::json).collect::<Vec<_>>(),
             "active": self.active_name(),
             "changes": changes,
         });
-        if dry_run {
-            // Nothing to show of lines that took no step.
-            let stepped = self.history.state() != start || self.op_ctx.mode != mode;
-            self.ai_trial_after = stepped.then(|| self.doc.clone());
-        }
-        // A trial, or an all-or-nothing batch that failed: every step these
-        // lines took is undone, and the mode and redo tail put back.
-        let rolled_back = dry_run || (atomic && failed);
-        if rolled_back {
+        if !stays {
+            // Every step these lines took is undone, and the mode and the redo
+            // tail are put back.
             self.back_to(start, mode, Some(untouched));
             let here = self.history.cursor();
             self.history.restore_redo_tail(here, saved_redo);
-            out["rolled_back"] = json!(match dry_run {
-                true => "dry run: the changes above were made and then undone; nothing stays",
-                false => "a line failed, so every line of this call was undone",
+            said["rolled_back"] = json!(match stay {
+                Stay::No => "dry run: the changes above were made and then undone; nothing stays",
+                _ => "a line failed, so every line of this call was undone",
             });
         } else if self.history.state() == start {
             // It took no step: whoever had undone something can still redo it.
             let here = self.history.cursor();
             self.history.restore_redo_tail(here, saved_redo);
         }
-        out["mode"] = json!(self.op_ctx.mode.tag());
+        said["mode"] = json!(self.op_ctx.mode.tag());
         if !warnings.is_empty() {
-            out["warnings"] = json!(warnings);
+            said["warnings"] = json!(warnings);
         }
         self.ai_stopped = None;
-        if failed {
+        if failed.is_some() {
             if !lines.iter().any(|l| l.result.is_ok()) {
-                out["nothing_run"] = json!(true);
+                said["nothing_run"] = json!(true);
             }
             self.ai_stopped = Some(StoppedScript {
-                source: script,
+                source: script.to_string(),
                 before: start,
                 after: self.history.state(),
                 mode,
             });
         }
-        Ok(out)
+        Ran {
+            said,
+            failed,
+            stays,
+            outcome,
+            left,
+        }
     }
 
     /// Undoes what was done since the history stood at `then`, and goes back
@@ -806,6 +821,13 @@ impl App {
             return Err(format!(
                 "the document has been changed since that script stopped, so it cannot be taken \
                  back and run again: {SEND}"
+            ));
+        }
+        // From before they wanted to be asked.
+        if self.ui.chat_approve && stopped.after.is_past(stopped.before) {
+            return Err(format!(
+                "what that script did before it stopped is still there, and the person asked to \
+                 approve each change, the undoing of it too: {SEND}, less what is done already"
             ));
         }
         let mut source = mend(&stopped.source, fixes, true)?;

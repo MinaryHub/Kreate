@@ -95,6 +95,8 @@ pub struct HistoryEntry {
     kept: Vec<&'static str>,
     /// The operator's parameters, for a choice to be written by its name.
     schema: &'static [PropertyDesc],
+    /// See [`HistoryEntry::serial`].
+    serial: u64,
 }
 
 /// The number of the fewest digits that is `x` in single precision, for one
@@ -141,6 +143,12 @@ fn quiet_names(info: &OperatorInfo, full: &PropertyMap) -> Vec<&'static str> {
 }
 
 impl HistoryEntry {
+    /// Which step this is. No other of its history has the number, and it
+    /// keeps it when it is undone and done again; altered, it is another step.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
     /// The script line that reproduces this operation.
     pub fn to_script_call(&self) -> String {
         if self.quiet.is_empty() {
@@ -328,6 +336,12 @@ impl History {
         self.evicted <= then.steps
     }
 
+    /// The steps taken since it stood at `then`, but for forgotten ones.
+    pub fn since(&self, then: HistoryState) -> &[HistoryEntry] {
+        let first = then.steps.saturating_sub(self.evicted).min(self.cursor);
+        &self.entries[first..self.cursor]
+    }
+
     /// Undoes what was done since it stood at `then`, and says whether it is
     /// there again: a budget run through on the way has forgotten the steps
     /// back.
@@ -372,6 +386,13 @@ impl History {
         self.entries.truncate(keep);
         self.cursor = keep;
         self.entries.extend(tail);
+    }
+
+    /// Moves over `steps` entries, back if it is negative, without undoing or
+    /// running any: for one who has the document as it is there.
+    pub fn skip(&mut self, steps: isize) {
+        let at = self.cursor.saturating_add_signed(steps);
+        self.cursor = at.min(self.entries.len());
     }
 
     /// Notes of the step just made what its line had left as it was.
@@ -467,6 +488,7 @@ impl History {
                     quiet,
                     kept: Vec::new(),
                     schema: info.schema,
+                    serial: 0,
                 });
                 Ok(OpResult::Finished)
             }
@@ -675,6 +697,7 @@ impl History {
             quiet: modal.quiet,
             kept: Vec::new(),
             schema: modal.schema,
+            serial: 0,
         });
     }
 
@@ -777,11 +800,12 @@ impl History {
 
         match result {
             Ok(OpResult::Finished) => {
+                self.written += 1;
                 let entry = &mut self.entries[index];
+                entry.serial = self.written;
                 entry.params = full;
                 entry.held = payload.bytes_beside(doc);
                 entry.payload = payload;
-                self.written += 1;
                 Ok(true)
             }
             other => {
@@ -814,7 +838,7 @@ impl History {
     }
 
     /// Puts what was just done on top of the stack.
-    fn push(&mut self, entry: HistoryEntry) {
+    fn push(&mut self, mut entry: HistoryEntry) {
         // A redo branch that is no longer reachable.
         self.entries.truncate(self.cursor);
         // The one below was sized beside the document as its operator left it.
@@ -824,9 +848,10 @@ impl History {
         if let (Some(below), Some(now)) = (self.entries.last_mut(), entry.payload.snapshot()) {
             below.held = below.payload.bytes_beside(now);
         }
+        self.written += 1;
+        entry.serial = self.written;
         self.entries.push(entry);
         self.cursor = self.entries.len();
-        self.written += 1;
         self.enforce_budget();
     }
 
@@ -1638,12 +1663,79 @@ mod tests {
             quiet: Vec::new(),
             kept: Vec::new(),
             schema: &[],
+            serial: 1,
         };
         let shown = entry.to_script_preview(20);
         assert!(shown.len() < 200, "{shown}");
         assert!(shown.contains("(1000000 bytes)"));
         assert!(shown.contains("Chair"));
         assert!(entry.to_script_call().len() > 1_000_000);
+    }
+
+    /// A step is told from every other, those of its name too, for as long as
+    /// it is what it was.
+    #[test]
+    fn a_step_is_known_by_its_number() {
+        let mut doc = doc_with_selection();
+        let r = registry();
+        let ctx = Context::default();
+        let mut h = History::new();
+        let step = |h: &mut History, doc: &mut Document, by: f64| {
+            h.dispatch(&r, doc, &ctx, "mesh.move_selected", &params(by))
+                .unwrap();
+        };
+        let numbers = |h: &History| -> Vec<u64> {
+            let steps = &h.entries()[..h.cursor()];
+            steps.iter().map(HistoryEntry::serial).collect()
+        };
+        step(&mut h, &mut doc, 1.0);
+        let then = h.state();
+        assert!(h.since(then).is_empty());
+        step(&mut h, &mut doc, 1.0);
+        let was = numbers(&h);
+        assert!(was[0] != was[1], "{was:?}");
+        assert_eq!(h.since(then)[0].serial(), was[1]);
+        h.undo(&mut doc);
+        assert!(h.since(then).is_empty());
+        h.redo(&registry(), &mut doc, &Context::default()).unwrap();
+        assert_eq!(numbers(&h), was, "undone and done again");
+        h.adjust_last(&registry(), &mut doc, &Context::default(), &params(2.0))
+            .unwrap();
+        let altered = numbers(&h);
+        assert!(altered[0] == was[0] && altered[1] != was[1]);
+        h.undo(&mut doc);
+        step(&mut h, &mut doc, 1.0);
+        let other = numbers(&h);
+        assert!(other[0] == was[0] && !was.contains(&other[1]) && other[1] != altered[1]);
+    }
+
+    /// Steps back that were taken to look, and no further than there are any.
+    #[test]
+    fn a_history_is_put_back_where_it_was_without_running_anything() {
+        let mut doc = doc_with_selection();
+        let (r, ctx) = (registry(), Context::default());
+        let mut h = History::new();
+        for by in [1.0, 2.0, 3.0] {
+            h.dispatch(&r, &mut doc, &ctx, "mesh.move_selected", &params(by))
+                .unwrap();
+        }
+        h.undo(&mut doc);
+        let (was, then) = (doc.clone(), h.state());
+        assert_eq!(z_of(&doc, 0), 3.0);
+        h.undo(&mut doc);
+        h.undo(&mut doc);
+        assert_eq!(z_of(&doc, 0), 0.0);
+        h.skip(2);
+        doc.adopt(was);
+        assert!(h.state() == then && h.can_redo());
+        assert!(h.redo(&r, &mut doc, &ctx).unwrap());
+        assert_eq!(z_of(&doc, 0), 6.0);
+        assert!(h.undo(&mut doc) && h.undo(&mut doc));
+        assert_eq!(z_of(&doc, 0), 1.0);
+        h.skip(-9);
+        assert_eq!(h.cursor(), 0);
+        h.skip(9);
+        assert_eq!(h.cursor(), 3);
     }
 
     #[test]

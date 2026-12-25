@@ -36,13 +36,8 @@ impl App {
         let Some(bridge) = self.bridge.as_ref() else {
             return;
         };
-        for mut request in bridge.pending() {
+        for request in bridge.pending() {
             self.leave_ai_preview();
-            // Whether the person said yes is known here, and not from whoever
-            // asks.
-            if let Some(params) = request.params.as_object_mut() {
-                params.remove("approved");
-            }
             if let Some(held) = self.held_for_approval(&request.method, &request.params) {
                 let since = self.news_for_assistant();
                 self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
@@ -2457,44 +2452,6 @@ impl App {
 }
 
 impl App {
-    /// `changes` as the person reads it, in their language: what is added,
-    /// removed and changed, by name.
-    pub(super) fn change_summary(&self, changes: &serde_json::Value) -> String {
-        let names = |key: &str| -> Vec<String> {
-            changes[key]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().or_else(|| v["name"].as_str()))
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let mut parts = Vec::new();
-        for (key, label) in [
-            ("added", "chat-change-added"),
-            ("removed", "chat-change-removed"),
-            ("changed", "chat-change-changed"),
-        ] {
-            let list = names(key);
-            if !list.is_empty() {
-                // A script may make a thousand.
-                let said = approval::some_of(&list, 12);
-                parts.push(self.ui.catalog.format(
-                    label,
-                    kreate_i18n::TextKind::Ui,
-                    &[("names", &said)],
-                ));
-            }
-        }
-        if parts.is_empty() {
-            self.ui.catalog.get("chat-change-none")
-        } else {
-            parts.join(" · ")
-        }
-    }
-
     /// What is news to an assistant, said with its next answer: what the
     /// person did meanwhile, and what it asked for that has come.
     pub(super) fn news_for_assistant(&mut self) -> Option<serde_json::Value> {
@@ -2573,29 +2530,17 @@ impl App {
     }
 
     /// Shows the proposal in the viewport, tried again first if the document
-    /// has changed since it was made.
+    /// or what is selected in it is not what it was tried on.
     pub(super) fn show_ai_preview(&mut self) {
-        let Some((before, _, _)) = &self.ai_preview_docs else {
+        let tried_on = self.ai_preview_docs.as_ref().map(|(before, _, _)| before);
+        let still = tried_on.is_some_and(|before| {
+            before.version() == self.doc.version() && before.selection == self.doc.selection
+        });
+        if !still && !self.try_ai_pending() {
+            if let Some(pending) = &mut self.ui.ai_pending {
+                pending.previewing = false;
+            }
             return;
-        };
-        if before.version() != self.doc.version() {
-            let Some(pending) = &self.ui.ai_pending else {
-                return;
-            };
-            let again = serde_json::json!({
-                "script": pending.script,
-                "atomic": pending.atomic,
-                "dry_run": true,
-            });
-            let tried = self.bridge_call("run", &again);
-            let after = self.ai_trial_after.take();
-            let (Ok(_), Some(after)) = (tried, after) else {
-                if let Some(pending) = &mut self.ui.ai_pending {
-                    pending.previewing = false;
-                }
-                return;
-            };
-            self.ai_preview_docs = Some((self.doc.clone(), after, false));
         }
         if let Some((_, after, shown)) = &mut self.ai_preview_docs {
             *shown = true;

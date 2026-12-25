@@ -11958,14 +11958,27 @@ fn draw_assets(ui: &mut Ui, state: &mut ShellState) {
     }
 }
 
+/// What lines of a script came to, by name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outcome {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    /// The objects that are otherwise than before in whatever they are made
+    /// of: a place, a shape, a colour, a lamp's strength, a key.
+    pub changed: Vec<String>,
+    /// The kinds of steps that were taken.
+    pub steps: Vec<String>,
+}
+
 /// What the assistant asked to do while its changes wait for a yes: the lines
-/// of a script with what trying them changed, and calls that are no script.
+/// of a script with what trying them came to, and calls that are no script.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AiPending {
     /// Empty when there is none.
     pub script: String,
-    pub atomic: bool,
-    /// What the lines would change, in a line or a few.
+    /// What the lines came to when they were tried: a yes is to this.
+    pub outcome: Outcome,
+    /// The same in a line or a few, in the person's language.
     pub summary: String,
     /// Whether the 3D viewport is currently showing the proposed After state.
     pub previewing: bool,
@@ -11987,13 +12000,20 @@ pub struct AiCall {
     pub says: String,
     /// The files that are there and would be written over, as `says` has it.
     pub over: Vec<std::path::PathBuf>,
-    /// Where the history stood, for one that goes back or forward in it.
-    pub asked_at: Option<kreate_ops::history::HistoryState>,
+    /// The steps that it would undo or do again, each by its
+    /// [`kreate_ops::HistoryEntry::serial`].
+    pub steps: Vec<u64>,
 }
 
 impl AiPending {
     pub fn has_script(&self) -> bool {
         !self.script.is_empty()
+    }
+
+    /// The calls that come before the script, and those that come after it.
+    pub fn split(&self) -> (&[AiCall], &[AiCall]) {
+        self.calls
+            .split_at(self.before_script.min(self.calls.len()))
     }
 
     /// All that would be done, a line each, in the order it would be.
@@ -22300,7 +22320,11 @@ fn draw_ai_preview_banner(ui: &Ui, state: &mut ShellState, viewport: egui::Rect)
                 .show(ui, |ui| {
                     ui.set_max_width(480.0);
                     ui.label(egui::RichText::new(state.catalog.get("chat-proposal")).strong());
-                    ui.label(waits);
+                    // However much it is, Apply and Discard stay in sight.
+                    egui::ScrollArea::vertical()
+                        .id_salt("ai-banner-what")
+                        .max_height(140.0)
+                        .show(ui, |ui| ui.label(waits));
                     ui.horizontal(|ui| {
                         if ui.small_button(state.catalog.get("chat-apply")).clicked() {
                             state.ai_pending_decision = Some(true);
@@ -28166,12 +28190,12 @@ mod mobile_layout {
         };
         state.ai_pending = Some(AiPending {
             script: "kreate.ops.object.add_primitive()\n".repeat(500),
-            summary: "added Cube".into(),
+            summary: format!("added {}", "a_long_object_name, ".repeat(200)),
             calls: (0..20).map(call).collect(),
             before_script: 3,
             ..Default::default()
         });
-        assert_eq!(state.ai_pending.as_ref().unwrap().lines()[3], "added Cube");
+        assert!(state.ai_pending.as_ref().unwrap().lines()[3].starts_with("added a_long"));
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
         for banner in [false, true] {
             let ctx = egui::Context::default();
