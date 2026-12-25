@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-25
+
 ### Added
 
 - **Rooms** (Add > Architecture > Room): four walls joined at the corners round the width and length given inside, on a floor. The Architecture panel gives a room's floor area, wall area and perimeter, and the same for walls and slabs.
@@ -2096,7 +2098,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.0
 [0.28.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.28.0
 [0.27.4]: https://github.com/MinaryHub/Kreate/releases/tag/v0.27.4
 [0.27.3]: https://github.com/MinaryHub/Kreate/releases/tag/v0.27.3
