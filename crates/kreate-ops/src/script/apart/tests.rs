@@ -381,7 +381,8 @@ fn a_material_made_for_objects_is_on_them() {
 #[test]
 fn every_operator_that_is_done_one_at_a_time_is_there() {
     let b = Bench::new();
-    let source = include_str!("../apart.rs");
+    // A Windows checkout may have put carriage returns into it.
+    let source = include_str!("../apart.rs").replace('\r', "");
     let list = source.split("fn one_at_a_time").nth(1).unwrap();
     let list = list.split("\n}\n").next().unwrap();
     let ids: Vec<&str> = list.split('"').skip(1).step_by(2).collect();

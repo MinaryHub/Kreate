@@ -290,6 +290,9 @@ impl App {
                     self.show_progress();
                 }
                 News::Wrote(path) => {
+                    if self.rendering.as_ref().is_some_and(|r| r.call.is_some()) {
+                        self.wrote(&path);
+                    }
                     if let Some(rendering) = self.rendering.as_mut() {
                         rendering.written.push(path);
                     }

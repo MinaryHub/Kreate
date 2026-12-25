@@ -2074,8 +2074,8 @@ fn shot_claude_asks() {
     let doc = doc_with_cube();
     let call = |says: &str| AiCall {
         method: "save".into(),
-        params: serde_json::Value::Null,
         says: says.into(),
+        ..Default::default()
     };
     for (label, chat) in [("claude-asks", true), ("claude-asks-banner", false)] {
         let Some(shot) = composite_with(&doc, "en", false, |state| {

@@ -984,9 +984,9 @@ struct App {
     /// What came of what an assistant asked for and did not wait for: told
     /// with its next answer.
     ai_arrived: Vec<serde_json::Value>,
-    /// The pictures and exports an assistant wrote here, which it may write
-    /// again without asking. See `App::may_write`.
-    ai_files: std::collections::HashSet<std::path::PathBuf>,
+    /// The pictures and exports an assistant wrote here, as it left them,
+    /// which it may write again without asking. See `App::may_write`.
+    ai_files: std::collections::HashMap<std::path::PathBuf, approval::Left>,
     /// What goes with the next chat message: files picked or pasted. The
     /// panel shows `ui.chat_attachments`, made from this.
     chat_attachments: Vec<kreate::attach::Attachment>,
@@ -11837,10 +11837,32 @@ impl App {
         selected_only: bool,
         metres_per_unit: f64,
     ) -> Result<String, String> {
+        let made = self.make_export(path, selected_only, metres_per_unit);
+        self.write_export(path, made)
+    }
+
+    /// Writes what was made for an export to `path`, and says what happened,
+    /// in the window too.
+    fn write_export(
+        &mut self,
+        path: &std::path::Path,
+        made: Result<Exported, String>,
+    ) -> Result<String, String> {
+        let said = made.and_then(|made| made.write(path));
+        let (Ok(message) | Err(message)) = &said;
+        self.status(message);
+        said
+    }
+
+    /// What an export to `path` comes to, with nothing of it written yet.
+    fn make_export(
+        &mut self,
+        path: &std::path::Path,
+        selected_only: bool,
+        metres_per_unit: f64,
+    ) -> Result<Exported, String> {
         if selected_only && self.doc.selection.is_empty() {
-            let msg = "cannot export: nothing selected".to_string();
-            self.status(&msg);
-            return Err(msg);
+            return Err("cannot export: nothing selected".to_string());
         }
         let metres_per_unit = if metres_per_unit.is_finite() && metres_per_unit > 0.0 {
             metres_per_unit
@@ -11849,6 +11871,9 @@ impl App {
         };
         let export_doc = self.evaluated_export_document(selected_only);
         let (scene, mut notes) = kreate_io::scene_from_document(&export_doc);
+        // What goes beside the file: the pictures of a stage, where it names
+        // them, the meshes of a robot.
+        let mut beside = Vec::new();
         let lower = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -12068,21 +12093,16 @@ impl App {
                 }
             }
             "usda" => {
-                // The pictures beside it, where it names them.
                 let package = kreate_io::usd::write_usd(&scene);
                 notes.extend(package.notes);
-                match write_beside(path, &package.files) {
-                    Ok(()) => Ok(package.text.into_bytes()),
-                    Err(e) => Err(e),
-                }
+                beside = package.files;
+                Ok(package.text.into_bytes())
             }
             "usdc" | "usd" => {
                 let package = kreate_io::usd::write_usd_binary(&scene);
                 notes.extend(package.notes);
-                match write_beside(path, &package.files) {
-                    Ok(()) => Ok(package.text),
-                    Err(e) => Err(e),
-                }
+                beside = package.files;
+                Ok(package.text)
             }
             "fbx" => {
                 let (bytes, more) = kreate_io::write_fbx(&scene);
@@ -12109,10 +12129,8 @@ impl App {
                 );
                 let robot = kreate_io::urdf::write_urdf(&looks, &name);
                 notes.extend(robot.notes);
-                match write_beside(path, &robot.files) {
-                    Ok(()) => Ok(robot.urdf.into_bytes()),
-                    Err(e) => Err(e),
-                }
+                beside = robot.files;
+                Ok(robot.urdf.into_bytes())
             }
             "stl" => {
                 let parts = self.printable_parts_filtered(selected_only);
@@ -12162,10 +12180,8 @@ impl App {
                         opts,
                     );
                     notes.extend(package.notes);
-                    match write_beside(path, &package.files) {
-                        Ok(()) => Ok(package.text.into_bytes()),
-                        Err(e) => Err(e),
-                    }
+                    beside = package.files;
+                    Ok(package.text.into_bytes())
                 }
             }
             _ => {
@@ -12180,40 +12196,11 @@ impl App {
                 Ok(bytes)
             }
         };
-        let bytes = match written {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                let message = format!("cannot export: {e}");
-                self.status(&message);
-                return Err(message);
-            }
-        };
-        for note in &notes {
-            tracing::info!(?note, "export note");
-        }
-        match std::fs::write(path, bytes) {
-            // The path is deliberately not adopted. An export is not a save,
-            // and a document whose path is a `.glb` would quietly lose
-            // everything the format cannot hold on the next Ctrl+S.
-            Ok(()) => {
-                let message = format!(
-                    "exported {}{}",
-                    path.display(),
-                    if notes.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({} notes)", notes.len())
-                    }
-                );
-                self.status(&message);
-                Ok(message)
-            }
-            Err(e) => {
-                let message = format!("cannot write {}: {e}", path.display());
-                self.status(&message);
-                Err(message)
-            }
-        }
+        Ok(Exported {
+            beside,
+            bytes: written.map_err(|e| format!("cannot export: {e}"))?,
+            notes,
+        })
     }
 
     /// Loads an image and makes it the world's background.
@@ -21273,18 +21260,46 @@ impl std::fmt::Display for Laps {
     }
 }
 
-/// Files an export names, written in the folder beside it: a stage's
-/// pictures, a robot's meshes.
-fn write_beside(path: &std::path::Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
-    let dir = path.parent().unwrap_or(std::path::Path::new("."));
-    for (name, bytes) in files {
-        let target = dir.join(name);
-        if let Some(folder) = target.parent() {
-            std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        }
-        std::fs::write(&target, bytes).map_err(|e| format!("{}: {e}", target.display()))?;
+/// An export, made and not written yet.
+struct Exported {
+    /// Files it names, by their names from its folder: a stage's pictures, a
+    /// robot's meshes.
+    beside: Vec<(String, Vec<u8>)>,
+    bytes: Vec<u8>,
+    notes: Vec<kreate_io::LossyNote>,
+}
+
+impl Exported {
+    /// Every file it writes for `path`, that one last.
+    fn files(&self, path: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let dir = path.parent().unwrap_or(std::path::Path::new("."));
+        let beside = self.beside.iter().map(|(name, _)| dir.join(name));
+        beside.chain([path.to_path_buf()]).collect()
     }
-    Ok(())
+
+    /// Writes them, and says what happened.
+    fn write(self, path: &std::path::Path) -> Result<String, String> {
+        let mut said = format!("exported {}", path.display());
+        if !self.notes.is_empty() {
+            said.push_str(&format!(" ({} notes)", self.notes.len()));
+        }
+        for note in &self.notes {
+            tracing::info!(?note, "export note");
+        }
+        for (target, (_, bytes)) in self.files(path).iter().zip(&self.beside) {
+            let cannot = |at: &std::path::Path, e| format!("cannot export: {}: {e}", at.display());
+            if let Some(folder) = target.parent() {
+                std::fs::create_dir_all(folder).map_err(|e| cannot(folder, e))?;
+            }
+            std::fs::write(target, bytes).map_err(|e| cannot(target, e))?;
+        }
+        // The path is deliberately not adopted. An export is not a save, and a
+        // document whose path is a `.glb` would quietly lose everything the
+        // format cannot hold on the next Ctrl+S.
+        std::fs::write(path, self.bytes)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        Ok(said)
+    }
 }
 
 fn main() {

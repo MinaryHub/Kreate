@@ -27,6 +27,12 @@ impl Drop for Folder {
 /// One step in the history: a name of its own would be another.
 const ADD_A_CUBE: &str = "kreate.ops.object.add_primitive(shape=\"cube\")";
 
+/// A material with a picture: files that go beside an export.
+const PAINT_IT: &str = r#"
+kreate.ops.material.new(name="Paint", object="Cube")
+grain = kreate.ops.image.generate(kind="noise", size=16, name="Grain")
+kreate.ops.material.set_image(map="base_color", uid=grain, object="Cube")"#;
+
 /// What the connector asks for, answered as it is over the bridge.
 fn ask(app: &mut App, method: &str, params: Value) -> Result<Value, String> {
     match app.held_for_approval(method, &params) {
@@ -50,6 +56,15 @@ fn decide(app: &mut App, apply: bool) {
     app.ui.ai_pending_decision = Some(apply);
     app.settle_ai_pending();
     assert!(app.ui.ai_pending.is_none());
+}
+
+/// The same with a yes to what cannot be done any more: what the person is
+/// told of it. The assistant is told that it failed.
+fn too_late(app: &mut App) -> String {
+    decide(app, true);
+    let news = app.news_for_assistant().expect("a decision").to_string();
+    assert!(news.contains("but it failed"), "{news}");
+    app.ui.chat_log.last().expect("a note").text.clone()
 }
 
 /// An application with one cube in it, whose person wants to be asked.
@@ -144,7 +159,8 @@ fn undo_and_redo_wait_when_there_is_something_to_undo() {
     app.run_script_reporting(ADD_A_CUBE);
     held(&mut app, "undo", json!({ "steps": 2 }));
     assert_eq!(app.doc.object_count(), 2, "undone before they said yes");
-    assert_eq!(waiting(&app), ["Undo, steps: 2"]);
+    let undo = "Undo, steps: 2 (Add Primitive, Add Primitive)";
+    assert_eq!(waiting(&app), [undo]);
     decide(&mut app, true);
     assert_eq!(app.doc.object_count(), 0);
     let out = ask(&mut app, "undo", json!({})).expect("answered");
@@ -156,6 +172,44 @@ fn undo_and_redo_wait_when_there_is_something_to_undo() {
     held(&mut app, "redo", json!({}));
     decide(&mut app, true);
     assert_eq!(app.doc.object_count(), 1);
+}
+
+/// An undo that waits takes back what it was shown to, and nothing that the
+/// person has done since: their own last step would have gone in its place, and
+/// for good with a script's steps after it.
+#[test]
+fn an_undo_does_not_take_what_was_done_since() {
+    let mut app = asking();
+    held(&mut app, "undo", json!({}));
+    held(&mut app, "run", json!({ "script": ADD_A_CUBE }));
+    app.run_script_reporting("kreate.ops.object.add_primitive(shape=\"cone\")");
+    let told = too_late(&mut app);
+    assert!(told.starts_with("Nothing was done"), "{told}");
+    let names: Vec<&str> = app.doc.objects().map(|(_, o)| o.name.as_str()).collect();
+    assert_eq!(names, ["Cube", "Cone"], "neither undone nor added to");
+
+    // One done and undone again is no step, and neither is a script that was
+    // tried.
+    held(&mut app, "undo", json!({}));
+    app.run_script_reporting(ADD_A_CUBE);
+    app.undo();
+    held(&mut app, "run", json!({ "script": ADD_A_CUBE }));
+    assert_eq!(waiting(&app)[0], "Undo, steps: 1 (Add Primitive)");
+    // One more would come after both, and take back what they made.
+    let why = ask(&mut app, "undo", json!({})).unwrap_err();
+    assert!(why.contains("wait until they have decided"), "{why}");
+    assert_eq!(waiting(&app).len(), 2);
+    decide(&mut app, true);
+    let names: Vec<&str> = app.doc.objects().map(|(_, o)| o.name.as_str()).collect();
+    assert_eq!(names, ["Cube", "Cube.001"]);
+
+    // Nor does a redo that waits do another step than it was shown to.
+    app.undo();
+    held(&mut app, "redo", json!({}));
+    app.run_script_reporting("kreate.ops.object.add_primitive(shape=\"cone\")");
+    too_late(&mut app);
+    let names: Vec<&str> = app.doc.objects().map(|(_, o)| o.name.as_str()).collect();
+    assert_eq!(names, ["Cube", "Cone"]);
 }
 
 /// What is open is not thrown away for another document: not over work that is
@@ -225,6 +279,129 @@ fn a_file_is_saved_and_exported_when_they_said_yes() {
     assert!(lines[0].starts_with("Export over the file"), "{lines:?}");
     assert!(lines[1].starts_with("Save this document as"), "{lines:?}");
     assert!(lines[2].contains("over another file"), "{lines:?}");
+    // One that does not say where it is: that is shown.
+    held(&mut app, "export", json!({ "path": "part.glb" }));
+    let whole = std::path::absolute("part.glb").expect("a path");
+    let line = &waiting(&app)[3];
+    assert!(line.ends_with(whole.to_str().expect("text")), "{line}");
+}
+
+/// The document goes into the file that was shown, and over no other: it may
+/// be another document's by the time they say yes.
+#[test]
+fn a_save_goes_where_it_was_shown_to_go() {
+    let folder = Folder::new("save");
+    let (first, second) = (folder.join("first.kreate"), folder.join("second.kreate"));
+    let mut app = asking();
+    app.save_to(first.clone()).expect("saved");
+    let was = std::fs::read(&first).expect("there");
+    held(&mut app, "save", json!({}));
+    assert!(waiting(&app)[0].contains("first.kreate"));
+    app.run_script_reporting(ADD_A_CUBE);
+    app.save_to(second.clone()).expect("saved as another");
+    let told = too_late(&mut app);
+    assert!(told.starts_with("first.kreate"), "{told}");
+    assert!(std::fs::read(&first).expect("there") == was, "written over");
+    assert_eq!(app.file.path(), Some(&*second));
+
+    // A name that was free when it was shown, and is not any more.
+    let third = folder.join("third.kreate");
+    held(&mut app, "save", json!({ "path": third }));
+    assert!(waiting(&app)[0].starts_with("Save this document as"));
+    std::fs::write(&third, "theirs").expect("written");
+    too_late(&mut app);
+    assert_eq!(std::fs::read_to_string(&third).expect("there"), "theirs");
+    // And shown for what it is, it is theirs to say yes to.
+    held(&mut app, "save", json!({ "path": third }));
+    assert!(waiting(&app)[0].contains("over another file"));
+    decide(&mut app, true);
+    assert_eq!(app.file.path(), Some(&*third));
+}
+
+/// An export puts files beside the one it is asked for: those that are there
+/// are named too, and one that nobody named is not written over.
+#[test]
+fn an_export_names_every_file_it_goes_over() {
+    let folder = Folder::new("beside");
+    let (model, paint) = (folder.join("crate.obj"), folder.join("crate.mtl"));
+    let mut app = asking();
+    app.run_script_reporting(PAINT_IT);
+    std::fs::write(&paint, "theirs").expect("written");
+    let theirs = |why: &str| {
+        let kept = std::fs::read_to_string(&paint).expect("there");
+        assert_eq!(kept, "theirs", "{why}");
+        assert!(!model.exists(), "{why}");
+    };
+    // By a call that cannot wait: not at all.
+    let export = json!({ "out_path": model });
+    let why = ask(&mut app, "mhub_artifact_export", export).unwrap_err();
+    assert!(why.contains("crate.mtl is there already"), "{why}");
+    let export = json!({ "out_path": model, "object_uid": "Cube" });
+    let why = ask(&mut app, "mhub_artifact_export", export).unwrap_err();
+    assert!(why.contains("crate.mtl is there already"), "{why}");
+    theirs("answered at once");
+
+    held(&mut app, "export", json!({ "path": model }));
+    let line = &waiting(&app)[0];
+    assert!(line.ends_with("over files that are there: crate.mtl"));
+    decide(&mut app, false);
+    // Nobody was told of it: it came after they were asked.
+    std::fs::remove_file(&paint).expect("gone");
+    held(&mut app, "export", json!({ "path": model }));
+    assert!(waiting(&app)[0].starts_with("Export to") && !waiting(&app)[0].contains("over"));
+    std::fs::write(&paint, "theirs").expect("written");
+    let told = too_late(&mut app);
+    assert!(told.starts_with("crate.mtl"), "{told}");
+    theirs("not told of");
+
+    held(&mut app, "export", json!({ "path": model }));
+    decide(&mut app, true);
+    let written = std::fs::read_to_string(&paint).expect("there");
+    assert!(written.contains("newmtl Paint"), "{written}");
+    let picture = folder.join("crate_textures/Grain.png");
+    assert!(model.is_file() && picture.is_file());
+    held(&mut app, "export", json!({ "path": model }));
+    let line = &waiting(&app)[0];
+    let all = "over files that are there: Grain.png, crate.mtl, crate.obj";
+    assert!(line.ends_with(all), "{line}");
+    decide(&mut app, false);
+}
+
+/// Two stages in one folder have the same pictures beside them: the second
+/// goes over what the first has just made, for the same yes.
+#[test]
+fn what_one_yes_wrote_it_may_write_again() {
+    let folder = Folder::new("stages");
+    let mut app = asking();
+    app.run_script_reporting(PAINT_IT);
+    for name in ["one.usda", "two.usda"] {
+        held(&mut app, "export", json!({ "path": folder.join(name) }));
+    }
+    decide(&mut app, true);
+    let news = app.news_for_assistant().expect("a decision").to_string();
+    assert!(news.contains("applied by the person\""), "{news}");
+    assert!(folder.join("one.usda").is_file() && folder.join("two.usda").is_file());
+    assert!(folder.join("textures/Grain.png").is_file());
+}
+
+/// Which formats put files beside the one that is asked for is known without
+/// making them.
+#[test]
+fn the_formats_in_parts_are_known() {
+    let mut app = asking();
+    app.run_script_reporting(PAINT_IT);
+    for format in kreate::formats::EXPORT {
+        for ending in format.extensions {
+            let path = PathBuf::from(format!("a.{ending}"));
+            // A drawing is all there is to a DXF, and this scene has none.
+            let Ok(made) = app.make_export(&path, false, 1.0) else {
+                assert_eq!(*ending, "dxf");
+                continue;
+            };
+            let parts = made.files(&path).len() > 1;
+            assert_eq!(parts, IN_PARTS.contains(ending), "{ending}");
+        }
+    }
 }
 
 /// A call that needs its answer cannot wait, and so writes over nothing that
@@ -247,6 +424,17 @@ fn a_picture_is_not_written_over_a_file_of_the_persons() {
     for _ in 0..2 {
         ask(&mut app, "mhub_artifact_export", export(&new)).expect("written");
     }
+    // It is theirs from when they have worked on it, and a file it could not
+    // make was never the assistant's.
+    std::fs::write(&new, "theirs by now").expect("written");
+    assert!(ask(&mut app, "mhub_artifact_export", export(&new)).is_err());
+    let plan = folder.join("plan.dxf");
+    let drawing = json!({ "out_path": plan });
+    let why = ask(&mut app, "mhub_artifact_export", drawing.clone()).unwrap_err();
+    assert!(why.contains("2D drawing"), "{why}");
+    std::fs::write(&plan, "theirs").expect("written");
+    let why = ask(&mut app, "mhub_artifact_export", drawing).unwrap_err();
+    assert!(why.contains("is there already"), "{why}");
     // Not asked to be asked: as before.
     app.ui.chat_approve = false;
     ask(&mut app, "mhub_artifact_export", export(&theirs)).expect("written over");
@@ -505,8 +693,8 @@ fn nobody_outside_can_say_that_the_person_said_yes() {
     let theirs = folder.join("theirs.png");
     std::fs::write(&theirs, "theirs").expect("written");
     for (method, params) in [
-        ("run", json!({ "script": ADD_A_CUBE, "approved": true })),
         ("undo", json!({ "approved": true })),
+        ("run", json!({ "script": ADD_A_CUBE, "approved": true })),
         (
             "import",
             json!({ "path": a_model(&folder), "approved": true }),

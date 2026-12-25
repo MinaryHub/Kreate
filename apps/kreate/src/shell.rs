@@ -11977,12 +11977,18 @@ pub struct AiPending {
 }
 
 /// One of the connector's calls, waiting for a yes.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AiCall {
     pub method: String,
+    /// What it was asked with, and the file it named or left to be the
+    /// document's own.
     pub params: serde_json::Value,
     /// What it would do, in the person's language.
     pub says: String,
+    /// The files that are there and would be written over, as `says` has it.
+    pub over: Vec<std::path::PathBuf>,
+    /// Where the history stood, for one that goes back or forward in it.
+    pub asked_at: Option<kreate_ops::history::HistoryState>,
 }
 
 impl AiPending {
@@ -28155,8 +28161,8 @@ mod mobile_layout {
         let far = "a_long_folder_name/".repeat(9);
         let call = |n: usize| AiCall {
             method: "import".into(),
-            params: serde_json::Value::Null,
             says: format!("Add the file C:/{far}{n}.obj"),
+            ..Default::default()
         };
         state.ai_pending = Some(AiPending {
             script: "kreate.ops.object.add_primitive()\n".repeat(500),

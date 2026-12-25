@@ -635,6 +635,7 @@ impl App {
                         std::fs::write(&out_path, step_text)
                             .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
                     }
+                    self.wrote(&out_path);
                 }
                 _ => {
                     // Export single object via temporary selection isolation for other formats.
@@ -642,8 +643,7 @@ impl App {
                     self.doc.selection.clear();
                     self.doc.selection.add(id);
                     self.doc.selection.active = Some(id);
-                    let res =
-                        self.export_to_opts(&out_path, true, self.doc.design.length_unit.metres());
+                    let res = self.export_unasked(&out_path, true);
                     self.doc.selection = saved_sel;
                     res?;
                 }
@@ -658,7 +658,7 @@ impl App {
             metrics.insert("faces".into(), json!(mesh.num_faces()));
             metrics.insert("exact_brep".into(), json!(exact_brep));
         } else {
-            self.export_to(&out_path)?;
+            self.export_unasked(&out_path, false)?;
             metrics.insert("object_count".into(), json!(self.doc.object_count()));
         }
 
@@ -765,6 +765,7 @@ impl App {
         };
         std::fs::write(&out_path, &png)
             .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
+        self.wrote(&out_path);
         let sha256 = kreate::korchestra::sha256_hex(&png);
         Ok(json!({
             "ok": true,
@@ -983,6 +984,7 @@ impl App {
                         shot["frame"] = json!(frame);
                     }
                     if let Some(file) = file {
+                        self.wrote(&file);
                         shot["path"] = json!(file.display().to_string());
                     }
                     shots.push(shot);
@@ -2475,14 +2477,10 @@ impl App {
             ("removed", "chat-change-removed"),
             ("changed", "chat-change-changed"),
         ] {
-            /// More than that is a number: a script may make a thousand.
-            const NAMED: usize = 12;
             let list = names(key);
             if !list.is_empty() {
-                let mut said = list[..list.len().min(NAMED)].join(", ");
-                if list.len() > NAMED {
-                    said.push_str(&format!(" +{}", list.len() - NAMED));
-                }
+                // A script may make a thousand.
+                let said = approval::some_of(&list, 12);
                 parts.push(self.ui.catalog.format(
                     label,
                     kreate_i18n::TextKind::Ui,
