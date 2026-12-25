@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.29.1] - 2026-12-26
+
 ### Fixed
 
 - **Glass is seen through in FBX, USD, USDZ, OBJ and URDF files.** It was written as a solid surface: a window came out as a wall, and a room opened again from one of them was dark. Tinted and stained glass keep back as much more as their colour does. In Kreate it is glass again, with its transmission and, from an FBX too, its index of refraction.
@@ -2108,7 +2110,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.29.1...HEAD
+[0.29.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.1
 [0.29.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.0
 [0.28.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.28.0
 [0.27.4]: https://github.com/MinaryHub/Kreate/releases/tag/v0.27.4
