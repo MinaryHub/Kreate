@@ -402,8 +402,15 @@ fn a_uid_naming_an_image_that_is_not_here_is_refused() {
     set_image(&registry, &mut history, &mut doc, &ctx, &uid);
 
     let depth = history.entries().len();
-    set_image(&registry, &mut history, &mut doc, &ctx, "999999");
-    set_image(&registry, &mut history, &mut doc, &ctx, "not a number");
+    for nobody in ["999999", "not a number"] {
+        let mut params = PropertyMap::new();
+        params.set("uid", PropertyValue::Text(nobody.to_string()));
+        let told = history
+            .dispatch(&registry, &mut doc, &ctx, "material.set_image", &params)
+            .expect_err(nobody)
+            .to_string();
+        assert!(told.contains(nobody), "{told}");
+    }
     assert_eq!(
         doc.material(material).unwrap().base_color_image,
         Some(image),
@@ -454,15 +461,14 @@ fn new_material(
         .expect("the operator ran");
 }
 
-/// The same, for the cases where the operator is expected to decline.
+/// The same, for the cases where the operator is expected to decline: with
+/// the reason, as one that is made by its name needs no object at all.
 fn new_material_refused(
     registry: &OperatorRegistry,
     history: &mut History,
     doc: &mut Document,
     ctx: &Context,
 ) {
-    // A refusal arrives as a failed poll rather than an error: the operator
-    // does not apply here, which is the same thing that greys the button out.
     assert!(
         history
             .dispatch(registry, doc, ctx, "material.new", &PropertyMap::new())
@@ -894,6 +900,151 @@ fn each_map_goes_in_its_own_slot_and_leaves_the_others() {
     assert_eq!(read.uid, normal_uid);
 }
 
+/// A picture of one grey, `size` pixels across.
+fn a_grey(doc: &mut Document, name: &str, size: u32, grey: u8) -> kreate_scene::document::ImageId {
+    let pixels = [grey, grey, grey, 255].repeat((size * size) as usize);
+    let space = kreate_scene::ColorSpace::Srgb;
+    let image = kreate_io::image_import::image_from_rgba8(name, size, size, &pixels, space);
+    doc.add_image(image.expect("an image"))
+}
+
+fn put(
+    (registry, history, ctx): (&OperatorRegistry, &mut History, &Context),
+    doc: &mut Document,
+    map: &str,
+    image: Option<kreate_scene::document::ImageId>,
+) {
+    let uid = image
+        .and_then(|i| doc.image_uid(i))
+        .map(|u| u.raw().to_string());
+    let line = format!(
+        "kreate.ops.material.set_image(map=\"{map}\", uid=\"{}\")",
+        uid.unwrap_or_default()
+    );
+    for line in history.run_script(registry, doc, None, ctx, &line) {
+        line.result.expect("the line ran");
+    }
+}
+
+/// What the Material panel offers a picture for, the operator takes: an
+/// occlusion map used to land on the emission, the last map it knew.
+#[test]
+fn every_map_the_panel_offers_lands_in_its_own_place() {
+    for (index, map) in kreate_scene::MaterialMap::ALL.into_iter().enumerate() {
+        let (registry, mut history, mut doc, ctx) = wired();
+        let material = a_cube_with_a_material(&mut doc);
+        let image = an_image(&mut doc);
+        let uid = doc.image_uid(image).expect("an identity").raw().to_string();
+        let mut params = PropertyMap::new();
+        params.set("map", PropertyValue::Enum(index as u32));
+        params.set("uid", PropertyValue::Text(uid));
+        history
+            .dispatch(&registry, &mut doc, &ctx, "material.set_image", &params)
+            .expect("the operator ran");
+        let m = doc.material(material).expect("the material");
+        for other in kreate_scene::MaterialMap::ALL {
+            let expected = (other == map).then_some(image);
+            assert_eq!(m.map(other), expected, "{map:?} set, {other:?} read");
+        }
+        let space = doc.image(image).expect("the image").color_space;
+        assert_eq!(space, map.color_space(), "{map:?} reads it as it is meant");
+    }
+}
+
+/// A set of texture files has a picture for roughness and one for metal, and
+/// a material one picture for both.
+#[test]
+fn pictures_of_roughness_and_of_metal_become_one_map() {
+    let (registry, mut history, mut doc, ctx) = wired();
+    let material = a_cube_with_a_material(&mut doc);
+    let rough = a_grey(&mut doc, "Rough", 4, 100);
+    let metal = a_grey(&mut doc, "Metal", 8, 30);
+    let packed = |doc: &Document| {
+        let m = doc.material(material).expect("the material");
+        let image = m.metallic_roughness_image.and_then(|i| doc.image(i));
+        image.map(|image| {
+            assert_eq!(image.color_space, kreate_scene::ColorSpace::Raw);
+            let pixels = kreate_io::image_import::rgba8_of(image, image.color_space);
+            assert!(pixels.chunks(4).all(|p| p == &pixels[..4]), "one grey each");
+            ((image.width(), image.height()), pixels[..4].to_vec())
+        })
+    };
+    let numbers = |doc: &Document| {
+        let m = doc.material(material).expect("the material");
+        (m.roughness, m.metallic)
+    };
+    let before = numbers(&doc);
+
+    put(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "roughness",
+        Some(rough),
+    );
+    assert_eq!(packed(&doc), Some(((4, 4), vec![255, 100, 255, 255])));
+    assert_eq!(numbers(&doc), (1.0, before.1), "the picture says all of it");
+
+    put(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "metallic",
+        Some(metal),
+    );
+    assert_eq!(packed(&doc), Some(((8, 8), vec![255, 100, 30, 255])));
+    assert_eq!(numbers(&doc), (1.0, 1.0));
+
+    // One taken off leaves the other, and the last one the map.
+    put((&registry, &mut history, &ctx), &mut doc, "roughness", None);
+    assert_eq!(packed(&doc), Some(((8, 8), vec![255, 255, 30, 255])));
+    put((&registry, &mut history, &ctx), &mut doc, "metallic", None);
+    assert_eq!(packed(&doc), None);
+}
+
+/// Whether a picture is a colour or numbers says the slot it is put in: one
+/// opened as a colour and used for a normal would lean every which way.
+#[test]
+fn a_picture_is_read_the_way_its_slot_reads() {
+    use kreate_scene::ColorSpace::{Raw, Srgb};
+    let (registry, mut history, mut doc, ctx) = wired();
+    let material = a_cube_with_a_material(&mut doc);
+    let image = a_grey(&mut doc, "Both", 4, 128);
+    let of = |doc: &Document, map| {
+        let id = doc.material(material).and_then(|m| m.map(map));
+        let id = id.expect("the map is there");
+        (id, doc.image(id).expect("the image").color_space)
+    };
+    use kreate_scene::MaterialMap::{BaseColor, Normal, Occlusion};
+    put(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "base_color",
+        Some(image),
+    );
+    assert_eq!(of(&doc, BaseColor), (image, Srgb));
+
+    // Shown as a colour already: that stays, and the normal has a copy.
+    put(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "normal",
+        Some(image),
+    );
+    let (copy, space) = of(&doc, Normal);
+    assert_eq!((copy == image, space), (false, Raw));
+    assert_eq!(of(&doc, BaseColor), (image, Srgb));
+    let pixels = |id| doc.image(id).expect("the image");
+    assert!(pixels(copy).shares_pixels(pixels(image)), "held once");
+
+    // And one copy is enough for all that read it so.
+    put(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "occlusion",
+        Some(image),
+    );
+    assert_eq!(of(&doc, Occlusion), (copy, Raw));
+}
+
 #[test]
 fn the_normal_strength_reads_back_as_it_was_set() {
     let (registry, mut history, mut doc, ctx) = wired();
@@ -918,4 +1069,377 @@ fn the_normal_strength_reads_back_as_it_was_set() {
         kreate_ops::ops::object::material_params(m, 0).normal_strength,
         0.25
     );
+}
+
+// --- materials with nodes ----------------------------------------------------
+
+/// Runs a script whose every line is to work, and gives back what the last
+/// of them had to say.
+fn script(
+    (registry, history, ctx): (&OperatorRegistry, &mut History, &Context),
+    doc: &mut Document,
+    source: &str,
+) -> Option<String> {
+    let _ = kreate_ops::report::take();
+    let mut said = None;
+    for line in source.lines() {
+        for outcome in history.run_script(registry, doc, None, ctx, line) {
+            let result = outcome.result.expect("the line ran");
+            assert_eq!(result, kreate_ops::operator::OpResult::Finished, "{line}");
+        }
+        said = kreate_ops::report::take();
+    }
+    said
+}
+
+/// Oak is a pattern in a colour. Another colour is that pattern in it: the
+/// number in the panel used to change and the wood on the screen not.
+#[test]
+fn a_library_material_keeps_its_pattern_in_another_colour() {
+    use kreate_scene::material_library::has_own_finish;
+    use kreate_scene::shader::NodeKind;
+    let (registry, mut history, mut doc, ctx) = wired();
+    let (_, object) = cube(&mut doc);
+    doc.selection.add(object);
+    script(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "kreate.ops.material.apply_physical(preset=\"oak\")",
+    );
+    let oak = |doc: &Document| doc.material_at(object, 0).expect("the oak").clone();
+    let before = oak(&doc);
+    assert!(has_own_finish(&before));
+
+    let said = script(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "kreate.ops.material.set_properties(color=(0.2, 0.1, 0.05), roughness=0.8, coat=0.5)",
+    );
+    assert_eq!(said, None);
+    let after = oak(&doc);
+    assert!(has_own_finish(&after), "still as the library makes it");
+    let graph = after.graph.as_ref().expect("its pattern");
+    assert!(graph.incoming(0, 0).is_some(), "the colour is a pattern");
+    let has = |colour: kreate_math::SceneRgb| {
+        graph.nodes.iter().any(|n| match &n.kind {
+            NodeKind::ColorRamp { stops, .. } => stops.iter().any(|(_, c)| *c == colour),
+            _ => false,
+        })
+    };
+    assert!(has(after.base_color) && !has(before.base_color));
+    assert_eq!(after.surface_layers().coat, 0.5);
+    assert_ne!(after.base_color, before.base_color);
+
+    history.undo(&mut doc);
+    assert_eq!(oak(&doc).graph, before.graph);
+}
+
+/// A picture chosen for one part of a library material takes that part over,
+/// and the pattern keeps the rest.
+#[test]
+fn a_picture_goes_onto_a_library_material() {
+    use kreate_scene::material_library::has_own_finish;
+    let (registry, mut history, mut doc, ctx) = wired();
+    let (_, object) = cube(&mut doc);
+    doc.selection.add(object);
+    script(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "kreate.ops.material.apply_physical(preset=\"oak\")",
+    );
+    let rough = a_grey(&mut doc, "Rough", 4, 100);
+    let photo = a_grey(&mut doc, "Photo", 4, 180);
+    let mut to = |doc: &mut Document, map, image| {
+        put((&registry, &mut history, &ctx), doc, map, image);
+        let oak = doc.material_at(object, 0).expect("the oak").clone();
+        assert!(has_own_finish(&oak));
+        let graph = oak.graph.clone().expect("its nodes");
+        (oak, graph)
+    };
+    let (oak, graph) = to(&mut doc, "roughness", Some(rough));
+    let read = graph.plain_input(2).expect("a picture");
+    assert_eq!(read.image, oak.metallic_roughness_image);
+    assert!(read.image.is_some());
+    assert!(graph.incoming(0, 0).is_some() && graph.plain_input(0).is_none());
+
+    // With the colour a picture too, nothing is left of the rings.
+    let (_, graph) = to(&mut doc, "base_color", Some(photo));
+    let read = graph.plain_input(0).expect("a picture");
+    assert_eq!(read.image, Some(photo));
+    let rings = |g: &kreate_scene::shader::ShaderGraph| g.nodes.iter().any(|n| n.name == "Rings");
+    assert!(!rings(&graph));
+
+    // Taken off, they are back.
+    to(&mut doc, "base_color", None);
+    let (_, graph) = to(&mut doc, "roughness", None);
+    assert!(rings(&graph) && graph.images().is_empty());
+}
+
+/// What the panel and a script put on a material without nodes goes onto one
+/// with them, in place of what fed that input and nothing else.
+#[test]
+fn pictures_and_numbers_go_onto_a_material_with_nodes() {
+    let (registry, mut history, mut doc, ctx) = wired();
+    let material = a_cube_with_a_material(&mut doc);
+    script(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "kreate.ops.material.use_nodes(enabled=True)",
+    );
+    for map in kreate_scene::MaterialMap::ALL {
+        let image = a_grey(&mut doc, map.tag(), 4, 90);
+        put(
+            (&registry, &mut history, &ctx),
+            &mut doc,
+            map.tag(),
+            Some(image),
+        );
+        let flat = doc.material(material).expect("the material").flat();
+        assert_eq!(flat.beyond, Vec::<usize>::new(), "after {map:?}");
+        assert_eq!(flat.material.map(map), Some(image));
+    }
+    script(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "kreate.ops.material.set_properties(color=(0.5, 0.25, 0), metallic=0.5, normal_strength=0.3)",
+    );
+    let m = doc.material(material).expect("the material");
+    let flat = m.flat();
+    assert_eq!(flat.beyond, Vec::<usize>::new());
+    let asked = kreate_math::Srgb::new(0.5, 0.25, 0.0).as_reflectance();
+    assert_eq!(flat.material.base_color, asked);
+    assert_eq!(flat.material.metallic, 0.5);
+    assert_eq!(flat.material.normal_strength, 0.3);
+    for map in kreate_scene::MaterialMap::ALL {
+        assert!(flat.material.map(map).is_some(), "{map:?} is still there");
+    }
+    // Two nodes for each picture that needs a hand, and none left lying about.
+    let graph = m.graph.as_ref().expect("nodes");
+    let mut tidy = graph.clone();
+    tidy.drop_idle();
+    assert_eq!(tidy.nodes.len(), graph.nodes.len());
+
+    // Off again, each leaves its number.
+    for map in kreate_scene::MaterialMap::ALL {
+        put((&registry, &mut history, &ctx), &mut doc, map.tag(), None);
+    }
+    let graph = doc.material(material).unwrap().graph.clone().unwrap();
+    assert_eq!((graph.nodes.len(), graph.links.len()), (1, 0));
+}
+
+/// What a new material starts as is nobody's choice: its grey darkened every
+/// photograph put on it by a fifth, and its half of a roughness made every
+/// map half as rough as it says. What somebody chose stays, and tints.
+#[test]
+fn a_picture_shows_as_it_is_until_a_colour_is_chosen() {
+    let white = kreate_math::SceneRgb::new(1.0, 1.0, 1.0);
+    for nodes in [false, true] {
+        let (registry, mut history, mut doc, ctx) = wired();
+        let (mesh, object) = cube(&mut doc);
+        doc.selection.add(object);
+        let material = doc.add_material(Material::default());
+        doc.set_mesh_slots(mesh, vec![Some(material)]);
+        let photo = a_grey(&mut doc, "Photo", 4, 180);
+        let mut run = |doc: &mut Document, line: &str| {
+            script((&registry, &mut history, &ctx), doc, line);
+        };
+        if nodes {
+            run(&mut doc, "kreate.ops.material.use_nodes(enabled=True)");
+        }
+        let uid = doc.image_uid(photo).expect("an identity").raw();
+        let on = format!("kreate.ops.material.set_image(uid=\"{uid}\")");
+        let off = "kreate.ops.material.set_image(uid=\"\")";
+        let of = |doc: &Document| doc.material(material).expect("one").flat().material;
+        let new = of(&doc).base_color;
+        run(&mut doc, &on);
+        assert_eq!(of(&doc).base_color_image, Some(photo));
+        assert_eq!(of(&doc).base_color, white, "nodes: {nodes}");
+        // Off again, and it is what it was.
+        run(&mut doc, off);
+        assert_eq!(of(&doc).base_color, new, "nodes: {nodes}");
+
+        // The panel sends every number with the one that was turned, and the
+        // colour by way of a swatch: that is not choosing it.
+        run(
+            &mut doc,
+            "kreate.ops.material.set_properties(roughness=0.3)",
+        );
+        run(&mut doc, &on);
+        assert_eq!(of(&doc).base_color, white, "nodes: {nodes}");
+
+        // A colour that was chosen tints, and outlives the picture.
+        run(
+            &mut doc,
+            "kreate.ops.material.set_properties(color=(0.5, 0.25, 0))",
+        );
+        let chosen = of(&doc).base_color;
+        run(&mut doc, off);
+        run(&mut doc, &on);
+        assert_eq!(of(&doc).base_color, chosen, "nodes: {nodes}");
+    }
+}
+
+/// Oak under a photograph is the photograph, and oak again without it.
+#[test]
+fn a_library_material_gets_its_colour_back_when_the_picture_goes() {
+    let (registry, mut history, mut doc, ctx) = wired();
+    let (_, object) = cube(&mut doc);
+    doc.selection.add(object);
+    script(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "kreate.ops.material.apply_physical(preset=\"oak\")",
+    );
+    let photo = a_grey(&mut doc, "Photo", 4, 180);
+    let oak = |doc: &Document| doc.material_at(object, 0).expect("the oak").clone();
+    let before = oak(&doc);
+    let to = (&registry, &mut history, &ctx);
+    put(to, &mut doc, "base_color", Some(photo));
+    let white = kreate_math::SceneRgb::new(1.0, 1.0, 1.0);
+    assert_eq!(oak(&doc).base_color, white);
+    put(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "base_color",
+        None,
+    );
+    assert_eq!(oak(&doc).base_color, before.base_color);
+    assert_eq!(oak(&doc).graph, before.graph);
+}
+
+/// A map of roughness and metal says all of both; one of the same number in
+/// every channel is of roughness and makes nothing metal.
+#[test]
+fn a_packed_map_says_all_of_its_roughness_and_metal() {
+    for (pixel, metal) in [([255, 100, 30, 255], 1.0), ([100, 100, 100, 255], 0.0)] {
+        let (registry, mut history, mut doc, ctx) = wired();
+        let material = a_cube_with_a_material(&mut doc);
+        let pixels = pixel.repeat(16);
+        let space = kreate_scene::ColorSpace::Raw;
+        let image = kreate_io::image_import::image_from_rgba8("Map", 4, 4, &pixels, space);
+        let image = doc.add_image(image.expect("an image"));
+        let to = (&registry, &mut history, &ctx);
+        put(to, &mut doc, "metallic_roughness", Some(image));
+        let m = doc.material(material).expect("the material");
+        assert_eq!((m.roughness, m.metallic), (1.0, metal), "{pixel:?}");
+    }
+}
+
+/// A leaf drawn on a card is cut out of it at once: it was a solid square
+/// until somebody found the number for it. A photograph is not, nor glass.
+#[test]
+fn a_leaf_on_a_card_is_cut_out_of_it() {
+    let leaf: Vec<u8> = (0..64)
+        .flat_map(|i| [40, 120, 30, if i % 8 < 4 { 255 } else { 0 }])
+        .collect();
+    let faint: Vec<u8> = (0..64)
+        .flat_map(|i| [40, 120, 30, 60 + i as u8 * 2])
+        .collect();
+    for (pixels, line, clip) in [
+        (&leaf, "", Some(0.5)),
+        (
+            &leaf,
+            "kreate.ops.material.use_nodes(enabled=True)",
+            Some(0.5),
+        ),
+        (&faint, "", None),
+        (
+            &leaf,
+            "kreate.ops.material.set_properties(transmission=1)",
+            None,
+        ),
+        (
+            &leaf,
+            "kreate.ops.material.set_properties(alpha_clip=0.2)",
+            Some(0.2),
+        ),
+    ] {
+        let (registry, mut history, mut doc, ctx) = wired();
+        let material = a_cube_with_a_material(&mut doc);
+        script((&registry, &mut history, &ctx), &mut doc, line);
+        let space = kreate_scene::ColorSpace::Srgb;
+        let image = kreate_io::image_import::image_from_rgba8("Leaf", 8, 8, pixels, space);
+        let image = doc.add_image(image.expect("an image"));
+        let to = (&registry, &mut history, &ctx);
+        put(to, &mut doc, "base_color", Some(image));
+        let m = doc.material(material).expect("the material");
+        assert_eq!(m.flat().material.alpha_clip, clip, "after {line:?}");
+        if let Some(graph) = &m.graph {
+            let cut = graph.plain_input(5).expect("the leaf's own opacity");
+            assert_eq!((cut.image, cut.channel), (Some(image), Some(3)));
+        }
+    }
+}
+
+/// A picture of what glows is on, and nothing glows: whoever put it there is
+/// told what is missing.
+#[test]
+fn a_glow_map_at_no_strength_says_so() {
+    let (registry, mut history, mut doc, ctx) = wired();
+    a_cube_with_a_material(&mut doc);
+    let lit = a_grey(&mut doc, "Lit", 4, 200);
+    let uid = doc.image_uid(lit).expect("an identity").raw();
+    let line = format!("kreate.ops.material.set_image(map=\"emission\", uid=\"{uid}\")");
+    let mut run =
+        |doc: &mut Document, line: &str| script((&registry, &mut history, &ctx), doc, line);
+    let said = run(&mut doc, &line).expect("a word about the strength");
+    assert!(said.contains("emission_strength"), "{said}");
+    run(
+        &mut doc,
+        "kreate.ops.material.set_properties(emission_strength=300)",
+    );
+    assert_eq!(run(&mut doc, &line), None);
+}
+
+/// A colour some nodes make is theirs to change, and whoever asked for
+/// another hears that; what no wire decides changes all the same.
+#[test]
+fn a_colour_that_comes_from_nodes_is_said_to() {
+    let (registry, mut history, mut doc, ctx) = wired();
+    let material = a_cube_with_a_material(&mut doc);
+    script(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "kreate.ops.material.use_nodes(enabled=True)\n\
+         kreate.ops.node.add(kind=\"checker\")\n\
+         kreate.ops.node.link(from_node=1, from_socket=0, to_node=0, to_socket=0)",
+    );
+    let before = doc.material(material).unwrap().graph.clone().unwrap();
+    let said = script(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "kreate.ops.material.set_properties(color=(0, 0, 1), metallic=1)",
+    );
+    let said = said.expect("a word about the colour");
+    assert!(said.contains("colour comes from its nodes"), "{said}");
+    let after = doc.material(material).unwrap().graph.clone().unwrap();
+    assert_eq!(after.links, before.links);
+    let kind = &after.nodes[after.output().unwrap()].kind;
+    let kreate_scene::shader::NodeKind::Surface { metallic, .. } = kind else {
+        panic!("the output is the surface");
+    };
+    assert_eq!(*metallic, 1.0);
+
+    // Asked for something else, there is nothing to be said.
+    let line = "kreate.ops.material.set_properties(roughness=0.2)";
+    assert_eq!(
+        script((&registry, &mut history, &ctx), &mut doc, line),
+        None
+    );
+    // A picture takes the checks' place, in its own colours.
+    let photo = a_grey(&mut doc, "Photo", 4, 180);
+    put(
+        (&registry, &mut history, &ctx),
+        &mut doc,
+        "base_color",
+        Some(photo),
+    );
+    let flat = doc.material(material).unwrap().flat();
+    let white = kreate_math::SceneRgb::new(1.0, 1.0, 1.0);
+    assert_eq!(
+        (flat.material.base_color_image, flat.material.base_color),
+        (Some(photo), white)
+    );
+    let graph = doc.material(material).unwrap().graph.clone().unwrap();
+    assert!(!graph.nodes.iter().any(|n| n.kind.tag() == "checker"));
 }

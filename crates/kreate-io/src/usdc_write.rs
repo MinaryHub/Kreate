@@ -7,8 +7,9 @@
 //!
 //! The writer favours being plainly right over being small. Values are
 //! stored where their encodings point rather than packed into them, except
-//! the few kinds USD expects packed (a specifier, a variability, a bool);
-//! arrays are stored whole, not integer-coded. The sections' own integer
+//! the kinds USD always looks for in the encoding itself: whatever fits in
+//! four bytes (a specifier, a bool, a float, an int, a token's number).
+//! Arrays are stored whole, not integer-coded. The sections' own integer
 //! lists are integer-coded, as the format requires, and every compressed
 //! block is a single run of literals — valid LZ4 that any reader expands,
 //! at the size it started.
@@ -25,7 +26,9 @@ use crate::usd_read::{Layer, Prim, Property, Specifier, Val};
 // Crate's type numbers (see `crate::usdc`).
 const BOOL: u8 = 1;
 const INT: u8 = 3;
+const UINT: u8 = 4;
 const INT64: u8 = 5;
+const UINT64: u8 = 6;
 const HALF: u8 = 7;
 const FLOAT: u8 = 8;
 const DOUBLE: u8 = 9;
@@ -58,6 +61,20 @@ fn rep(kind: u8, array: bool, inlined: bool, payload: u64) -> u64 {
         r |= 1 << 62;
     }
     r
+}
+
+/// A number as a type of `width` bytes stores it.
+fn put(kind: u8, width: usize, x: f64, out: &mut Vec<u8>) {
+    match (kind, width) {
+        (BOOL, _) => out.push((x != 0.0) as u8),
+        (INT, _) => out.extend((x as i32).to_le_bytes()),
+        (UINT, _) => out.extend((x as u32).to_le_bytes()),
+        (INT64, _) => out.extend((x as i64).to_le_bytes()),
+        (UINT64, _) => out.extend((x as u64).to_le_bytes()),
+        (_, 2) => out.extend(half::f16::from_f64(x).to_le_bytes()),
+        (_, 4) => out.extend((x as f32).to_le_bytes()),
+        _ => out.extend(x.to_le_bytes()),
+    }
 }
 
 /// LZ4 as a single run of literals, in USD's wrapper (no chunks).
@@ -279,13 +296,17 @@ impl Writer {
             }
             Val::Nums(n) => {
                 let (kind, width, components) = shape_of(base)?;
-                if kind == BOOL && !array {
-                    return Some(rep(
-                        BOOL,
-                        false,
-                        true,
-                        (n.first().copied().unwrap_or(0.0) != 0.0) as u64,
-                    ));
+                // What fits in four bytes stands in the encoding itself.
+                // USD never follows such a value to a place in the file: it
+                // would take the place's number for the value.
+                if !array && width * components <= 4 {
+                    let mut bytes = Vec::with_capacity(4);
+                    for x in n.get(..components)? {
+                        put(kind, width, *x, &mut bytes);
+                    }
+                    bytes.resize(4, 0);
+                    let bits = u32::from_le_bytes(bytes.try_into().ok()?);
+                    return Some(rep(kind, false, true, bits as u64));
                 }
                 // Quaternions are written real part last, as the file has
                 // them; the text (and so the model) has it first.
@@ -300,14 +321,7 @@ impl Writer {
                     self.u64((n.len() / components.max(1)) as u64);
                 }
                 for x in &n {
-                    match (kind, width) {
-                        (BOOL, _) => self.body.push((*x != 0.0) as u8),
-                        (INT, _) => self.body.extend((*x as i32).to_le_bytes()),
-                        (INT64, _) => self.body.extend((*x as i64).to_le_bytes()),
-                        (_, 2) => self.body.extend(half::f16::from_f64(*x).to_le_bytes()),
-                        (_, 4) => self.body.extend((*x as f32).to_le_bytes()),
-                        _ => self.body.extend(x.to_le_bytes()),
-                    }
+                    put(kind, width, *x, &mut self.body);
                 }
                 Some(rep(kind, array, false, at))
             }
@@ -365,8 +379,10 @@ fn shape_of(base: &str) -> Option<(u8, usize, usize)> {
     };
     Some(match base {
         "bool" => (BOOL, 1, 1),
-        "int" | "uint" => (INT, 4, 1),
-        "int64" | "uint64" => (INT64, 8, 1),
+        "int" => (INT, 4, 1),
+        "uint" => (UINT, 4, 1),
+        "int64" => (INT64, 8, 1),
+        "uint64" => (UINT64, 8, 1),
         "half" => (HALF, 2, 1),
         "float" => (FLOAT, 4, 1),
         "double" | "timecode" => (DOUBLE, 8, 1),
@@ -546,13 +562,10 @@ pub fn write_usdc(layer: &Layer) -> Vec<u8> {
         if p.uniform {
             fields.push(w.field("variability", rep(VARIABILITY, false, true, 1)));
         }
-        if let Some(v) = &p.value {
-            // A value that only exists as samples is not written twice.
-            if p.samples.is_empty() {
-                if let Some(r) = w.value(&p.type_name, v) {
-                    fields.push(w.field("default", r));
-                }
-            }
+        // The value at rest too when it also moves: a program that asks for
+        // no particular time finds no value among the samples.
+        if let Some(r) = p.value.as_ref().and_then(|v| w.value(&p.type_name, v)) {
+            fields.push(w.field("default", r));
         }
         if !p.samples.is_empty() {
             if let Some(r) = w.samples(&p.type_name, &p.samples) {
@@ -719,6 +732,46 @@ mod tests {
         file.extend(packed);
         let back = crate::usdc::decode_for_test(&file, values.len()).unwrap();
         assert_eq!(back, values);
+    }
+
+    /// USD takes a value of four bytes or fewer from its encoding and never
+    /// from a place in the file: written anywhere else, a roughness of a half
+    /// was read as 456, the place, in a float's bits: next to nothing. Our
+    /// own reader followed the place, so only other programs saw it.
+    #[test]
+    fn what_fits_in_four_bytes_stands_in_its_encoding() {
+        let half = |x: f64| half::f16::from_f64(x).to_bits() as u64;
+        for (kind, name, numbers, bits) in [
+            (FLOAT, "float", vec![0.5], 0.5f32.to_bits() as u64),
+            (INT, "int", vec![-3.0], (-3i32) as u32 as u64),
+            (UINT, "uint", vec![4e9], 4_000_000_000),
+            (HALF, "half", vec![1.5], half(1.5)),
+            (
+                VEC2D + 2,
+                "half2",
+                vec![0.25, 2.0],
+                half(0.25) | (half(2.0) << 16),
+            ),
+            (BOOL, "bool", vec![1.0], 1),
+        ] {
+            let text = match numbers.as_slice() {
+                [one] => format!("{one}"),
+                many => format!("({}, {})", many[0], many[1]),
+            };
+            let stage = format!("#usda 1.0\ndef Scope \"S\"\n{{\n    {name} x = {text}\n}}\n");
+            let layer = crate::usda::parse_usda(&stage).unwrap();
+            let file = write_usdc(&layer);
+            // The encoding is among the file's fields as it should be…
+            let want = rep(kind, false, true, bits).to_le_bytes();
+            assert!(
+                file.windows(8).any(|w| w == want),
+                "{name}: not in its encoding"
+            );
+            // …and comes back as it went.
+            let back = crate::usdc::parse_usdc(&file).unwrap();
+            let value = back.prims[0].property("x").unwrap().value.clone();
+            assert_eq!(value, Some(Val::Nums(numbers)), "{name}");
+        }
     }
 
     #[test]

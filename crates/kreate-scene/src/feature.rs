@@ -391,6 +391,15 @@ pub fn profile_seeds(doc: &Document, sketch: crate::document::ObjectId) -> Vec<[
     seeds_among(doc, sketch, &sketch_regions(doc, sketch))
 }
 
+/// A point inside every region a sketch closes, in its plane: those too that
+/// [`profile_seeds`] leaves out, for whoever wants just them.
+pub fn region_points(doc: &Document, sketch: crate::document::ObjectId) -> Vec<[f64; 2]> {
+    let regions = sketch_regions(doc, sketch);
+    (0..regions.len())
+        .filter_map(|i| inside_point(&regions, i))
+        .collect()
+}
+
 /// The same for a feature of this shape: a revolve's, among the regions
 /// closed against its axis.
 pub fn shape_profile_seeds(
@@ -1444,6 +1453,10 @@ pub fn take_order(doc: &mut Document) -> u64 {
             for f in o.features.iter_mut().filter(|f| f.order > r) {
                 f.order += 1;
             }
+            // Drawn on a body as it was at a later place than the marker.
+            if let Some(face) = o.host_face.as_mut().filter(|f| f.feature_order > r) {
+                face.feature_order += 1;
+            }
         }
     }
     for b in &mut doc.design.bindings {
@@ -1455,6 +1468,14 @@ pub fn take_order(doc: &mut Document) -> u64 {
     }
     doc.design.rollback = Some(r + 1);
     r + 1
+}
+
+/// Puts a feature among a body's where its order has it. They are built as
+/// they are listed: at the end of the list, one made with the timeline rolled
+/// back was built last once it was rolled on, whatever the timeline said.
+pub fn put_in(features: &mut Vec<Feature>, f: Feature) {
+    let later = features.iter().position(|g| g.order > f.order);
+    features.insert(later.unwrap_or(features.len()), f);
 }
 
 /// Streams `fmt::Debug` bytes straight into a `Hasher` without allocating a `String`.

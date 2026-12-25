@@ -339,6 +339,11 @@ pub struct ObjectRecord {
     pub translation: [f64; 3],
     /// Rotation as `xyzw`.
     pub rotation: [f64; 4],
+    /// The angles it was last said in, X, Y and Z in radians, for an object
+    /// that was turned by angles. The rotation is what counts; these tell two
+    /// whole turns from none, and which of its triples somebody typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angles: Option<[f64; 3]>,
     pub scale: [f64; 3],
     /// Row-major 4x3 affine, the inverse of the parent's world matrix when
     /// parenting happened. Stored because recomputing it would move the object.
@@ -743,7 +748,7 @@ fn modifier_record(m: &kreate_scene::modifier::ModifierInstance) -> Option<Modif
             r.thickness = Some(p.thickness);
             r.offset = Some(p.offset);
         }
-        K::Triangulate => {}
+        K::Triangulate | K::Openings => {}
         K::Weld(p) => r.distance = Some(p.distance),
         K::Displace(p) => {
             r.strength = Some(p.strength);
@@ -867,6 +872,7 @@ fn modifier_from(r: &ModifierRecord) -> Option<kreate_scene::modifier::ModifierI
             })
         }
         "triangulate" => K::Triangulate,
+        "openings" => K::Openings,
         "weld" => {
             let d = WeldParams::default();
             K::Weld(WeldParams {
@@ -1056,6 +1062,10 @@ pub struct DesignRecord {
     /// The named parameters: name, expression, last value.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<(String, String, f64)>,
+    /// The tag of the unit they were written in, when it is another than the
+    /// one lengths are shown in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_unit: Option<String>,
     /// What is held to an expression: `sketch` with the sketch's identity
     /// and the constraint's index, or `feature` with the body's identity
     /// and the feature's order; then the expression.
@@ -1198,6 +1208,13 @@ pub struct CameraRecord {
     /// scenes where it did while fixing the ones where it did not.
     #[serde(default = "default_auto_exposure")]
     pub auto_exposure: bool,
+    /// Whether the meter goes by the light in the picture too.
+    ///
+    /// Absent from a file written before it did. One whose brightness was put
+    /// right by hand then keeps what it was set for: a room opened up by five
+    /// stops would come out white if the meter did the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meter_picture: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -1271,6 +1288,9 @@ pub struct LightRecord {
     pub cast_shadow: bool,
     pub affect_diffuse: bool,
     pub affect_specular: bool,
+    /// Written when it is off, which few lights are.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub visible_to_camera: bool,
     pub max_bounces: u8,
 
     /// Index into [`SceneFile::actions`]: what animates this light.
@@ -1826,6 +1846,7 @@ fn light_record(light: &kreate_scene::Light) -> LightRecord {
         cast_shadow: light.cast_shadow,
         affect_diffuse: light.affect_diffuse,
         affect_specular: light.affect_specular,
+        visible_to_camera: light.visible_to_camera,
         max_bounces: light.max_bounces,
         profile: light.profile.as_ref().map(|p| ProfileRecord {
             name: p.name.clone(),
@@ -1918,6 +1939,7 @@ fn light_from_record(record: &LightRecord) -> kreate_scene::Light {
         cast_shadow: record.cast_shadow,
         affect_diffuse: record.affect_diffuse,
         affect_specular: record.affect_specular,
+        visible_to_camera: record.visible_to_camera,
         max_bounces: record.max_bounces,
         action: None,
         profile: record.profile.as_ref().map(|p| kreate_scene::LightProfile {
@@ -2017,6 +2039,9 @@ pub struct FollowPathRecord {
     pub follow: bool,
     #[serde(default)]
     pub cyclic: bool,
+    /// Which of its axes goes forward; not said when it is +Y.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front: Option<String>,
 }
 
 /// A curve object's curve, as the file holds it. (An animation curve is a
@@ -2134,6 +2159,10 @@ pub struct Loaded {
     pub manifest: Manifest,
     /// Entries kept so a save does not discard them. Hand back to [`write`].
     pub unknown: Vec<UnknownEntry>,
+    /// The entries whose bytes are not the ones that were written: a disk's
+    /// or a copy's fault. What could be read of them is in the document, which
+    /// is worth more to whoever made it than being told that it is broken.
+    pub damaged: Vec<String>,
 }
 
 /// An archive entry this build has no meaning for.
@@ -2354,6 +2383,7 @@ pub fn write_to<W: Write + Seek>(
                 shift_x: camera.shift_x,
                 shift_y: camera.shift_y,
                 auto_exposure: camera.auto_exposure,
+                meter_picture: Some(camera.meter_picture),
                 extra: BTreeMap::new(),
             })
             .collect();
@@ -2666,6 +2696,8 @@ pub fn write_to<W: Write + Seek>(
                 parent: object.parent.and_then(|p| index_of.get(&p).copied()),
                 translation: t.translation.to_array(),
                 rotation: [t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w],
+                angles: (object.euler != glam::DVec3::ZERO && object.euler.is_finite())
+                    .then(|| object.euler.to_array()),
                 scale: t.scale.to_array(),
                 parent_inverse: affine_to_array(&m),
                 parent_bone: object.parent_bone.clone(),
@@ -2738,6 +2770,7 @@ pub fn write_to<W: Write + Seek>(
                     offset: p.offset,
                     follow: p.follow,
                     cyclic: p.cyclic,
+                    front: (p.front != Default::default()).then(|| p.front.tag().into()),
                 }),
                 mate: object.mate.as_ref().map(|m| MateRecord {
                     target: m.target.raw(),
@@ -2896,28 +2929,14 @@ pub fn write_to<W: Write + Seek>(
             // STORED like the meshes, and for the same reason: a deflated entry
             // cannot be memory mapped, and a tile being already the shape a sampler
             // addresses is the whole of what `.ktile` buys.
-            let images_vec: Vec<(usize, &kreate_scene::Image)> = document
-                .images()
-                .enumerate()
-                .filter(|(_, (_, image))| image.resident_tiles() > 0)
-                .map(|(slot, (_, image))| (slot, image))
-                .collect();
-            for chunk in images_vec.chunks(STREAM_BATCH) {
-                let encoded: Vec<(usize, Vec<u8>)> = if chunk.len() > 1 {
-                    chunk
-                        .par_iter()
-                        .map(|&(slot, image)| (slot, crate::ktile::write(image)))
-                        .collect()
-                } else {
-                    chunk
-                        .iter()
-                        .map(|&(slot, image)| (slot, crate::ktile::write(image)))
-                        .collect()
-                };
-                for (slot, bytes) in encoded {
-                    zip.start_file(format!("{IMAGE_DIR}{}.ktile", mesh_key(slot)), binary)?;
-                    zip.write_all(&bytes)?;
+            // Straight from the document: they are the bulk of a furnished
+            // scene, and copies of eight at a time were half a gigabyte.
+            for (slot, (_, image)) in document.images().enumerate() {
+                if image.resident_tiles() == 0 {
+                    continue;
                 }
+                zip.start_file(format!("{IMAGE_DIR}{}.ktile", mesh_key(slot)), binary)?;
+                crate::ktile::write_to(image, &mut zip)?;
             }
         }
 
@@ -2940,9 +2959,8 @@ pub fn write_to<W: Write + Seek>(
 }
 
 /// Parses a `.kreate` archive from an in-memory or memory-mapped byte slice,
-/// indexing `STORED` `.kmesh` entries directly in place (preserving 16-byte
-/// alignment with zero intermediate `Vec<u8>` copies) and decoding meshes in
-/// parallel across CPU cores.
+/// reading `STORED` meshes and images where they lie in it, with no copy of
+/// them made on the way, and decoding them side by side on every core.
 pub fn read_slice(archive: &[u8]) -> Result<Loaded, ContainerError> {
     let mut loaded = read_as_written_inner(std::io::Cursor::new(archive), Some(archive))?;
     kreate_scene::drawing_migrate::sketches_to_drawings(&mut loaded.document);
@@ -3013,20 +3031,8 @@ fn read_as_written_inner<R: Read + Seek>(
         .file_names()
         .map(|name| name.map(|name| name.into_owned()))
         .collect::<Result<Vec<String>, _>>()?;
-    enum RawBytes<'a> {
-        Slice(&'a [u8]),
-        Owned(Vec<u8>),
-    }
-    impl RawBytes<'_> {
-        fn as_slice(&self) -> &[u8] {
-            match self {
-                RawBytes::Slice(s) => s,
-                RawBytes::Owned(v) => v,
-            }
-        }
-    }
     let mut raw_meshes: Vec<(String, RawBytes<'_>)> = Vec::new();
-    let mut image_tiles: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut image_tiles: BTreeMap<String, RawBytes<'_>> = BTreeMap::new();
     let mut unknown = Vec::new();
     let mut bake = None;
     for name in names {
@@ -3037,20 +3043,18 @@ fn read_as_written_inner<R: Read + Seek>(
             .strip_prefix(MESH_DIR)
             .and_then(|k| k.strip_suffix(".kmesh"))
         {
-            let mut file = zip.by_name(&name)?;
-            if let (Some(buf), zip::CompressionMethod::Stored, Some(start)) =
-                (mapped, file.compression(), file.data_start())
-            {
-                let start = start as usize;
-                let len = file.size() as usize;
-                if let Some(slice) = buf.get(start..start.saturating_add(len)) {
-                    budget.claim(&name, len as u64)?;
-                    raw_meshes.push((key.to_string(), RawBytes::Slice(slice)));
-                    continue;
-                }
-            }
-            let bytes = budget.read(&mut file)?;
-            raw_meshes.push((key.to_string(), RawBytes::Owned(bytes)));
+            let raw = RawBytes::of(&mut zip.by_name(&name)?, mapped, &mut budget)?;
+            raw_meshes.push((key.to_string(), raw));
+            continue;
+        }
+        if let Some(key) = name
+            .strip_prefix(IMAGE_DIR)
+            .and_then(|k| k.strip_suffix(".ktile"))
+        {
+            // Kept as bytes and decoded beside its record, because the record
+            // is what says whose pixels these are.
+            let raw = RawBytes::of(&mut zip.by_name(&name)?, mapped, &mut budget)?;
+            image_tiles.insert(key.to_string(), raw);
             continue;
         }
         if name == CARRIED {
@@ -3059,14 +3063,7 @@ fn read_as_written_inner<R: Read + Seek>(
         }
         let mut file = zip.by_name(&name)?;
         let bytes = budget.read(&mut file)?;
-        if let Some(key) = name
-            .strip_prefix(IMAGE_DIR)
-            .and_then(|k| k.strip_suffix(".ktile"))
-        {
-            // Kept as bytes and decoded beside its record, because the record
-            // is what says whose pixels these are.
-            image_tiles.insert(key.to_string(), bytes);
-        } else if name == PHYSICS_BAKE {
+        if name == PHYSICS_BAKE {
             // A bake this build cannot read is dropped, not carried: it would
             // be a record of a simulation the scene may no longer match.
             bake = crate::kbake::read(&bytes);
@@ -3082,19 +3079,52 @@ fn read_as_written_inner<R: Read + Seek>(
         unknown.push(entry);
     }
 
-    let decoded: Result<Vec<(String, MeshData)>, ContainerError> = raw_meshes
-        .into_par_iter()
-        .map(|(key, raw)| {
-            let mut loaded =
-                crate::kmesh::read(raw.as_slice()).map_err(|source| ContainerError::Mesh {
-                    key: key.clone(),
-                    source,
-                })?;
-            rename_legacy_uv(&mut loaded.mesh);
-            Ok((key, loaded.mesh))
-        })
-        .collect();
+    let damaged = std::sync::Mutex::new(Vec::new());
+    let whole = |raw: &RawBytes<'_>, entry: String| {
+        if !raw.is_whole() {
+            damaged
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(entry);
+        }
+    };
+    let read_meshes = || -> Result<Vec<(String, MeshData)>, ContainerError> {
+        raw_meshes
+            .into_par_iter()
+            .map(|(key, raw)| {
+                whole(&raw, format!("{MESH_DIR}{key}.kmesh"));
+                let mut loaded =
+                    crate::kmesh::read(&raw.bytes).map_err(|source| ContainerError::Mesh {
+                        key: key.clone(),
+                        source,
+                    })?;
+                rename_legacy_uv(&mut loaded.mesh);
+                Ok((key, loaded.mesh))
+            })
+            .collect()
+    };
+    // The images' tiles, in the order of their records; none for an image
+    // whose tile file is not there.
+    let read_images = || -> Result<Vec<Option<kreate_scene::Image>>, ContainerError> {
+        let one = |(slot, record): (usize, &ImageRecord)| {
+            let key = mesh_key(slot);
+            let Some(raw) = image_tiles.get(&key) else {
+                return Ok(None);
+            };
+            whole(raw, format!("{IMAGE_DIR}{key}.ktile"));
+            crate::ktile::read(&raw.bytes, &record.name)
+                .map(Some)
+                .map_err(|source| ContainerError::Image { key, source })
+        };
+        scene.images.par_iter().enumerate().map(one).collect()
+    };
+    let (decoded, images) = rayon::join(read_meshes, read_images);
     let meshes: BTreeMap<String, MeshData> = decoded?.into_iter().collect();
+    let images = images?;
+    let mut damaged = damaged
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    damaged.sort();
 
     let mut document = Document::new();
     let mut mesh_ids: BTreeMap<String, kreate_scene::MeshId> = BTreeMap::new();
@@ -3124,6 +3154,9 @@ fn read_as_written_inner<R: Read + Seek>(
                 _ => kreate_scene::Projection::Perspective,
             },
             auto_exposure: record.auto_exposure,
+            meter_picture: record
+                .meter_picture
+                .unwrap_or(record.exposure_compensation == 0.0),
             focal_length_mm: record.focal_length_mm,
             sensor_width_mm: record.sensor_width_mm,
             sensor_height_mm: record.sensor_height_mm,
@@ -3147,11 +3180,9 @@ fn read_as_written_inner<R: Read + Seek>(
     // resolution that runs first finds nothing and silently falls back. The
     // world's has been written since minor 2 and did not resolve until minor 4,
     // because until then there was nothing to resolve to.
-    for (slot, record) in scene.images.iter().enumerate() {
-        let key = mesh_key(slot);
-        let mut image = match image_tiles.get(&key) {
-            Some(bytes) => crate::ktile::read(bytes, &record.name)
-                .map_err(|source| ContainerError::Image { key, source })?,
+    for (slot, (record, tiles)) in scene.images.iter().zip(images).enumerate() {
+        let mut image = match tiles {
+            Some(image) => image,
             // Declared and empty, which is a real state: a 16K texture nobody
             // has painted costs its dimensions and a vector of absences. Also
             // what a record whose tile file went missing comes back as — the
@@ -3164,7 +3195,7 @@ fn read_as_written_inner<R: Read + Seek>(
                 kreate_scene::PixelFormat::from_id(&record.format).unwrap_or_default(),
             )
             .ok_or(ContainerError::Image {
-                key,
+                key: mesh_key(slot),
                 source: crate::ktile::KtileError::ImplausibleSize {
                     width: record.width,
                     height: record.height,
@@ -3433,6 +3464,11 @@ fn read_as_written_inner<R: Read + Seek>(
                 })
             })
             .collect();
+        document.design.parameter_unit = d
+            .parameter_unit
+            .as_deref()
+            .and_then(kreate_scene::design::LengthUnit::from_tag);
+        document.design.settle_parameter_unit();
         document.design.evaluate_parameters();
         document.design.rollback = d.rollback;
         document.design.section =
@@ -3543,6 +3579,7 @@ fn read_as_written_inner<R: Read + Seek>(
             ),
             scale: glam::DVec3::from_array(record.scale),
         };
+        object.euler = record.angles.map_or(glam::DVec3::ZERO, Into::into);
         object.parent_inverse = affine_from_array(&record.parent_inverse);
         object.visible = record.visible;
         object.selectable = record.selectable;
@@ -3766,6 +3803,11 @@ fn read_as_written_inner<R: Read + Seek>(
                 offset: p.offset,
                 follow: p.follow,
                 cyclic: p.cyclic,
+                front: p
+                    .front
+                    .as_deref()
+                    .and_then(kreate_scene::curve::Front::from_tag)
+                    .unwrap_or_default(),
             });
         object.mate = record
             .mate
@@ -3873,7 +3915,50 @@ fn read_as_written_inner<R: Read + Seek>(
         document,
         manifest,
         unknown,
+        damaged,
     })
+}
+
+/// A mesh's or an image's bytes as the archive has them.
+struct RawBytes<'a> {
+    bytes: std::borrow::Cow<'a, [u8]>,
+    /// What they ought to sum to, where nothing has summed them on the way.
+    sum: Option<u32>,
+}
+
+impl<'a> RawBytes<'a> {
+    /// Where they lie, when the archive is in memory and they were stored as
+    /// they are; read out of it otherwise.
+    fn of<R: Read + ?Sized>(
+        file: &mut zip::read::ZipFile<'_, R>,
+        mapped: Option<&'a [u8]>,
+        budget: &mut crate::archive::Budget,
+    ) -> std::io::Result<Self> {
+        if let (Some(archive), zip::CompressionMethod::Stored, Some(start)) =
+            (mapped, file.compression(), file.data_start())
+        {
+            let start = start as usize;
+            let end = start.saturating_add(file.size() as usize);
+            if let Some(slice) = archive.get(start..end) {
+                let name = file.name().map(|n| n.into_owned()).unwrap_or_default();
+                budget.claim(&name, slice.len() as u64)?;
+                return Ok(Self {
+                    bytes: slice.into(),
+                    sum: Some(file.crc32()),
+                });
+            }
+        }
+        Ok(Self {
+            bytes: budget.read(file)?.into(),
+            sum: None,
+        })
+    }
+
+    /// Whether they are the bytes that were written.
+    fn is_whole(&self) -> bool {
+        self.sum
+            .is_none_or(|sum| crc32fast::hash(&self.bytes) == sum)
+    }
 }
 
 /// The archive key for the mesh in a given document slot.
@@ -3957,6 +4042,7 @@ fn design_record(design: &kreate_scene::design::DesignSettings) -> DesignRecord 
         density,
         section,
         parameters,
+        parameter_unit,
         bindings,
         rollback,
         assembly_mates,
@@ -3975,6 +4061,7 @@ fn design_record(design: &kreate_scene::design::DesignSettings) -> DesignRecord 
             .iter()
             .map(|p| (p.name.clone(), p.expression.clone(), p.value))
             .collect(),
+        parameter_unit: parameter_unit.map(|u| u.tag().to_string()),
         bindings: bindings
             .iter()
             .map(|b| {

@@ -1,0 +1,219 @@
+//! Kreate as an assistant has it: through the server it talks to, with the
+//! application behind it.
+
+use crate::tests::app;
+use crate::App;
+use kreate::formats::{Format, EXPORT, IMPORT};
+use serde_json::{json, Value};
+
+/// The application, without the socket between.
+struct Here(App);
+
+impl kreate_mcp::App for Here {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.0.bridge_call(method, &params)
+    }
+}
+
+/// What a tool answers, as the assistant reads it, and whether it failed.
+fn asked(here: &mut Here, tool: &str, args: Value) -> (String, bool) {
+    let message = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": tool, "arguments": args },
+    });
+    let reply = kreate_mcp::handle(&message, here).expect("an answer");
+    let content = reply["result"]["content"].as_array().expect("content");
+    let texts: Vec<&str> = content.iter().filter_map(|c| c["text"].as_str()).collect();
+    (texts.join("\n"), reply["result"]["isError"] == true)
+}
+
+/// The same, of a tool that has to answer, and in JSON.
+fn told(here: &mut Here, tool: &str, args: Value) -> Value {
+    let (text, failed) = asked(here, tool, args);
+    assert!(!failed, "{tool}: {text}");
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{tool}: {e}: {text}"))
+}
+
+fn run(here: &mut Here, script: &str) -> Value {
+    told(here, "run_script", json!({ "script": script }))
+}
+
+/// The object of a scene's answer that has this name.
+fn named<'a>(scene: &'a Value, name: &str) -> &'a Value {
+    let objects = scene["objects"].as_array().expect("objects");
+    let found = objects.iter().find(|o| o["name"] == name);
+    found.unwrap_or_else(|| panic!("no {name} in {scene}"))
+}
+
+fn description(tool: &str) -> String {
+    let tools = kreate_mcp::tools();
+    let tools = tools.as_array().expect("a list");
+    let tool = tools.iter().find(|t| t["name"] == tool).expect("the tool");
+    tool["description"].as_str().expect("words").to_string()
+}
+
+/// Every script of the guide is one an assistant copies: it runs as it stands,
+/// after those that come before it in its topic. And what is there then can
+/// be asked about, in an answer that is read whole.
+#[test]
+fn every_script_of_the_guide_runs() {
+    let topics = &kreate_mcp::guide::TOPICS;
+    for topic in topics {
+        let mut here = Here(app());
+        // Animation goes on with the figure that rigging stood up.
+        let rigging = topics.iter().find(|t| t.name == "rigging");
+        let before = rigging.expect("rigging").scripts().into_iter().take(1);
+        let before = before.filter(|_| topic.name == "animation");
+        for script in before.chain(topic.scripts()) {
+            let (text, failed) = asked(&mut here, "run_script", json!({ "script": script }));
+            assert!(!failed, "{}: {text}", topic.name);
+        }
+        for tool in ["get_scene", "get_context", "timeline", "get_history"] {
+            let answer = told(&mut here, tool, json!({}));
+            assert!(answer.get("left_out").is_none(), "{}: {tool}", topic.name);
+        }
+    }
+}
+
+/// The example told with run_script is the first thing an assistant copies.
+#[test]
+fn the_example_told_with_run_script_runs() {
+    let told_of_it = description("run_script");
+    let example = told_of_it.split("\n\n").find(|p| p.contains("def leg("));
+    let mut here = Here(app());
+    let answer = run(&mut here, example.expect("the example"));
+    let names = json!(["Top", "Leg", "Leg.001", "Leg.002", "Leg.003"]);
+    let mut added = answer["changes"]["added"].clone();
+    added
+        .as_array_mut()
+        .expect("names")
+        .sort_by_key(|n| n != "Top");
+    assert_eq!(added, names, "{answer}");
+    let scene = told(&mut here, "get_scene", json!({}));
+    let top = named(&scene, "Top");
+    let bevel = json!(["bevel(width=0.004, angle=0.5235988, segments=3)"]);
+    assert_eq!(top["modifiers"], bevel);
+    assert_eq!(top["materials"].as_array().map(Vec::len), Some(1));
+}
+
+/// A format the readers or the writers learn is one an assistant is told of.
+#[test]
+fn every_format_of_the_menus_is_one_the_tools_name() {
+    for (tool, formats) in [("import_file", IMPORT), ("export_file", EXPORT)] {
+        let words = description(tool).to_lowercase();
+        let words: Vec<&str> = words.split(|c: char| !c.is_alphanumeric()).collect();
+        for Format { name, extensions } in formats {
+            // STEP goes by two endings and a .usd is a .usdc: one will do.
+            let said = extensions.iter().any(|e| words.contains(e));
+            assert!(said, "{tool} says nothing of {name}");
+        }
+    }
+}
+
+/// What a script set, the scene tells under the names it was set by: so that
+/// it can be written back, and only what is not as it comes.
+#[test]
+fn the_scene_tells_what_was_set_by_the_names_that_set_it() {
+    let mut here = Here(app());
+    run(
+        &mut here,
+        r#"
+kreate.ops.object.add_primitive(name="Board", dimensions=(1, 1, 10cm), collection="Furniture", material="oak")
+rough = kreate.ops.image.generate(kind="noise", output="height", size=64, name="Rough")
+kreate.ops.material.set_image(map="roughness", uid=rough)
+kreate.ops.object.modifier_add(kind="bevel", width=4mm, segments=3)
+kreate.ops.object.modifier_add(kind="array", count=3)
+kreate.ops.object.add_light(kind="spot", name="Lamp", location=(0, 0, 3), intensity=800, color=(1, 0.5, 0.25))
+kreate.ops.object.add_camera(name="Shot", focal_length_mm=35, location=(0, -4, 1), look_at="Board")
+kreate.ops.scene.camera_set(camera="Shot")
+kreate.ops.world.set_properties(color=(0.5, 0.5, 1), strength=50)
+kreate.ops.draft.new(plane="xy", name="Plan")
+kreate.ops.draft.rectangle(a=(0, 0, 0), b=(2, 1, 0))
+kreate.ops.object.add_curve(name="Path", points=[(0, 0, 0), (1, 0, 0), (1, 1, 0)])
+"#,
+    );
+    let scene = told(&mut here, "get_scene", json!({}));
+    let board = named(&scene, "Board");
+    assert_eq!(board["collection"], "Furniture");
+    let modifiers = board["modifiers"].as_array().expect("modifiers");
+    let line = |i: usize| modifiers[i].as_str().expect("a line");
+    assert!(line(0).starts_with("bevel(width=0.004, "), "{}", line(0));
+    assert!(line(1).starts_with("array(count=3, "), "{}", line(1));
+    // A picture of roughness alone is kept as the one of both that is drawn.
+    let oak = &scene["materials"][0];
+    let maps = json!({ "metallic_roughness": "Rough (packed)" });
+    assert_eq!(oak["maps"], maps, "{oak}");
+    let lamp = &named(&scene, "Lamp")["light"];
+    assert_eq!(
+        (&lamp["kind"], &lamp["intensity"]),
+        (&json!("spot"), &json!(800))
+    );
+    assert_eq!(lamp["color"], json!([1, 0.5, 0.25]));
+    assert!(lamp.get("exposure").is_none() && lamp.get("cast_shadow").is_none());
+    assert_eq!(
+        named(&scene, "Shot")["camera"],
+        json!({ "focal_length_mm": 35 })
+    );
+    assert_eq!(scene["scene_camera"], "Shot");
+    assert_eq!(scene["world"]["strength"], 50);
+    assert_eq!(scene["world"]["color"], json!([0.5, 0.5, 1]));
+    assert_eq!(named(&scene, "Plan")["type"], "drawing");
+    let path = named(&scene, "Path");
+    assert_eq!(path["type"], "curve");
+    assert!(path["curve"].as_str().expect("a line").contains("3 points"));
+    // A place in each region it closes, for feature.extrude's seeds.
+    let plan = told(&mut here, "get_drawing", json!({ "object": "Plan" }));
+    let region = &plan["regions"][0];
+    let seed: Vec<f64> = serde_json::from_value(region["seed"].clone()).expect("a place");
+    assert!(
+        (0.0..2.0).contains(&seed[0]) && (0.0..1.0).contains(&seed[1]),
+        "{plan}"
+    );
+    // Some of them, by name; and a name that is not there is said.
+    let some = told(
+        &mut here,
+        "get_scene",
+        json!({ "objects": ["B*", "Lampe"] }),
+    );
+    assert_eq!(some["objects"].as_array().map(Vec::len), Some(1));
+    let missing = some["not_found"][0].as_str().expect("said");
+    assert!(
+        missing.starts_with("Lampe") && missing.contains("Lamp"),
+        "{missing}"
+    );
+}
+
+/// A folder of a material's pictures is opened as a material and put on what
+/// is named, and the scene says which pictures it is of.
+#[test]
+fn a_folder_of_textures_is_opened_as_a_material() {
+    let dir = std::env::temp_dir().join(format!("kreate-oak-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a folder");
+    for (name, value) in [
+        ("oak_color", [200, 150, 90]),
+        ("oak_normal", [128, 128, 255]),
+    ] {
+        let picture = image::RgbImage::from_pixel(4, 4, image::Rgb(value));
+        picture
+            .save(dir.join(format!("{name}.png")))
+            .expect("written");
+    }
+    let mut here = Here(app());
+    let folder = dir.display().to_string().replace('\\', "/");
+    let answer = run(
+        &mut here,
+        &format!(
+            "kreate.ops.object.add_primitive(name=\"Board\")\n\
+             kreate.ops.object.add_primitive(name=\"Other\")\n\
+             kreate.ops.material.open(path=\"{folder}\", name=\"Oak\", object=\"Board\")"
+        ),
+    );
+    assert_eq!(answer["ok"], true, "{answer}");
+    let scene = told(&mut here, "get_scene", json!({}));
+    assert_eq!(named(&scene, "Board")["materials"], json!(["Oak"]));
+    assert!(named(&scene, "Other").get("materials").is_none());
+    let oak = &scene["materials"][0];
+    let maps = json!({ "base_color": "oak_color", "normal": "oak_normal" });
+    assert_eq!(oak["maps"], maps, "{oak}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

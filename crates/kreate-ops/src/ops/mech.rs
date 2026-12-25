@@ -128,6 +128,7 @@ pub struct HoleParams {
     pub at_cursor: bool,
     /// Where the hole starts, on the part's surface, in the world; it goes
     /// down the rotated Z.
+    #[param(unit = "length")]
     pub location: [f64; 3],
     #[param(unit = "angle")]
     pub rotation: [f64; 3],
@@ -310,6 +311,7 @@ pub struct AddFastenerParams {
     pub thread: bool,
     /// At the 3D cursor, sitting on it; otherwise at `location`.
     pub at_cursor: bool,
+    #[param(unit = "length")]
     pub location: [f64; 3],
     #[param(unit = "angle")]
     pub rotation: [f64; 3],
@@ -551,6 +553,7 @@ pub struct AddBearingParams {
     pub shields: u32,
     /// At the 3D cursor, standing on it; otherwise at `location`.
     pub at_cursor: bool,
+    #[param(unit = "length")]
     pub location: [f64; 3],
     #[param(unit = "angle")]
     pub rotation: [f64; 3],
@@ -628,6 +631,7 @@ pub struct AddShaftParams {
     #[param(min = 0.0, soft_max = 0.05, unit = "length")]
     pub groove_at: f64,
     pub at_cursor: bool,
+    #[param(unit = "length")]
     pub location: [f64; 3],
     #[param(unit = "angle")]
     pub rotation: [f64; 3],
@@ -746,6 +750,7 @@ pub struct AddPulleyParams {
     /// A flange each side, to keep the belt on.
     pub flanges: bool,
     pub at_cursor: bool,
+    #[param(unit = "length")]
     pub location: [f64; 3],
     #[param(unit = "angle")]
     pub rotation: [f64; 3],
@@ -822,6 +827,7 @@ pub struct AddSprocketParams {
     #[param(min = 0.0, soft_max = 0.05, unit = "length")]
     pub bore: f64,
     pub at_cursor: bool,
+    #[param(unit = "length")]
     pub location: [f64; 3],
     #[param(unit = "angle")]
     pub rotation: [f64; 3],
@@ -902,6 +908,7 @@ pub struct AddSpringParams {
     #[param(min = 0.001, soft_max = 0.3, unit = "length")]
     pub length: f64,
     pub at_cursor: bool,
+    #[param(unit = "length")]
     pub location: [f64; 3],
     #[param(unit = "angle")]
     pub rotation: [f64; 3],
@@ -1434,6 +1441,7 @@ pub struct AddSheetMetalParams {
     /// Laid out flat: the blank to cut before bending.
     pub flat: bool,
     pub at_cursor: bool,
+    #[param(unit = "length")]
     pub location: [f64; 3],
     #[param(unit = "angle")]
     pub rotation: [f64; 3],

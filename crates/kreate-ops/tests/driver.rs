@@ -58,6 +58,48 @@ fn door_z(doc: &Document, door: kreate_scene::ObjectId) -> f64 {
     kreate_scene::animation::to_euler(doc.object(door).unwrap().transform.rotation).z
 }
 
+/// Driven on and on about one axis, it goes round as a plain turn about that
+/// axis does, however far, whichever axis it is.
+#[test]
+fn a_driven_turn_goes_all_the_way_round_on_every_axis() {
+    for (index, about) in [
+        kreate_math::DVec3::X,
+        kreate_math::DVec3::Y,
+        kreate_math::DVec3::Z,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (registry, mut history, mut doc, ctx) = wired();
+        let wheel = doc.add_object(Object::new("Wheel", ObjectData::Empty));
+        let target = driver_target(
+            doc.object_uid(wheel).unwrap().raw(),
+            "rotation_euler",
+            index as u8,
+        );
+        assert!(run(
+            &registry,
+            &mut history,
+            &mut doc,
+            &ctx,
+            "anim.driver_add",
+            &[
+                ("target", text(&target)),
+                ("expression", text("frame * 0.2"))
+            ],
+        ));
+        for frame in 0..80 {
+            doc.animate(frame as f64);
+            let is = doc.object(wheel).unwrap().transform.rotation;
+            let should = kreate_math::DQuat::from_axis_angle(about, frame as f64 * 0.2);
+            assert!(
+                is.dot(should).abs() > 1.0 - 1e-9,
+                "about axis {index} at frame {frame}: {is:?}, not {should:?}"
+            );
+        }
+    }
+}
+
 /// The full rig, through the operators, as a panel would build it.
 fn rig(
     registry: &OperatorRegistry,
@@ -254,16 +296,60 @@ fn a_target_that_names_nothing_is_refused() {
         driver_target(999, "location", 0),
         "junk".into(),
     ] {
-        assert!(
-            !run(
-                &registry,
-                &mut history,
-                &mut doc,
-                &ctx,
-                "anim.driver_add",
-                &[("target", text(&bad))]
-            ),
-            "{bad}"
+        let mut params = PropertyMap::new();
+        params.set("target", text(&bad));
+        let told = history
+            .dispatch(&registry, &mut doc, &ctx, "anim.driver_add", &params)
+            .expect_err(&bad)
+            .to_string();
+        assert!(told.contains(&bad), "{told}");
+        assert!(history.entries().is_empty(), "{bad} left a step");
+    }
+}
+
+/// The whole of a driver in one line: what it moves, by what, read from where.
+#[test]
+fn a_driver_is_one_line_with_its_variables() {
+    let (registry, mut history, mut doc, ctx) = wired();
+    let lines = "object.add_empty()\nobject.rename(name=\"Big gear\")\n\
+                 object.add_empty()\nobject.rename(name=\"Small\")\n\
+                 object.add_armature(bone=\"Arm\")\nobject.rename(name=\"Rig\")\n\
+                 anim.driver_add(target=\"Small/rotation/z\", expression=\"-2 * big + up\", \
+                     variables=\"big = Big gear/rotation/z, up = Rig/Arm/location/y\")\n\
+                 anim.keys_set(target=\"Big gear/rotation/z\", frames=[0, 40], \
+                     values=[0, 360deg], interpolation=\"linear\")\n";
+    let done = history.run_script(&registry, &mut doc, None, &ctx, lines);
+    assert!(done.iter().all(|line| line.result.is_ok()), "{done:?}");
+    let small = doc.objects().find(|(_, o)| o.name == "Small").unwrap().0;
+    for frame in 0..=40 {
+        doc.animate(frame as f64);
+        let turned = doc.object(small).unwrap().angles().z;
+        let should = -2.0 * std::f64::consts::TAU * frame as f64 / 40.0;
+        assert!((turned - should).abs() < 1e-9, "{frame}: {turned}");
+    }
+    // Said again it is said anew: a mistake is mended with the same line.
+    let again = "object.select(name=\"Small\")\nobject.rename(name=\"Small, left\")\n\
+                 anim.driver_add(target=\"Big gear/location/z\", expression=\"wrong\")\n\
+                 anim.driver_add(target=\"Big gear/location/z\", expression=\"turn * s\", \
+                     variables=\"turn = Small, left/rotation/z, s = Small, left/scale/x\")";
+    let done = history.run_script(&registry, &mut doc, None, &ctx, again);
+    assert!(done.iter().all(|line| line.result.is_ok()), "{done:?}");
+    let big = doc.objects().find(|(_, o)| o.name == "Big gear").unwrap().0;
+    assert_eq!(doc.object(big).unwrap().drivers.len(), 1);
+    assert_eq!(doc.evaluate_driver(big, 0), Ok(-4.0 * std::f64::consts::PI));
+    for (variables, why) in [
+        ("big", "names each"),
+        ("sin = Big gear/rotation/z", "cannot be"),
+        ("big = Big/rotation/z", "Big gear"),
+        ("big = Big gear/turn/z", "a variable reads"),
+        ("bend = Rig/Leg/rotation/x", "Arm"),
+    ] {
+        let line = format!(
+            "anim.driver_add(target=\"Big gear/scale/x\", expression=\"1\", \
+             variables=\"{variables}\")"
         );
+        let done = history.run_script(&registry, &mut doc, None, &ctx, &line);
+        let failed = done[0].result.as_ref().expect_err(variables).to_string();
+        assert!(failed.contains(why), "{variables}: {failed}");
     }
 }

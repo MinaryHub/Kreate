@@ -10,6 +10,87 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **Rooms** (Add > Architecture > Room): four walls joined at the corners round the width and length given inside, on a floor. The Architecture panel gives a room's floor area, wall area and perimeter, and the same for walls and slabs.
+- **Doors and windows open the wall** they are added to, or put in with **Set in Wall**. The hole follows when they are moved, resized or deleted.
+- **Sun by Place and Time**: puts the sun where it stands over a place, on a day, at an hour, with the brightness and colour of that height.
+- **Look At**: turns a camera, a lamp or any object to face another, several, or everything. **Fit in Picture** moves a camera until all of it is in the frame.
+- **Animation**: Copy Pose, Paste Pose and Paste Pose Mirrored (Ctrl+C, Ctrl+V, Ctrl+Shift+V in pose mode), also from one armature to another; a **Motion Path** overlay; the axis an object goes along its path with; shape keys go out in FBX.
+- **Modelling**: Triangulate Faces (Ctrl+T), Triangles to Quads (Alt+J) and Poke Faces. Bridge joins borders with different numbers of vertices. Add Curve takes points of your own.
+- **Design parameters** are read from a spreadsheet's table (CSV) and written to one, and take a value with its unit (`80mm`).
+- **Meter Picture** on a camera: its exposure is measured from what it sees, in renders and in the traced view.
+- **Visible to Camera** on an area light: off, the light stays out of a rendered picture and goes on lighting it.
+- **Save As** writes a render as EXR too.
+- **Every document has a World tab**: a file of another program can be given a sky.
+- **AI chat: more can be said while the assistant works.** It goes into the answer being written; what has to wait stands over the box and can be taken back. The panel also shows what the assistant is thinking about and which tool it is calling.
+- **AI chat with an API key**: Claude's and Gemini's answers appear as they are written, Stop works at once, the assistant sees the pictures it takes, Gemini reads pictures and PDFs and ChatGPT reads PDFs, and a service that is busy is asked again by itself.
+- **AI assistants** look through the scene's camera, at several moments of an animation, and in the size they need; look up a guide by topic (modelling, CAD, architecture, materials, lighting, rigging, animation and more); find operators in English or Korean words, with what each does and its limits; fetch the same asset several times, put a library material on objects by name, and hear what a download or an import brought.
+- **Scripts are small programs**: names, `for`, `while`, `if`, functions, lists, dictionaries, f-strings, maths and chance, and questions about the scene (`bbox("Table")`, `objects("Leg*")`). All of it is looked over before its first line runs.
+- **A script line names what it is about**: `object="Leg*"` for one object or many, and for what it makes `name`, `location`, `rotation`, `dimensions`, `look_at`, `material`, `parent` and `collection` beside the operator's own parameters.
+- **Command line**: `kreate scene.kreate --render picture.png` renders without a window: a picture, an EXR, numbered frames or a video, with motion blur. `--script` runs a script and `--save` writes any format that is exported. The scene may be a model of another program too: `kreate chair.fbx --save chair.glb`. `kreate --help` lists the options.
+
+### Changed
+
+- **Path tracing** takes a fraction of the time it did, most of all indoors and with many lamps, and the denoiser runs on the graphics card (NVIDIA, AMD, Intel and Apple), or on the processor where there is no card it can use. On a card with ray tracing the traced view keeps up while it is turned and clears within a second or two.
+- **Wood, stone, leather, brushed metal** and the library's other patterned materials are ready for the traced view in a half to a fifth of the time, and a scene full of them is traced twice as fast.
+- **Trying the library's materials on** in the traced view: after the first, the next one is traced at once, where each took seconds to get ready. Materials that nothing is made of any more no longer slow tracing down.
+- **Renders** run beside your work: the window stays free, a card shows the picture as it forms, and a finished render waits in Render > View Render when you have gone on working. Large pictures no longer repeat their grain from tile to tile.
+- **Large scenes** open and show their first picture many times sooner, turn more smoothly, and go to Material Preview, the traced view or another material without a pause. Pictures used by many materials are held once.
+- **Kreate starts faster**, reading a file it is started with meanwhile. One that cannot be opened is said in the window.
+- **Pictures in renders keep their full size**, and a small one seen close up is smooth instead of blocky.
+- **Thousands of objects** are duplicated in milliseconds rather than seconds, and selected, moved and deleted several times faster. Undo no longer weighs its memory at every edit.
+- **Claude Code in the chat stays running** between messages and is started while you type, so its answers begin several times sooner; Stop keeps the conversation. Its own hooks are not run in the panel, and with several Kreate windows open each assistant works on the window it is talked to in.
+- **AI chat's default models** with an API key are the current ones of OpenAI and Google; the old ones are being switched off. Ollama's models are asked whether they can use tools and see pictures, and loaded while you type. The cost shown is this answer's.
+- **What assistants are told of a scene** is shorter and says more: modifiers, world, lamps, bones, drivers, physics, and what made a wall or a door.
+- **Scripts: shaping by number, weight boxes and bone ends are in the scene's coordinates**, where they were in the mesh's own. A name or number that means nothing is an error with the likely one, where some lines did nothing. Lines for poses, bones, weights and physics enter their mode by themselves.
+- **Changing the display unit** leaves parts held to design parameters at their size.
+- **Library materials** take another colour, roughness, metal or picture and keep their pattern, and a keyed colour on one plays. Chosen again in the library they come as the library has them.
+- **Textured materials of the asset library** are plain materials with their pictures in the panel.
+- **Models with pictures** are imported and exported in a half to a fifth of the time.
+- **FBX, OBJ, USD and glTF models look as they did where they were made**: how often a picture repeats and how it is turned counts in all of them; FBX files bring their roughness, metal, normal, glow and cut-out pictures by the names Blender, Maya and 3ds Max have for them, and OBJ files `map_Pr` and `map_Pm`. FBX and OBJ files Kreate writes have them all too, where FBX had the colour alone. Models in an FBX file that share a mesh share it in Kreate.
+- **A picture put on a new material shows in its own colours**: the grey the material starts with no longer darkens it, and a colour you choose still tints it. A leaf or a person on a clear ground is cut out by itself.
+- **Turning goes on**: angles, keys and drivers pass half a turn, and 90° about Y, without jumping, and the fields show an angle as it was typed.
+- **Pasted and imported objects** keep their names when nothing else has them, and a model from the asset library comes as one thing with its name.
+
+### Fixed
+
+- **A drawing on a part's face climbed**: the part it belongs to grew each time it was worked out. It stays on its face now, and documents where that had happened come right when opened.
+- **CAD timeline**: a feature made with the timeline rolled back is built where the marker stands, not last. A drawing on a face always has its axes and its outline the same way round, also after a redo.
+- **Path tracing**: light through glass and from the sky was counted twice; window panes reflected nothing and coloured glass cast plain light; rooms lost light and showed black specks; objects squashed flat were black; painted pictures could be missing; lamps in a daylit room were cut short; depth of field was applied twice, and exposure came from another camera than the one looked through.
+- **Slow and integrated graphics**: the first traced picture of a scene could freeze the window for up to a minute while the graphics driver got ready for it. The picture you had stays on show and the window stays free until the traced one is there, and tracing hands such a card its work in small pieces.
+- **Sunlight on Intel graphics**: shadows in traced pictures had hard edges. They are as soft as on other cards now.
+- **Renders larger than 1,024 pixels** on a side showed more than the camera sees, with seams and a strip of something else along the bottom. They are the camera's picture now, at any size.
+- **A render an AI assistant asked for** came back after two minutes, unfinished and in stripes. It comes finished, in the time that Render Image takes.
+- **Area lights**: in traced pictures one that hung between the sun and the scene threw a square shadow, and seen from behind it was a black square. Its Cast Shadow, Affect Diffuse and Affect Specular did nothing there, and its Spread did nothing anywhere. In the fast Rendered view it also lit what was behind it, and the exposure went by that.
+- **AI chat with an API key** sent names and descriptions of tools that Claude and Gemini do not take, and then a message was refused.
+- **AI chat**: an assistant installed with npm on Windows went on working after Stop. Another assistant's conversation was written over the page the last one was kept on. A question stopped early was forgotten.
+- **AI chat in a narrow panel**: words, Send and Sign Out were cut off at the right, and on the welcome page a card's text was squeezed into a narrow column.
+- **AI connector**: it waited two seconds for each Kreate that had crashed before it found the one that runs, and could end up in another window than the one asked for.
+- **Asset library**: the same thing asked for twice came once; a texture set lost its pictures in glTF, FBX and USD, and so did materials with nodes.
+- **USD files for other programs** (.usdc and .usdz): every single number was read there as nearly nothing — opacity, roughness, a lamp's strength, a lens — so models came in invisible or wrong. A .usdz now stands upright in AR viewers.
+- **Importing a model**: one missing or odd picture, or a name like `WOOD.JPG`, no longer refuses the whole model; leaves on cards come in cut out and not as solid squares; some FBX models came in invisible or too dark; grey pictures with opacity came in red and green; a COLLADA file with Korean names could end Kreate. A glTF file written with compression Kreate does not read says which. No glTF file can read files outside its own folder.
+- **Bake Textures**: baked normals, roughness and shade were read as colours, which leant flat surfaces over. They show as measured, on materials with nodes too, and are not tinted by the material below.
+- **Commands from a menu** say in the window what they found, what they left as it was, or why there was nothing to do; only scripts were told.
+- **A picture chosen for Occlusion** landed on Emission.
+- **Shader Editor**: Bevel, Diffuse Roughness, Iridescence and Radius were shown as code words.
+- **Setting one value** of a material with nodes reset its glass, coat and glow.
+- **An animated model** played where its file had it, whatever place and size it was imported to.
+- **FBX files with animation or a character in them**: Blender's newer importer refused every file with anything moving in it, and characters with bones came out twisted. They open and move as they do here, with a bind pose.
+- **Animation strips that add, subtract or multiply** are laid on the pose of the bones under them, so that a breath or a look round goes on top of a walk; they took its place. On shape keys they left out the frames where both had the same value.
+- **Renaming a bone** is followed by the drivers that read it.
+- **Physics**: a plane is a floor whatever its shape setting; small bodies no longer sink into it and fast ones no longer pass through.
+- **Leaves and other cut-outs**: far trees keep theirs in traced pictures, and shadows have the shape of the leaf in the studio and with cut-outs made by nodes.
+- **Posed characters** that walked away from where they stand at rest are drawn, framed and shadowed where they are.
+- **Lists** no longer lie over the search box they are under.
+- **Large documents** need no second copy in memory to be saved, also when Kreate goes down. A document with a damaged picture or mesh opens and names it, where it was refused.
+- **Saving from the command line** keeps where a document was looked at from, and what a newer Kreate had put in it.
+- **Deleting an object** whose parent is scaled to nothing along an axis no longer leaves a document that cannot be saved.
+- **Circular design parameters** are found and said, rather than taking Kreate down.
+- **Crash reports** were not written for a crash later than five seconds after the start.
+- **Scripts run from a Windows console** say there what they did; it went nowhere. An update that is waiting goes in the next time the window opens, where it went in instead of the script.
+- **Updates** clear away every file they replaced.
+
 ## [0.28.0] - 2026-12-23
 
 ### Added

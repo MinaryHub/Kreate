@@ -1021,7 +1021,6 @@ pub fn node_editor(
                         let mut first_match: Option<u32> = None;
                         crate::context_menu::menu_separator(ui);
                         crate::context_menu::style_menu_popup(ui, false);
-                        ui.set_max_height(280.0);
                         egui::ScrollArea::vertical()
                             .id_salt("node-add-scroll")
                             .max_height(280.0)
@@ -2096,6 +2095,53 @@ mod tests {
         );
         // Ctrl+RMB must not open the Add menu.
         assert!(rig.state.add_at.is_none());
+    }
+
+    #[test]
+    fn the_kinds_to_add_are_listed_below_the_field() {
+        let mut view = two();
+        view.addable = (0..30).map(|i| format!("Kind {i}")).collect();
+        let rig = Rig::new(view);
+        let mut state = rig.state;
+        state.add_at = Some(Vec2::ZERO);
+        state.add_filter = "kind".into();
+        let text = NodeText {
+            no_graph: String::new(),
+            use_nodes: String::new(),
+            add: String::new(),
+            no_image: String::new(),
+            open_image: String::new(),
+        };
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                ..Default::default()
+            };
+            shapes = rig
+                .ctx
+                .run_ui(raw, |ui| {
+                    let mut asked = false;
+                    node_editor(ui, Some(&rig.view), &mut state, &text, &mut asked);
+                })
+                .shapes;
+        }
+        let place = |wanted: &str| {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == wanted => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{wanted} was not drawn"))
+        };
+        let (field, first) = (place("kind"), place("Kind 0"));
+        assert!(
+            first.top() >= field.bottom(),
+            "the first kind, {first:?}, lies over the field, {field:?}"
+        );
     }
 
     #[test]

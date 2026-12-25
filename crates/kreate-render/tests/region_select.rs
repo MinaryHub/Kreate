@@ -83,6 +83,7 @@ fn select_with(
             let cpu = RenderMeshCpu::extract(&o.mesh);
             let mesh = GpuMesh::upload(
                 &gpu.device,
+                &gpu.queue,
                 &viewport.layouts,
                 &cpu,
                 Vec4::new(0.75, 0.72, 0.68, 1.0),
@@ -584,6 +585,7 @@ fn a_second_drag_does_not_inherit_the_first() {
     let cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
     let mesh = GpuMesh::upload(
         &gpu.device,
+        &gpu.queue,
         &viewport.layouts,
         &cpu,
         Vec4::new(0.75, 0.72, 0.68, 1.0),

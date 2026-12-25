@@ -428,7 +428,11 @@ pub struct Lights {
     /// How many lights the buffer can hold, not how many are live.
     capacity: u32,
     count: u32,
+    suns: [u32; 4],
 }
+
+/// No light: what [`Lights::suns`] has where there is no sun.
+pub const NO_LIGHT: u32 = u32::MAX;
 
 impl Lights {
     /// A buffer with room for `capacity` lights and none in it.
@@ -455,6 +459,7 @@ impl Lights {
             buffer,
             capacity,
             count: 0,
+            suns: [NO_LIGHT; 4],
         }
     }
 
@@ -489,7 +494,14 @@ impl Lights {
         // where the live ones end, which is why a consumer must loop to it
         // rather than to the buffer's length.
         self.count = packed.len() as u32;
+        self.suns = suns_of(&packed);
         self.count
+    }
+
+    /// Which of the lights are suns, the first four of them: the path tracer
+    /// aims at a sun apart from the lamps. [`NO_LIGHT`] past the last.
+    pub fn suns(&self) -> [u32; 4] {
+        self.suns
     }
 
     pub fn buffer(&self) -> &wgpu::Buffer {
@@ -504,6 +516,20 @@ impl Lights {
     pub fn capacity(&self) -> u32 {
         self.capacity
     }
+}
+
+/// The first four lights of `packed` that shine from one direction.
+fn suns_of(packed: &[GpuLight]) -> [u32; 4] {
+    let mut out = [NO_LIGHT; 4];
+    let suns = packed.iter().enumerate().filter(|(_, l)| {
+        l.falloff == Falloff::Parallel.id()
+            && l.flags & FLAG_GEOMETRY == 0
+            && l.amount[..3].iter().any(|c| *c > 0.0)
+    });
+    for (slot, (i, _)) in out.iter_mut().zip(suns) {
+        *slot = i as u32;
+    }
+    out
 }
 
 /// The shader source, for a pass that shades with these lights.

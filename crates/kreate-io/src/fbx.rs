@@ -16,9 +16,10 @@
 //!   rotation (in its rotation order, with pre- and post-rotation) and scale.
 //!   A geometric offset — a transform on a mesh that its children do not
 //!   inherit — is applied to that mesh's points.
-//! - **Materials:** diffuse colour and factor, emission, opacity, and a
-//!   roughness from the shininess; a diffuse texture, embedded or beside the
-//!   file.
+//! - **Materials:** colour, emission, opacity, roughness and metal, as FBX's
+//!   own surfaces have them and as Maya's and 3ds Max's newer ones do; and
+//!   the pictures of each, with a normal map, embedded or beside the file,
+//!   repeated as the file repeats them.
 //! - **Conventions:** `GlobalSettings` says which axis is up and how many
 //!   centimetres a unit is, and both are applied.
 //!
@@ -28,17 +29,18 @@
 //! - **Animation:** each `AnimationStack` — a take, as Mixamo or Maya write
 //!   them — as a clip: every model's translation, rotation and scale curves,
 //!   keyed where the curves are keyed and read straight between.
+//! - **Blend shapes**, in-between ones with them, as morph targets.
 //! - **Cameras and lights**, as the IR has them.
 //!
-//! Blend shapes are named in the notes and left behind; pivots are ignored,
-//! which is right for the many files whose pivots are zero and an
-//! approximation for the rest.
+//! Pivots are ignored, which is right for the many files whose pivots are
+//! zero and an approximation for the rest.
 
 use crate::ir::{
-    ImportImage, ImportMaterial, ImportMesh, ImportNode, ImportNodeData, ImportScene,
-    ImportTransform, LossyNote, SourceMetadata,
+    ImportMaterial, ImportMesh, ImportNode, ImportNodeData, ImportScene, ImportTransform,
+    LossyNote, SourceMetadata,
 };
-use glam::{Mat4, Quat, Vec2, Vec3};
+use ahash::AHashMap;
+use glam::{Affine2, Mat4, Quat, Vec2, Vec3};
 use kreate_math::{AxisConvention, Handedness, UpAxis};
 
 #[derive(Debug, thiserror::Error)]
@@ -81,7 +83,7 @@ impl Value {
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Value::Text(s) => Some(s),
             _ => None,
@@ -89,7 +91,7 @@ impl Value {
     }
 
     /// An array as numbers, whatever it was stored as.
-    fn floats(&self) -> Vec<f64> {
+    pub(crate) fn floats(&self) -> Vec<f64> {
         match self {
             Value::Floats(v) => v.clone(),
             Value::Ints(v) => v.iter().map(|i| *i as f64).collect(),
@@ -118,7 +120,7 @@ pub struct Node {
 }
 
 impl Node {
-    fn child(&self, name: &str) -> Option<&Node> {
+    pub(crate) fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|c| c.name == name)
     }
 
@@ -126,7 +128,7 @@ impl Node {
         self.children.iter().filter(move |c| c.name == name)
     }
 
-    fn value(&self, i: usize) -> Option<&Value> {
+    pub(crate) fn value(&self, i: usize) -> Option<&Value> {
         self.values.get(i)
     }
 
@@ -704,6 +706,192 @@ fn light_of(attribute: &Node, name: String) -> Option<crate::ir::ImportLight> {
     })
 }
 
+/// A link: a child, its parent, and the parent's property that it drives.
+type Link = (i64, i64, Option<String>);
+
+/// How a model wears a mesh: which, its materials in the model's order, and
+/// what is done to its points.
+type Wear = (usize, Vec<usize>, [u32; 16]);
+
+fn id_of(n: &Node) -> Option<i64> {
+    n.value(0).and_then(Value::as_i64)
+}
+
+/// A file's records by their ids and its links by either end, each in the
+/// file's order: a building has tens of thousands of both, and every part of
+/// it asks for its own.
+struct Web<'a> {
+    links: Vec<Link>,
+    by_child: AHashMap<i64, Vec<usize>>,
+    by_parent: AHashMap<i64, Vec<usize>>,
+    records: AHashMap<i64, &'a Node>,
+}
+
+impl<'a> Web<'a> {
+    fn new(objects: &'a Node, connections: Option<&Node>) -> Self {
+        let mut web = Web {
+            links: Vec::new(),
+            by_child: AHashMap::new(),
+            by_parent: AHashMap::new(),
+            records: AHashMap::new(),
+        };
+        for c in connections
+            .into_iter()
+            .flat_map(|c| &c.children)
+            .filter(|c| c.name == "C")
+        {
+            let end = |i: usize| c.value(i).and_then(Value::as_i64);
+            let (Some(child), Some(parent)) = (end(1), end(2)) else {
+                continue;
+            };
+            let at = web.links.len();
+            web.by_child.entry(child).or_default().push(at);
+            web.by_parent.entry(parent).or_default().push(at);
+            let property = c.value(3).and_then(Value::as_str).map(str::to_string);
+            web.links.push((child, parent, property));
+        }
+        for record in &objects.children {
+            if let Some(id) = id_of(record) {
+                web.records.entry(id).or_insert(record);
+            }
+        }
+        web
+    }
+
+    /// The links up from `id`: what it is part of.
+    fn up(&self, id: i64) -> impl Iterator<Item = &Link> + '_ {
+        let at = self.by_child.get(&id).into_iter().flatten();
+        at.map(|i| &self.links[*i])
+    }
+
+    /// The links down from `id`: what is part of it.
+    fn down(&self, id: i64) -> impl Iterator<Item = &Link> + '_ {
+        let at = self.by_parent.get(&id).into_iter().flatten();
+        at.map(|i| &self.links[*i])
+    }
+
+    fn record(&self, id: i64) -> Option<&'a Node> {
+        self.records.get(&id).copied()
+    }
+}
+
+// Which picture is a surface's what, by the last word of the property it is
+// connected to, small letters: FBX's own names; Maya's Standard Surface
+// (`Maya|baseColor`) and its Stingray shader (`Maya|TEX_color_map`); 3ds Max's
+// physical materials (`3dsMax|Parameters|base_color_map`) and V-Ray's
+// (`3dsMax|maps|texmap_diffuse`).
+const COLOUR_MAPS: &[&str] = &[
+    "diffusecolor",
+    "diffuse",
+    "basecolor",
+    "tex_color_map",
+    "base_color_map",
+    "texmap_diffuse",
+];
+const BUMP_MAPS: &[&str] = &[
+    "normalmap",
+    "normalcamera",
+    "tex_normal_map",
+    "norm_map",
+    "bump",
+    "bump_map",
+    "texmap_bump",
+];
+const GLOW_MAPS: &[&str] = &[
+    "emissivecolor",
+    "emissioncolor",
+    "tex_emissive_map",
+    "emit_color_map",
+    "texmap_self_illumination",
+];
+const ROUGH_MAPS: &[&str] = &["specularroughness", "tex_roughness_map", "roughness_map"];
+const SHINE_MAPS: &[&str] = &[
+    "shininessexponent",
+    "shininess",
+    "texmap_reflectionglossiness",
+];
+const METAL_MAPS: &[&str] = &[
+    "metalness",
+    "tex_metallic_map",
+    "metalness_map",
+    "texmap_metalness",
+];
+const OPACITY_MAPS: &[&str] = &[
+    "transparentcolor",
+    "transparencyfactor",
+    "opacity",
+    "cutout_map",
+    "opacity_map",
+    "texmap_opacity",
+];
+
+// The same surfaces' plain numbers.
+const COLOURS: &[&str] = &[
+    "Maya|baseColor",
+    "Maya|base_color",
+    "3dsMax|Parameters|base_color",
+    "3dsMax|main|basecolor",
+    "DiffuseColor",
+    "Diffuse",
+];
+const ROUGHNESSES: &[&str] = &[
+    "Maya|specularRoughness",
+    "Maya|roughness",
+    "3dsMax|Parameters|roughness",
+    "3dsMax|main|roughness",
+];
+const METALS: &[&str] = &[
+    "Maya|metalness",
+    "Maya|metallic",
+    "3dsMax|Parameters|metalness",
+    "3dsMax|main|metalness",
+];
+
+/// How a texture lies on what wears it: its `Scaling` times over, turned, and
+/// moved, or by the `ModelUV…` records of an older file.
+fn lie_of(texture: &Node) -> Affine2 {
+    let pair = |key: &str| {
+        let node = texture.child(key)?;
+        let at = |i: usize| Some(node.value(i)?.as_f64()? as f32);
+        Some(Vec2::new(at(0)?, at(1)?))
+    };
+    let given = |key: &str| texture.property_vec3(key).map(Vec3::truncate);
+    let scale = given("Scaling").or_else(|| pair("ModelUVScaling"));
+    let moved = given("Translation").or_else(|| pair("ModelUVTranslation"));
+    let turn = texture.property_vec3("Rotation").map_or(0.0, |r| r.z);
+    let lie = Affine2::from_scale(scale.unwrap_or(Vec2::ONE))
+        * Affine2::from_angle(turn.to_radians())
+        * Affine2::from_translation(-moved.unwrap_or(Vec2::ZERO));
+    match lie.is_finite() && lie.matrix2.determinant() != 0.0 {
+        true => lie,
+        false => Affine2::IDENTITY,
+    }
+}
+
+/// Puts on a mesh what the model wearing it has: the scene's materials for
+/// the model's own numbers of them, and its geometric offset.
+fn dress(target: &mut ImportMesh, own: &[usize], offset: Mat4) {
+    if offset != Mat4::IDENTITY {
+        let normal = Mat4::from_mat3(glam::Mat3::from_mat4(offset).inverse().transpose());
+        for p in &mut target.positions {
+            *p = offset.transform_point3(*p);
+        }
+        for n in target.corner_normals.iter_mut().flatten() {
+            *n = normal.transform_vector3(*n).normalize_or_zero();
+        }
+    }
+    match (&mut target.face_materials, own) {
+        (list, []) => *list = None,
+        (Some(list), own) => {
+            for m in list.iter_mut() {
+                let named = usize::try_from(*m).ok().and_then(|m| own.get(m));
+                *m = named.map_or(-1, |i| *i as i32);
+            }
+        }
+        (list, [first, ..]) => *list = Some(vec![*first as i32; target.faces.len()]),
+    }
+}
+
 /// Reads an FBX file into the IR.
 ///
 /// `file` finds a texture the file names but does not carry: its path as the
@@ -743,44 +931,37 @@ pub fn parse_fbx(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let id_of = |n: &Node| n.value(0).and_then(Value::as_i64);
-    // Child to parent, in the file's order: which mesh a model wears, which
-    // model is under which, which materials a model has.
-    let mut links: Vec<(i64, i64, Option<String>)> = Vec::new();
-    for c in top("Connections")
-        .map(|c| c.children_named("C").collect::<Vec<_>>())
-        .unwrap_or_default()
-    {
-        let (Some(child), Some(parent)) = (
-            c.value(1).and_then(Value::as_i64),
-            c.value(2).and_then(Value::as_i64),
-        ) else {
-            continue;
-        };
-        let property = c.value(3).and_then(Value::as_str).map(str::to_string);
-        links.push((child, parent, property));
-    }
-    let parents_of = |id: i64| links.iter().filter(move |l| l.0 == id).map(|l| l.1);
-    let children_of = |id: i64| links.iter().filter(move |l| l.1 == id);
+    let web = Web::new(objects, top("Connections"));
+    // Whose reading of FBX the file is by. Its materials are older than the
+    // surfaces of today, and each program puts those in its own way.
+    let by = |who: &str| {
+        let said = source.generator.as_deref();
+        said.is_some_and(|g| g.to_lowercase().starts_with(who))
+    };
+    let (ours, blenders) = (by("kreate"), by("blender"));
 
     let mut scene = ImportScene::new(source);
 
-    // Textures: each `Texture` record's image, by the texture's id.
-    let mut image_of_texture: Vec<(i64, usize)> = Vec::new();
+    // Textures: each `Texture` record's image and how it lies, by the
+    // texture's id. Found one after another, an image that many of them name
+    // once, and unpacked all at once.
+    let mut textures: Vec<(i64, Affine2, usize)> = Vec::new();
+    let mut packed: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut known: AHashMap<String, usize> = AHashMap::new();
     for texture in objects.children_named("Texture") {
         let Some(id) = id_of(texture) else { continue };
         // Embedded, in a `Video` the texture is connected from; else beside
         // the file, by the names it gives.
-        let embedded = links
-            .iter()
-            .filter(|l| l.1 == id)
-            .filter_map(|l| objects.children.iter().find(|o| id_of(o) == Some(l.0)))
-            .find(|o| o.name == "Video")
-            .and_then(|v| v.child("Content"))
-            .and_then(|c| match c.value(0) {
-                Some(Value::Bytes(b)) if !b.is_empty() => Some(b.clone()),
+        let video = web
+            .down(id)
+            .find(|l| web.record(l.0).is_some_and(|o| o.name == "Video"));
+        let embedded = video.and_then(|l| {
+            let content = web.record(l.0)?.child("Content")?;
+            match content.value(0)? {
+                Value::Bytes(b) if !b.is_empty() => Some((format!("#{}", l.0), b)),
                 _ => None,
-            });
+            }
+        });
         let named = ["RelativeFilename", "FileName", "Filename"]
             .iter()
             .filter_map(|k| {
@@ -791,85 +972,198 @@ pub fn parse_fbx(
             })
             .map(str::to_string)
             .collect::<Vec<_>>();
-        let bytes = embedded.or_else(|| named.iter().find_map(|n| file(n)));
         let name = clean_name(
             texture
                 .value(1)
                 .and_then(Value::as_str)
                 .unwrap_or("Texture"),
         );
-        let Some(bytes) = bytes else {
+        let lie = lie_of(texture);
+        let names = embedded.iter().map(|(video, _)| video).chain(&named);
+        if let Some(at) = names.into_iter().find_map(|n| known.get(n)) {
+            textures.push((id, lie, *at));
+            continue;
+        }
+        let found = match embedded {
+            Some((video, bytes)) => Some((video, bytes.clone())),
+            None => named
+                .into_iter()
+                .find_map(|n| file(&n).map(|bytes| (n, bytes))),
+        };
+        let Some((which, bytes)) = found else {
             scene.source.notes.push(LossyNote::Unsupported {
                 what: format!("the texture {name}: its image was not found"),
             });
             continue;
         };
-        match image::load_from_memory(&bytes) {
-            Ok(decoded) => {
-                let rgba = decoded.to_rgba8();
-                scene.images.push(ImportImage {
-                    name: name.clone(),
-                    width: rgba.width(),
-                    height: rgba.height(),
-                    pixels: rgba.into_raw(),
-                });
-                image_of_texture.push((id, scene.images.len() - 1));
-            }
-            Err(_) => scene.source.notes.push(LossyNote::Unsupported {
-                what: format!("the texture {name}: an image Kreate cannot read"),
-            }),
-        }
+        known.insert(which, packed.len());
+        textures.push((id, lie, packed.len()));
+        packed.push((name, bytes));
     }
+    let names: Vec<String> = packed.iter().map(|(name, _)| name.clone()).collect();
+    let unpacked = crate::image_import::unpack_all(packed);
+    let images: Vec<Option<usize>> = names
+        .into_iter()
+        .zip(unpacked)
+        .map(|(name, image)| match image {
+            Some(image) => {
+                scene.images.push(image);
+                Some(scene.images.len() - 1)
+            }
+            None => {
+                scene.source.notes.push(LossyNote::Unsupported {
+                    what: format!("the texture {name}: an image Kreate cannot read"),
+                });
+                None
+            }
+        })
+        .collect();
+    let picture_of: AHashMap<i64, (Affine2, usize)> = textures
+        .into_iter()
+        .filter_map(|(id, lie, at)| Some((id, (lie, images[at]?))))
+        .collect();
 
     // Materials, by id.
-    let mut material_of: Vec<(i64, usize)> = Vec::new();
+    let mut material_of: AHashMap<i64, usize> = AHashMap::new();
+    let mut lies: Vec<Affine2> = Vec::new();
     for m in objects.children_named("Material") {
         let Some(id) = id_of(m) else { continue };
-        let diffuse = m
-            .property_vec3("DiffuseColor")
-            .or_else(|| m.property_vec3("Diffuse"))
-            .unwrap_or(Vec3::splat(0.8));
-        let factor = m.property_f64("DiffuseFactor").unwrap_or(1.0) as f32;
-        let opacity = m
-            .property_f64("Opacity")
-            .or_else(|| m.property_f64("TransparencyFactor").map(|t| 1.0 - t))
-            .unwrap_or(1.0) as f32;
-        let glow = m.property_vec3("EmissiveColor").unwrap_or(Vec3::ZERO)
-            * m.property_f64("EmissiveFactor").unwrap_or(1.0) as f32;
+        let name = clean_name(m.value(1).and_then(Value::as_str).unwrap_or("Material"));
+        let colour = |names: &[&str]| names.iter().find_map(|n| m.property_vec3(n));
+        let number = |names: &[&str]| {
+            let found = names.iter().find_map(|n| m.property_f64(n));
+            found.map(|v| v as f32)
+        };
+        // The pictures connected to it, by the last word of the property each
+        // drives, straight or as the first layer of several.
+        let maps: Vec<(String, (Affine2, usize))> = web
+            .down(id)
+            .filter_map(|l| {
+                let word = l.2.as_deref()?.rsplit('|').next()?.to_lowercase();
+                let layers = || web.down(l.0).find_map(|l| picture_of.get(&l.0));
+                Some((word, *picture_of.get(&l.0).or_else(layers)?))
+            })
+            .collect();
+        let map = |words: &[&str]| {
+            let found = words
+                .iter()
+                .find_map(|w| maps.iter().find(|(own, _)| own == w));
+            found.map(|(_, picture)| *picture)
+        };
+
+        // A picture is in place of the plain colour, and what is left there
+        // is a grey that nobody sees. Kreate multiplies the two.
+        let base_map = map(COLOUR_MAPS);
+        let base = match base_map.is_some() && !ours {
+            true => Vec3::ONE,
+            false => colour(COLOURS).unwrap_or(Vec3::splat(0.8)),
+        } * number(&["Maya|base", "DiffuseFactor"]).unwrap_or(1.0);
+        // Three properties say how solid it is, and programs that mean the
+        // same fill them in with opposites. Between none and all, the factor
+        // is meant; at either end of it, the others say which. A colour left
+        // at white does not: nobody makes a thing to be nowhere.
+        let opacity_map = map(OPACITY_MAPS);
+        let clear = number(&["TransparencyFactor"]);
+        let opacity = match (opacity_map, clear) {
+            (Some(_), _) if !ours => 1.0,
+            (_, Some(clear)) if clear > 0.0 && clear < 1.0 => 1.0 - clear,
+            _ => number(&["Opacity"]).unwrap_or_else(|| {
+                let colour = colour(&["TransparentColor"]).map_or(0.0, |c| c.x);
+                let clear = colour * clear.unwrap_or(1.0);
+                1.0 - if clear < 1.0 { clear } else { 0.0 }
+            }),
+        };
+
+        let glow_map = map(GLOW_MAPS);
+        let glow = match glow_map.is_some() && !ours {
+            true => Vec3::ONE,
+            false => colour(&["EmissiveColor"]).unwrap_or(Vec3::ZERO),
+        } * number(&["EmissiveFactor"]).unwrap_or(1.0);
+
+        let mut bumps = map(BUMP_MAPS);
+        if let Some((_, i)) = bumps {
+            if crate::image_import::is_grey(&scene.images[i]) {
+                scene.source.notes.push(LossyNote::Unsupported {
+                    what: format!(
+                        "{name}: {} is a height map, which is not read",
+                        scene.images[i].name
+                    ),
+                });
+                bumps = None;
+            }
+        }
+        // How strong a normal map is, where that is what the number says: to
+        // others it is the depth of a height map.
+        let normal_scale = match ours || blenders {
+            true => number(&["BumpFactor"]).unwrap_or(1.0),
+            false => 1.0,
+        };
+
+        // Blender's reading of a Phong exponent as a roughness.
+        let phong = |n: f32| 1.0 - n.clamp(0.0, 100.0).sqrt() / 10.0;
+        let roughness = number(ROUGHNESSES)
+            .or_else(|| number(&["ShininessExponent", "Shininess"]).map(phong))
+            .unwrap_or(0.5);
+        let mut metallic = number(METALS).unwrap_or(0.0);
+        let rough_map = map(ROUGH_MAPS);
+        let mut shine_map = map(SHINE_MAPS).filter(|_| rough_map.is_none());
+        let mut rough_map = rough_map;
+        let mut metal_map = map(METAL_MAPS);
+        if ours || blenders {
+            // Blender has a surface's roughness and metal in the places FBX
+            // keeps for its shine and its reflection, and Kreate after it.
+            rough_map = rough_map.or(shine_map.take());
+            metal_map = metal_map.or_else(|| map(&["reflectionfactor"]));
+            metallic = number(&["ReflectionFactor"]).unwrap_or(metallic);
+        }
+        let maps = [
+            ("colour", base_map, true),
+            ("normal", bumps, true),
+            ("roughness", rough_map.or(shine_map), true),
+            ("metal", metal_map, true),
+            ("emission", glow_map, false),
+        ];
+        let (lie, maps) = crate::ir::laid_alike(&name, maps, &mut scene.source.notes);
+        let [base_color_texture, normal_texture, rough_map, metal_map, emissive_texture] = maps;
+        lies.push(lie.unwrap_or(Affine2::IDENTITY));
+        let glow = match glow_map.is_some() && emissive_texture.is_none() {
+            true => Vec3::ZERO,
+            false => glow,
+        };
+
         // Past one is brightness, which is kept beside the colour.
         let emissive_strength = glow.max_element().max(1.0);
-        let emissive = glow / emissive_strength;
-        // Blender's reading of a Phong exponent as a roughness.
-        let roughness =
-            m.property_f64("ShininessExponent")
-                .or_else(|| m.property_f64("Shininess"))
-                .map_or(0.5, |n| 1.0 - (n.clamp(0.0, 100.0).sqrt() / 10.0)) as f32;
-        let base = diffuse * factor;
-        let texture = children_of(id)
-            .filter(|l| {
-                l.2.as_deref()
-                    .is_some_and(|p| p == "DiffuseColor" || p == "Diffuse" || p == "Maya|baseColor")
-            })
-            .find_map(|l| {
-                image_of_texture
-                    .iter()
-                    .find(|(t, _)| *t == l.0)
-                    .map(|(_, i)| *i)
-            });
-        scene.materials.push(ImportMaterial {
-            name: clean_name(m.value(1).and_then(Value::as_str).unwrap_or("Material")),
+        let mut made = ImportMaterial {
+            name,
             base_color: [base.x, base.y, base.z, opacity.clamp(0.0, 1.0)],
             roughness: roughness.clamp(0.0, 1.0),
-            emissive,
+            metallic: metallic.clamp(0.0, 1.0),
+            emissive: glow / emissive_strength,
             emissive_strength,
-            base_color_texture: texture,
+            base_color_texture,
+            normal_texture,
+            normal_scale,
+            emissive_texture,
             ..Default::default()
-        });
-        material_of.push((id, scene.materials.len() - 1));
+        };
+        let channel = |i: Option<usize>| i.map(|i| (i, 0));
+        made.wear_metal_and_rough(channel(metal_map), channel(rough_map), &mut scene.images);
+        if shine_map.is_some() && made.metallic_roughness_texture.is_some() {
+            // How smooth it is, and not how rough.
+            let both = scene.images.last_mut().map(|i| &mut i.pixels);
+            for texel in both.map_or(&mut [][..], |p| p.as_chunks_mut::<4>().0) {
+                texel[1] = 255 - texel[1];
+            }
+        }
+        if let Some((_, mask)) = opacity_map {
+            crate::mtl::cut_out(&mut made, mask, &mut scene.images, &mut scene.source.notes);
+        }
+        scene.materials.push(made);
+        material_of.entry(id).or_insert(scene.materials.len() - 1);
     }
 
     // Meshes, by geometry id.
-    let mut mesh_of: Vec<(i64, usize)> = Vec::new();
+    let mut mesh_of: AHashMap<i64, usize> = AHashMap::new();
     for g in objects.children_named("Geometry") {
         if g.value(2).and_then(Value::as_str) != Some("Mesh") {
             continue;
@@ -969,18 +1263,19 @@ pub fn parse_fbx(
             face_materials: (!materials.is_empty()).then_some(materials),
             smoothing_groups: None,
         });
-        mesh_of.push((id, scene.meshes.len() - 1));
+        mesh_of.entry(id).or_insert(scene.meshes.len() - 1);
     }
 
     // Models, placed, their parents found afterwards: a parent may come
     // after its child.
-    let models: Vec<&Node> = objects.children_named("Model").collect();
     let mut lights_assumed = false;
-    // The meshes as the file has them, for a second model wearing one: the
-    // first may have moved its points by a geometric offset.
-    let pristine = scene.meshes.clone();
-    let mut node_of: Vec<(i64, usize)> = Vec::new();
-    for model in &models {
+    // The meshes that some model wears; and those that several do, as the file
+    // has them, for one that wears its own another way.
+    let mut taken = vec![false; scene.meshes.len()];
+    let mut pristine: AHashMap<usize, ImportMesh> = AHashMap::new();
+    let mut worn: AHashMap<Wear, usize> = AHashMap::new();
+    let mut node_of: AHashMap<i64, usize> = AHashMap::new();
+    for model in objects.children_named("Model") {
         let Some(id) = id_of(model) else { continue };
         let order = model.property_f64("RotationOrder").unwrap_or(0.0) as i64;
         let rotation = euler(model.property_vec3("PreRotation").unwrap_or(Vec3::ZERO), 0)
@@ -998,15 +1293,11 @@ pub fn parse_fbx(
             scale: model.property_vec3("Lcl Scaling").unwrap_or(Vec3::ONE),
         };
         // The mesh it wears, with the model's materials in its order.
-        let geometry = children_of(id)
-            .filter(|l| l.2.is_none())
-            .find_map(|l| mesh_of.iter().find(|(g, _)| *g == l.0).map(|(_, m)| *m));
-        if let Some(mesh) = geometry {
-            let own: Vec<usize> = children_of(id)
-                .filter_map(|l| material_of.iter().find(|(m, _)| *m == l.0).map(|(_, i)| *i))
-                .collect();
-            // A mesh worn by a second model with other materials is a copy.
-            let mut mesh = mesh;
+        let below = || web.down(id).filter(|l| l.2.is_none());
+        let geometry = below().find_map(|l| Some((l.0, *mesh_of.get(&l.0)?)));
+        if let Some((geometry, first)) = geometry {
+            let materials = web.down(id).filter_map(|l| material_of.get(&l.0));
+            let own: Vec<usize> = materials.copied().collect();
             let offset = Mat4::from_scale_rotation_translation(
                 model.property_vec3("GeometricScaling").unwrap_or(Vec3::ONE),
                 euler(
@@ -1019,44 +1310,33 @@ pub fn parse_fbx(
                     .property_vec3("GeometricTranslation")
                     .unwrap_or(Vec3::ZERO),
             );
-            let shared = node_of
-                .iter()
-                .any(|(_, n)| matches!(scene.nodes[*n].data, ImportNodeData::Mesh(m) if m == mesh));
-            if shared {
-                scene.meshes.push(pristine[mesh].clone());
-                mesh = scene.meshes.len() - 1;
-            }
-            let target = &mut scene.meshes[mesh];
-            if offset != Mat4::IDENTITY {
-                let normal = Mat4::from_mat3(glam::Mat3::from_mat4(offset).inverse().transpose());
-                for p in &mut target.positions {
-                    *p = offset.transform_point3(*p);
+            // One mesh for all that wear it alike, a row of chairs; a copy
+            // for one with other materials or its points moved.
+            let wear: Wear = (first, own, offset.to_cols_array().map(f32::to_bits));
+            let mesh = match worn.get(&wear) {
+                Some(mesh) => *mesh,
+                None => {
+                    let mesh = if std::mem::replace(&mut taken[first], true) {
+                        let file = pristine.get(&first).unwrap_or(&scene.meshes[first]);
+                        let copy = file.clone();
+                        scene.meshes.push(copy);
+                        scene.meshes.len() - 1
+                    } else {
+                        if web.up(geometry).nth(1).is_some() {
+                            pristine.insert(first, scene.meshes[first].clone());
+                        }
+                        first
+                    };
+                    dress(&mut scene.meshes[mesh], &wear.1, offset);
+                    worn.insert(wear, mesh);
+                    mesh
                 }
-                if let Some(ns) = &mut target.corner_normals {
-                    for n in ns {
-                        *n = normal.transform_vector3(*n).normalize_or_zero();
-                    }
-                }
-            }
-            match (&mut target.face_materials, own.is_empty()) {
-                (Some(list), false) => {
-                    for m in list.iter_mut() {
-                        *m = own.get(*m as usize).map_or(-1, |i| *i as i32);
-                    }
-                }
-                (None, false) => {
-                    target.face_materials = Some(vec![own[0] as i32; target.faces.len()]);
-                }
-                (Some(_), true) => target.face_materials = None,
-                (None, true) => {}
-            }
+            };
             node.data = ImportNodeData::Mesh(mesh);
-        } else if let Some(attribute) = children_of(id).filter(|l| l.2.is_none()).find_map(|l| {
-            objects
-                .children
-                .iter()
-                .find(|o| id_of(o) == Some(l.0) && o.name == "NodeAttribute")
-        }) {
+        } else if let Some(attribute) = below()
+            .filter_map(|l| web.record(l.0))
+            .find(|o| o.name == "NodeAttribute")
+        {
             // A camera or a light: FBX's look along +X and shine along -Y
             // in their own space, where the IR's, as glTF's, face -Z. Turned
             // here, after the model's own rotation, so the rest is the same
@@ -1081,15 +1361,16 @@ pub fn parse_fbx(
             }
         }
         scene.nodes.push(node);
-        node_of.push((id, scene.nodes.len() - 1));
+        node_of.entry(id).or_insert(scene.nodes.len() - 1);
     }
     for (id, node) in &node_of {
-        scene.nodes[*node].parent =
-            parents_of(*id).find_map(|p| node_of.iter().find(|(m, _)| *m == p).map(|(_, n)| *n));
+        scene.nodes[*node].parent = web.up(*id).find_map(|l| node_of.get(&l.1).copied());
     }
-    read_skins(objects, &links, &node_of, &mesh_of, &mut scene);
-    read_takes(objects, &links, &models, &node_of, &mut scene);
-    read_blend_shapes(objects, &links, &node_of, &mesh_of, &mut scene);
+    read_skins(objects, &web, &node_of, &mesh_of, &mut scene);
+    read_takes(objects, &web, &node_of, &mut scene);
+    read_blend_shapes(objects, &web, &node_of, &mesh_of, &mut scene);
+    scene.lay_pictures(&lies);
+    scene.cut_out_cards();
     if lights_assumed {
         scene.source.notes.push(LossyNote::Unsupported {
             what: "FBX lights have no physical unit: an intensity of 100 was taken as \
@@ -1131,12 +1412,11 @@ fn file_world(scene: &ImportScene, node: usize) -> Mat4 {
 /// geometry, and its clusters' weights as their meshes' vertex skins.
 fn read_skins(
     objects: &Node,
-    links: &[(i64, i64, Option<String>)],
-    node_of: &[(i64, usize)],
-    mesh_of: &[(i64, usize)],
+    web: &Web<'_>,
+    node_of: &AHashMap<i64, usize>,
+    mesh_of: &AHashMap<i64, usize>,
     scene: &mut ImportScene,
 ) {
-    let id_of = |n: &Node| n.value(0).and_then(Value::as_i64);
     let deformer = |kind: &'static str| {
         objects
             .children_named("Deformer")
@@ -1146,17 +1426,13 @@ fn read_skins(
     for skin in deformer("Skin") {
         let Some(skin_id) = id_of(skin) else { continue };
         // The geometry it deforms, and the models wearing it.
-        let Some(geometry) = links
-            .iter()
-            .find(|l| l.0 == skin_id && mesh_of.iter().any(|(g, _)| *g == l.1))
-            .map(|l| l.1)
-        else {
+        let geometry = web.up(skin_id).find(|l| mesh_of.contains_key(&l.1));
+        let Some(geometry) = geometry.map(|l| l.1) else {
             continue;
         };
-        let wearers: Vec<usize> = links
-            .iter()
-            .filter(|l| l.0 == geometry)
-            .filter_map(|l| node_of.iter().find(|(m, _)| *m == l.1).map(|(_, n)| *n))
+        let wearers: Vec<usize> = web
+            .up(geometry)
+            .filter_map(|l| node_of.get(&l.1).copied())
             .collect();
         // Where the mesh is, in the file's space, as its models place it.
         // A cluster's own `Transform` is meant to say so, but what writers
@@ -1174,14 +1450,13 @@ fn read_skins(
             let Some(cluster_id) = id_of(cluster) else {
                 continue;
             };
-            if !links.iter().any(|l| l.0 == cluster_id && l.1 == skin_id) {
+            if !web.up(cluster_id).any(|l| l.1 == skin_id) {
                 continue;
             }
-            let Some(bone) = links
-                .iter()
-                .filter(|l| l.1 == cluster_id)
-                .find_map(|l| node_of.iter().find(|(m, _)| *m == l.0).map(|(_, n)| *n))
-            else {
+            let bone = web
+                .down(cluster_id)
+                .find_map(|l| node_of.get(&l.0).copied());
+            let Some(bone) = bone else {
                 continue;
             };
             joints.push(bone);
@@ -1297,15 +1572,14 @@ fn read_skins(
     // The bones no vertex follows — a finger's tip, an eye, the top of the
     // head — are still bones: their parent's bind carried down by their own
     // placement. Left out, each became an empty hung from a joint.
-    let limbs: Vec<usize> = node_of
-        .iter()
-        .filter(|(id, _)| {
-            objects.children_named("Model").any(|m| {
-                id_of(m) == Some(*id) && m.value(2).and_then(Value::as_str) == Some("LimbNode")
-            })
+    let is_limb = |id: i64| {
+        web.record(id).is_some_and(|m| {
+            m.name == "Model" && m.value(2).and_then(Value::as_str) == Some("LimbNode")
         })
-        .map(|(_, n)| *n)
-        .collect();
+    };
+    let limbs = node_of.iter().filter(|(id, _)| is_limb(**id));
+    let mut limbs: Vec<usize> = limbs.map(|(_, n)| *n).collect();
+    limbs.sort_unstable();
     let local = |n: &ImportNode| {
         Mat4::from_scale_rotation_translation(
             n.transform.scale,
@@ -1379,18 +1653,14 @@ type ShapeChannel = (Vec<(f32, f32)>, f32, Option<Curve>, Option<i64>);
 /// channel in the take they are keyed in.
 fn read_blend_shapes(
     objects: &Node,
-    links: &[(i64, i64, Option<String>)],
-    node_of: &[(i64, usize)],
-    mesh_of: &[(i64, usize)],
+    web: &Web<'_>,
+    node_of: &AHashMap<i64, usize>,
+    mesh_of: &AHashMap<i64, usize>,
     scene: &mut ImportScene,
 ) {
-    let id_of = |n: &Node| n.value(0).and_then(Value::as_i64);
-    let find = |id: i64| objects.children.iter().find(|o| id_of(o) == Some(id));
     let children = |id: i64, kind: &'static str| -> Vec<&Node> {
-        links
-            .iter()
-            .filter(|l| l.1 == id)
-            .filter_map(|l| find(l.0))
+        web.down(id)
+            .filter_map(|l| web.record(l.0))
             .filter(|n| n.value(2).and_then(Value::as_str) == Some(kind))
             .collect()
     };
@@ -1401,18 +1671,15 @@ fn read_blend_shapes(
         let Some(deformer_id) = id_of(deformer) else {
             continue;
         };
-        let Some((geometry, mesh)) = links
-            .iter()
-            .filter(|l| l.0 == deformer_id)
-            .find_map(|l| mesh_of.iter().find(|(g, _)| *g == l.1).copied())
-        else {
+        let geometry = web.up(deformer_id).find(|l| mesh_of.contains_key(&l.1));
+        let Some(geometry) = geometry.map(|l| l.1) else {
             continue;
         };
+        let mesh = mesh_of[&geometry];
         let count = scene.meshes[mesh].positions.len();
-        let wearers: Vec<usize> = links
-            .iter()
-            .filter(|l| l.0 == geometry)
-            .filter_map(|l| node_of.iter().find(|(m, _)| *m == l.1).map(|(_, n)| *n))
+        let wearers: Vec<usize> = web
+            .up(geometry)
+            .filter_map(|l| node_of.get(&l.1).copied())
             .collect();
         let mut targets: Vec<(String, Vec<Vec3>)> = Vec::new();
         // Per channel: its weight ranges, its percent and its keys.
@@ -1474,20 +1741,16 @@ fn read_blend_shapes(
             let percent = channel.property_f64("DeformPercent").unwrap_or(0.0) as f32;
             // Its keys: a curve node on its DeformPercent, and the curve
             // under it — and the take that node's layer is in.
-            let keyed = links
-                .iter()
-                .filter(|l| l.1 == channel_id && l.2.as_deref() == Some("DeformPercent"))
-                .filter_map(|l| {
-                    find(l.0)
-                        .filter(|n| n.name == "AnimationCurveNode")
-                        .map(|n| (l.0, n))
-                })
-                .next();
+            let keyed = web
+                .down(channel_id)
+                .filter(|l| l.2.as_deref() == Some("DeformPercent"))
+                .find_map(|l| {
+                    let node = web.record(l.0)?;
+                    (node.name == "AnimationCurveNode").then_some((l.0, node))
+                });
             let curve = keyed.and_then(|(node_id, _)| {
-                links
-                    .iter()
-                    .filter(|l| l.1 == node_id)
-                    .filter_map(|l| find(l.0))
+                web.down(node_id)
+                    .filter_map(|l| web.record(l.0))
                     .find(|n| n.name == "AnimationCurve")
                     .and_then(|c| {
                         let times: Vec<f64> = c
@@ -1529,6 +1792,15 @@ fn read_blend_shapes(
         if scene.vertex_morphs.len() < scene.meshes.len() {
             scene.vertex_morphs.resize(scene.meshes.len(), Vec::new());
         }
+        // On its mesh and on every copy of it, for one that wears its own
+        // materials.
+        for node in &wearers {
+            if let ImportNodeData::Mesh(m) = scene.nodes[*node].data {
+                if m != mesh {
+                    scene.vertex_morphs[m] = targets.clone();
+                }
+            }
+        }
         scene.vertex_morphs[mesh] = targets;
         for node in &wearers {
             if scene.node_weights.len() <= *node {
@@ -1551,9 +1823,9 @@ fn read_blend_shapes(
         let stack = channels
             .iter()
             .find_map(|c| c.3)
-            .and_then(|node| links.iter().find(|l| l.0 == node).map(|l| l.1))
-            .and_then(|layer| links.iter().find(|l| l.0 == layer).map(|l| l.1))
-            .and_then(find);
+            .and_then(|node| web.up(node).next().map(|l| l.1))
+            .and_then(|layer| web.up(layer).next().map(|l| l.1))
+            .and_then(|stack| web.record(stack));
         let first = times.first().copied().unwrap_or(0.0);
         let start = stack
             .and_then(|s| s.property_f64("LocalStart"))
@@ -1590,36 +1862,31 @@ fn read_blend_shapes(
 /// moving parts as channels, keyed where any of its curves is keyed.
 fn read_takes(
     objects: &Node,
-    links: &[(i64, i64, Option<String>)],
-    models: &[&Node],
-    node_of: &[(i64, usize)],
+    web: &Web<'_>,
+    node_of: &AHashMap<i64, usize>,
     scene: &mut ImportScene,
 ) {
     use crate::ir::{ChannelInterpolation, ChannelValues, ImportAnimation, ImportChannel};
-    let id_of = |n: &Node| n.value(0).and_then(Value::as_i64);
-    let find = |id: i64| objects.children.iter().find(|o| id_of(o) == Some(id));
     for stack in objects.children_named("AnimationStack") {
         let Some(stack_id) = id_of(stack) else {
             continue;
         };
-        let layers: Vec<i64> = links
-            .iter()
-            .filter(|l| l.1 == stack_id)
-            .filter(|l| find(l.0).is_some_and(|o| o.name == "AnimationLayer"))
+        let layers: Vec<i64> = web
+            .down(stack_id)
+            .filter(|l| web.record(l.0).is_some_and(|o| o.name == "AnimationLayer"))
             .map(|l| l.0)
             .collect();
         // Model id, then what it animates and its three curves.
         let mut moving: Vec<(i64, &str, [Option<Curve>; 3], Vec3)> = Vec::new();
-        for link in links.iter().filter(|l| layers.contains(&l.1)) {
-            let Some(node) = find(link.0).filter(|o| o.name == "AnimationCurveNode") else {
+        for link in web.links.iter().filter(|l| layers.contains(&l.1)) {
+            let node = web.record(link.0);
+            let Some(node) = node.filter(|o| o.name == "AnimationCurveNode") else {
                 continue;
             };
-            let Some((model, part)) = links.iter().find_map(|l| {
-                (l.0 == link.0)
-                    .then_some(())
-                    .and(l.2.as_deref())
-                    .filter(|p| matches!(*p, "Lcl Translation" | "Lcl Rotation" | "Lcl Scaling"))
-                    .map(|p| (l.1, p))
+            let Some((model, part)) = web.up(link.0).find_map(|l| {
+                let part = l.2.as_deref()?;
+                matches!(part, "Lcl Translation" | "Lcl Rotation" | "Lcl Scaling")
+                    .then_some((l.1, part))
             }) else {
                 continue;
             };
@@ -1629,14 +1896,15 @@ fn read_takes(
                 node.property_f64("d|Z").unwrap_or(0.0) as f32,
             );
             let mut curves: [Option<Curve>; 3] = [None, None, None];
-            for l in links.iter().filter(|l| l.1 == link.0) {
+            for l in web.down(link.0) {
                 let axis = match l.2.as_deref() {
                     Some("d|X") => 0,
                     Some("d|Y") => 1,
                     Some("d|Z") => 2,
                     _ => continue,
                 };
-                let Some(curve) = find(l.0).filter(|o| o.name == "AnimationCurve") else {
+                let curve = web.record(l.0);
+                let Some(curve) = curve.filter(|o| o.name == "AnimationCurve") else {
                     continue;
                 };
                 let times: Vec<f64> = curve
@@ -1678,21 +1946,13 @@ fn read_takes(
             name: clean_name(stack.value(1).and_then(Value::as_str).unwrap_or("Take")),
             channels: Vec::new(),
         };
-        let mut ids: Vec<i64> = moving.iter().map(|m| m.0).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        for model_id in ids {
-            let (Some(node), Some(model)) = (
-                node_of
-                    .iter()
-                    .find(|(m, _)| *m == model_id)
-                    .map(|(_, n)| *n),
-                models.iter().find(|m| id_of(m) == Some(model_id)),
-            ) else {
+        moving.sort_by_key(|m| m.0);
+        for parts in moving.chunk_by(|a, b| a.0 == b.0) {
+            let model_id = parts[0].0;
+            let model = web.record(model_id).filter(|m| m.name == "Model");
+            let (Some(node), Some(model)) = (node_of.get(&model_id).copied(), model) else {
                 continue;
             };
-            let parts: Vec<&(i64, &str, [Option<Curve>; 3], Vec3)> =
-                moving.iter().filter(|m| m.0 == model_id).collect();
             let mut times: Vec<f64> = parts
                 .iter()
                 .flat_map(|(_, _, c, _)| c.iter().flatten())
@@ -1900,6 +2160,245 @@ Connections:  {
         assert!((turned - Vec3::Y).length() < 1e-5, "{turned}");
         assert_eq!(scene.nodes[1].transform.scale, Vec3::splat(2.0));
         assert!(scene.animations.is_empty(), "an empty take is no clip");
+    }
+
+    /// A square, four models that wear it, two materials and a picture: what
+    /// each test needs said beside them, it gives. `by` is whose file it is.
+    fn furnished(by: &str, material: &str, texture: &str, links: &str) -> ImportScene {
+        let model = |id: u32, own: &str| {
+            format!(
+                "\tModel: {id}, \"Model::Chair{id}\", \"Mesh\" {{\n\t\tProperties70: {{\n{own}\n\t\t}}\n\t}}\n"
+            )
+        };
+        let text = format!(
+            r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  {{
+	Creator: "{by}"
+}}
+GlobalSettings:  {{
+	Properties70:  {{
+		P: "UpAxis", "int", "Integer", "",2
+		P: "UnitScaleFactor", "double", "Number", "",100
+	}}
+}}
+Objects:  {{
+	Geometry: 1, "Geometry::Seat", "Mesh" {{
+		Vertices: *12 {{
+			a: 0,0,0,1,0,0,1,1,0,0,1,0
+		}}
+		PolygonVertexIndex: *4 {{
+			a: 0,1,2,-4
+		}}
+		LayerElementUV: 0 {{
+			MappingInformationType: "ByPolygonVertex"
+			ReferenceInformationType: "Direct"
+			UV: *8 {{
+				a: 0,0,1,0,1,1,0,1
+			}}
+		}}
+	}}
+{}{}{}{}	Material: 20, "Material::Wood", "" {{
+		Properties70:  {{
+{material}
+		}}
+	}}
+	Material: 21, "Material::Steel", "" {{
+	}}
+	Texture: 30, "Texture::grain", "" {{
+		RelativeFilename: "grain.png"
+{texture}
+	}}
+}}
+Connections:  {{
+	C: "OO",1,10
+	C: "OO",1,11
+	C: "OO",1,12
+	C: "OO",1,13
+	C: "OO",20,10
+	C: "OO",20,11
+	C: "OO",21,12
+	C: "OO",20,13
+{links}
+}}
+"#,
+            model(10, ""),
+            model(11, "\t\t\tP: \"Lcl Translation\", \"\", \"\", \"A\",5,0,0"),
+            model(12, ""),
+            model(
+                13,
+                "\t\t\tP: \"GeometricTranslation\", \"\", \"\", \"\",0,0,3"
+            ),
+        );
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(2, 1, vec![200, 50, 100, 255, 20, 250, 100, 255])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        parse_fbx(text.as_bytes(), &|n| {
+            (n == "grain.png").then(|| png.clone())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_row_of_chairs_is_one_mesh() {
+        let scene = furnished("Test", "", "", "");
+        let mesh_of = |n: usize| match scene.nodes[n].data {
+            ImportNodeData::Mesh(m) => m,
+            _ => panic!("chair {n} wears nothing"),
+        };
+        assert_eq!(mesh_of(0), mesh_of(1), "two alike");
+        // One in another material and one whose points are moved: their own.
+        assert_eq!(scene.meshes.len(), 3);
+        let worn = |n: usize| scene.meshes[mesh_of(n)].face_materials.clone();
+        assert_eq!(worn(0), Some(vec![0]));
+        assert_eq!(worn(2), Some(vec![1]));
+        assert_eq!(worn(3), Some(vec![0]));
+        let height = |n: usize| scene.meshes[mesh_of(n)].positions[0].z;
+        assert_eq!((height(0), height(2), height(3)), (0.0, 0.0, 3.0));
+    }
+
+    #[test]
+    fn a_picture_is_in_place_of_the_colour_it_is_connected_to() {
+        let grey = "\t\t\tP: \"DiffuseColor\", \"Color\", \"\", \"A\",0.5,0.25,0.5";
+        let link = "\tC: \"OP\",30,20, \"DiffuseColor\"";
+        for (by, expected) in [
+            ("FBX SDK/FBX Plugins version 2020.3", [1.0, 1.0, 1.0, 1.0]),
+            // What Kreate writes there is what the picture is multiplied by.
+            ("Kreate 1.0", [0.5, 0.25, 0.5, 1.0]),
+        ] {
+            let scene = furnished(by, grey, "", link);
+            assert_eq!(scene.materials[0].base_color_texture, Some(0), "{by}");
+            assert_eq!(scene.materials[0].base_color, expected, "{by}");
+        }
+        // And no picture, no less than the colour.
+        let scene = furnished("Test", grey, "", "");
+        assert_eq!(scene.materials[0].base_color, [0.5, 0.25, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn a_map_is_known_by_what_each_program_calls_it() {
+        let blender = "Blender (stable FBX IO) - 4.2.0 - 5.12.5";
+        for (by, property, kind) in [
+            ("Test", "DiffuseColor", "colour"),
+            ("Test", "Maya|baseColor", "colour"),
+            ("Test", "Maya|TEX_color_map", "colour"),
+            ("Test", "3dsMax|Parameters|base_color_map", "colour"),
+            ("Test", "3dsMax|maps|texmap_diffuse", "colour"),
+            ("Test", "NormalMap", "normal"),
+            ("Test", "Bump", "normal"),
+            ("Test", "Maya|normalCamera", "normal"),
+            ("Test", "3dsMax|Parameters|bump_map", "normal"),
+            ("Test", "EmissiveColor", "glow"),
+            ("Test", "Maya|emissionColor", "glow"),
+            ("Test", "Maya|specularRoughness", "rough"),
+            ("Test", "3dsMax|Parameters|roughness_map", "rough"),
+            ("Test", "ShininessExponent", "smooth"),
+            (blender, "Shininess", "rough"),
+            ("Test", "Maya|metalness", "metal"),
+            ("Test", "ReflectionFactor", "nothing"),
+            (blender, "ReflectionFactor", "metal"),
+        ] {
+            let link = format!("\tC: \"OP\",30,20, \"{property}\"");
+            let scene = furnished(by, "", "", &link);
+            let m = &scene.materials[0];
+            let both = m.metallic_roughness_texture;
+            let texel = both.map(|i| &scene.images[i].pixels[..4]);
+            let found = match m {
+                _ if m.base_color_texture.is_some() => "colour",
+                _ if m.normal_texture.is_some() => "normal",
+                _ if m.emissive_texture.is_some() => "glow",
+                // Red is 200 at the first texel: in the green for a
+                // roughness, turned about for a shine, in the blue for metal.
+                _ if texel == Some(&[255, 200, 255, 255]) => "rough",
+                _ if texel == Some(&[255, 55, 255, 255]) => "smooth",
+                _ if texel == Some(&[255, 255, 200, 255]) => "metal",
+                _ => "nothing",
+            };
+            assert_eq!(found, kind, "{property} of {by}: {m:?}");
+            let glows = m.emissive == Vec3::ONE;
+            assert_eq!(glows, kind == "glow", "{property}");
+        }
+    }
+
+    #[test]
+    fn a_picture_repeats_as_the_file_repeats_it() {
+        let own = |texture: &str, link: &str| {
+            let scene = furnished("Test", "", texture, link);
+            let ImportNodeData::Mesh(m) = scene.nodes[0].data else {
+                panic!("no mesh");
+            };
+            scene.meshes[m].corner_uvs.clone().unwrap()
+        };
+        let plain = "\tC: \"OP\",30,20, \"DiffuseColor\"";
+        assert_eq!(own("", plain)[2], Vec2::ONE);
+        let scaled = "\t\tProperties70:  {
+\t\t\tP: \"Scaling\", \"Vector\", \"\", \"A\",4,2,1
+\t\t\tP: \"Translation\", \"Vector\", \"\", \"A\",0.5,0,0
+\t\t}";
+        let uvs = own(scaled, plain);
+        assert_eq!(uvs[0], Vec2::new(-2.0, 0.0));
+        assert_eq!(uvs[2], Vec2::new(2.0, 2.0));
+        // As an older file says it, and through a layered texture.
+        let older =
+            "\t\tModelUVScaling: 3,3\n\t}\n\tLayeredTexture: 31, \"LayeredTexture::l\", \"\" {";
+        let layered = "\tC: \"OO\",30,31\n\tC: \"OP\",31,20, \"DiffuseColor\"";
+        assert_eq!(own(older, layered)[2], Vec2::splat(3.0));
+        // What nothing wears the picture on is left as it is.
+        let scene = furnished("Test", "", scaled, plain);
+        let steel = scene
+            .meshes
+            .iter()
+            .find(|m| m.face_materials == Some(vec![1]));
+        assert_eq!(steel.unwrap().corner_uvs.as_ref().unwrap()[2], Vec2::ONE);
+    }
+
+    #[test]
+    fn how_solid_a_surface_is_is_read_from_what_each_program_fills_in() {
+        for (said, solid) in [
+            (&[][..], 1.0),
+            (&[("TransparencyFactor", 0.25)], 0.75),
+            (&[("Opacity", 0.4)], 0.4),
+            (&[("TransparencyFactor", 0.25), ("Opacity", 0.75)], 0.75),
+            // All of nothing: black is what lets through none of the light.
+            (&[("TransparencyFactor", 1.0)], 1.0),
+            (
+                &[("TransparencyFactor", 1.0), ("TransparentColor", 0.0)],
+                1.0,
+            ),
+            (
+                &[("TransparencyFactor", 1.0), ("TransparentColor", 0.75)],
+                0.25,
+            ),
+            // None of all, with and without a word on the whole.
+            (
+                &[("TransparencyFactor", 0.0), ("TransparentColor", 1.0)],
+                1.0,
+            ),
+            (
+                &[
+                    ("TransparentColor", 1.0),
+                    ("Opacity", 1.0),
+                    ("TransparencyFactor", 0.0),
+                ],
+                1.0,
+            ),
+            (&[("TransparentColor", 1.0)], 1.0),
+            (&[("Opacity", 0.0), ("TransparencyFactor", 1.0)], 0.0),
+        ] {
+            let lines: Vec<String> = said
+                .iter()
+                .map(|(name, v)| match *name {
+                    "TransparentColor" => {
+                        format!("\t\t\tP: \"{name}\", \"Color\", \"\", \"A\",{v},{v},{v}")
+                    }
+                    _ => format!("\t\t\tP: \"{name}\", \"Number\", \"\", \"A\",{v}"),
+                })
+                .collect();
+            let scene = furnished("Test", &lines.join("\n"), "", "");
+            let got = scene.materials[0].base_color[3];
+            assert!((got - solid).abs() < 1e-6, "{said:?} is {got}, not {solid}");
+        }
     }
 
     #[test]

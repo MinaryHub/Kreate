@@ -108,7 +108,8 @@ fn a_paste_survives_the_originals_being_deleted() {
 
     assert!(paste(&registry, &mut history, &mut doc, &ctx, &text));
     assert_eq!(doc.object_count(), 1);
-    assert_eq!(doc.objects().next().unwrap().1.name, "A.001");
+    let name = &doc.objects().next().unwrap().1.name;
+    assert_eq!(name, "A", "the name is free again");
 }
 
 #[test]

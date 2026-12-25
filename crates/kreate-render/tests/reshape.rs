@@ -40,7 +40,7 @@ macro_rules! gpu_or_skip {
     };
 }
 
-fn read_back(gpu: &Gpu, buffer: &wgpu::Buffer, size: u64) -> Vec<u8> {
+fn read_back(gpu: &Gpu, array: &kreate_render::mesh_store::Part, size: u64) -> Vec<u8> {
     let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("reshape readback"),
         size,
@@ -50,7 +50,7 @@ fn read_back(gpu: &Gpu, buffer: &wgpu::Buffer, size: u64) -> Vec<u8> {
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, size);
+    encoder.copy_buffer_to_buffer(array.buffer(), array.offset(), &staging, 0, size);
     gpu.queue.submit([encoder.finish()]);
     staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     gpu.device
@@ -81,16 +81,23 @@ fn a_reshaped_mesh_is_what_a_fresh_extract_would_draw() {
     let cpu = RenderMeshCpu::extract(&before);
     let viewport =
         kreate_render::Viewport::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64);
-    let mesh =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let mut mesh = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &cpu,
+        glam::Vec4::ONE,
+    );
     let deformer = Deformer::new(&gpu.device);
     let mut reshape = Reshape::new(&gpu.device, &deformer, &mesh, &cpu).expect("a mesh");
 
     assert!(
-        !reshape.write(&gpu.queue, &mesh, &after.positions()[..10]),
+        !reshape.write(&gpu.queue, &mut mesh, &after.positions()[..10]),
         "too few positions is refused"
     );
-    assert!(reshape.write(&gpu.queue, &mesh, after.positions()));
+    assert!(reshape.write(&gpu.queue, &mut mesh, after.positions()));
+    assert_eq!(mesh.bounds, after.bounds(), "its box goes with it");
+    assert_ne!(mesh.bounds, before.bounds());
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });

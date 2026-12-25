@@ -145,9 +145,23 @@ fn save_document(
     manifest: &Manifest,
     unknown: &[UnknownEntry],
 ) -> Result<(), String> {
-    let bytes = container::write(document, manifest, unknown)
-        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    std::fs::write(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    let told = |e: &dyn std::fmt::Display| format!("cannot write {}: {e}", path.display());
+    // Beside it and then in its place: a disk that fills up on the way costs the
+    // new file and not the one there was.
+    let part = path.with_extension(format!("kreate.tmp{}", std::process::id()));
+    let written = std::fs::File::create(&part)
+        .map_err(|e| told(&e))
+        .and_then(|file| {
+            container::write_to(std::io::BufWriter::new(file), document, manifest, unknown)
+                .map_err(|e| told(&e))
+        })
+        .and_then(|out| out.into_inner().map_err(|e| told(&e)))
+        .and_then(|file| file.sync_all().map_err(|e| told(&e)))
+        .and_then(|()| std::fs::rename(&part, path).map_err(|e| told(&e)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    written
 }
 
 /// Reads an OBJ or an STL as a document. Neither declares units or

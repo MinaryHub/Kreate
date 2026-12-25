@@ -25,13 +25,15 @@
 // be carrying lights, materials and a camera, and a binding saved there is a
 // binding not spent.
 //
-// # Why the energy terms are computed and not folded away
+// # In two halves
 //
-// It is tempting to hoist the compensation and the diffuse coupling out of the
-// per-light loop, since they depend only on the surface and the view. That is
-// correct and this file does not do it: the mirror has to stay readable against
-// the Rust, and the forward pass can hoist them itself once there is one to
-// measure.
+// Most of the BRDF depends on the surface and the view and not on the light:
+// the compensation, half of the diffuse coupling, the varnish's and the
+// sheen's shares. `brdf_seen` works that half out once, `brdf_toward` answers
+// for a light with it, and `brdf_evaluate` is one after the other — what the
+// device test holds against the Rust, which stays in one piece to be read.
+// Worked out again for every light it was fourteen reads of the tables where
+// four do.
 
 const ALBEDO_LUT: u32 = 32u;
 const DIELECTRIC_F0: f32 = 0.04;
@@ -138,6 +140,11 @@ fn dielectric_f0(ior: f32, specular: f32) -> f32 {
 struct Response {
     diffuse: vec3<f32>,
     specular: vec3<f32>,
+    /// How many of the surface's facets, and of its varnish's, face so as to
+    /// mirror the one direction into the other: the distribution on its own,
+    /// which the path tracer's chance of picking a direction is made of.
+    facets: f32,
+    coat_facets: f32,
 }
 
 fn surface_f0(s: Surface) -> vec3<f32> {
@@ -423,75 +430,175 @@ fn eon_albedo_g(c: f32) -> f32 {
     return 0.05710853 * c + 0.49188187 * c2 - 0.33218144 * c2 * c + 0.07144300 * c2 * c2;
 }
 
+/// A surface seen from one side: what the BRDF asks of the surface and the
+/// view, whatever way the light comes from. See `brdf_seen`.
+struct Seen {
+    normal: vec3<f32>,
+    view: vec3<f32>,
+    /// `n·v`: zero or less for a surface seen from behind, which answers
+    /// nothing.
+    facing: f32,
+    /// The same, clamped to what the lobes divide by.
+    nov: f32,
+    alpha: f32,
+    /// What the tables are read at: see `surface_lobe_roughness`.
+    roughness: f32,
+    f0: vec3<f32>,
+    compensation: vec3<f32>,
+    /// What the specular lobe leaves the diffuse one, the light's own share
+    /// aside: `(1 − E(v)) / (1 − the average)`.
+    left: vec3<f32>,
+    albedo: vec3<f32>,
+    diffuse_roughness: f32,
+    stretch: Stretch,
+    iridescence: f32,
+    iridescence_ior: f32,
+    iridescence_thickness: f32,
+    sheen: f32,
+    sheen_color: vec3<f32>,
+    sheen_roughness: f32,
+    sheen_left: f32,
+    coat: f32,
+    coat_alpha: f32,
+    coat_roughness: f32,
+    coat_f0: f32,
+    coat_compensation: f32,
+    coat_left: f32,
+    coat_tint: vec3<f32>,
+}
+
+/// The half of the BRDF that every light shares.
+fn brdf_seen(s: Surface, n: vec3<f32>, v: vec3<f32>) -> Seen {
+    var q: Seen;
+    q.normal = n;
+    q.view = v;
+    q.facing = dot(n, v);
+    // Clamped rather than trusted: an interpolated normal on a coarse mesh can
+    // face slightly away from a viewer who can see the triangle, and the
+    // grazing terms divide by these.
+    q.nov = clamp(q.facing, 1e-4, 1.0);
+    q.alpha = surface_alpha(s);
+    q.roughness = surface_lobe_roughness(s);
+    q.f0 = surface_f0(s);
+
+    // The compensation and the share are one read of the table: see
+    // `energy_compensation` and `specular_share`.
+    let ab = dfg_lookup(q.nov, q.roughness);
+    let e = clamp(ab.x + ab.y, 1e-2, 1.0);
+    q.compensation = vec3<f32>(1.0) + q.f0 * (1.0 / e - 1.0);
+    let share_v = clamp(
+        (q.f0 * ab.x + vec3<f32>(ab.y)) * q.compensation,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    let avg_ab = dfg_average(q.roughness);
+    let avg = clamp(q.f0 * avg_ab.x + vec3<f32>(avg_ab.y), vec3<f32>(0.0), vec3<f32>(0.99));
+    q.left = (vec3<f32>(1.0) - share_v) / (vec3<f32>(1.0) - avg);
+    q.albedo = surface_diffuse_albedo(s);
+    q.diffuse_roughness = clamp(s.diffuse_roughness, 0.0, 1.0);
+
+    q.stretch = stretch(s, n, q.alpha);
+
+    q.iridescence = 0.0;
+    q.iridescence_ior = max(s.iridescence_ior, 1.0);
+    q.iridescence_thickness = max(s.iridescence_thickness, 0.0);
+    if s.iridescence_thickness > 0.0 {
+        q.iridescence = clamp(s.iridescence, 0.0, 1.0);
+    }
+
+    // The sheen over the surface, under any varnish: see `brdf::evaluate`.
+    q.sheen = sheen_weight(s);
+    q.sheen_color = clamp(s.sheen_color, vec3<f32>(0.0), vec3<f32>(1.0));
+    q.sheen_roughness = s.sheen_roughness;
+    q.sheen_left = 1.0;
+    if q.sheen > 0.0 {
+        q.sheen_left = (1.0 - q.sheen * sheen_lookup(q.nov, q.sheen_roughness))
+            / max(1.0 - q.sheen * sheen_average(q.sheen_roughness), 1e-3);
+    }
+
+    // The varnish, and what it leaves the surface below: see `brdf::evaluate`.
+    q.coat = clamp(s.coat, 0.0, 1.0);
+    q.coat_roughness = clamp(s.coat_roughness, MIN_ROUGHNESS, 1.0);
+    q.coat_alpha = q.coat_roughness * q.coat_roughness;
+    q.coat_f0 = dielectric_f0(s.coat_ior, 1.0);
+    q.coat_compensation = 1.0;
+    q.coat_left = 1.0;
+    q.coat_tint = vec3<f32>(1.0);
+    if q.coat > 0.0 {
+        let cf0 = vec3<f32>(q.coat_f0);
+        q.coat_compensation = energy_compensation(cf0, q.nov, q.coat_roughness).x;
+        let e_v = specular_share(cf0, q.nov, q.coat_roughness).x;
+        let cab = dfg_average(q.coat_roughness);
+        let e_avg = clamp(q.coat_f0 * cab.x + cab.y, 0.0, 0.99);
+        q.coat_left = (1.0 - q.coat * e_v) / (1.0 - q.coat * e_avg);
+        q.coat_tint = mix(vec3<f32>(1.0), clamp(s.coat_tint, vec3<f32>(0.0), vec3<f32>(1.0)), q.coat);
+    }
+    return q;
+}
+
 /// The BRDF, per steradian, for one light direction.
 ///
 /// No cosine term and no illuminance: those belong to the caller, which is what
 /// makes the energy claims integrable and therefore checkable.
-fn brdf_evaluate(s: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> Response {
+fn brdf_toward(q: Seen, l: vec3<f32>) -> Response {
     var out: Response;
     out.diffuse = vec3<f32>(0.0);
     out.specular = vec3<f32>(0.0);
+    out.facets = 0.0;
+    out.coat_facets = 0.0;
 
-    let nol_raw = dot(n, l);
-    let nov_raw = dot(n, v);
-    if nol_raw <= 0.0 || nov_raw <= 0.0 {
+    let nol_raw = dot(q.normal, l);
+    if nol_raw <= 0.0 || q.facing <= 0.0 {
         return out;
     }
-    // Clamped rather than trusted: an interpolated normal on a coarse mesh can
-    // face slightly away from a viewer who can see the triangle, and the
-    // grazing terms divide by these.
     let nol = min(nol_raw, 1.0);
-    let nov = clamp(nov_raw, 1e-4, 1.0);
+    let nov = q.nov;
 
     // Plain `normalize`, and the early return above is what makes it safe:
     // `v + l` vanishes only when `l = -v`, which forces `n·l = -(n·v)`, so the
     // two cannot both be positive. A falsification sweep proved the guard that
     // used to be here was dead. This line therefore depends on that return —
     // relaxing it to shade a two-sided surface brings the NaN back.
-    let h = normalize(v + l);
-    let noh = clamp(dot(n, h), 0.0, 1.0);
-    let voh = clamp(dot(v, h), 0.0, 1.0);
+    let h = normalize(q.view + l);
+    let noh = clamp(dot(q.normal, h), 0.0, 1.0);
+    let voh = clamp(dot(q.view, h), 0.0, 1.0);
 
-    let alpha = surface_alpha(s);
-    let roughness = surface_lobe_roughness(s);
-    let f0 = surface_f0(s);
-    var f = fresnel(f0, voh);
-    let irid = clamp(s.iridescence, 0.0, 1.0);
-    if irid > 0.0 && s.iridescence_thickness > 0.0 {
+    var f = fresnel(q.f0, voh);
+    if q.iridescence > 0.0 {
         let f_irid = eval_iridescence(
             1.0,
-            max(s.iridescence_ior, 1.0),
+            q.iridescence_ior,
             voh,
-            max(s.iridescence_thickness, 0.0),
-            f0,
+            q.iridescence_thickness,
+            q.f0,
         );
-        f = mix(f, f_irid, irid);
+        f = mix(f, f_irid, q.iridescence);
     }
-    var d = distribution(noh, alpha);
-    var vis = visibility(nov, nol, alpha);
-    let st = stretch(s, n, alpha);
-    if st.on {
+    var d = 0.0;
+    var vis = 0.0;
+    if q.stretch.on {
+        let st = q.stretch;
         d = distribution_stretched(dot(st.along, h), dot(st.across, h), noh, st.at, st.ab);
         vis = visibility_stretched(
-            dot(st.along, v), dot(st.across, v), nov,
+            dot(st.along, q.view), dot(st.across, q.view), nov,
             dot(st.along, l), dot(st.across, l), nol,
             st.at, st.ab,
         );
+    } else {
+        d = distribution(noh, q.alpha);
+        vis = visibility(nov, nol, q.alpha);
     }
-
-    out.specular = d * vis * f * energy_compensation(f0, nov, roughness);
+    out.facets = d;
+    out.specular = d * vis * f * q.compensation;
 
     // Kelemen–Szirmay-Kalos: symmetric in the two directions, so the BRDF stays
     // reciprocal, and its hemispherical integral is exactly the energy the
     // specular lobe left.
-    let share_v = specular_share(f0, nov, roughness);
-    let share_l = specular_share(f0, nol, roughness);
-    let avg_ab = dfg_average(roughness);
-    let avg = clamp(f0 * avg_ab.x + vec3<f32>(avg_ab.y), vec3<f32>(0.0), vec3<f32>(0.99));
-    let albedo = surface_diffuse_albedo(s);
-    let diff_r = clamp(s.diffuse_roughness, 0.0, 1.0);
+    let left = q.left * (vec3<f32>(1.0) - specular_share(q.f0, nol, q.roughness));
+    let albedo = q.albedo;
+    let diff_r = q.diffuse_roughness;
     if diff_r > 0.0 {
-        let s_dot = dot(l, v) - nol * nov;
+        let s_dot = dot(l, q.view) - nol * nov;
         let t_fac = select(1.0, max(nol, nov), s_dot > 0.0);
         let a_eon = 1.0 / (PI + (PI * 0.5 - 2.0 / 3.0) * diff_r);
         let f_ss = a_eon * (1.0 + diff_r * (s_dot / max(t_fac, 1e-4)));
@@ -500,48 +607,36 @@ fn brdf_evaluate(s: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> Respon
         let e_avg = clamp(PI * a_eon * (1.0 + diff_r * 0.1720605), 0.0, 0.9999);
         let ms_geom = INV_PI * (1.0 - e_v) * (1.0 - e_l) / max(1.0 - e_avg, 1e-4);
         let rho_ms = albedo * albedo * e_avg / max(vec3<f32>(1.0) - albedo * (1.0 - e_avg), vec3<f32>(1e-4));
-        let f_eon = albedo * f_ss + rho_ms * ms_geom;
-        out.diffuse = f_eon * (vec3<f32>(1.0) - share_v) * (vec3<f32>(1.0) - share_l)
-            / (vec3<f32>(1.0) - avg);
+        out.diffuse = (albedo * f_ss + rho_ms * ms_geom) * left;
     } else {
-        out.diffuse = albedo * INV_PI
-            * (vec3<f32>(1.0) - share_v) * (vec3<f32>(1.0) - share_l)
-            / (vec3<f32>(1.0) - avg);
+        out.diffuse = albedo * INV_PI * left;
     }
 
-    // The sheen over the surface, under any varnish: see `brdf::evaluate`.
-    let sw = sheen_weight(s);
-    if sw > 0.0 {
-        let r = s.sheen_roughness;
-        let below = (1.0 - sw * sheen_lookup(nov, r)) * (1.0 - sw * sheen_lookup(nol, r))
-            / max(1.0 - sw * sheen_average(r), 1e-3);
-        let lobe = sheen_distribution(noh, sheen_alpha(r)) * sheen_visibility(nov, nol);
+    if q.sheen > 0.0 {
+        let below = q.sheen_left * (1.0 - q.sheen * sheen_lookup(nol, q.sheen_roughness));
+        let lobe = sheen_distribution(noh, sheen_alpha(q.sheen_roughness)) * sheen_visibility(nov, nol);
         out.diffuse *= below;
-        out.specular = out.specular * below + clamp(s.sheen_color, vec3<f32>(0.0), vec3<f32>(1.0)) * lobe;
+        out.specular = out.specular * below + q.sheen_color * lobe;
     }
 
-    // The varnish, and what it leaves the surface below: see `brdf::evaluate`.
-    let coat = clamp(s.coat, 0.0, 1.0);
-    if coat > 0.0 {
-        let coat_roughness = clamp(s.coat_roughness, MIN_ROUGHNESS, 1.0);
-        let coat_alpha = coat_roughness * coat_roughness;
-        let cf0_scalar = dielectric_f0(s.coat_ior, 1.0);
-        let cf0 = vec3<f32>(cf0_scalar);
-        let cf = fresnel(cf0, voh);
-        let cd = distribution(noh, coat_alpha);
-        let cv = visibility(nov, nol, coat_alpha);
-        let cc = energy_compensation(cf0, nov, coat_roughness);
-        let e_v = specular_share(cf0, nov, coat_roughness).x;
-        let e_l = specular_share(cf0, nol, coat_roughness).x;
-        let cab = dfg_average(coat_roughness);
-        let e_avg = clamp(cf0_scalar * cab.x + cab.y, 0.0, 0.99);
-        let below = (1.0 - coat * e_v) * (1.0 - coat * e_l) / (1.0 - coat * e_avg);
-        let tint = mix(vec3<f32>(1.0), clamp(s.coat_tint, vec3<f32>(0.0), vec3<f32>(1.0)), coat);
-        out.diffuse *= below * tint;
-        out.specular = out.specular * below * tint + coat * cd * cv * cf * cc;
+    if q.coat > 0.0 {
+        let cf0 = vec3<f32>(q.coat_f0);
+        let cd = distribution(noh, q.coat_alpha);
+        let cv = visibility(nov, nol, q.coat_alpha);
+        let e_l = specular_share(cf0, nol, q.coat_roughness).x;
+        let below = q.coat_left * (1.0 - q.coat * e_l) * q.coat_tint;
+        out.coat_facets = cd;
+        out.diffuse *= below;
+        out.specular = out.specular * below
+            + q.coat * cd * cv * fresnel(cf0, voh) * q.coat_compensation;
     }
 
     return out;
+}
+
+/// The BRDF for one light on its own: the two halves, one after the other.
+fn brdf_evaluate(s: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> Response {
+    return brdf_toward(brdf_seen(s, n, v), l);
 }
 
 /// What a fragment adds for one light.
@@ -550,19 +645,17 @@ fn brdf_evaluate(s: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> Respon
 /// arriving perpendicular to the light — so the `NoL` here is the projection
 /// onto the surface and nothing else applies it.
 fn brdf_shade(
-    s: Surface,
-    n: vec3<f32>,
-    v: vec3<f32>,
+    q: Seen,
     l: vec3<f32>,
     illuminance: vec3<f32>,
     diffuse_on: bool,
     specular_on: bool,
 ) -> vec3<f32> {
-    let nol = max(dot(n, l), 0.0);
+    let nol = max(dot(q.normal, l), 0.0);
     if nol <= 0.0 {
         return vec3<f32>(0.0);
     }
-    let r = brdf_evaluate(s, n, v, l);
+    let r = brdf_toward(q, l);
     var f = vec3<f32>(0.0);
     if diffuse_on {
         f += r.diffuse;

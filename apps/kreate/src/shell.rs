@@ -189,6 +189,8 @@ pub struct ShellState {
     /// beside it.
     pub viewport_only: bool,
     pub chat_busy: bool,
+    /// What the assistant is at while it answers, and what waits for that.
+    pub chat_work: kreate_ui::chat::ChatWork,
     /// The assistant's changes wait for a yes: each script it runs is tried,
     /// shown here as what it would change, and run only when applied.
     pub chat_approve: bool,
@@ -242,9 +244,8 @@ pub struct ShellState {
     pub welcome_open: bool,
     /// The last render, shown in its own window until closed.
     pub render_result: Option<RenderResultView>,
-    /// A render under way: what it is doing, and how far through it is, zero
-    /// to one. Set by the application each frame of the render.
-    pub render_progress: Option<(String, f32)>,
+    /// A render under way. Set by the application as it hears of it.
+    pub render_progress: Option<RenderProgress>,
     /// Which material slot the Material tab is editing.
     ///
     /// **Interface state, not document state.** Blender keeps this on the
@@ -596,6 +597,9 @@ pub struct ShellState {
     /// Whether the 3D cursor is drawn. Hidden, it still places new objects
     /// and parts and still turns things as the pivot.
     pub show_cursor: bool,
+    /// Where the active object or bone goes over the scene's frames: see
+    /// [`crate::motion`].
+    pub show_motion_path: bool,
     /// Objects being chosen by clicking them in the viewport, when they are.
     pub object_pick: Option<ObjectPick>,
     /// The history's step names and how many are applied, for the Undo
@@ -1159,6 +1163,7 @@ impl Default for ShellState {
             touch: false,
             viewport_only: false,
             chat_busy: false,
+            chat_work: Default::default(),
             chat_approve: false,
             ai_pending: None,
             ai_pending_decision: None,
@@ -1310,6 +1315,7 @@ impl Default for ShellState {
             show_stats: false,
             show_dimensions: true,
             show_cursor: true,
+            show_motion_path: false,
             object_pick: None,
             history_steps: Vec::new(),
             history_at: 0,
@@ -1392,6 +1398,25 @@ impl ShellState {
         }
     }
 
+    /// The light of the program's own that the light menu is set to.
+    pub fn studio(&self) -> crate::scenelights::Studio {
+        use crate::scenelights::Studio;
+        if self.custom_sky {
+            return Studio::Sky(self.sky_params);
+        }
+        if self.studio_pins_active {
+            return Studio::Pinned {
+                base: (!self.studio_solo_dark).then_some(self.studio_preset),
+                pins: self.studio_pins.clone(),
+                yaw: self.hdri_rotation_deg.to_radians(),
+            };
+        }
+        match &self.environment_file {
+            Some(file) => Studio::File(file.clone()),
+            None => Studio::Room(self.studio_preset),
+        }
+    }
+
     /// Whether the panel is listening for a keystroke to bind.
     ///
     /// While it is, the keymap must not act on keys — pressing `E` to bind it
@@ -1419,6 +1444,23 @@ impl ShellState {
     /// are its — and `Escape` closes it rather than doing anything else.
     pub fn overlay_open(&self) -> bool {
         self.palette.open || self.pie.open.is_some() || self.context_menu.at.is_some()
+    }
+
+    /// Whether `Escape` has something to put away here: a dialog, or what is
+    /// being typed. It is not meant for what goes on behind that, then.
+    pub fn takes_escape(&self) -> bool {
+        !self.keymap_enabled()
+            || self.welcome_open
+            || self.shortcuts_open
+            || self.preferences_open
+            || self.sheet.open
+            || self.fits.open
+            || self.update_check.is_some()
+            || self.export_dialog.is_some()
+            || self.render_result.is_some()
+            || self.object_pick.is_some()
+            || self.feature_edit.is_some()
+            || self.fillet_dialog.is_some()
     }
 }
 
@@ -1750,7 +1792,7 @@ pub fn modifier_rows(
 }
 
 /// Which operator writes a given kind's parameters.
-fn setter_for(kind: &ModifierKind) -> &'static str {
+pub fn setter_for(kind: &ModifierKind) -> &'static str {
     match kind {
         ModifierKind::Mirror(_) => "object.modifier_set_mirror",
         ModifierKind::Subdivide(_) => "object.modifier_set_subdivide",
@@ -1767,6 +1809,7 @@ fn setter_for(kind: &ModifierKind) -> &'static str {
         ModifierKind::Decimate(_) => "object.modifier_set_decimate",
         ModifierKind::Shrinkwrap(_) => "object.modifier_set_shrinkwrap",
         ModifierKind::WeightedNormal(_) => "object.modifier_set_weighted_normal",
+        ModifierKind::Openings => "object.modifier_set_openings",
     }
 }
 
@@ -1838,6 +1881,11 @@ pub struct ViewStatus {
     pub orthographic: bool,
     /// Samples the path tracer has summed, zero when it is not tracing.
     pub samples: u32,
+    /// Whether the path tracer is being made ready for the scene, the quick
+    /// view shown meanwhile.
+    pub tracer_preparing: bool,
+    /// Why it could not be made ready.
+    pub tracer_failed: Option<String>,
     /// Which overlays are on, for the menu's check marks.
     pub overlays: Overlays,
     /// Whether the viewport is looking through a scene camera (`Numpad 0`).
@@ -1891,6 +1939,7 @@ pub struct Overlays {
     pub statistics: bool,
     pub dimensions: bool,
     pub cursor: bool,
+    pub motion_path: bool,
     pub ambient_occlusion: bool,
     pub xray: bool,
     pub outline: bool,
@@ -1910,6 +1959,8 @@ impl Default for ViewStatus {
             metered: false,
             orthographic: false,
             samples: 0,
+            tracer_preparing: false,
+            tracer_failed: None,
             overlays: Overlays::default(),
             camera_view: false,
             local_view: false,
@@ -2317,6 +2368,9 @@ struct Labels {
     sculpt_show_all: String,
     sculpt_remesh: String,
     sculpt_quad_remesh: String,
+    pose_copy: String,
+    pose_paste: String,
+    pose_paste_mirrored: String,
     pose_ik_add: String,
     menu_weights: String,
     group_add: String,
@@ -2348,7 +2402,7 @@ struct Labels {
     add_manufacturing: String,
     add_architecture: String,
     /// One per entry of `ADD_ARCHITECTURE`.
-    add_arch: [String; 8],
+    add_arch: [String; ADD_ARCHITECTURE.len()],
     add_text: String,
     add_path3d: String,
     /// The Mechanical menu's names, by their catalogue key.
@@ -2362,6 +2416,8 @@ struct Labels {
     exposure: String,
     exposure_metered: String,
     exposure_manual: String,
+    tracer_preparing: String,
+    tracer_failed: String,
     menu_file: String,
     menu_edit: String,
     menu_help: String,
@@ -2398,6 +2454,7 @@ struct Labels {
     overlay_textures: String,
     overlay_statistics: String,
     overlay_dimensions: String,
+    overlay_motion_path: String,
     overlay_cursor: String,
     overlay_ao: String,
     overlay_xray: String,
@@ -2530,6 +2587,10 @@ struct Labels {
     view_camera_align: String,
     object_drop_floor: String,
     object_place_on: String,
+    menu_look_at: String,
+    look_at_active: String,
+    look_at_cursor: String,
+    set_in_wall: String,
     object_align: String,
     origin_to_bottom: String,
     extrude: String,
@@ -2720,6 +2781,9 @@ impl Labels {
             sculpt_show_all: t("sculpt-show-all"),
             sculpt_remesh: t("sculpt-remesh"),
             sculpt_quad_remesh: t("sculpt-quad-remesh"),
+            pose_copy: t("pose-copy"),
+            pose_paste: t("op-pose-paste"),
+            pose_paste_mirrored: t("pose-paste-mirrored"),
             pose_ik_add: t("op-pose-ik-add"),
             menu_weights: t("menu-weights"),
             group_add: t("op-object-vertex-group-add"),
@@ -2776,6 +2840,8 @@ impl Labels {
             exposure: t("exposure"),
             exposure_metered: t("exposure-metered"),
             exposure_manual: t("exposure-manual"),
+            tracer_preparing: t("tracer-preparing"),
+            tracer_failed: t("tracer-failed"),
             menu_file: t("menu-file"),
             menu_edit: t("menu-edit"),
             menu_help: t("menu-help"),
@@ -2812,6 +2878,7 @@ impl Labels {
             overlay_textures: t("overlay-textures"),
             overlay_statistics: t("overlay-statistics"),
             overlay_dimensions: t("overlay-dimensions"),
+            overlay_motion_path: t("overlay-motion-path"),
             overlay_cursor: t("overlay-cursor"),
             overlay_ao: t("overlay-ao"),
             overlay_xray: t("overlay-xray"),
@@ -2941,6 +3008,10 @@ impl Labels {
             view_camera_align: t("view-camera-align"),
             object_drop_floor: t("object-drop-floor"),
             object_place_on: t("object-place-on"),
+            menu_look_at: t("op-object-look-at"),
+            look_at_active: t("look-at-active"),
+            look_at_cursor: t("look-at-cursor"),
+            set_in_wall: t("op-object-set-in-wall"),
             object_align: t("object-align"),
             origin_to_bottom: t("origin-to-bottom"),
             extrude: t("menu-extrude"),
@@ -6535,7 +6606,17 @@ fn select_nodes(l: &Labels, mode: kreate_ops::operator::Mode, select_mode: u32) 
 /// The Pose menu: putting what was done to the selected bones back.
 fn pose_nodes(l: &Labels) -> Vec<MenuNode> {
     use kreate_reflect::PropertyValue as V;
+    let mut mirrored = PropertyMap::new();
+    mirrored.set("mirrored", V::Bool(true));
     let mut out: Vec<MenuNode> = vec![
+        entry("pose.copy", &l.pose_copy, dispatch("edit.copy")),
+        entry("pose.paste", &l.pose_paste, dispatch("edit.paste")),
+        entry(
+            "pose.paste_mirrored",
+            &l.pose_paste_mirrored,
+            Run::Dispatch("edit.paste", mirrored),
+        ),
+        MenuNode::Separator,
         entry("pose.ik_add", &l.pose_ik_add, op("pose.ik_add", &[])),
         MenuNode::Separator,
     ];
@@ -6689,7 +6770,8 @@ fn add_nodes(l: &Labels) -> Vec<MenuNode> {
 }
 
 /// The Add menu's Architecture group: each element's operator and name key.
-pub const ADD_ARCHITECTURE: [(&str, &str); 8] = [
+pub const ADD_ARCHITECTURE: [(&str, &str); 9] = [
+    ("object.add_room", "menu-add-room"),
     ("object.add_wall", "menu-add-wall"),
     ("object.add_door", "menu-add-door"),
     ("object.add_window", "menu-add-window"),
@@ -7003,6 +7085,9 @@ fn mech_keys() -> Vec<&'static str> {
         "mech-draft",
         "mech-fits",
         "menu-edge-slide",
+        "op-mesh-poke",
+        "op-mesh-triangulate",
+        "op-mesh-tris-to-quads",
         "menu-symmetrize",
     ];
     keys.extend(FITS_KEYS);
@@ -7214,6 +7299,30 @@ fn object_nodes(l: &Labels) -> Vec<MenuNode> {
             )
             .variant("target", V::Text("$active".to_string())),
         ),
+        entry(
+            "object.set_in_wall",
+            &l.set_in_wall,
+            op("object.set_in_wall", &[]),
+        ),
+        // Through `Dispatch`, as a move is: with the record button on, it is
+        // keyed at the frame the timeline is on.
+        MenuNode::Sub(
+            l.menu_look_at.clone(),
+            [
+                ("$active", &l.look_at_active),
+                ("$cursor", &l.look_at_cursor),
+            ]
+            .map(|(target, label)| {
+                let target = V::Text(target.to_string());
+                let mut params = PropertyMap::new();
+                params.set("target", target.clone());
+                let run = Run::Dispatch("object.look_at", params);
+                MenuNode::Entry(
+                    MenuEntry::new("object.look_at", label, run).variant("target", target),
+                )
+            })
+            .into(),
+        ),
         entry("object.align", &l.object_align, op("object.align", &[])),
         entry(
             "object.align_faces",
@@ -7330,6 +7439,11 @@ fn draw_overlays_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
                         "view.toggle_dimensions",
                         l.overlay_dimensions.as_str(),
                         on.dimensions,
+                    ),
+                    (
+                        "view.toggle_motion_path",
+                        l.overlay_motion_path.as_str(),
+                        on.motion_path,
                     ),
                 ],
             ),
@@ -7604,7 +7718,6 @@ fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
                     ui.add_space(10.0);
 
                     let scroll_max_h = (max_body_height - 56.0).max(120.0);
-                    ui.set_max_height(scroll_max_h);
                     egui::ScrollArea::vertical()
                         .id_salt("welcome-scroll")
                         .max_height(scroll_max_h)
@@ -7624,146 +7737,155 @@ fn draw_welcome(ui: &mut Ui, state: &mut ShellState, viewport: egui::Rect) {
                             } else {
                                 avail_w.max(160.0)
                             };
-                            let draw_card = |ui: &mut Ui, idx: usize, head: &str, how: &str| {
-                                egui::Frame::new()
-                                    .fill(theme.base)
-                                    .stroke(egui::Stroke::new(1.0, theme.border))
-                                    .corner_radius(8)
-                                    .inner_margin(egui::Margin::same(10))
-                                    .show(ui, |ui| {
-                                        let inner_w = (card_outer_w - 22.0).max(120.0);
-                                        ui.set_width(inner_w);
-                                        ui.set_min_height(52.0);
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 7.0;
-                                            let (ir, _) = ui.allocate_exact_size(
-                                                egui::vec2(20.0, 20.0),
-                                                egui::Sense::hover(),
+                            let draw_head = |ui: &mut Ui, idx: usize, head: &str| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    let (ir, _) = ui.allocate_exact_size(
+                                        egui::vec2(20.0, 20.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(ir, 5.0, theme.accent_wash);
+                                    let c = ir.center();
+                                    let st = egui::Stroke::new(1.35, theme.accent);
+                                    match idx {
+                                        0 => {
+                                            let pts = [
+                                                c + egui::vec2(0.0, -5.6),
+                                                c + egui::vec2(5.0, -2.8),
+                                                c + egui::vec2(5.0, 2.8),
+                                                c + egui::vec2(0.0, 5.6),
+                                                c + egui::vec2(-5.0, 2.8),
+                                                c + egui::vec2(-5.0, -2.8),
+                                                c + egui::vec2(0.0, -5.6),
+                                            ];
+                                            ui.painter().line(pts.to_vec(), st);
+                                            ui.painter()
+                                                .line_segment([c, c + egui::vec2(5.0, -2.8)], st);
+                                            ui.painter()
+                                                .line_segment([c, c + egui::vec2(-5.0, -2.8)], st);
+                                            ui.painter()
+                                                .line_segment([c, c + egui::vec2(0.0, 5.6)], st);
+                                        }
+                                        1 => {
+                                            let r = egui::Rect::from_center_size(
+                                                c + egui::vec2(-0.5, -0.5),
+                                                egui::vec2(9.0, 9.0),
                                             );
-                                            ui.painter().rect_filled(ir, 5.0, theme.accent_wash);
-                                            let c = ir.center();
-                                            let st = egui::Stroke::new(1.35, theme.accent);
-                                            match idx {
-                                                0 => {
-                                                    let pts = [
-                                                        c + egui::vec2(0.0, -5.6),
-                                                        c + egui::vec2(5.0, -2.8),
-                                                        c + egui::vec2(5.0, 2.8),
-                                                        c + egui::vec2(0.0, 5.6),
-                                                        c + egui::vec2(-5.0, 2.8),
-                                                        c + egui::vec2(-5.0, -2.8),
-                                                        c + egui::vec2(0.0, -5.6),
-                                                    ];
-                                                    ui.painter().line(pts.to_vec(), st);
-                                                    ui.painter().line_segment(
-                                                        [c, c + egui::vec2(5.0, -2.8)],
-                                                        st,
-                                                    );
-                                                    ui.painter().line_segment(
-                                                        [c, c + egui::vec2(-5.0, -2.8)],
-                                                        st,
-                                                    );
-                                                    ui.painter().line_segment(
-                                                        [c, c + egui::vec2(0.0, 5.6)],
-                                                        st,
-                                                    );
-                                                }
-                                                1 => {
-                                                    let r = egui::Rect::from_center_size(
-                                                        c + egui::vec2(-0.5, -0.5),
-                                                        egui::vec2(9.0, 9.0),
-                                                    );
-                                                    ui.painter().rect_stroke(
-                                                        r,
-                                                        1.5,
-                                                        st,
-                                                        egui::StrokeKind::Middle,
-                                                    );
-                                                    ui.painter().circle_stroke(r.center(), 2.1, st);
-                                                    ui.painter().line_segment(
-                                                        [
-                                                            c + egui::vec2(-5.0, 5.8),
-                                                            c + egui::vec2(5.0, 5.8),
-                                                        ],
-                                                        egui::Stroke::new(1.1, theme.accent),
-                                                    );
-                                                }
-                                                2 => {
-                                                    ui.painter().circle_stroke(c, 4.8, st);
-                                                    ui.painter().circle_filled(
-                                                        c + egui::vec2(-1.6, -1.6),
-                                                        1.4,
-                                                        theme.accent,
-                                                    );
-                                                    ui.painter().line_segment(
-                                                        [
-                                                            c + egui::vec2(4.0, -4.0),
-                                                            c + egui::vec2(5.8, -5.8),
-                                                        ],
-                                                        st,
-                                                    );
-                                                    ui.painter().line_segment(
-                                                        [
-                                                            c + egui::vec2(5.4, 0.0),
-                                                            c + egui::vec2(7.0, 0.0),
-                                                        ],
-                                                        st,
-                                                    );
-                                                }
-                                                _ => {
-                                                    ui.painter().add(egui::Shape::convex_polygon(
-                                                        vec![
-                                                            c + egui::vec2(0.0, -5.8),
-                                                            c + egui::vec2(1.7, 0.0),
-                                                            c + egui::vec2(0.0, 5.8),
-                                                            c + egui::vec2(-1.7, 0.0),
-                                                        ],
-                                                        theme.accent,
-                                                        egui::Stroke::NONE,
-                                                    ));
-                                                    ui.painter().add(egui::Shape::convex_polygon(
-                                                        vec![
-                                                            c + egui::vec2(-5.8, 0.0),
-                                                            c + egui::vec2(0.0, -1.7),
-                                                            c + egui::vec2(5.8, 0.0),
-                                                            c + egui::vec2(0.0, 1.7),
-                                                        ],
-                                                        theme.accent,
-                                                        egui::Stroke::NONE,
-                                                    ));
-                                                }
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(t(head))
-                                                    .strong()
-                                                    .color(theme.text),
+                                            ui.painter().rect_stroke(
+                                                r,
+                                                1.5,
+                                                st,
+                                                egui::StrokeKind::Middle,
                                             );
-                                        });
-                                        ui.add_space(4.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(t(how))
-                                                    .small()
-                                                    .color(theme.text_dim),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
+                                            ui.painter().circle_stroke(r.center(), 2.1, st);
+                                            ui.painter().line_segment(
+                                                [
+                                                    c + egui::vec2(-5.0, 5.8),
+                                                    c + egui::vec2(5.0, 5.8),
+                                                ],
+                                                egui::Stroke::new(1.1, theme.accent),
+                                            );
+                                        }
+                                        2 => {
+                                            ui.painter().circle_stroke(c, 4.8, st);
+                                            ui.painter().circle_filled(
+                                                c + egui::vec2(-1.6, -1.6),
+                                                1.4,
+                                                theme.accent,
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    c + egui::vec2(4.0, -4.0),
+                                                    c + egui::vec2(5.8, -5.8),
+                                                ],
+                                                st,
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    c + egui::vec2(5.4, 0.0),
+                                                    c + egui::vec2(7.0, 0.0),
+                                                ],
+                                                st,
+                                            );
+                                        }
+                                        _ => {
+                                            ui.painter().add(egui::Shape::convex_polygon(
+                                                vec![
+                                                    c + egui::vec2(0.0, -5.8),
+                                                    c + egui::vec2(1.7, 0.0),
+                                                    c + egui::vec2(0.0, 5.8),
+                                                    c + egui::vec2(-1.7, 0.0),
+                                                ],
+                                                theme.accent,
+                                                egui::Stroke::NONE,
+                                            ));
+                                            ui.painter().add(egui::Shape::convex_polygon(
+                                                vec![
+                                                    c + egui::vec2(-5.8, 0.0),
+                                                    c + egui::vec2(0.0, -1.7),
+                                                    c + egui::vec2(5.8, 0.0),
+                                                    c + egui::vec2(0.0, 1.7),
+                                                ],
+                                                theme.accent,
+                                                egui::Stroke::NONE,
+                                            ));
+                                        }
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(t(head)).strong().color(theme.text),
+                                    );
+                                });
                             };
+                            let inner_w = (card_outer_w - 22.0).max(120.0);
+                            // Two beside each other are as high as the longer
+                            // of what they say.
+                            let height = |ui: &Ui, how: &str| {
+                                let font = egui::TextStyle::Small.resolve(ui.style());
+                                let laid = ui
+                                    .fonts_mut(|f| f.layout(t(how), font, theme.text_dim, inner_w));
+                                laid.size().y
+                            };
+                            let draw_card =
+                                |ui: &mut Ui, idx: usize, head: &str, how: &str, high: f32| {
+                                    let frame = egui::Frame::new()
+                                        .fill(theme.base)
+                                        .stroke(egui::Stroke::new(1.0, theme.border))
+                                        .corner_radius(8)
+                                        .inner_margin(egui::Margin::same(10));
+                                    // Its own way down: a frame goes on the way
+                                    // what it stands in does, which is sideways.
+                                    let inside = |ui: &mut Ui| {
+                                        ui.set_width(inner_w);
+                                        draw_head(ui, idx, head);
+                                        ui.add_space(4.0);
+                                        let size = egui::vec2(inner_w, high);
+                                        ui.allocate_ui(size, |ui| {
+                                            ui.set_min_size(size);
+                                            let how = egui::RichText::new(t(how))
+                                                .small()
+                                                .color(theme.text_dim);
+                                            ui.add(egui::Label::new(how).wrap());
+                                        });
+                                    };
+                                    frame.show(ui, |ui| ui.vertical(inside));
+                                };
 
                             if cols == 2 {
                                 for pair in items.chunks(2) {
+                                    let high = pair
+                                        .iter()
+                                        .fold(0.0, |high, item| height(ui, item.2).max(high));
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = gap;
                                         for &(idx, head, how) in pair {
-                                            draw_card(ui, idx, head, how);
+                                            draw_card(ui, idx, head, how, high);
                                         }
                                     });
                                     ui.add_space(gap);
                                 }
                             } else {
                                 for (idx, head, how) in items {
-                                    draw_card(ui, idx, head, how);
+                                    draw_card(ui, idx, head, how, height(ui, how));
                                     ui.add_space(gap);
                                 }
                             }
@@ -8833,7 +8955,9 @@ fn draw_view_info(
 fn draw_arch_panel(
     ui: &mut Ui,
     state: &mut ShellState,
+    doc: &Document,
     registry: &OperatorRegistry,
+    id: ObjectId,
     object: &kreate_scene::document::Object,
 ) {
     let Some(line) = &object.generator else {
@@ -8859,8 +8983,9 @@ fn draw_arch_panel(
             info.id,
             info.schema,
             &mut params,
-            |name| name != "location" && name != "rotation",
+            |name| !matches!(name, "location" | "rotation" | "in_wall"),
         );
+        draw_quantities(ui, state, doc, id);
     });
     if changed {
         let mut p = PropertyMap::new();
@@ -8871,6 +8996,44 @@ fn draw_arch_panel(
         let dragging = ui.ctx().input(|i| i.pointer.any_down());
         send_edit(state, "object.arch_set", p, dragging);
     }
+}
+
+/// What a room or a wall comes to: the floor to cover, the walls to paint,
+/// the skirting to cut.
+fn draw_quantities(ui: &mut Ui, state: &ShellState, doc: &Document, id: ObjectId) {
+    use kreate_reflect::{format_area, format_length, format_volume};
+    let Some(q) = kreate_ops::ops::walls::quantities(doc, id) else {
+        return;
+    };
+    ui.separator();
+    let rows = [
+        ("quantity-floor", q.floor.map(format_area)),
+        ("quantity-volume", q.volume.map(format_volume)),
+        (
+            if q.floor.is_some() {
+                "quantity-perimeter"
+            } else {
+                "quantity-length"
+            },
+            Some(format_length(q.run)),
+        ),
+        ("quantity-wall", Some(format_area(q.wall))),
+        (
+            "quantity-openings",
+            (q.openings > 0.0).then(|| format_area(q.openings)),
+        ),
+    ];
+    egui::Grid::new("arch-quantities")
+        .num_columns(2)
+        .show(ui, |ui| {
+            for (key, value) in rows {
+                let Some(value) = value else { continue };
+                ui.label(state.catalog.get(key));
+                // i18n-exempt: measured values
+                ui.label(value);
+                ui.end_row();
+            }
+        });
 }
 
 fn draw_physical_panel(
@@ -10327,10 +10490,9 @@ pub struct RenderResultView {
     pub fps: f64,
     /// Frames being played in the window.
     pub player: Option<crate::playback::Player>,
-    /// Scene-linear Multi-AOV passes for live AOV switching & HDR grading.
-    pub passes: Option<kreate_render::viewport::RenderPasses>,
-    /// Per-pixel object IDs (+1, 0 = sky) for CryptoObject visualization & hover readout.
-    pub object_ids: Option<Vec<u32>>,
+    /// Scene-linear Multi-AOV passes for live AOV switching & HDR grading, and
+    /// the names of what is seen in them.
+    pub passes: Option<std::sync::Arc<crate::stills::Passes>>,
     /// Active AOV displayed in the viewer.
     pub aov: RenderAov,
     /// Post-render exposure offset in stops (`-6.0..=+6.0`).
@@ -10373,138 +10535,162 @@ impl RenderResultView {
 
     /// Re-rasterizes the selected AOV with live post-EV and ViewTransform into `self.texture`.
     fn rebuild_display_texture(&mut self, ctx: &egui::Context) {
-        let Some(p) = &self.passes else {
-            self.display_dirty = false;
+        use egui::Color32;
+        use rayon::prelude::*;
+        self.display_dirty = false;
+        let Some(passes) = &self.passes else {
             return;
         };
-        let n = (p.width as usize) * (p.height as usize);
-        if n == 0 || p.combined.len() != n {
-            self.display_dirty = false;
-            return;
-        }
+        let p = &passes.layers;
         let vt = kreate_math::DisplayTransform {
             view: self.view_transform,
             exposure: self.exposure_offset,
         };
-        let mut rgba = Vec::with_capacity(n * 4);
-        match self.aov {
-            RenderAov::Combined => {
-                for c in &p.combined {
-                    let s = vt
-                        .apply(kreate_math::SceneRgb::new(c[0], c[1], c[2]))
-                        .encode();
-                    rgba.extend([s.r, s.g, s.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
-                    rgba.push((c[3].clamp(0.0, 1.0) * 255.0).round() as u8);
-                }
-            }
-            RenderAov::Diffuse | RenderAov::Specular | RenderAov::Emission => {
-                let buf = match self.aov {
-                    RenderAov::Diffuse => &p.diffuse,
-                    RenderAov::Specular => &p.specular,
-                    _ => &p.emission,
-                };
-                for c in buf {
-                    let s = vt
-                        .apply(kreate_math::SceneRgb::new(c[0], c[1], c[2]))
-                        .encode();
-                    rgba.extend([s.r, s.g, s.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
-                    rgba.push(255);
-                }
-            }
-            RenderAov::Albedo => {
-                for c in &p.albedo {
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let seen = |c: [f32; 3]| {
+            let s = vt
+                .apply(kreate_math::SceneRgb::new(c[0], c[1], c[2]))
+                .encode();
+            [s.r, s.g, s.b].map(byte)
+        };
+        let solid = |[r, g, b]: [u8; 3]| Color32::from_rgb(r, g, b);
+        let light = |pass: &[[f32; 3]]| -> Vec<Color32> {
+            pass.par_iter().map(|c| solid(seen(*c))).collect()
+        };
+        let who = |ids: &[u32]| -> Vec<Color32> {
+            ids.par_iter()
+                .map(|id| solid(id_preview_rgb(*id)))
+                .collect()
+        };
+        let pixels: Vec<Color32> = match self.aov {
+            RenderAov::Combined => p
+                .combined
+                .par_iter()
+                .map(|&[r, g, b, a]| {
+                    // Of what covers a pixel in part, the light is that part's.
+                    let whole = 1.0 / a.max(1e-4);
+                    let [r, g, b] = seen([r * whole, g * whole, b * whole]);
+                    Color32::from_rgba_unmultiplied(r, g, b, byte(a))
+                })
+                .collect(),
+            RenderAov::Diffuse => light(&p.diffuse),
+            RenderAov::Specular => light(&p.specular),
+            RenderAov::Emission => light(&p.emission),
+            RenderAov::Albedo => p
+                .albedo
+                .par_iter()
+                .map(|c| {
                     let s = kreate_math::DisplayRgb::new(c[0], c[1], c[2]).encode();
-                    rgba.extend([s.r, s.g, s.b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
-                    rgba.push(255);
-                }
-            }
-            RenderAov::Normal => {
-                for nrm in &p.normal {
-                    rgba.push(((nrm[0] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
-                    rgba.push(((nrm[1] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
-                    rgba.push(((nrm[2] * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8);
-                    rgba.push(255);
-                }
-            }
+                    solid([s.r, s.g, s.b].map(byte))
+                })
+                .collect(),
+            RenderAov::Normal => p
+                .normal
+                .par_iter()
+                .map(|n| solid(n.map(|v| byte(v * 0.5 + 0.5))))
+                .collect(),
             RenderAov::Depth => {
-                let mut d_min = f32::INFINITY;
-                let mut d_max = 0.0f32;
-                for &d in &p.depth {
-                    if d < 1e9 && d.is_finite() {
-                        d_min = d_min.min(d);
-                        d_max = d_max.max(d);
-                    }
-                }
-                let span = (d_max - d_min).max(1e-3);
-                for &d in &p.depth {
-                    let v = if d < 1e9 && d.is_finite() {
-                        1.0 - ((d - d_min) / span).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let b = (v * 255.0).round() as u8;
-                    rgba.extend([b, b, b, 255]);
-                }
+                let there = |d: &f32| d.is_finite() && *d < 1e9;
+                let (near, far) = p
+                    .depth
+                    .par_iter()
+                    .copied()
+                    .filter(there)
+                    .map(|d| (d, d))
+                    .reduce(|| (f32::INFINITY, 0.0), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+                let span = (far - near).max(1e-3);
+                p.depth
+                    .par_iter()
+                    .map(|d| match there(d) {
+                        true => solid([byte(1.0 - (d - near) / span); 3]),
+                        false => Color32::BLACK,
+                    })
+                    .collect()
             }
-            RenderAov::CryptoObject => {
-                for i in 0..n {
-                    let id = self
-                        .object_ids
-                        .as_ref()
-                        .and_then(|v| v.get(i).copied())
-                        .unwrap_or(0);
-                    let rgb = id_preview_rgb(id);
-                    rgba.extend([rgb[0], rgb[1], rgb[2], 255]);
-                }
-            }
-            RenderAov::CryptoMaterial => {
-                for &id in &p.material_ids {
-                    let rgb = id_preview_rgb(id);
-                    rgba.extend([rgb[0], rgb[1], rgb[2], 255]);
-                }
-            }
+            RenderAov::CryptoObject => who(&p.mesh_ids),
+            RenderAov::CryptoMaterial => who(&p.material_ids),
+        };
+        let size = [p.width as usize, p.height as usize];
+        // A pass the picture has not got.
+        if pixels.is_empty() || pixels.len() != size[0] * size[1] {
+            return;
         }
-        let img =
-            egui::ColorImage::from_rgba_unmultiplied([p.width as usize, p.height as usize], &rgba);
-        self.texture = ctx.load_texture("render-result", img, egui::TextureOptions::LINEAR);
-        self.display_dirty = false;
+        let image = egui::ColorImage::new(size, pixels);
+        self.texture = ctx.load_texture("render-result", image, egui::TextureOptions::LINEAR);
     }
 }
 
-/// A render under way, at the top of the window: what it is doing, a bar for
-/// how far it has got, and a button that stops it — what Escape does, where
-/// it can be seen.
+/// A render under way, as its window shows it.
+pub struct RenderProgress {
+    /// What it is doing.
+    pub text: String,
+    /// How much of it is done, from nought to one; not a number while that
+    /// cannot be told.
+    pub share: f32,
+    /// The picture as it comes, and its size in pixels.
+    pub picture: Option<(egui::TextureId, (u32, u32))>,
+}
+
+/// A render under way, in a window that can be moved aside or folded up while
+/// the work goes on: the picture as it comes, what it is doing, a bar for how
+/// far it has got, and a button that stops it.
 fn draw_render_progress(ctx: &egui::Context, state: &mut ShellState) {
-    let Some((text, fraction)) = &state.render_progress else {
+    let Some(progress) = &state.render_progress else {
         return;
     };
+    let title = state.catalog.get("render-progress-title");
     let stop = state.catalog.get("render-stop");
     let screen = ctx.content_rect();
     let mut stopped = false;
-    egui::Area::new(egui::Id::new("render-progress"))
-        .order(egui::Order::Foreground)
+    let shown = egui::Window::new(title)
+        .id(egui::Id::new("render-progress"))
+        .resizable([true, false])
+        .constrain_to(screen)
+        .default_width(400.0)
         .pivot(egui::Align2::CENTER_TOP)
-        .fixed_pos(egui::pos2(screen.center().x, screen.top() + 96.0))
+        .default_pos(egui::pos2(screen.center().x, screen.top() + 96.0))
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_width(360.0);
-                // i18n-exempt: composed by the application
-                ui.label(text);
-                ui.horizontal(|ui| {
-                    // Not a number: preparing, how long not known — a bar
-                    // that moves, with no percentage.
-                    let bar = if fraction.is_nan() {
-                        egui::ProgressBar::new(0.0).animate(true)
-                    } else {
-                        egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).show_percentage()
-                    };
-                    ui.add(bar.desired_width(270.0));
-                    if ui.button(&stop).clicked() {
-                        stopped = true;
-                    }
+            if let Some((picture, (w, h))) = progress.picture {
+                let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+                let fit = (ui.available_width() / w).min(screen.height() * 0.45 / h);
+                ui.vertical_centered(|ui| {
+                    // On black: how much covers a pixel is not for the window
+                    // behind to show through.
+                    let size = egui::vec2(w, h) * fit;
+                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 0.0, egui::Color32::BLACK);
+                    ui.put(rect, egui::Image::new((picture, size)));
                 });
+            }
+            // i18n-exempt: composed by the application
+            ui.label(&progress.text);
+            // As high as its button: a row laid out from the right takes all
+            // the height there is.
+            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+            let from_the_right = egui::Layout::right_to_left(egui::Align::Center);
+            ui.allocate_ui_with_layout(row, from_the_right, |ui| {
+                stopped = ui.button(&stop).clicked();
+                // Not a number: preparing, how long not known — a bar that
+                // moves, with no percentage.
+                let bar = if progress.share.is_nan() {
+                    egui::ProgressBar::new(0.0).animate(true)
+                } else {
+                    egui::ProgressBar::new(progress.share.clamp(0.0, 1.0)).show_percentage()
+                };
+                let bar = ui.add(bar.desired_width(ui.available_width()));
+                // How long it is to be, which its own colour does not tell
+                // from the window's.
+                ui.painter().rect_stroke(
+                    bar.rect,
+                    bar.rect.height() * 0.5,
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                    egui::StrokeKind::Inside,
+                );
             });
         });
+    if let Some(shown) = shown {
+        state.viewport_blockers.push(shown.response.rect);
+    }
     if stopped {
         state.queue.dispatch("render.stop", PropertyMap::new());
     }
@@ -10674,42 +10860,36 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
                     egui::Stroke::new(1.5, egui::Color32::WHITE),
                 );
             }
-            // Hover pixel readout: (x, y), linear HDR RGB, depth (m), and object/material IDs.
+            // Hover pixel readout: (x, y), linear HDR RGB, depth (m), and what
+            // is seen there and what it is made of.
             let mut readout = String::new();
-            if let (Some(pos), Some(p)) = (resp.hover_pos(), &result.passes) {
-                let u =
-                    ((pos.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 0.9999);
+            if let (Some(pos), Some(passes)) = (resp.hover_pos(), &result.passes) {
+                let p = &passes.layers;
+                let u = ((pos.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 0.9999);
                 let v = ((pos.y - img_rect.top()) / img_rect.height().max(1.0)).clamp(0.0, 0.9999);
                 let px = (u * p.width as f32) as u32;
                 let py = (v * p.height as f32) as u32;
                 let idx = (py as usize) * (p.width as usize) + (px as usize);
-                if idx < p.combined.len() {
-                    let c = p.combined[idx];
-                    let d = p.depth.get(idx).copied().unwrap_or(1e10);
-                    let mid = p.material_ids.get(idx).copied().unwrap_or(0);
-                    let oid = result
-                        .object_ids
-                        .as_ref()
-                        .and_then(|v| v.get(idx).copied())
-                        .unwrap_or(0);
-                    if d < 1e9 {
-                        readout = format!(
-                            "({px}, {py})  HDR: {:.3}, {:.3}, {:.3}  Z: {:.2}m  Obj:{oid} Mat:{mid}  {:.0}%",
-                            c[0],
-                            c[1],
-                            c[2],
-                            d,
-                            result.zoom * 100.0
-                        );
-                    } else {
-                        readout = format!(
-                            "({px}, {py})  HDR: {:.3}, {:.3}, {:.3}  Z: inf  {:.0}%",
-                            c[0],
-                            c[1],
-                            c[2],
-                            result.zoom * 100.0
-                        );
-                    }
+                let name = |ids: &[u32], names: &[String]| {
+                    ids.get(idx)
+                        .and_then(|id| names.get((*id as usize).checked_sub(1)?))
+                        .filter(|name| !name.is_empty())
+                        .map(|name| format!("  {name}"))
+                        .unwrap_or_default()
+                };
+                if let Some([r, g, b, _]) = p.combined.get(idx) {
+                    let seen = match p.depth.get(idx) {
+                        Some(d) if *d < 1e9 => format!(
+                            "{d:.2}m{}{}",
+                            name(&p.mesh_ids, &passes.objects),
+                            name(&p.material_ids, &passes.materials)
+                        ),
+                        _ => "inf".into(),
+                    };
+                    readout = format!(
+                        "({px}, {py})  HDR: {r:.3}, {g:.3}, {b:.3}  Z: {seen}  {:.0}%",
+                        result.zoom * 100.0
+                    );
                 }
             }
             if !readout.is_empty() {
@@ -11853,6 +12033,9 @@ fn draw_chat(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
         ),
         remove: l.chat_remove.clone(),
         placeholder: l.chat_placeholder.clone(),
+        placeholder_working: state.catalog.get("chat-placeholder-working"),
+        waiting: state.catalog.get("chat-waiting"),
+        take_back: state.catalog.get("chat-take-back"),
         empty: l.chat_empty.clone(),
         send: l.chat_send.clone(),
         stop: l.chat_stop.clone(),
@@ -11961,7 +12144,7 @@ fn draw_chat(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
         &state.chat_attachments,
         &mut input,
         &mut code,
-        state.chat_busy,
+        state.chat_busy.then_some(&state.chat_work),
         &mut state.queue,
     );
     state.chat_input = input;
@@ -13923,7 +14106,7 @@ fn draw_item_sidebar(
                         return;
                     };
                     let t = active.transform;
-                    let [rx, ry, rz] = kreate_scene::animation::to_euler(t.rotation).to_array();
+                    let [rx, ry, rz] = active.angles().to_array();
                     // The values the operator would need in order to leave things
                     // exactly as they are. Everything the panel does is edit one of
                     // them and send all of them, which is what makes the operator
@@ -14665,6 +14848,18 @@ fn mesh_menus(l: &Labels, select_mode: u32) -> Vec<TopMenu> {
                 ),
                 Separator,
                 entry("mesh.fill", &l.fill, op("mesh.fill", &[])),
+                entry("mesh.poke", &l.m("op-mesh-poke"), op("mesh.poke", &[])),
+                Separator,
+                entry(
+                    "mesh.triangulate",
+                    &l.m("op-mesh-triangulate"),
+                    op("mesh.triangulate", &[]),
+                ),
+                entry(
+                    "mesh.tris_to_quads",
+                    &l.m("op-mesh-tris-to-quads"),
+                    op("mesh.tris_to_quads", &[]),
+                ),
                 Separator,
                 entry("mesh.shell", &l.m("mech-shell"), op("mesh.shell", &[])),
                 entry("mesh.draft", &l.m("mech-draft"), op("mesh.draft", &[])),
@@ -15250,41 +15445,45 @@ fn draw_recover_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
             .map(|o| (o.path.clone(), o.name.clone(), o.age.clone()))
             .collect();
         let recover_max_h = row * RECOVERY_VISIBLE_ROWS * 1.6;
-        ui.set_max_height(recover_max_h);
-        egui::ScrollArea::vertical()
-            .max_height(recover_max_h)
-            .show(ui, |ui| {
-                ui.set_min_width(320.0);
-                for (path, name, age) in offers {
-                    ui.horizontal(|ui| {
-                        // The full path on hover. Forty autosaves called
-                        // `untitled.kreate` differ only by the session
-                        // directory they came from, and the user occasionally
-                        // needs to see it.
-                        ui.label(&name).on_hover_text(path.display().to_string());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let discard =
-                                ui.button(&l.recover_discard)
-                                    .on_hover_text(state.catalog.format(
-                                        "op-recover-discard-desc",
-                                        TextKind::Tooltip,
-                                        &[],
-                                    ));
-                            if discard.clicked() {
-                                state
-                                    .queue
-                                    .push(Command::DiscardRecovery { path: path.clone() });
-                            }
-                            if menu_item(ui, state, "recover.open", &[], &l.recover_open) {
-                                state
-                                    .queue
-                                    .push(Command::RecoverDocument { path: path.clone() });
-                            }
-                            ui.weak(&age);
+        kreate_ui::context_menu::with_room(ui, recover_max_h, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(recover_max_h)
+                .show(ui, |ui| {
+                    ui.set_min_width(320.0);
+                    for (path, name, age) in offers {
+                        ui.horizontal(|ui| {
+                            // The full path on hover. Forty autosaves called
+                            // `untitled.kreate` differ only by the session
+                            // directory they came from, and the user occasionally
+                            // needs to see it.
+                            ui.label(&name).on_hover_text(path.display().to_string());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let discard = ui.button(&l.recover_discard).on_hover_text(
+                                        state.catalog.format(
+                                            "op-recover-discard-desc",
+                                            TextKind::Tooltip,
+                                            &[],
+                                        ),
+                                    );
+                                    if discard.clicked() {
+                                        state
+                                            .queue
+                                            .push(Command::DiscardRecovery { path: path.clone() });
+                                    }
+                                    if menu_item(ui, state, "recover.open", &[], &l.recover_open) {
+                                        state
+                                            .queue
+                                            .push(Command::RecoverDocument { path: path.clone() });
+                                    }
+                                    ui.weak(&age);
+                                },
+                            );
                         });
-                    });
-                }
-            });
+                    }
+                });
+        });
         ui.separator();
         // Present from the first offer, not only when the list is long: a
         // user who wants none of them should not have to click forty times
@@ -16025,10 +16224,14 @@ fn shading_label(mode: kreate_render::ShadingMode, l: &Labels) -> &str {
 /// the difference between "exposure is doing its job" and "the slider is
 /// broken".
 /// The rendered view's readout: the exposure, and while the path tracer is
-/// summing, how far it has got.
+/// summing, how far it has got — or that it is being made ready, or that it
+/// could not be.
 fn exposure_text(state: &ShellState, l: &Labels) -> String {
-    let exposure = format!("{} {:+.1}", l.exposure, state.view_status.exposure);
-    match state.view_status.samples {
+    let status = &state.view_status;
+    let exposure = format!("{} {:+.1}", l.exposure, status.exposure);
+    match status.samples {
+        0 if status.tracer_failed.is_some() => format!("{exposure}   {}", l.tracer_failed),
+        0 if status.tracer_preparing => format!("{exposure}   {}", l.tracer_preparing),
         0 => exposure,
         // i18n-exempt: numbers
         n => format!("{exposure}   {n}/{}", kreate_render::pathtrace::SAMPLES),
@@ -16040,10 +16243,10 @@ fn draw_exposure(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
         return;
     }
     let text = exposure_text(state, l);
-    let hint = if state.view_status.metered {
-        &l.exposure_metered
-    } else {
-        &l.exposure_manual
+    let hint = match &state.view_status.tracer_failed {
+        Some(why) => why,
+        None if state.view_status.metered => &l.exposure_metered,
+        None => &l.exposure_manual,
     };
     ui.label(text).on_hover_text(hint);
 }
@@ -16247,7 +16450,7 @@ pub fn available_tabs(doc: &Document) -> Vec<PropertiesTab> {
     .filter(|tab| match tab {
         PropertiesTab::Render => true,
         PropertiesTab::Scene => true,
-        PropertiesTab::World => doc.active_world().is_some(),
+        PropertiesTab::World => true,
         PropertiesTab::Tool => true,
         PropertiesTab::Object => active.is_some(),
         PropertiesTab::Modifiers => has_mesh,
@@ -16307,7 +16510,7 @@ fn draw_object_tab(
         return;
     };
     let t = active.transform;
-    let [rx, ry, rz] = kreate_scene::animation::to_euler(t.rotation).to_array();
+    let [rx, ry, rz] = active.angles().to_array();
     let mut params = kreate_reflect::PropertyMap::new();
     params.set(
         "location",
@@ -16329,7 +16532,7 @@ fn draw_object_tab(
         draw_object_transform(ui, state, doc, info, object, params, l);
         draw_dimensions(ui, state, doc, registry, object, l);
     });
-    draw_arch_panel(ui, state, registry, active);
+    draw_arch_panel(ui, state, doc, registry, object, active);
     draw_follow_path_panel(ui, state, doc, registry, l, active);
     draw_mate_panel(ui, state, doc, registry, l, active);
     draw_nla_panel(ui, state, doc, registry, object);
@@ -17281,6 +17484,7 @@ fn draw_camera_data(
                     | "clip_near"
                     | "clip_far"
                     | "auto_exposure"
+                    | "meter_picture"
                     | "shutter"
                     | "iso"
                     | "exposure_compensation"
@@ -17602,7 +17806,13 @@ fn draw_physical_library(ui: &mut Ui, state: &mut ShellState, doc: &Document, sl
             "preset",
             kreate_reflect::PropertyValue::Text(id.to_string()),
         );
-        p.set("name", kreate_reflect::PropertyValue::Text(name));
+        // The one there is, if it still is what the library shows.
+        use kreate_scene::material_library::is_as_made;
+        let mut there = doc.materials();
+        if !there.any(|(_, m)| m.physical.as_deref() == Some(id) && is_as_made(m)) {
+            let name = kreate_ops::ops::object::free_material_name(doc, &name, None);
+            p.set("name", kreate_reflect::PropertyValue::Text(name));
+        }
         p.set("slot", kreate_reflect::PropertyValue::Int(slot as i64));
         state.queue.run("material.apply_physical", p);
     }
@@ -18004,7 +18214,14 @@ fn draw_material_tab(
             }
         }
     });
-    if uses_nodes {
+    // One as the library makes it has nodes of its numbers and pictures, so
+    // those are what there is to set, as on a plain one.
+    let from_library = kreate_scene::material_library::has_own_finish(material);
+    if from_library {
+        ui.add_space(4.0);
+        ui.weak(state.catalog.get("material-library-finish"));
+    }
+    if uses_nodes && !from_library {
         ui.add_space(4.0);
         ui.weak(&l.material_uses_nodes);
         if let Some(graph) = &material.graph {
@@ -18250,12 +18467,14 @@ fn draw_world_tab(
     registry: &OperatorRegistry,
     l: &Labels,
 ) {
-    let Some(id) = doc.active_world() else {
-        return;
+    // A scene with no world is lit by its lamps alone, as a background of no
+    // strength is. The first thing set here gives it one.
+    let none = kreate_scene::World {
+        strength: 0.0,
+        ..kreate_scene::World::new("World")
     };
-    let Some(world) = doc.world(id) else {
-        return;
-    };
+    let active = doc.active_world().and_then(|id| doc.world(id));
+    let world = active.unwrap_or(&none);
     let Some(info) = registry.get("world.set_properties") else {
         return;
     };
@@ -18679,7 +18898,7 @@ fn draw_mate_panel(
 /// it comes to; a row to add one; a button to take one away.
 fn draw_parameters(ui: &mut Ui, state: &mut ShellState, doc: &Document, l: &Labels) {
     use kreate_reflect::PropertyValue as V;
-    let unit = doc.design.length_unit.symbol();
+    let unit = doc.design.parameters_in().symbol();
     let mut run: Vec<(&'static str, PropertyMap)> = Vec::new();
     let field_w = (ui.available_width() - 8.0).clamp(100.0, 260.0);
     for p in &doc.design.parameters {
@@ -18696,7 +18915,7 @@ fn draw_parameters(ui: &mut Ui, state: &mut ShellState, doc: &Document, l: &Labe
                     m.set("name", V::Text(p.name.clone()));
                     run.push(("design.parameter_remove", m));
                 }
-                // i18n-exempt: a number and the scene's unit
+                // i18n-exempt: a number and its unit
                 ui.weak(format!("{:.3} {unit}", p.value));
             });
         });
@@ -18764,6 +18983,21 @@ fn draw_parameters(ui: &mut Ui, state: &mut ShellState, doc: &Document, l: &Labe
         expression.clear();
     }
     ui.weak(&l.param_hint);
+    ui.horizontal(|ui| {
+        let mut button = |ui: &mut Ui, key: &str, action: &'static str, on: bool| {
+            let hint = state.catalog.get(&format!("{key}-hint"));
+            if ui
+                .add_enabled(on, egui::Button::new(state.catalog.get(key)))
+                .on_hover_text(hint)
+                .clicked()
+            {
+                state.queue.dispatch(action, PropertyMap::new());
+            }
+        };
+        button(ui, "param-import", "app.parameters_import", true);
+        let any = !doc.design.parameters.is_empty();
+        button(ui, "param-export", "app.parameters_export", any);
+    });
     for (op, m) in run {
         state.queue.run(op, m);
     }
@@ -19727,6 +19961,71 @@ fn draw_light_data(
             });
         }
     });
+    if matches!(light.kind, kreate_scene::LightKind::Sun { .. }) {
+        draw_sun_position(ui, state, doc, registry);
+    }
+}
+
+/// Where the active sun stands over a place at a time: the fields that put it
+/// there, and what they come to.
+fn draw_sun_position(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    doc: &Document,
+    registry: &OperatorRegistry,
+) {
+    use kreate_ops::ops::sun;
+    use kreate_reflect::OpParams as _;
+    let Some(info) = registry.get("light.sun_position") else {
+        return;
+    };
+    let Some(object) = doc.selection.active.and_then(|id| doc.object(id)) else {
+        return;
+    };
+    let put = sun::sun_params(object);
+    let now = put.clone().unwrap_or_default();
+    let mut params = now.to_map();
+    let title = state.catalog.get("op-light-sun-position");
+    let mut changed = false;
+    kreate_ui::panel::section(ui, &title, put.is_some(), |ui| {
+        changed = kreate_ui::property_editor(ui, &state.catalog, info.id, info.schema, &mut params);
+        if put.is_none() {
+            if ui.button(state.catalog.get("sun-put")).clicked() {
+                changed = true;
+            }
+            return;
+        }
+        let sky = now.sky();
+        let degrees = |a: f64| format!("{:.1}°", a.to_degrees());
+        let clock = |h: f64| {
+            let minutes = (h * 60.0).round() as u32 % (24 * 60);
+            format!("{:02}:{:02}", minutes / 60, minutes % 60)
+        };
+        ui.separator();
+        if sky.elevation < 0.0 {
+            ui.weak(state.catalog.get("sun-below"));
+        }
+        let mut rows = vec![
+            ("sun-elevation", degrees(sky.elevation)),
+            ("sun-azimuth", degrees(sky.azimuth)),
+        ];
+        if let Some((rise, set)) = sky.day {
+            rows.push(("sun-rise", clock(rise)));
+            rows.push(("sun-set", clock(set)));
+        }
+        egui::Grid::new("sun-sky").num_columns(2).show(ui, |ui| {
+            for (key, value) in rows {
+                ui.label(state.catalog.get(key));
+                // i18n-exempt: measured values
+                ui.label(value);
+                ui.end_row();
+            }
+        });
+    });
+    if changed {
+        let dragging = ui.ctx().input(|i| i.pointer.any_down());
+        send_edit(state, "light.sun_position", params, dragging);
+    }
 }
 
 /// The animatable property a material panel field drives, if any.
@@ -19845,6 +20144,7 @@ const KIND_KEYS: &[&str] = &[
     "modifier-decimate",
     "modifier-shrinkwrap",
     "modifier-weighted-normal",
+    "modifier-openings",
 ];
 
 /// The built-in English catalog.
@@ -25985,9 +26285,10 @@ mod tests {
         // The world is the document's, not a selection's. Needing to click an
         // object before the background could be turned down would be a puzzle
         // rather than an interface, so this tab is the one that does not ask
-        // what is active.
+        // what is active. Nor does it ask for a world: another program's file
+        // brings none, and this is where the scene gets one.
         let mut doc = Document::new();
-        assert!(!available_tabs(&doc).contains(&PropertiesTab::World));
+        assert!(available_tabs(&doc).contains(&PropertiesTab::World));
         let id = doc.add_world(kreate_scene::World::new("World"));
         doc.set_active_world(Some(id));
         assert!(available_tabs(&doc).contains(&PropertiesTab::World));
@@ -26068,13 +26369,15 @@ mod tests {
     #[test]
     fn with_nothing_active_only_the_document_wide_tabs_remain() {
         // An empty document still has a properties editor, and it still has to
-        // show the document-wide tabs: Render, Scene, and Tool (last action).
+        // show the document-wide tabs: Render, Scene, World — which is where a
+        // scene without a sky is given one — and Tool (last action).
         let doc = Document::new();
         assert_eq!(
             available_tabs(&doc),
             vec![
                 PropertiesTab::Render,
                 PropertiesTab::Scene,
+                PropertiesTab::World,
                 PropertiesTab::Tool
             ]
         );
@@ -26482,6 +26785,7 @@ mod tests {
             "overlay-grid",
             "overlay-ground-shadow",
             "overlay-cursor",
+            "overlay-motion-path",
             "overlay-wireframe",
             "transform-move",
             "transform-rotate",
@@ -26650,6 +26954,7 @@ mod tests {
             "menu-add-manufacturing",
             "panel-architecture",
             "menu-add-architecture",
+            "menu-add-room",
             "menu-add-wall",
             "menu-add-door",
             "menu-add-window",
@@ -26690,6 +26995,86 @@ mod tests {
             "outliner-mesh-summary",
         ] {
             assert!(catalog.has(key), "`{key}` is missing from the catalog");
+        }
+    }
+
+    /// Words whose key is put together from a name: of a kind of node, a
+    /// socket, a choice. One without them shows its key instead.
+    #[test]
+    fn whatever_is_called_by_its_kind_has_words() {
+        use kreate_scene::geonodes::GeoNodeKind;
+        use kreate_scene::shader::{GradientKind, MathOp, NodeKind, RampMode};
+        let keys = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let key = |family: &str, name: &str| {
+            keys.borrow_mut().insert(format!("{family}-{name}"));
+        };
+        for tag in NodeKind::ADDABLE.iter().chain(&["surface"]) {
+            if *tag != "surface" {
+                key("node-kind", &slug(tag));
+            }
+            let kind = NodeKind::new_of(tag).expect(tag);
+            let names = [kind.input_names(), kind.output_names()].concat();
+            for name in names.iter().filter(|name| !name.is_empty()) {
+                key("node-socket", &slug(name));
+            }
+        }
+        MathOp::ALL.iter().for_each(|o| key("node-math", o.tag()));
+        RampMode::ALL.iter().for_each(|m| key("node-ramp", m.tag()));
+        GradientKind::ALL
+            .iter()
+            .for_each(|k| key("node-gradient", k.tag()));
+        for tag in GeoNodeKind::ADDABLE {
+            key("geo-kind", &tag.replace('_', "-"));
+            let kind = GeoNodeKind::from_parts(tag, &[]).expect(tag);
+            kind.input_labels()
+                .iter()
+                .for_each(|label| key("geo-socket", label));
+            if kind.has_output() {
+                key("geo-socket", kind.output_label());
+            }
+            for field in kind.fields() {
+                match field.choice {
+                    Some(options) => options
+                        .iter()
+                        .for_each(|o| key("geo-option", &o.replace('_', "-"))),
+                    None => key("geo-field", field.name),
+                }
+            }
+        }
+        for (name, _) in kreate_mesh::selection::SIMILAR {
+            key("similar", &name.replace('_', "-"));
+        }
+        SKETCH_TOOLS
+            .iter()
+            .for_each(|tool| key("sketch-tool", tool));
+        kreate_scene::sketch::KINDS
+            .iter()
+            .for_each(|kind| key("sketch-kind", kind));
+        let splines = kreate_scene::curve::SplineKind::ALL;
+        splines
+            .iter()
+            .for_each(|kind| key("curve-kind", kind.tag()));
+        let views = kreate_math::ViewTransform::ALL;
+        views
+            .iter()
+            .for_each(|view| key("view-transform", view.id()));
+        let presets = kreate_scene::render::QualityPreset::ALL;
+        presets
+            .iter()
+            .for_each(|preset| key("render-quality", preset.tag()));
+        let rooms = kreate_render::studio::Preset::ALL;
+        rooms
+            .iter()
+            .for_each(|room| key("render-environment", room.name()));
+        for locale in ["en-US", "ko-KR"] {
+            let catalog = load_catalog(locale);
+            let missing: Vec<_> = keys
+                .borrow()
+                .iter()
+                .filter(|k| !catalog.has(k))
+                .cloned()
+                .collect();
+            assert!(missing.is_empty(), "{locale}: {missing:#?}");
         }
     }
 

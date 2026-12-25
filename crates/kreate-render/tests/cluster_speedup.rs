@@ -63,6 +63,7 @@ fn measure(clusters: bool, instances: usize, distance: f64) -> Option<Result> {
     let triangles = cpu.counts.triangles;
     let uploaded = GpuMesh::upload(
         &gpu.device,
+        &gpu.queue,
         &viewport.layouts,
         &cpu,
         Vec4::new(0.45, 0.45, 0.47, 1.0),

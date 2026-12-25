@@ -53,6 +53,7 @@ base64 = "0.13"
 zip.workspace = true
 memmap2.workspace = true
 ahash.workspace = true
+rayon.workspace = true
 ureq.workspace = true
 kreate-occt.workspace = true
 
@@ -67,6 +68,8 @@ arboard = "3.6"
 winresource = "0.1"
 
 [dev-dependencies]
+# The assistants' server, to test what they are told against the application.
+kreate-mcp = { path = "../kreate-mcp" }
 
 [features]
 # Feature bodies built exactly by OpenCASCADE: see kreate-occt.

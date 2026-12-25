@@ -655,9 +655,13 @@ fn thumbnail_of(bytes: &[u8]) -> Option<Picture> {
 
 // --- adding ------------------------------------------------------------------
 
-/// A material made of texture maps, as a node graph: the colour into the
-/// base colour, a grey map's red into roughness and metallic, and a normal
-/// map through a Normal Map node. `None` when the colour map cannot be read.
+/// A material made of texture maps: the colour as it is in the picture, a grey
+/// map's brightness as roughness and as metal — the two in one picture, as
+/// every format since glTF has them — and a normal map. `None` when the colour
+/// map cannot be read.
+///
+/// A plain material and not a graph of nodes: its colour, roughness and
+/// pictures are in the panel to change, and an export takes them with it.
 ///
 /// The images and the material are added to `doc` directly — outside the
 /// history, as an image picked for a material is; what the caller does with
@@ -667,64 +671,46 @@ pub fn material_from_maps(
     name: &str,
     maps: &Maps,
 ) -> Option<kreate_scene::document::MaterialId> {
-    use kreate_scene::shader::{Link, Node, NodeKind, ShaderGraph};
+    use kreate_ops::ops::object::{packed_with, METALLIC_CHANNEL, ROUGHNESS_CHANNEL};
     use kreate_scene::ColorSpace;
-    let load = |path: &Option<PathBuf>, space| {
+    // Side by side: each file is read and unpacked by itself.
+    let read = |path: &Option<PathBuf>, space| {
         path.as_ref()
             .and_then(|p| kreate_io::load_image_file(p, space).ok())
     };
-    let colour = load(&maps.color, ColorSpace::Srgb)?;
-    let colour = doc.add_image(colour);
-    let mut graph =
-        ShaderGraph::standard(name, kreate_math::SceneRgb::new(0.8, 0.8, 0.8), 0.0, 0.5);
-    let wire = |graph: &mut ShaderGraph, from_node, from_socket, to_node, to_socket| {
-        let _ = graph.link(Link {
-            from_node,
-            from_socket,
-            to_node,
-            to_socket,
-        });
+    let numbers = |path| read(path, ColorSpace::Raw);
+    let ((colour, normal), (roughness, metallic)) = rayon::join(
+        || {
+            rayon::join(
+                || read(&maps.color, ColorSpace::Srgb),
+                || numbers(&maps.normal),
+            )
+        },
+        || rayon::join(|| numbers(&maps.roughness), || numbers(&maps.metallic)),
+    );
+    let mut material = kreate_scene::Material {
+        name: name.to_string(),
+        base_color: kreate_math::SceneRgb::new(1.0, 1.0, 1.0),
+        base_color_image: Some(doc.add_image(colour?)),
+        ..Default::default()
     };
-    if let Some(node) = graph.add_node(Node::new("Color", NodeKind::image(Some(colour)))) {
-        wire(&mut graph, node, 0, 0, 0);
-    }
-    // A grey map's number is its red: through a channel split.
-    for (path, label, socket) in [
-        (&maps.roughness, "Roughness", 2),
-        (&maps.metallic, "Metallic", 1),
-    ] {
-        let Some(image) = load(path, ColorSpace::Raw) else {
-            continue;
-        };
-        let image = doc.add_image(image);
-        let (Some(texture), Some(split)) = (
-            graph.add_node(Node::new(label, NodeKind::image(Some(image)))),
-            graph.add_node(Node::new(label, NodeKind::SeparateRgb)),
-        ) else {
-            continue;
-        };
-        wire(&mut graph, texture, 0, split, 0);
-        wire(&mut graph, split, 0, 0, socket);
-    }
-    if let Some(image) = load(&maps.normal, ColorSpace::Raw) {
-        let image = doc.add_image(image);
-        if let (Some(texture), Some(decode)) = (
-            graph.add_node(Node::new("Normal", NodeKind::image(Some(image)))),
-            graph.add_node(Node::new(
-                "Normal Map",
-                NodeKind::NormalMap { strength: 1.0 },
-            )),
-        ) {
-            wire(&mut graph, texture, 0, decode, 0);
-            wire(&mut graph, decode, 0, 0, 3);
+    let channels = [
+        (ROUGHNESS_CHANNEL, roughness.as_ref()),
+        (METALLIC_CHANNEL, metallic.as_ref()),
+    ];
+    if channels.iter().any(|(_, picture)| picture.is_some()) {
+        let packed = packed_with(None, &channels).ok().flatten();
+        material.metallic_roughness_image = packed.map(|p| doc.add_image(p));
+        // The picture says all of what it is of.
+        if roughness.is_some() {
+            material.roughness = 1.0;
+        }
+        if metallic.is_some() {
+            material.metallic = 1.0;
         }
     }
-    graph.arrange();
-    Some(doc.add_material(kreate_scene::Material {
-        name: name.to_string(),
-        graph: Some(graph),
-        ..Default::default()
-    }))
+    material.normal_image = normal.map(|n| doc.add_image(n));
+    Some(doc.add_material(material))
 }
 
 // --- the library ----------------------------------------------------------------
@@ -831,16 +817,9 @@ impl Library {
                 }
             };
             let result = crate::generate::make(&request, &say);
-            let name = match &request {
-                crate::generate::Request::Text(words) => words.clone(),
-                crate::generate::Request::Image(p) => p
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            };
             let entry = Entry {
-                id: format!("generated:{name}"),
-                name,
+                id: made_id(&request),
+                name: made_name(&request),
                 kind: Kind::Model,
                 source: Source::Generated,
                 authors: "TRELLIS".into(),
@@ -858,6 +837,22 @@ impl Library {
     pub fn poll(&self) -> Vec<Event> {
         self.rx.try_iter().collect()
     }
+}
+
+/// What a made model is called: by the words it was made from, or its picture.
+fn made_name(request: &crate::generate::Request) -> String {
+    match request {
+        crate::generate::Request::Text(words) => words.clone(),
+        crate::generate::Request::Image(p) => p
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    }
+}
+
+/// The id a made model arrives under, known before it is made.
+pub fn made_id(request: &crate::generate::Request) -> String {
+    format!("generated:{}", made_name(request))
 }
 
 /// An asset's picture, here and now: fetched once and kept, or read from
@@ -1823,49 +1818,58 @@ mod tests {
     }
 
     #[test]
-    fn maps_make_a_material_whose_graph_reads_each_and_compiles() {
+    fn maps_make_a_material_that_reads_each_and_goes_out_with_them() {
         let dir = std::env::temp_dir().join(format!("kreate-maps-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("made");
-        let write = |name: &str| {
+        let write = |name: &str, colour: [u8; 3]| {
             let path = dir.join(name);
-            image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 100, 50, 255]))
+            let [r, g, b] = colour;
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([r, g, b, 255]))
                 .save(&path)
                 .expect("written");
             path
         };
         let maps = Maps {
-            color: Some(write("wood_diff.png")),
-            roughness: Some(write("wood_rough.png")),
-            normal: Some(write("wood_nor_gl.png")),
+            color: Some(write("wood_diff.png", [200, 100, 50])),
+            roughness: Some(write("wood_rough.png", [90, 90, 90])),
+            normal: Some(write("wood_nor_gl.png", [128, 128, 255])),
             metallic: None,
         };
         let mut doc = kreate_scene::Document::new();
-        let material = material_from_maps(&mut doc, "Wood", &maps).expect("made");
-        let graph = doc
-            .material(material)
-            .and_then(|m| m.graph.clone())
-            .expect("a graph");
-        // Colour, roughness and normal each reach the surface.
-        for socket in [0, 2, 3] {
-            assert!(graph.incoming(0, socket).is_some(), "socket {socket}");
-        }
-        assert!(graph.incoming(0, 1).is_none(), "no metal map");
+        let id = material_from_maps(&mut doc, "Wood", &maps).expect("made");
+        let material = doc.material(id).expect("it is there").clone();
+        assert!(material.graph.is_none(), "its numbers are in the panel");
+        assert_eq!(material.metallic, 0.0, "no metal map");
+        assert_eq!(material.roughness, 1.0, "the picture says it");
+        let packed = material.metallic_roughness_image.expect("a picture");
+        let packed = doc.image(packed).expect("it is there");
+        assert_eq!(packed.color_space, kreate_scene::ColorSpace::Raw);
+        let texel = kreate_io::image_import::rgba8_at(packed, packed.color_space, 1, 1);
+        assert_eq!(texel, [255, 90, 255, 255], "roughness in green");
+
+        let graph = material.shading_graph();
         let compiled = kreate_shader::compile_with(&graph, |id| {
             doc.image(id)
                 .map(|i| i.color_space)
                 .unwrap_or(kreate_scene::ColorSpace::Srgb)
         })
         .expect("compiles");
-        assert_eq!(compiled.images.len(), 3);
         // The colour is a colour and the rest are numbers.
-        assert_eq!(
-            compiled.image_spaces,
-            vec![
-                kreate_scene::ColorSpace::Srgb,
-                kreate_scene::ColorSpace::Raw,
-                kreate_scene::ColorSpace::Raw
-            ]
-        );
+        let mut spaces = compiled.image_spaces.clone();
+        spaces.sort_by_key(|s| *s != kreate_scene::ColorSpace::Srgb);
+        use kreate_scene::ColorSpace::{Raw, Srgb};
+        assert_eq!(spaces, vec![Srgb, Raw, Raw]);
+
+        // And a file of another format has the three.
+        let (scene, notes) = kreate_io::build::scene_from_document(&doc);
+        assert!(notes.is_empty(), "{notes:?}");
+        let out = scene.materials.iter().find(|m| m.name == "Wood");
+        let out = out.expect("it goes out");
+        assert!(out.base_color_texture.is_some());
+        assert!(out.metallic_roughness_texture.is_some());
+        assert!(out.normal_texture.is_some());
+        assert_eq!(scene.images.len(), 3);
+
         assert!(material_from_maps(&mut doc, "None", &Maps::default()).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

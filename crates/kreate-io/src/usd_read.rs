@@ -39,8 +39,9 @@
 //! Y and centimetres when it does not say, as USD's own fallbacks are.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use glam::Affine2;
 use kreate_math::{AxisConvention, Quat, Vec2, Vec3};
 
 use crate::ir::{
@@ -600,7 +601,7 @@ fn read_stage(assets: &Assets, base: &str, name: &str) -> Result<ImportScene, Us
         }
     };
     let roots = root.prims.clone();
-    let prims: Vec<Prim> = root
+    let mut prims: Vec<Prim> = root
         .prims
         .into_iter()
         .map(|p| composer.compose(p, &roots))
@@ -609,6 +610,15 @@ fn read_stage(assets: &Assets, base: &str, name: &str) -> Result<ImportScene, Us
     let mut source = SourceMetadata::new("usd");
     source.axis = match root.up_axis.as_deref() {
         Some("Z") => AxisConvention::KREATE,
+        // Made with Z up, and stood upright by one turn at the root, as
+        // Kreate's own .usdz is: read as it was made, so that every part has
+        // the axes it had.
+        _ if !prims.is_empty() && prims.iter().all(is_stood_upright) => {
+            for p in &mut prims {
+                p.properties.retain(|p| !p.name.starts_with("xformOp"));
+            }
+            AxisConvention::KREATE
+        }
         _ => AxisConvention::GLTF,
     };
     source.unit_scale = root.meters_per_unit.unwrap_or(0.01) as f32;
@@ -628,6 +638,8 @@ fn read_stage(assets: &Assets, base: &str, name: &str) -> Result<ImportScene, Us
         assets,
         materials: HashMap::new(),
         images: HashMap::new(),
+        unpacked: HashMap::new(),
+        lies: HashMap::new(),
         colours: HashMap::new(),
         rate: root
             .time_codes_per_second
@@ -649,11 +661,42 @@ fn read_stage(assets: &Assets, base: &str, name: &str) -> Result<ImportScene, Us
     let mut all = HashMap::new();
     index(&prims, "", &mut all);
     reader.all = all;
+    reader.look_at();
     for p in &prims {
         reader.prim(p, None, &format!("/{}", p.name));
     }
     reader.bind_skins();
+    let lie = |m: usize| reader.lies.get(&m).copied();
+    let lies: Vec<Affine2> = (0..reader.scene.materials.len())
+        .map(|m| lie(m).unwrap_or(Affine2::IDENTITY))
+        .collect();
+    reader.scene.lay_pictures(&lies);
     Ok(reader.scene)
+}
+
+/// Whether all a prim's place does is stand what has Z up on its feet where
+/// Y is. See [`crate::usd::UPRIGHT`].
+fn is_stood_upright(prim: &Prim) -> bool {
+    let turn = prim.property("xformOp:transform");
+    let turn = turn
+        .filter(|p| p.samples.is_empty())
+        .and_then(Property::nums);
+    let order = prim.property("xformOpOrder").and_then(Property::texts);
+    order.is_some_and(|o| o == ["xformOp:transform"])
+        && turn.is_some_and(|m| {
+            let upright = crate::usd::UPRIGHT;
+            m.len() == 16 && m.iter().zip(upright).all(|(a, b)| (a - b).abs() < 1e-9)
+        })
+}
+
+/// Whether a prim only keeps materials together, as `Looks` does in most
+/// files: a place for them, and nothing that stands anywhere.
+fn is_a_shelf(prim: &Prim) -> bool {
+    match prim.type_name.as_str() {
+        "Material" | "Shader" | "NodeGraph" => true,
+        "Scope" => prim.children.iter().all(is_a_shelf),
+        _ => false,
+    }
 }
 
 /// A skeleton as read: its skin, its node, its joints' names and nodes.
@@ -673,6 +716,11 @@ struct Reader<'a> {
     materials: HashMap<String, Option<usize>>,
     images: HashMap<String, Option<usize>>,
     colours: HashMap<[u32; 3], usize>,
+    /// The pictures of the materials that are worn, by where they are, until
+    /// a material has them.
+    unpacked: HashMap<String, Option<ImportImage>>,
+    /// How a material's pictures lie on what wears it, where not as they are.
+    lies: HashMap<usize, Affine2>,
     /// Time codes a second.
     rate: f64,
     /// The mesh each geometry prim became, by path: an instanced prototype
@@ -687,6 +735,13 @@ struct Reader<'a> {
     /// What has been said already, so a thousand prims of one unsupported
     /// kind make one note.
     said: Vec<String>,
+}
+
+/// What a picture is called: its file's name, without what comes after the
+/// dot.
+fn stem_of(file: &str) -> String {
+    let stem = Path::new(file).file_stem();
+    stem.map_or("texture".into(), |s| s.to_string_lossy().into_owned())
 }
 
 impl<'a> Reader<'a> {
@@ -712,6 +767,7 @@ impl<'a> Reader<'a> {
         let t = prim.type_name.as_str();
         match t {
             "Material" | "Shader" | "NodeGraph" | "GeomSubset" => return,
+            "Scope" if is_a_shelf(prim) => return,
             "SkelAnimation" => return,
             "BlendShape" => {
                 self.say("blend shapes are not read".into());
@@ -1428,30 +1484,26 @@ impl<'a> Reader<'a> {
     }
 
     /// A primvar's values spread to every corner, by its interpolation.
-    fn corners(
+    fn corners<const N: usize>(
         &self,
         prim: &Prim,
         name: &str,
-        width: usize,
         counts: &[usize],
         indices: &[u32],
         default_interp: &str,
-    ) -> Option<Vec<Vec<f64>>> {
+    ) -> Option<Vec<[f64; N]>> {
         let p = prim.property(name)?;
-        let raw = p.nums()?;
-        if raw.is_empty() || width == 0 {
+        let values = p.nums()?.as_chunks::<N>().0;
+        if values.is_empty() {
             return None;
         }
-        let values: Vec<&[f64]> = raw.chunks_exact(width).collect();
-        let index: Option<Vec<usize>> = prim
-            .nums(&format!("{name}:indices"))
-            .map(|i| i.iter().map(|v| *v as usize).collect());
-        let pick = |k: usize| -> Option<Vec<f64>> {
-            let k = match &index {
-                Some(ix) => *ix.get(k)?,
+        let index = prim.nums(&format!("{name}:indices"));
+        let pick = |k: usize| {
+            let k = match index {
+                Some(ix) => *ix.get(k)? as usize,
                 None => k,
             };
-            values.get(k).map(|v| v.to_vec())
+            values.get(k).copied()
         };
         let interp = p.interpolation.as_deref().unwrap_or(default_interp);
         let mut out = Vec::with_capacity(indices.len());
@@ -1514,12 +1566,16 @@ impl<'a> Reader<'a> {
             order.extend(corner_ids);
             start += n;
         }
-        let reorder =
-            |v: Vec<Vec<f64>>| -> Vec<Vec<f64>> { order.iter().map(|&k| v[k].clone()).collect() };
+        fn turned<T: Copy>(v: Vec<T>, left: bool, order: &[usize]) -> Vec<T> {
+            match left {
+                true => order.iter().map(|&k| v[k]).collect(),
+                false => v,
+            }
+        }
         let normals = self
-            .corners(prim, "primvars:normals", 3, &counts, &indices, "vertex")
-            .or_else(|| self.corners(prim, "normals", 3, &counts, &indices, "vertex"))
-            .map(reorder)
+            .corners::<3>(prim, "primvars:normals", &counts, &indices, "vertex")
+            .or_else(|| self.corners(prim, "normals", &counts, &indices, "vertex"))
+            .map(|v| turned(v, left, &order))
             .map(|v| {
                 v.iter()
                     .map(|n| Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32))
@@ -1547,8 +1603,8 @@ impl<'a> Reader<'a> {
                 .map(|p| p.name.clone())
         });
         let uvs = uv_name
-            .and_then(|n| self.corners(prim, &n, 2, &counts, &indices, "faceVarying"))
-            .map(reorder)
+            .and_then(|n| self.corners::<2>(prim, &n, &counts, &indices, "faceVarying"))
+            .map(|v| turned(v, left, &order))
             .map(|v| {
                 v.iter()
                     .map(|t| Vec2::new(t[0] as f32, t[1] as f32))
@@ -1564,22 +1620,15 @@ impl<'a> Reader<'a> {
             })
             .unwrap_or(false);
         let colors = if display.is_some() && !constant {
-            self.corners(
-                prim,
-                "primvars:displayColor",
-                3,
-                &counts,
-                &indices,
-                "vertex",
-            )
-            .map(reorder)
-            .map(|v| {
-                v.iter()
-                    .map(|c| {
-                        kreate_math::glam::Vec4::new(c[0] as f32, c[1] as f32, c[2] as f32, 1.0)
-                    })
-                    .collect::<Vec<_>>()
-            })
+            self.corners::<3>(prim, "primvars:displayColor", &counts, &indices, "vertex")
+                .map(|v| turned(v, left, &order))
+                .map(|v| {
+                    v.iter()
+                        .map(|c| {
+                            kreate_math::glam::Vec4::new(c[0] as f32, c[1] as f32, c[2] as f32, 1.0)
+                        })
+                        .collect::<Vec<_>>()
+                })
         } else {
             None
         };
@@ -1675,6 +1724,44 @@ impl<'a> Reader<'a> {
             ..ImportMesh::default()
         });
         Some(self.scene.meshes.len() - 1)
+    }
+
+    /// Reads the pictures of every material that something wears, unpacking
+    /// them at once.
+    fn look_at(&mut self) {
+        fn files<'p>(prim: &'p Prim, out: &mut Vec<(&'p str, &'p str)>) {
+            let file = prim.text("inputs:file").filter(|f| !f.is_empty());
+            out.extend(file.map(|f| (prim.base.as_str(), f)));
+            for c in &prim.children {
+                files(c, out);
+            }
+        }
+        let bound = self.all.iter().filter_map(|(path, prim)| {
+            let to = prim.property("material:binding")?.targets.first()?;
+            Some(absolute(to, path))
+        });
+        let mut bound: Vec<String> = bound.collect();
+        bound.sort_unstable();
+        bound.dedup();
+        let mut named = Vec::new();
+        for material in &bound {
+            if let Some(prim) = self.all.get(material) {
+                files(prim, &mut named);
+            }
+        }
+        let mut keys: Vec<String> = Vec::new();
+        let mut packed: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut known = std::collections::HashSet::new();
+        for (base, file) in named {
+            let key = Assets::join(base, file);
+            if known.insert(key.clone()) {
+                let read = self.assets.read(base, file);
+                packed.push((stem_of(file), read.map(|(b, _)| b).unwrap_or_default()));
+                keys.push(key);
+            }
+        }
+        let unpacked = crate::image_import::unpack_all(packed);
+        self.unpacked = keys.into_iter().zip(unpacked).collect();
     }
 
     /// A plain material of one colour, shared by everything that colour.
@@ -1779,8 +1866,9 @@ impl<'a> Reader<'a> {
             ));
         }
         // An input's value, or the picture connected to it.
-        // The third of a connected picture is what it is multiplied by.
-        type Picture = (usize, String, [f32; 4]);
+        // The third of a connected picture is what it is multiplied by, and
+        // the last how it lies.
+        type Picture = (usize, String, [f32; 4], Affine2);
         let input = |me: &mut Self, name: &str| -> (Option<Vec<f64>>, Option<Picture>) {
             let Some(p) = shader.property(&format!("inputs:{name}")) else {
                 return (None, None);
@@ -1800,25 +1888,42 @@ impl<'a> Reader<'a> {
                             *to = *from as f32;
                         }
                     }
-                    Some((image, output, scale))
+                    Some((image, output, scale, me.lie(tex, &tex_path)))
                 });
             (p.nums().map(<[f64]>::to_vec), texture)
         };
         let (diffuse, diffuse_tex) = input(self, "diffuseColor");
+        let (opacity, opacity_tex) = input(self, "opacity");
+        let (metallic, metallic_tex) = input(self, "metallic");
+        let (roughness, roughness_tex) = input(self, "roughness");
+        let (emissive, emissive_tex) = input(self, "emissiveColor");
+        let (_, normal_tex) = input(self, "normal");
+        let (_, occlusion_tex) = input(self, "occlusion");
+        let lying = |t: &Option<Picture>| t.as_ref().map(|(i, _, _, lie)| (*lie, *i));
+        let maps = [
+            ("colour", lying(&diffuse_tex), true),
+            ("normal", lying(&normal_tex), true),
+            ("metal", lying(&metallic_tex), true),
+            ("roughness", lying(&roughness_tex), true),
+            ("emission", lying(&emissive_tex), false),
+            ("occlusion", lying(&occlusion_tex), false),
+        ];
+        let notes = &mut self.scene.source.notes;
+        let (lie, [colour, normal, _, _, glow, shade]) =
+            crate::ir::laid_alike(&material.name, maps, notes);
         if let Some(c) = diffuse.filter(|c| c.len() >= 3) {
             out.base_color = [c[0] as f32, c[1] as f32, c[2] as f32, 1.0];
         }
-        if let Some((t, _, [r, g, b, _])) = diffuse_tex {
-            out.base_color_texture = Some(t);
+        out.base_color_texture = colour;
+        if let Some((_, _, [r, g, b, _], _)) = diffuse_tex {
             out.base_color = [r, g, b, out.base_color[3]];
         }
-        let (opacity, opacity_tex) = input(self, "opacity");
         if let Some(o) = opacity.and_then(|o| o.first().copied()) {
             out.base_color[3] = o as f32;
         }
         match opacity_tex {
             // The colour picture's own alpha, which is where it is kept.
-            Some((t, output, scale))
+            Some((t, output, scale, _))
                 if out.base_color_texture == Some(t) && output.ends_with(":a") =>
             {
                 out.base_color[3] = scale[3];
@@ -1832,8 +1937,6 @@ impl<'a> Reader<'a> {
         if let Some(t) = shader.num("inputs:opacityThreshold").filter(|t| *t > 0.0) {
             out.alpha_clip = Some(t as f32);
         }
-        let (metallic, metallic_tex) = input(self, "metallic");
-        let (roughness, roughness_tex) = input(self, "roughness");
         if let Some(m) = metallic.and_then(|m| m.first().copied()) {
             out.metallic = m as f32;
         }
@@ -1842,96 +1945,80 @@ impl<'a> Reader<'a> {
         }
         // One picture for both, as glTF packs them — roughness in green,
         // metal in blue — or two made into one.
-        match (metallic_tex, roughness_tex) {
-            (Some((m, mo, scale)), Some((r, ro, _)))
-                if m == r && mo.ends_with(":b") && ro.ends_with(":g") =>
-            {
-                out.metallic_roughness_texture = Some(m);
-                out.metallic = scale[2];
-                out.roughness = scale[1];
+        let part = |t: &Option<Picture>| t.as_ref().map(|(i, o, _, _)| (*i, channel(o)));
+        match (part(&metallic_tex), part(&roughness_tex)) {
+            (Some((both, 2)), Some((r, 1))) if both == r => {
+                out.metallic_roughness_texture = Some(both);
             }
-            (m, r) if m.is_some() || r.is_some() => {
-                let by = |t: &Option<Picture>| {
-                    t.as_ref()
-                        .map_or(1.0, |(_, output, scale)| scale[channel(output)])
-                };
-                let (metallic, roughness) = (by(&m), by(&r));
-                let bare = |t: Option<Picture>| t.map(|(i, output, _)| (i, output));
-                if let Some(packed) = self.pack(bare(m), bare(r)) {
-                    out.metallic_roughness_texture = Some(packed);
-                    out.metallic = metallic;
-                    out.roughness = roughness;
+            (metal, rough) => {
+                out.wear_metal_and_rough(metal, rough, &mut self.scene.images);
+            }
+        }
+        // In place of the number, what the picture is multiplied by.
+        if let Some((_, output, scale, _)) = &metallic_tex {
+            out.metallic = scale[channel(output)];
+        }
+        if let Some((_, output, scale, _)) = &roughness_tex {
+            out.roughness = scale[channel(output)];
+        }
+        out.emissive_texture = glow;
+        match emissive_tex {
+            Some((_, _, [r, g, b, _], _)) if glow.is_some() => {
+                // Past one is brightness, which is kept beside the colour.
+                let glow = Vec3::new(r, g, b);
+                let strength = glow.max_element().max(1.0);
+                out.emissive = glow / strength;
+                out.emissive_strength = strength;
+            }
+            Some(_) => {}
+            None => {
+                if let Some(e) = emissive.filter(|e| e.len() >= 3) {
+                    out.emissive = Vec3::new(e[0] as f32, e[1] as f32, e[2] as f32);
                 }
             }
-            _ => {}
         }
-        let (emissive, emissive_tex) = input(self, "emissiveColor");
-        if let Some(e) = emissive.filter(|e| e.len() >= 3) {
-            out.emissive = Vec3::new(e[0] as f32, e[1] as f32, e[2] as f32);
-        }
-        if let Some((t, _, [r, g, b, _])) = emissive_tex {
-            out.emissive_texture = Some(t);
-            // Past one is brightness, which is kept beside the colour.
-            let glow = Vec3::new(r, g, b);
-            let strength = glow.max_element().max(1.0);
-            out.emissive = glow / strength;
-            out.emissive_strength = strength;
-        }
-        let (_, normal_tex) = input(self, "normal");
-        if let Some((t, _, scale)) = normal_tex {
-            out.normal_texture = Some(t);
+        out.normal_texture = normal;
+        if let Some((_, _, scale, _)) = normal_tex {
             // Twice for the colour made a direction, and the rest is how far
             // it leans. A file that says no scale at all means no less.
             if scale != [1.0; 4] && scale[0] >= 0.0 {
                 out.normal_scale = scale[0] / 2.0;
             }
         }
-        let (_, occlusion_tex) = input(self, "occlusion");
-        out.occlusion_texture = occlusion_tex.map(|(t, _, _)| t);
+        out.occlusion_texture = shade;
         if let Some(ior) = shader.num("inputs:ior") {
             out.ior = ior as f32;
+        }
+        if let Some(lie) = lie {
+            self.lies.insert(self.scene.materials.len(), lie);
         }
         self.scene.materials.push(out);
         Some(self.scene.materials.len() - 1)
     }
 
-    /// Separate metal and roughness pictures made into one, glTF's way:
-    /// roughness in green, metal in blue. Each is read from its red.
-    fn pack(
-        &mut self,
-        metal: Option<(usize, String)>,
-        rough: Option<(usize, String)>,
-    ) -> Option<usize> {
-        let size = metal
-            .as_ref()
-            .or(rough.as_ref())
-            .map(|(i, _)| (self.scene.images[*i].width, self.scene.images[*i].height))?;
-        for (i, _) in metal.iter().chain(rough.iter()) {
-            let img = &self.scene.images[*i];
-            if (img.width, img.height) != size {
-                self.say("metal and roughness pictures of different sizes: the material keeps its numbers instead".into());
-                return None;
-            }
+    /// How a texture lies on what wears it: where it takes its coordinates
+    /// from turns, repeats or moves them.
+    fn lie(&self, texture: &Prim, path: &str) -> Affine2 {
+        let from = texture.property("inputs:st");
+        let Some((placed, _, _)) = from.and_then(|p| self.connected(p, path)) else {
+            return Affine2::IDENTITY;
+        };
+        if placed.text("info:id") != Some("UsdTransform2d") {
+            return Affine2::IDENTITY;
         }
-        let (w, h) = size;
-        let mut pixels = vec![255u8; (w * h * 4) as usize];
-        for px in 0..(w * h) as usize {
-            if let Some((i, o)) = &rough {
-                pixels[px * 4 + 1] = self.scene.images[*i].pixels[px * 4 + channel(o)];
-            }
-            if let Some((i, o)) = &metal {
-                pixels[px * 4 + 2] = self.scene.images[*i].pixels[px * 4 + channel(o)];
-            } else {
-                pixels[px * 4 + 2] = 0;
-            }
+        let pair = |name: &str| {
+            let n = placed.nums(name).filter(|n| n.len() >= 2)?;
+            Some(Vec2::new(n[0] as f32, n[1] as f32))
+        };
+        let lie = Affine2::from_scale_angle_translation(
+            pair("inputs:scale").unwrap_or(Vec2::ONE),
+            (placed.num("inputs:rotation").unwrap_or(0.0) as f32).to_radians(),
+            pair("inputs:translation").unwrap_or(Vec2::ZERO),
+        );
+        match lie.is_finite() && lie.matrix2.determinant() != 0.0 {
+            true => lie,
+            false => Affine2::IDENTITY,
         }
-        self.scene.images.push(ImportImage {
-            name: "metallicRoughness".into(),
-            width: w,
-            height: h,
-            pixels,
-        });
-        Some(self.scene.images.len() - 1)
     }
 
     /// A picture, read once however many materials use it.
@@ -1940,26 +2027,14 @@ impl<'a> Reader<'a> {
         if let Some(known) = self.images.get(&key) {
             return *known;
         }
-        let read =
-            self.assets.read(base, file).and_then(|(bytes, _)| {
-                match image::load_from_memory(&bytes) {
-                    Ok(decoded) => {
-                        let rgba = decoded.to_rgba8();
-                        let name = PathBuf::from(file)
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "texture".into());
-                        self.scene.images.push(ImportImage {
-                            name,
-                            width: rgba.width(),
-                            height: rgba.height(),
-                            pixels: rgba.into_raw(),
-                        });
-                        Some(self.scene.images.len() - 1)
-                    }
-                    Err(_) => None,
-                }
-            });
+        let read = self.unpacked.remove(&key).unwrap_or_else(|| {
+            let (bytes, _) = self.assets.read(base, file)?;
+            crate::image_import::unpack(&stem_of(file), &bytes)
+        });
+        let read = read.map(|image| {
+            self.scene.images.push(image);
+            self.scene.images.len() - 1
+        });
         if read.is_none() {
             self.say(format!(
                 "`{from}`: the picture `{file}` was not found or not read"
@@ -2604,6 +2679,110 @@ def Xform "World"
             .iter()
             .fold(0.0f32, |a, p| a.max(p.abs().max_element()));
         assert!((extent - 1.0).abs() < 1e-6);
+    }
+
+    /// A square in a material with these inputs, and a picture `grain.png`
+    /// at the shader `T`, whose coordinates come from `st`.
+    fn painted(inputs: &str, st: &str, more: &str) -> ImportScene {
+        let text = format!(
+            r#"#usda 1.0
+(
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+def Mesh "Quad" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+)
+{{
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+        interpolation = "faceVarying"
+    )
+    rel material:binding = </Paint>
+}}
+def Material "Paint"
+{{
+    token outputs:surface.connect = </Paint/S.outputs:surface>
+    def Shader "S"
+    {{
+        uniform token info:id = "UsdPreviewSurface"
+{inputs}
+        token outputs:surface
+    }}
+    def Shader "T"
+    {{
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @grain.png@
+        float2 inputs:st.connect = </Paint/{st}.outputs:result>
+        float outputs:r
+        float3 outputs:rgb
+    }}
+    def Shader "Reader"
+    {{
+        uniform token info:id = "UsdPrimvarReader_float2"
+        string inputs:varname = "st"
+        float2 outputs:result
+    }}
+{more}
+}}
+"#
+        );
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(2, 1, vec![200, 50, 100, 255, 20, 250, 100, 255])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let mut files = HashMap::new();
+        files.insert("stage.usda".to_string(), text.into_bytes());
+        files.insert("grain.png".to_string(), png);
+        read_stage(&Assets { zip: Some(files) }, "", "stage.usda").unwrap()
+    }
+
+    #[test]
+    fn a_picture_of_one_number_leaves_the_other_as_it_is() {
+        let rough = "        float inputs:metallic = 0.75
+        float inputs:roughness.connect = </Paint/T.outputs:r>";
+        let scene = painted(rough, "Reader", "");
+        let m = &scene.materials[0];
+        let both = &scene.images[m.metallic_roughness_texture.expect("a picture")];
+        // The number times white, and the picture's red.
+        assert_eq!((m.metallic, m.roughness), (0.75, 1.0));
+        assert_eq!(both.pixels, [255, 200, 255, 255, 255, 20, 255, 255]);
+
+        let metal = "        float inputs:roughness = 0.25
+        float inputs:metallic.connect = </Paint/T.outputs:r>";
+        let scene = painted(metal, "Reader", "");
+        let m = &scene.materials[0];
+        let both = &scene.images[m.metallic_roughness_texture.expect("a picture")];
+        assert_eq!((m.metallic, m.roughness), (1.0, 0.25));
+        assert_eq!(both.pixels, [255, 255, 200, 255, 255, 255, 20, 255]);
+    }
+
+    #[test]
+    fn a_picture_lies_as_the_stage_lays_it() {
+        let colour = "        color3f inputs:diffuseColor.connect = </Paint/T.outputs:rgb>";
+        let at = |st: &str, more: &str| {
+            let scene = painted(colour, st, more);
+            assert_eq!(scene.materials[0].base_color_texture, Some(0));
+            scene.meshes[0].corner_uvs.clone().unwrap()
+        };
+        assert_eq!(at("Reader", "")[1], Vec2::X);
+        // Four by two, a quarter turn counter-clockwise, and along.
+        let turned = "    def Shader \"Place\"
+    {
+        uniform token info:id = \"UsdTransform2d\"
+        float2 inputs:in.connect = </Paint/Reader.outputs:result>
+        float2 inputs:scale = (4, 2)
+        float inputs:rotation = 90
+        float2 inputs:translation = (0.5, 0.25)
+        float2 outputs:result
+    }";
+        let uvs = at("Place", turned);
+        assert!((uvs[0] - Vec2::new(0.5, 0.25)).length() < 1e-6, "{uvs:?}");
+        assert!((uvs[1] - Vec2::new(0.5, 4.25)).length() < 1e-6, "{uvs:?}");
+        assert!((uvs[3] - Vec2::new(-1.5, 0.25)).length() < 1e-6, "{uvs:?}");
     }
 
     #[test]

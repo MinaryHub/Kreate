@@ -59,6 +59,8 @@ pub fn bone_rows(m: glam::Affine3A) -> BoneRows {
 pub struct Skin {
     /// The mesh written into, told when it is.
     stamp: crate::viewport::Stamp,
+    /// Where that mesh is, which stays its own while this can write there.
+    _place: std::sync::Arc<crate::mesh_store::Place>,
     skin: wgpu::BindGroup,
     live: wgpu::BindGroup,
     topology: wgpu::BindGroup,
@@ -170,7 +172,7 @@ impl Skin {
             layout: &deformer.skin_layout,
             entries: &[
                 bind_entry(0, &rest_positions),
-                bind_entry(1, mesh.positions()),
+                mesh.positions().entry(1),
                 bind_entry(2, &render_to_vert),
                 bind_entry(3, &offsets),
                 bind_entry(4, &bones_of),
@@ -185,14 +187,15 @@ impl Skin {
             entries: &[
                 bind_entry(0, &rest_positions),
                 bind_entry(1, &rest_normals),
-                bind_entry(2, mesh.positions()),
-                bind_entry(3, mesh.normals()),
+                mesh.positions().entry(2),
+                mesh.normals().entry(3),
                 bind_entry(4, &ones),
                 bind_entry(5, &gesture),
             ],
         });
         Some(Self {
             stamp: mesh.stamp.clone(),
+            _place: mesh.arrays.place.clone(),
             skin,
             live,
             topology: topology_group(device, deformer, cpu),

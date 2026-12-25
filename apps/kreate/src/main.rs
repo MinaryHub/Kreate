@@ -50,8 +50,10 @@ use kreate::android::{arboard, rfd};
 
 mod collab;
 mod connector;
+mod headless;
 mod panels;
 mod render_jobs;
+mod scripting;
 mod walking;
 
 /// Vendor hints telling a hybrid-GPU laptop to hand us the discrete adapter.
@@ -210,8 +212,67 @@ struct LatencyStats {
     reported_at: Option<Instant>,
 }
 
+/// Where the time of the frames since the last report went.
+///
+/// How long a frame takes says that something is slow; which part of it was,
+/// is what a log has to say for anyone to do something about it.
+#[derive(Default)]
+struct FrameStages {
+    at: Option<Instant>,
+    /// Of the frames since the last report, the one under way too.
+    spent: Vec<(&'static str, f64)>,
+    frames: u32,
+    /// Of the frame under way alone.
+    now: Vec<(&'static str, f64)>,
+}
+
+impl FrameStages {
+    /// A frame begins.
+    fn begin(&mut self) {
+        self.at = Some(Instant::now());
+        self.frames += 1;
+        self.now.clear();
+    }
+
+    /// The seconds the last frame spent in each stage that took any to speak
+    /// of.
+    fn last(&self) -> String {
+        self.now
+            .iter()
+            .filter(|(_, ms)| *ms >= 50.0)
+            .map(|(stage, ms)| format!("{stage} {:.2}", ms / 1000.0))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// What was done since the last mark was `stage`.
+    fn mark(&mut self, stage: &'static str) {
+        let now = Instant::now();
+        let Some(before) = self.at.replace(now) else {
+            return;
+        };
+        let ms = now.duration_since(before).as_secs_f64() * 1000.0;
+        self.now.push((stage, ms));
+        match self.spent.iter_mut().find(|(name, _)| *name == stage) {
+            Some((_, sum)) => *sum += ms,
+            None => self.spent.push((stage, ms)),
+        }
+    }
+
+    /// The milliseconds a frame spent in each stage, which begin again.
+    fn report(&mut self) -> String {
+        let frames = f64::from(self.frames.max(1));
+        self.frames = 0;
+        self.spent
+            .drain(..)
+            .map(|(stage, sum)| format!("{stage} {:.1}", sum / frames))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 impl LatencyStats {
-    fn record(&mut self, ms: f32) {
+    fn record(&mut self, ms: f32, stages: &mut FrameStages) {
         self.samples.push(ms);
         let now = Instant::now();
         let due = self
@@ -224,6 +285,7 @@ impl LatencyStats {
                 p50 = format!("{:.1}ms", p(0.5)),
                 p99 = format!("{:.1}ms", p(0.99)),
                 n = self.samples.len(),
+                a_frame = format!("[{}] ms", stages.report()),
                 "motion-to-photon"
             );
             self.samples.clear();
@@ -644,6 +706,15 @@ struct LivePreview {
     place: kreate_render::Placement,
 }
 
+/// Seconds of a frame the device traces while somebody is at work, which
+/// leaves the rest of a sixtieth to everything else there is to draw.
+const TRACING_AT_WORK: f64 = 0.012;
+/// And once nobody is: the longer, the less of the time goes into showing the
+/// picture and waiting for the screen, and the longer the first touch waits.
+const TRACING_AT_REST: f64 = 0.045;
+/// How long after the last touch nobody is.
+const AT_REST: std::time::Duration = std::time::Duration::from_millis(400);
+
 struct Gfx {
     surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
@@ -687,6 +758,8 @@ struct Gfx {
     material_preview: Option<kreate::material_preview::MaterialPreview>,
     /// Whether the ball was drawn this frame and still has frames to add.
     material_preview_busy: bool,
+    /// The light the first viewport is exposed for.
+    adapting: scenelights::Adapting,
 }
 
 /// A viewport after the first. It draws the same scene through its own
@@ -702,11 +775,24 @@ struct ExtraView {
     /// Made since the scene's sky, materials and traced scene were last
     /// handed over: they are handed to it whole on the next lit frame.
     fresh: bool,
-    /// The images its solid modes hold: see `App::solid_images`.
-    solid_images: Vec<(kreate_scene::document::ImageId, u64)>,
+    /// The light it is exposed for.
+    adapting: scenelights::Adapting,
 }
 
 impl Gfx {
+    /// Every viewport, with the light it is exposed for.
+    fn views(&self) -> impl Iterator<Item = (&Viewport, &scenelights::Adapting)> {
+        std::iter::once((&self.viewport, &self.adapting))
+            .chain(self.extra.values().map(|v| (&v.viewport, &v.adapting)))
+    }
+
+    /// Whether some view is not yet the picture it is to be.
+    fn refining(&self) -> bool {
+        self.views()
+            .any(|(view, eye)| render_jobs::unfinished(view) || eye.moving())
+            || self.material_preview_busy
+    }
+
     /// Puts the previewed mesh back where the document says it is, and forgets
     /// the preview.
     ///
@@ -854,6 +940,9 @@ struct App {
         usize,
         std::collections::BTreeMap<u64, connector::ObjectSnap>,
     )>,
+    /// Its last script, if it stopped on a mistake, to be mended and run
+    /// again. See `App::bridge_run`.
+    ai_stopped: Option<scripting::StoppedScript>,
     /// Structural snapshot captured at the end of a dry-run trial for 3D preview.
     ai_trial_after: Option<Document>,
     /// `(before, after, currently_showing_after)` for live Before/After AI 3D
@@ -870,8 +959,14 @@ struct App {
     /// Where the pointer was pressed to take hold of something in a sketch:
     /// it is not dragged until the pointer has left that place.
     sketch_press: Option<glam::DVec2>,
-    /// Whether the last chat entry is a reply still streaming in.
-    chat_streaming: bool,
+    /// The entry of the conversation the assistant is writing, while it does:
+    /// not always the last one, since more can be said meanwhile.
+    chat_streaming: Option<usize>,
+    /// What was said in the middle of an answer that cannot take it in: sent
+    /// when that has ended.
+    chat_waiting: Option<kreate::attach::Said>,
+    /// Whether the assistant knows that somebody is typing.
+    chat_ready: bool,
     /// When the message being answered was sent, and what the assistant's
     /// program says the answer took — tokens read and written, and their
     /// cost — for the line under it.
@@ -881,10 +976,13 @@ struct App {
     /// the chat panel's "undo this answer" takes back.
     chat_turns: Vec<ChatTurn>,
     /// Where and how big an asset on its way is to land, and the connector
-    /// waiting to hear it has — by the asset's id while it downloads, then
-    /// by its file while it is read.
-    asset_wishes: std::collections::HashMap<String, ImportWish>,
-    import_wishes: std::collections::HashMap<std::path::PathBuf, ImportWish>,
+    /// waiting to hear it has, by the asset's id while it downloads: one for
+    /// each time it was asked for. While its file is read they are with the
+    /// [`Importing`].
+    asset_wishes: std::collections::HashMap<String, Vec<ImportWish>>,
+    /// What came of what an assistant asked for and did not wait for: told
+    /// with its next answer.
+    ai_arrived: Vec<serde_json::Value>,
     /// What goes with the next chat message: files picked or pasted. The
     /// panel shows `ui.chat_attachments`, made from this.
     chat_attachments: Vec<kreate::attach::Attachment>,
@@ -913,6 +1011,7 @@ struct App {
     input: Input,
     redraw: RedrawReason,
     latency: LatencyStats,
+    stages: FrameStages,
 
     doc: Document,
     /// The materials the viewport is holding, so a frame can tell a colour
@@ -926,6 +1025,8 @@ struct App {
     /// built from: a change to scalar material constants alone rewrites
     /// `surfaces` and `values` in place without rebuilding BVH/BLAS or textures.
     path_trace_key: Option<(u64, u64)>,
+    /// Its meshes as triangles, kept while they are shown.
+    path_trace_shapes: kreate::traced::Shapes,
     /// Which environment the viewport is holding, so a frame does not rebuild
     /// six faces and their mips to find out that nothing changed.
     ///
@@ -933,7 +1034,10 @@ struct App {
     /// *document*, and `kreate-render` does not see one.
     environment: Option<kreate::environment::EnvironmentKey>,
     /// Whether the viewports hold the studio's room as their environment.
-    studio_environment: Option<StudioKey>,
+    studio_environment: Option<scenelights::Studio>,
+    /// The picture of the studio there is at the start, being made while the
+    /// window comes up.
+    studio_ahead: Option<(scenelights::Studio, StudioPicture)>,
     /// Whether the scene's own sky must be rebuilt, the studio having held
     /// the environment in the meantime.
     environment_stale: bool,
@@ -1028,6 +1132,11 @@ struct App {
     motion: kreate_render::CameraMotion,
     /// When the last frame was, for frame-rate-independent easing.
     last_frame: Option<Instant>,
+    /// How long before this frame that was, in seconds.
+    since_last_frame: f64,
+    /// When somebody last did something here: moved the pointer over the
+    /// window, pressed or turned something.
+    touched_at: Option<Instant>,
     /// The viewport rectangle in physical pixels, for turning a cursor position
     /// into a ray. Set by the previous frame's layout.
     viewport_px: Option<(f32, f32, f32, f32)>,
@@ -1040,29 +1149,20 @@ struct App {
     /// invisible; freeing a texture the renderer is about to use is a validation
     /// error and a dead device.
     wanted_viewport: (u32, u32),
-    /// A still is being rendered: the viewport draws the picture alone, with
-    /// no lamps' or cameras' glyphs and no element overlays.
-    rendering_still: bool,
-    /// The render under way, F12's or Ctrl+F12's. See `RenderJob`.
-    render_job: Option<RenderJob>,
-    /// A bridge `"render"` call stepped one batch per frame so the UI stays
-    /// responsive instead of blocking inside `user_event`.
-    bridge_render: Option<BridgeRender>,
+    /// The render under way, on a thread of its own: the user's or an
+    /// assistant's.
+    rendering: Option<render_jobs::Rendering>,
     /// Asset lookups kicked off off-thread by bridge `"add_asset"` calls.
     resolved_assets: (
         std::sync::mpsc::Sender<ResolvedAsset>,
         std::sync::mpsc::Receiver<ResolvedAsset>,
     ),
     /// The last render's picture, for View Render.
-    last_render: Option<(u32, u32, Vec<u8>, String)>,
-    /// The files the last render wrote, in order.
-    last_render_files: Vec<std::path::PathBuf>,
-    /// The last render's scene-linear Multi-AOV passes for the Production Render Viewer.
-    last_render_passes: Option<kreate_render::viewport::RenderPasses>,
-    /// The last render's per-pixel object IDs (+1, 0 = sky) for CryptoObject inspection.
-    last_render_object_ids: Option<Vec<u32>>,
-    /// A capture or a render is waiting on the viewport: draw it even when
-    /// the window is hidden and there is no frame to show it in.
+    last_render: Option<render_jobs::LastRender>,
+    /// What became of the last render, in words.
+    render_said: Option<String>,
+    /// A capture is waiting on the viewport: draw it even when the window is
+    /// hidden and there is no frame to show it in.
     capturing: bool,
     /// Which primitive Shift+A adds next.
     next_shape: u32,
@@ -1070,6 +1170,8 @@ struct App {
     extrude_along_normals: bool,
     /// Where the document lives, and everything about saving it.
     file: DocumentFile,
+    /// The document the program was started with, until the window is there.
+    launch: Option<Launch>,
     /// Autosaves from sessions that did not exit cleanly, offered once.
     ///
     /// Collected at startup rather than polled: a directory becoming stale while
@@ -1085,6 +1187,10 @@ struct App {
     /// clipboard would carry, so moving to it is a matter of where the string
     /// is kept.
     clipboard: Option<String>,
+    /// The pose Ctrl+C took in pose mode, as its own text.
+    pose_clipboard: Option<String>,
+    /// The path the active object or bone takes, while it is shown.
+    motion_path: kreate::motion::Shown,
     /// The key name of the keystroke being dispatched, while it is.
     ///
     /// A pie closes when the key that opened it is let go, so the action that
@@ -1148,12 +1254,9 @@ struct App {
     stroke_pick: kreate::pick::PickCache,
     /// The token the next staged bake is handed over by.
     bake_tokens: u32,
-    /// The images the viewport holds for them, and each one's revision, so
-    /// they go up again only when they change.
-    solid_images: Vec<(kreate_scene::document::ImageId, u64)>,
     /// Meshes with hidden elements, as drawn outside edit mode: without the
     /// hide layers. Input handle and the copy.
-    unhidden: Vec<(Arc<MeshData>, Arc<MeshData>)>,
+    unhidden: kreate::evaluate::Whole,
     /// `Ctrl+R` looking for an edge: the one under the pointer, if any, and
     /// how many loops the wheel has asked for. Blender's loop cut hover.
     loop_cut_hover: Option<(Option<u32>, u32)>,
@@ -1216,11 +1319,6 @@ struct App {
     /// Fusion's Joint, being made: the motion asked for, and the moving
     /// part's joint origin once it has been picked.
     joint_tool: Option<(u32, Option<(ObjectId, kreate::assembly::Origin)>)>,
-    /// The rendered view denoised by Open Image Denoise: at how many
-    /// samples (nought for not yet), and whether the view's own filter was
-    /// turned off for it, to be turned back on when the view starts over.
-    view_denoised_at: u32,
-    view_filter_off: bool,
     /// A joint being played through its travel: the joint, when it began,
     /// and where it was, to put it back.
     joint_anim: Option<(ObjectId, std::time::Instant, kreate_math::DTransform)>,
@@ -1230,7 +1328,7 @@ struct App {
     mass_cache: Option<(usize, [f64; 12], kreate_mesh::measure::MassProperties)>,
     /// The section view's cut meshes, by the evaluated mesh and the plane in
     /// its space they were cut from.
-    sectioned: Vec<(Arc<MeshData>, [f64; 7], Arc<MeshData>)>,
+    sectioned: kreate::evaluate::Cuts,
     /// The brush size circle select last used, so the next one starts there.
     circle_radius: f32,
     /// Local view (`/`): the objects it set aside — everything not selected
@@ -1381,18 +1479,21 @@ impl App {
         Self {
             bridge: None,
             ai_mark: None,
+            ai_stopped: None,
             ai_trial_after: None,
             ai_preview_docs: None,
             update_ready: None,
             update_check: None,
             chat: None,
             sketch_press: None,
-            chat_streaming: false,
+            chat_streaming: None,
+            chat_waiting: None,
+            chat_ready: false,
             chat_sent: None,
             chat_usage: None,
             chat_turns: Vec::new(),
             asset_wishes: std::collections::HashMap::new(),
-            import_wishes: std::collections::HashMap::new(),
+            ai_arrived: Vec::new(),
             chat_attachments: Vec::new(),
             imports: std::sync::mpsc::channel(),
             import_wake: None,
@@ -1409,11 +1510,14 @@ impl App {
             input: Input::default(),
             redraw: RedrawReason(RedrawReason::SCENE_CHANGED),
             latency: LatencyStats::default(),
+            stages: FrameStages::default(),
             doc,
             materials: None,
             path_trace_key: None,
+            path_trace_shapes: Default::default(),
             environment: None,
             studio_environment: None,
+            studio_ahead: None,
             environment_stale: false,
             registry,
             history: History::new(),
@@ -1434,6 +1538,8 @@ impl App {
             touch_tapped_this_frame: false,
             motion: kreate_render::CameraMotion::new(kreate::startup::starting_camera()),
             last_frame: None,
+            since_last_frame: 0.0,
+            touched_at: None,
             keymap: Keymap::default(),
             preset: Preset::default(),
             key_overrides: std::collections::BTreeMap::new(),
@@ -1444,14 +1550,10 @@ impl App {
             viewport_px: None,
             ui: ShellState::with_catalog(shell::load_catalog(locale)),
             wanted_viewport: (0, 0),
-            rendering_still: false,
-            render_job: None,
-            bridge_render: None,
+            rendering: None,
             resolved_assets: std::sync::mpsc::channel(),
             last_render: None,
-            last_render_files: Vec::new(),
-            last_render_passes: None,
-            last_render_object_ids: None,
+            render_said: None,
             capturing: false,
             next_shape: 1,
             extrude_along_normals: false,
@@ -1462,11 +1564,14 @@ impl App {
             circle_from_tool: false,
             gesture: None,
             file: DocumentFile::new(),
+            launch: None,
             // Collected once, at startup. This is the only moment a recovery
             // offer is not an interruption.
             recoverable: docfile::find_recoverable(),
             recovered_backup: None,
             clipboard: None,
+            pose_clipboard: None,
+            motion_path: Default::default(),
             dispatching_key: None,
             playing: None,
             ui_repaint_at: None,
@@ -1489,7 +1594,6 @@ impl App {
             bake_job: None,
             stroke_pick: kreate::pick::PickCache::new(),
             bake_tokens: 0,
-            solid_images: Vec::new(),
             stroke_moved: false,
             gesture_moved: false,
             uv_gesture_moved: false,
@@ -1499,7 +1603,7 @@ impl App {
             sketch_view_cache_key: None,
             texture_stroke: None,
             weight_display: None,
-            unhidden: Vec::new(),
+            unhidden: Default::default(),
             loop_cut_hover: None,
             loop_cut_seed: None,
             knife: None,
@@ -1525,10 +1629,8 @@ impl App {
             fillet_tool: None,
             joint_tool: None,
             joint_anim: None,
-            view_denoised_at: 0,
-            view_filter_off: false,
             mass_cache: None,
-            sectioned: Vec::new(),
+            sectioned: Default::default(),
             circle_radius: 40.0,
             local_view: None,
             camera_view: None,
@@ -1551,6 +1653,19 @@ impl App {
 
     fn run_op(&mut self, op_id: &str, mut params: PropertyMap) {
         self.leave_ai_preview();
+        // With a wall or a room selected, a new door or window goes in it, at
+        // the place nearest the cursor.
+        if matches!(op_id, "object.add_door" | "object.add_window")
+            && params.get("in_wall").is_none()
+            && params.get("location").is_none()
+            && self.doc.selection.active.is_some_and(|id| {
+                self.doc.selection.contains(id)
+                    && kreate_ops::ops::walls::wall_of(&self.doc, id).is_some()
+            })
+        {
+            params.set("in_wall", PropertyValue::Bool(true));
+            params.set("location", PropertyValue::Vec3(self.doc.cursor.to_array()));
+        }
         // A new shape on the cursor lands inside whatever is already there —
         // on a new scene, inside the cube — and nothing seems to happen. Set
         // beside it instead, and said, when the spot is taken.
@@ -1561,6 +1676,7 @@ impl App {
                 | "object.add_armature"
                 | "object.add_gear"
                 | "object.add_text"
+                | "object.add_room"
                 | "object.add_wall"
                 | "object.add_door"
                 | "object.add_window"
@@ -1606,6 +1722,8 @@ impl App {
         if let Some(info) = self.registry.get(op_id) {
             kreate::breadcrumbs::record(info.id);
         }
+        // What the one before it left unread is not this one's.
+        let _ = kreate_ops::report::take();
         // Through the edit session when edit mode is open. An operator that can
         // use it works in place; one that cannot — or that runs outside edit
         // mode — converts for itself, which is the same code path as before.
@@ -1666,7 +1784,14 @@ impl App {
                 // open, a menu item that failed looked like a dead button.
                 let label = self.registry.get(op_id).map_or(op_id, |info| info.label);
                 self.status(&format!("{label}: {e}"));
+                return;
             }
+        }
+        // What it says of it: how many it found, what it left as it was, why
+        // there was nothing to do. A script hears the same.
+        if let Some(said) = kreate_ops::report::take() {
+            let label = self.registry.get(op_id).map_or(op_id, |info| info.label);
+            self.status(&format!("{label}: {said}"));
         }
     }
 
@@ -4432,7 +4557,7 @@ impl App {
     /// view the user has moved away is no longer the camera's, and the camera
     /// view is left where they took it rather than pulled back.
     fn follow_camera_view(&mut self) {
-        // A capture or a render places the view itself, and puts it back.
+        // A capture places the view itself, and puts it back.
         if self.capturing || self.motion.is_animating() {
             return;
         }
@@ -4533,31 +4658,7 @@ impl App {
     /// the one the markers cut to at this frame, or the scene camera; or
     /// else the active object when it is a camera, or else the first camera.
     fn scene_camera(&self, name: Option<&str>) -> Option<kreate_scene::document::ObjectId> {
-        let is_camera = |id: kreate_scene::document::ObjectId| {
-            self.doc
-                .object(id)
-                .is_some_and(|o| matches!(o.data, kreate_scene::document::ObjectData::Camera(_)))
-        };
-        if let Some(name) = name {
-            return self
-                .doc
-                .objects()
-                .find(|(id, o)| o.name == name && is_camera(*id))
-                .map(|(id, _)| id);
-        }
-        if let Some(chosen) = self.doc.camera_at(self.doc.playback.frame) {
-            return Some(chosen);
-        }
-        self.doc
-            .selection
-            .active
-            .filter(|a| is_camera(*a))
-            .or_else(|| {
-                self.doc
-                    .objects()
-                    .map(|(id, _)| id)
-                    .find(|id| is_camera(*id))
-            })
+        kreate::stills::camera_of(&self.doc, name)
     }
 
     /// The viewport camera that sees what a scene camera sees.
@@ -4567,48 +4668,7 @@ impl App {
             .as_ref()
             .map(|g| g.viewport.aspect())
             .unwrap_or(16.0 / 9.0);
-        let (_, rotation, eye) = self
-            .doc
-            .world_transform(object)
-            .to_scale_rotation_translation();
-        let scene_cam = match self.doc.object(object).map(|o| &o.data) {
-            Some(kreate_scene::document::ObjectData::Camera(c)) => self.doc.camera(*c),
-            _ => None,
-        };
-        let mut destination = self.camera;
-        destination.rotation = rotation.normalize();
-        if let Some(cam) = scene_cam {
-            destination.shift_x = cam.shift_x;
-            destination.shift_y = cam.shift_y;
-            let fov = cam.fov_y(aspect);
-            if fov.is_finite() && fov > 0.0 {
-                destination.fov_y = fov;
-            }
-            match cam.projection {
-                kreate_scene::camera::Projection::Perspective => {
-                    destination.projection = kreate_render::Projection::Perspective;
-                    destination.distance = self.camera.distance.max(1.0);
-                }
-                kreate_scene::camera::Projection::Orthographic => {
-                    destination.projection = kreate_render::Projection::Orthographic;
-                    let safe_aspect = if aspect.is_finite() && aspect > 1e-6 {
-                        aspect
-                    } else {
-                        1.0
-                    };
-                    let desired_h = (cam.ortho_scale / safe_aspect).max(1e-4);
-                    let tan_half = (destination.fov_y * 0.5).tan().max(1e-4);
-                    destination.distance = (desired_h / (2.0 * tan_half)).max(1e-4);
-                }
-            }
-        } else {
-            destination.shift_x = 0.0;
-            destination.shift_y = 0.0;
-            destination.projection = kreate_render::Projection::Perspective;
-            destination.distance = self.camera.distance.max(1.0);
-        }
-        destination.pivot = eye + destination.forward() * destination.distance;
-        destination
+        kreate::stills::view_through(&self.doc, object, self.camera, aspect)
     }
 
     /// `C`: turns the selection brush on, or off again.
@@ -4947,6 +5007,44 @@ impl App {
         out
     }
 
+    /// The Parameters panel's Import: a table's names and expressions, set in
+    /// one step.
+    fn import_parameters(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Table", &["csv", "tsv", "txt"])
+            .set_title("Import Parameters")
+            .pick_file()
+        else {
+            return;
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let mut params = PropertyMap::new();
+                let table = String::from_utf8_lossy(&bytes).into_owned();
+                params.set("table", PropertyValue::Text(table));
+                self.run_op("design.parameters_import", params);
+            }
+            Err(e) => self.status(&format!("cannot read {}: {e}", path.display())),
+        }
+    }
+
+    /// Its Export: the table, marked as UTF-8 for a spreadsheet to know.
+    fn export_parameters(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Table", &["csv"])
+            .set_title("Export Parameters")
+            .set_file_name("parameters.csv")
+            .save_file()
+        else {
+            return;
+        };
+        let table = kreate_ops::ops::design::parameters_table(&self.doc);
+        match std::fs::write(&path, format!("\u{feff}{table}")) {
+            Ok(()) => self.status(&format!("wrote {}", path.display())),
+            Err(e) => self.status(&format!("cannot write {}: {e}", path.display())),
+        }
+    }
+
     /// File > Export Drawing: the shown parts seen square from one side, as
     /// a DXF or an SVG drawing in the scene's unit, hidden lines dashed.
     fn export_drawing(&mut self, view: u32) {
@@ -4985,18 +5083,14 @@ impl App {
             add_gdt_frames_on_front, compose_with_exact, DetailSpec, GdtCallout, GdtSymbol, Labels,
             MaterialCondition, Paper, PartRow, Projection, SheetSpec, SCALES,
         };
+        let uncut = self.uncut();
         let parts: Vec<(ObjectId, String, Arc<MeshData>, glam::DAffine3)> = self
             .evaluated
             .iter()
             .filter(|(id, _)| self.doc.is_shown(*id))
             .filter_map(|(id, mesh)| {
                 let object = self.doc.object(*id)?;
-                let whole = self
-                    .sectioned
-                    .iter()
-                    .find(|(_, _, out)| Arc::ptr_eq(out, mesh))
-                    .map(|(input, _, _)| input.clone())
-                    .unwrap_or_else(|| mesh.clone());
+                let whole = (*uncut.get(&Arc::as_ptr(mesh)).unwrap_or(&mesh)).clone();
                 if whole.is_empty() {
                     return None;
                 }
@@ -5465,21 +5559,23 @@ impl App {
         }
     }
 
+    /// What each mesh the section view has cut was cut from, by the cut one's
+    /// address: empty with no section.
+    fn uncut(&self) -> std::collections::HashMap<*const MeshData, &Arc<MeshData>> {
+        self.sectioned.uncut()
+    }
+
     /// Every shown geometry object as it stands, for a print: its evaluated mesh
     /// (CAD features, modifiers, curves, and 3D text applied; not cut by a section
     /// view) and where it is.
     fn printable_parts(&self) -> Vec<(String, Arc<MeshData>, glam::DAffine3)> {
+        let uncut = self.uncut();
         self.evaluated
             .iter()
             .filter(|(id, _)| self.doc.is_shown(*id))
             .filter_map(|(id, mesh)| {
                 let object = self.doc.object(*id)?;
-                let whole = self
-                    .sectioned
-                    .iter()
-                    .find(|(_, _, out)| Arc::ptr_eq(out, mesh))
-                    .map(|(input, _, _)| input.clone())
-                    .unwrap_or_else(|| mesh.clone());
+                let whole = (*uncut.get(&Arc::as_ptr(mesh)).unwrap_or(&mesh)).clone();
                 if whole.is_empty() {
                     return None;
                 }
@@ -5505,97 +5601,43 @@ impl App {
     /// section view cuts it.
     fn shown_meshes(&mut self, selected_only: bool) -> Vec<(ObjectId, Arc<MeshData>)> {
         self.evaluated = self.modifiers.evaluate_scene(&self.doc, &self.eval_ctx());
+        let (uncut, selected) = (self.uncut(), self.doc.selection.lookup());
         self.evaluated
             .iter()
             .filter(|(id, _)| {
                 if selected_only {
-                    self.doc.selection.objects.contains(id)
+                    selected.contains(id)
                 } else {
                     self.doc.is_shown(*id)
                 }
             })
             .filter_map(|(id, mesh)| {
-                let whole = self
-                    .sectioned
-                    .iter()
-                    .find(|(_, _, out)| Arc::ptr_eq(out, mesh))
-                    .map(|(input, _, _)| input.clone())
-                    .unwrap_or_else(|| mesh.clone());
+                let whole = (*uncut.get(&Arc::as_ptr(mesh)).unwrap_or(&mesh)).clone();
                 (!whole.is_empty()).then_some((*id, whole))
             })
             .collect()
     }
 
     /// The section view: every evaluated mesh but the ones being edited cut
-    /// by the plane and capped, in its own space. Kept per input and plane,
-    /// so an unchanged scene is not cut again every frame.
+    /// by the plane and capped, in its own space.
     fn cut_sections(&mut self, editing: &[ObjectId]) {
         // Slicing a drawing being edited: everything in front of its plane
         // cut away, as Fusion's Slice shows a sketch inside a part.
         let slice = (self.op_ctx.mode == OpMode::Sketch && self.ui.sketch_slice)
             .then(|| self.sketch_target())
-            .flatten()
-            .map(|(id, world)| {
-                (
-                    id,
-                    kreate_scene::design::Section {
-                        axis: 3,
-                        offset: 0.0,
-                        flip: false,
-                        cap: false,
-                    },
-                    world.translation,
-                    world.matrix3 * DVec3::Z,
-                )
-            });
-        let (section, point, normal) = match (slice, self.doc.design.section) {
-            (Some((_, s, point, normal)), _) => (s, point, normal.normalize_or_zero()),
-            (None, Some(section)) => {
-                let (point, normal) = section.plane(self.doc.cursor, self.doc.cursor_rotation);
-                (section, point, normal)
-            }
-            (None, None) => {
-                self.sectioned.clear();
-                return;
-            }
+            .flatten();
+        let plane = match slice {
+            Some((_, world)) => Some(kreate::evaluate::Plane {
+                point: world.translation,
+                normal: (world.matrix3 * DVec3::Z).normalize_or_zero(),
+                cap: false,
+            }),
+            None => kreate::evaluate::Plane::of(&self.doc),
         };
-        let drawing = slice.map(|s| s.0);
+        let drawing = slice.map(|(id, _)| id);
         let editing: Vec<ObjectId> = editing.iter().copied().chain(drawing).collect();
-        let editing = editing.as_slice();
-        let mut kept = Vec::new();
-        for (id, mesh) in self.evaluated.iter_mut() {
-            if editing.contains(id) {
-                continue;
-            }
-            let world = self.doc.world_transform(*id);
-            let local_point = world.inverse().transform_point3(point);
-            let local_normal = (world.matrix3.transpose() * normal).normalize_or_zero();
-            let key = [
-                local_point.x,
-                local_point.y,
-                local_point.z,
-                local_normal.x,
-                local_normal.y,
-                local_normal.z,
-                f64::from(u8::from(section.cap)),
-            ];
-            let out = self
-                .sectioned
-                .iter()
-                .find(|(input, k, _)| Arc::ptr_eq(input, mesh) && *k == key)
-                .map(|(_, _, out)| out.clone())
-                .unwrap_or_else(|| {
-                    Arc::new(kreate_mesh::section::section(
-                        mesh,
-                        local_point.as_vec3(),
-                        local_normal.as_vec3(),
-                        section.cap,
-                    ))
-                });
-            kept.push((mesh.clone(), key, out.clone()));
-            *mesh = out;
-        }
-        self.sectioned = kept;
+        self.sectioned
+            .cut(&self.doc, &mut self.evaluated, plane, &editing);
     }
 
     /// The active mesh object's volume, surface and middle, for the Object
@@ -5618,11 +5660,7 @@ impl App {
         });
         // A section view cuts what is drawn, not the part: measure the whole.
         let found = found.map(|(id, m)| {
-            let whole = self
-                .sectioned
-                .iter()
-                .find(|(_, _, out)| Arc::ptr_eq(out, &m))
-                .map(|(input, _, _)| input.clone());
+            let whole = self.sectioned.whole_of(&m).cloned();
             (id, whole.unwrap_or(m))
         });
         let Some((id, mesh)) = found else {
@@ -6025,58 +6063,6 @@ impl App {
         p.set("kind", PropertyValue::Enum(kind));
         self.run_op("assembly.joint", p);
         self.joint_tool = None;
-    }
-
-    /// The rendered view, path traced to all its samples and still: put
-    /// through Open Image Denoise once, where it is installed, as a render
-    /// is — the view's own filter keeps most of the grain at a few hundred
-    /// samples. Undone as soon as the view starts over.
-    fn denoise_still_view(&mut self) {
-        if self.render_job.is_some() || self.rendering_still {
-            return;
-        }
-        let Some(gfx) = self.gfx.as_mut() else { return };
-        let samples = gfx.viewport.path_trace_samples();
-        // Started over: the view's own filter back, and once more to do.
-        if samples < self.view_denoised_at {
-            self.view_denoised_at = 0;
-            if self.view_filter_off {
-                gfx.viewport.path_trace_denoise = true;
-                self.view_filter_off = false;
-            }
-        }
-        if samples == 0
-            || gfx.viewport.accumulating()
-            || self.view_denoised_at != 0
-            || !gfx.viewport.path_trace_denoise
-            || !kreate_render::oidn::available()
-        {
-            return;
-        }
-        self.view_denoised_at = samples;
-        let clean = gfx
-            .viewport
-            .read_traced(&gfx.gpu.device, &gfx.gpu.queue)
-            .and_then(|gathered| {
-                let clean = kreate_render::oidn::denoise(&kreate_render::oidn::Noisy {
-                    width: gathered.width as usize,
-                    height: gathered.height as usize,
-                    color: &gathered.color,
-                    albedo: &gathered.albedo,
-                    normal: &gathered.normal,
-                })?;
-                Ok((gathered, clean))
-            });
-        match clean {
-            Ok((gathered, clean)) => {
-                gfx.viewport.path_trace_denoise = false;
-                self.view_filter_off = true;
-                gfx.viewport
-                    .show_traced_mean(&gfx.gpu.queue, &gathered, &clean);
-                self.redraw.set(RedrawReason::ACCUMULATE);
-            }
-            Err(e) => tracing::warn!("Open Image Denoise on the view: {e}"),
-        }
     }
 
     /// A joint being played through its travel: a swing out to one end,
@@ -10335,6 +10321,7 @@ impl App {
                         self.publish_chat_attachments();
                     }
                 }
+                Command::ChatTakeBack => self.chat_take_back(),
                 Command::ChatStop => {
                     if let Some(chat) = &mut self.chat {
                         chat.stop();
@@ -10399,9 +10386,8 @@ impl App {
                     self.ui.chat_provider = index;
                     // A program's own list now; Ollama's when it answers.
                     self.publish_chat_choices();
-                    self.ui.chat_log.clear();
+                    self.clear_chat();
                     self.ui.chat_account = kreate_ui::chat::ChatAccount::Checking;
-                    self.ui.chat_busy = false;
                 }
                 Command::ChatModel { index } => {
                     if let Some(chat) = &mut self.chat {
@@ -10447,8 +10433,7 @@ impl App {
                     if let Some(chat) = &mut self.chat {
                         match chat.sign_out() {
                             Ok(()) => {
-                                self.ui.chat_log.clear();
-                                self.ui.chat_busy = false;
+                                self.clear_chat();
                                 self.ui.chat_account = kreate_ui::chat::ChatAccount::Checking;
                             }
                             Err(e) => {
@@ -10558,11 +10543,8 @@ impl App {
                     if let Some(chat) = &mut self.chat {
                         chat.reset();
                     }
-                    self.ui.chat_log.clear();
-                    self.chat_turns.clear();
-                    // A new page for what comes next; nothing to bring back
-                    // after a restart.
-                    self.chat_record = None;
+                    self.clear_chat();
+                    // Nothing to bring back after a restart.
                     if let Some(dir) = kreate::chatlog::chat_dir() {
                         kreate::chatlog::forget_last_in_async(dir);
                     }
@@ -11030,31 +11012,13 @@ impl App {
                     self.motion.target.dolly(delta as f64);
                     self.redraw.set(RedrawReason::CAMERA_MOVED);
                 }
-                Command::SaveRenderAs => {
-                    if let Some((w, h, rgba, _)) = self.last_render.clone() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("PNG", &["png"])
-                            .add_filter("JPEG", &["jpg", "jpeg"])
-                            .set_title("Save Render As")
-                            .set_file_name("render.png")
-                            .save_file()
-                        {
-                            match save_render_image(&path, w, h, &rgba) {
-                                Ok(()) => self.status(&format!("saved {}", path.display())),
-                                Err(e) => {
-                                    self.status(&format!("cannot save {}: {e}", path.display()))
-                                }
-                            }
-                        }
-                    }
-                }
+                Command::SaveRenderAs => self.save_render_as(),
                 Command::CopyRenderImage => {
-                    if let Some((w, h, rgba, _)) = &self.last_render {
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
-                            [*w as usize, *h as usize],
-                            rgba,
-                        );
-                        self.egui_ctx.copy_image(img);
+                    if let Some(last) = &self.last_render {
+                        let picture = &last.picture;
+                        let size = [picture.width as usize, picture.height as usize];
+                        let image = egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba);
+                        self.egui_ctx.copy_image(image);
                         self.status("copied rendered image to clipboard");
                     }
                 }
@@ -11152,8 +11116,9 @@ impl App {
             return;
         }
         self.quitting = true;
-        // A video without its index does not play: closed with what it has.
-        self.finish_render_job("render stopped");
+        // A render is given up, the files it has written whole: a video plays
+        // what it has.
+        self.rendering = None;
         // Out of a shared session first, so the others see the leaving now
         // rather than when the connection times out.
         self.collab_leave_quietly();
@@ -11179,7 +11144,7 @@ impl App {
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.viewport.show_grid = true;
         }
-        self.adopt(load_document(None));
+        self.adopt(new_document());
         self.file = DocumentFile::new();
         self.status("new document");
     }
@@ -11263,7 +11228,17 @@ impl App {
             }
             return;
         }
-        match DocumentFile::open(path) {
+        self.take_opened(path, DocumentFile::open(path));
+    }
+
+    /// Has the document read from `path` take the place of the open one, or
+    /// says why it could not be read.
+    fn take_opened(
+        &mut self,
+        path: &std::path::Path,
+        read: Result<(Document, DocumentFile), String>,
+    ) {
+        match read {
             Ok((document, file)) => {
                 self.adopt(document);
                 // Where it was looked at from when it was saved — over the
@@ -11277,11 +11252,11 @@ impl App {
                 self.file = file;
                 self.remember_recent(path);
                 let opened = format!("opened {}", path.display());
-                self.status(&match self.file.link_problems() {
+                self.status(&match self.file.problems() {
                     [] => opened,
                     [one] => format!("{opened}; {one}"),
                     [first, rest @ ..] => {
-                        format!("{opened}; {first} (and {} more links)", rest.len())
+                        format!("{opened}; {first} (and {} more)", rest.len())
                     }
                 });
                 // Features a newer Kreate made, which this one keeps but
@@ -11647,13 +11622,11 @@ impl App {
                 } else {
                     self.camera.pivot
                 };
-                self.asset_wishes.insert(
-                    entry.id.clone(),
-                    ImportWish {
-                        location: Some(drop_world),
-                        ..Default::default()
-                    },
-                );
+                let wishes = self.asset_wishes.entry(entry.id.clone()).or_default();
+                wishes.push(ImportWish {
+                    location: Some(drop_world),
+                    ..Default::default()
+                });
             }
             kreate::assets::Kind::Hdri => {}
         }
@@ -11746,16 +11719,12 @@ impl App {
     fn evaluated_export_document(&mut self, selected_only: bool) -> Document {
         let ctx = self.eval_ctx();
         let evaluated = self.modifiers.evaluate_scene(&self.doc, &ctx);
+        let (uncut, selected) = (self.uncut(), self.doc.selection.lookup());
         let mut eval_map: std::collections::HashMap<ObjectId, Arc<MeshData>> = evaluated
             .into_iter()
             .map(|(id, m)| {
-                let whole = self
-                    .sectioned
-                    .iter()
-                    .find(|(_, _, out)| Arc::ptr_eq(out, &m))
-                    .map(|(input, _, _)| input.clone())
-                    .unwrap_or(m);
-                (id, whole)
+                let whole = uncut.get(&Arc::as_ptr(&m)).map(|w| (*w).clone());
+                (id, whole.unwrap_or(m))
             })
             .collect();
 
@@ -11764,7 +11733,7 @@ impl App {
             .objects()
             .filter_map(|(id, _)| {
                 let ok = if selected_only {
-                    self.doc.selection.objects.contains(&id)
+                    selected.contains(&id)
                 } else {
                     self.doc.is_shown(id)
                 };
@@ -11899,13 +11868,14 @@ impl App {
             // For CAD: each part an exact B-Rep solid when available, or a faceted solid.
             "step" | "stp" => {
                 let parts = self.printable_parts_filtered(selected_only);
+                let selected = self.doc.selection.lookup();
                 let target_ids: Vec<ObjectId> = self
                     .evaluated
                     .iter()
                     .filter(|(id, m)| {
                         !m.is_empty()
                             && if selected_only {
-                                self.doc.selection.objects.contains(id)
+                                selected.contains(id)
                             } else {
                                 self.doc.is_shown(*id)
                             }
@@ -12274,31 +12244,34 @@ impl App {
         else {
             return;
         };
-        self.set_world_image_from(&path);
+        let _ = self.set_world_image_from(&path);
     }
 
     /// The world's background from an image file.
-    fn set_world_image_from(&mut self, path: &std::path::Path) {
+    fn set_world_image_from(&mut self, path: &std::path::Path) -> Result<String, String> {
         // Raw, and it is not a guess: an environment is an emission and §2.1's
         // working space has no upper bound, so a float file is already what a
         // shader should sample. An eight-bit one is almost always sRGB and the
         // loader only consults this for those.
         let image = match kreate_io::load_image_file(path, kreate_scene::ColorSpace::Srgb) {
             Ok(image) => image,
-            Err(e) => return self.status(&format!("cannot read {}: {e}", path.display())),
+            Err(e) => {
+                let why = format!("cannot read {}: {e}", path.display());
+                self.status(&why);
+                return Err(why);
+            }
         };
         let name = image.name.clone();
         let id = self.doc.add_image(image);
-        let Some(uid) = self.doc.image_uid(id) else {
-            return self.status("the image has no identity");
-        };
+        let uid = self.doc.image_uid(id).unwrap_or(kreate_scene::Uid::NONE);
         let mut params = PropertyMap::new();
         params.set(
             "uid",
             kreate_reflect::PropertyValue::Text(uid.raw().to_string()),
         );
-        self.run_op("world.set_image", params);
         self.status(&format!("environment: {name}"));
+        self.run_op("world.set_image", params);
+        Ok(name)
     }
 
     /// A file dropped on the window, as Blender takes one: a document opens,
@@ -12317,7 +12290,9 @@ impl App {
                 }
             }
             e if kreate_io::scene_file::SCENE_FORMATS.contains(&e) => self.import_into(path),
-            "hdr" | "exr" => self.set_world_image_from(path),
+            "hdr" | "exr" => {
+                let _ = self.set_world_image_from(path);
+            }
             _ => self.status(&format!("cannot open {} here", path.display())),
         }
     }
@@ -12336,7 +12311,7 @@ impl App {
     /// model does not stop the interface: [`App::serve_imports`] runs
     /// `object.import` for it, one undo step whose script line names the file.
     fn import_into(&mut self, path: &std::path::Path) {
-        self.read_in_background(path, false);
+        self.read_in_background(path, false, vec![ImportWish::default()]);
     }
 
     /// File ▸ Open and the recent files: a document is read where it is, a
@@ -12349,11 +12324,18 @@ impl App {
         {
             self.load_from(path);
         } else {
-            self.read_in_background(path, true);
+            self.read_in_background(path, true, Vec::new());
         }
     }
 
-    fn read_in_background(&mut self, path: &std::path::Path, opening: bool) {
+    /// Reads a scene file on a thread of its own: to open it, or to add it
+    /// once for every one of the `wishes`.
+    fn read_in_background(
+        &mut self,
+        path: &std::path::Path,
+        opening: bool,
+        wishes: Vec<ImportWish>,
+    ) {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -12368,6 +12350,7 @@ impl App {
             opening,
             over: (self.doc_generation, self.doc.version()),
             progress: progress.clone(),
+            wishes,
         });
         self.redraw.set(RedrawReason::UI);
         let (tx, wake) = (self.imports.0.clone(), self.import_wake.clone());
@@ -12419,8 +12402,9 @@ impl App {
             self.publish_imports();
             // Asked about when the reading began, which can be minutes ago:
             // what was done meanwhile went without a word.
-            let edited_since =
-                read.is_some_and(|i| i.over != (self.doc_generation, self.doc.version()));
+            let now = (self.doc_generation, self.doc.version());
+            let edited_since = read.as_ref().is_some_and(|i| i.over != now);
+            let wishes = read.map(|i| i.wishes).unwrap_or_default();
             match result {
                 Ok((path, _, true, notes)) => match kreate_io::scene_file::take(&path) {
                     Ok(_)
@@ -12437,53 +12421,21 @@ impl App {
                     Err(why) => self.status(&format!("cannot open {}: {why}", path.display())),
                 },
                 Ok((path, bounds, false, notes)) => {
-                    let mut wish = self.import_wishes.remove(&path).unwrap_or_default();
-                    let mut params = PropertyMap::new();
-                    params.set("path", PropertyValue::Text(path.display().to_string()));
-                    if !bounds.is_empty() {
-                        // Scaled about the origin first, as the operator does.
-                        let (lo, hi) = (bounds.min.as_dvec3(), bounds.max.as_dvec3());
-                        let factor = match wish.height {
-                            Some(h) if hi.z - lo.z > 1e-9 => {
-                                params.set("height", PropertyValue::Float(h));
-                                h / (hi.z - lo.z)
-                            }
-                            _ => 1.0,
-                        };
-                        let (lo, hi) = (lo * factor, hi * factor);
-                        let offset = match wish.location {
-                            // Its base's middle on the spot asked for.
-                            Some(at) => {
-                                at - DVec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, lo.z)
-                            }
-                            None => clear_offset((lo, hi), &self.mesh_boxes()),
-                        };
-                        params.set("offset", PropertyValue::Vec3(offset.to_array()));
-                    }
-                    let before = self.history.cursor();
-                    self.run_op("object.import", params);
-                    if wish.reply.is_some() {
-                        let answer = if self.history.cursor() > before {
-                            self.evaluate_scene();
-                            Ok(self.arrived_json())
-                        } else {
-                            Err(format!("{} could not be added", path.display()))
-                        };
-                        wish.answer(answer);
-                    } else if self.history.cursor() > before {
-                        self.evaluate_scene();
-                        if wish.location.is_none() {
-                            // The view goes to what arrived: a CAD part is a few
-                            // centimetres across and lands as a dot on the grid,
-                            // a building out past the far edge of the view.
-                            self.frame_selected();
+                    // Read once for all of them: the first takes what was read.
+                    let again = (wishes.len() > 1)
+                        .then(|| kreate_io::scene_file::take(&path).ok())
+                        .flatten();
+                    for wish in wishes {
+                        if let Some(document) = &again {
+                            kreate_io::scene_file::prepare(&path, (**document).clone());
                         }
+                        self.add_read(&path, bounds, wish);
                     }
                     self.status(&format!("added {}{}", path.display(), noted(notes)));
                 }
                 Err((path, why)) => {
-                    if let Some(mut wish) = self.import_wishes.remove(&path) {
-                        wish.answer(Err(why.clone()));
+                    for wish in wishes {
+                        self.tell(wish, Err(why.clone()));
                     }
                     if why.ends_with(kreate_io::scene_file::CANCELLED) {
                         self.status(&format!("stopped reading {}", path.display()));
@@ -12495,28 +12447,147 @@ impl App {
         }
     }
 
-    /// What an import just added — it is the selection — by name, with
-    /// where each stands and how big it is.
+    /// Adds what was read from `path` as `wish` has it, and tells whoever
+    /// asked for it.
+    fn add_read(&mut self, path: &std::path::Path, bounds: kreate_math::Aabb, wish: ImportWish) {
+        let mut params = PropertyMap::new();
+        params.set("path", PropertyValue::Text(path.display().to_string()));
+        if let Some(name) = &wish.name {
+            params.set("name", PropertyValue::Text(name.clone()));
+        }
+        if !bounds.is_empty() {
+            // Scaled about the origin first, as the operator does.
+            let (lo, hi) = (bounds.min.as_dvec3(), bounds.max.as_dvec3());
+            let factor = match wish.height {
+                Some(h) if hi.z - lo.z > 1e-9 => {
+                    params.set("height", PropertyValue::Float(h));
+                    h / (hi.z - lo.z)
+                }
+                _ => 1.0,
+            };
+            let (lo, hi) = (lo * factor, hi * factor);
+            let offset = match wish.location {
+                // Its base's middle on the spot asked for.
+                Some(at) => at - DVec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, lo.z),
+                None => clear_offset((lo, hi), &self.mesh_boxes()),
+            };
+            params.set("offset", PropertyValue::Vec3(offset.to_array()));
+        }
+        let before = self.history.cursor();
+        self.run_op("object.import", params);
+        let added = self.history.cursor() > before;
+        if added {
+            self.evaluate_scene();
+        }
+        if wish.asked.is_some() {
+            let answer = if added {
+                Ok(self.arrived_json())
+            } else {
+                Err(format!("{} could not be added", path.display()))
+            };
+            self.done_for_assistant(before);
+            self.tell(wish, answer);
+        } else if added && wish.location.is_none() {
+            // The view goes to what arrived: a CAD part is a few
+            // centimetres across and lands as a dot on the grid,
+            // a building out past the far edge of the view.
+            self.frame_selected();
+        }
+    }
+
+    /// What was just done was the assistant's own asking, and not the
+    /// person's: its mark in the history moves past it, unless they did
+    /// something in between.
+    fn done_for_assistant(&mut self, before: usize) {
+        if self.ai_mark.as_ref().is_some_and(|(at, _)| *at == before) {
+            self.ai_mark = Some((self.history.cursor(), self.scene_snapshot()));
+        }
+    }
+
+    /// Tells an assistant what came of what it asked for: now if it waits for
+    /// that, and with its next answer if it went on.
+    fn tell(&mut self, wish: ImportWish, result: Result<serde_json::Value, String>) {
+        let Some(asked) = wish.asked else {
+            return;
+        };
+        let result = result.map(|mut told| {
+            if let Some(credit) = wish.credit {
+                told["credit_owed"] = serde_json::json!(credit);
+            }
+            told
+        });
+        match wish.reply {
+            Some((request, since)) => finish_bridge_request(request, since, result),
+            None => self.ai_arrived.push(match result {
+                Ok(mut told) => {
+                    told["asked_for"] = serde_json::json!(asked);
+                    told
+                }
+                Err(why) => serde_json::json!({ "asked_for": asked, "failed": why }),
+            }),
+        }
+    }
+
+    /// What an import just added — it is the selection — thing by thing: what
+    /// each is called, where it stands, and how big it is with all of its
+    /// parts.
     fn arrived_json(&self) -> serde_json::Value {
+        /// More than anyone reads one by one.
+        const MOST: usize = 40;
         let boxes: std::collections::HashMap<kreate_scene::ObjectId, (DVec3, DVec3)> =
             self.mesh_boxes_by_object().into_iter().collect();
-        let objects: Vec<serde_json::Value> = self
-            .doc
-            .selection
-            .objects
+        let came = &self.doc.selection.objects;
+        let among = self.doc.selection.lookup();
+        // What each of them hangs from in the end, of what came.
+        let top_of = |id: kreate_scene::ObjectId| {
+            let above = |id: &kreate_scene::ObjectId| {
+                let parent = self.doc.object(*id).and_then(|o| o.parent);
+                parent.filter(|p| among.contains(p))
+            };
+            let up = std::iter::successors(Some(id), above);
+            up.take(came.len()).last().unwrap_or(id)
+        };
+        type Room = Option<(DVec3, DVec3)>;
+        let mut tops: Vec<(kreate_scene::ObjectId, Room, usize)> = Vec::new();
+        for id in came {
+            let top = top_of(*id);
+            let at = match tops.iter().position(|(id, ..)| *id == top) {
+                Some(at) => at,
+                None => {
+                    tops.push((top, None, 0));
+                    tops.len() - 1
+                }
+            };
+            let (_, room, parts) = &mut tops[at];
+            if let Some((lo, hi)) = boxes.get(id) {
+                *parts += 1;
+                *room = Some(match *room {
+                    Some((low, high)) => (low.min(*lo), high.max(*hi)),
+                    None => (*lo, *hi),
+                });
+            }
+        }
+        let round = |v: DVec3| ((v * 1000.0).round() / 1000.0).to_array();
+        let objects: Vec<serde_json::Value> = tops
             .iter()
-            .filter_map(|id| {
-                let o = self.doc.object(*id)?;
-                let mut item = serde_json::json!({ "name": o.name });
-                if let Some((lo, hi)) = boxes.get(id) {
-                    let round = |v: DVec3| (v * 1000.0).round() / 1000.0;
-                    item["min"] = serde_json::json!(round(*lo).to_array());
-                    item["size"] = serde_json::json!(round(*hi - *lo).to_array());
+            .take(MOST)
+            .filter_map(|(id, room, parts)| {
+                let mut item = serde_json::json!({ "name": self.doc.object(*id)?.name });
+                if let Some((lo, hi)) = room {
+                    item["min"] = serde_json::json!(round(*lo));
+                    item["size"] = serde_json::json!(round(*hi - *lo));
+                }
+                if *parts > 1 {
+                    item["parts"] = serde_json::json!(parts);
                 }
                 Some(item)
             })
             .collect();
-        serde_json::json!({ "added": objects })
+        let mut told = serde_json::json!({ "added": objects });
+        if tops.len() > MOST {
+            told["and_more"] = serde_json::json!(tops.len() - MOST);
+        }
+        told
     }
 
     /// Loads an image and makes it the active material's base colour texture.
@@ -12563,8 +12634,8 @@ impl App {
             "candela",
             kreate_reflect::PropertyValue::Float(photometry.peak_candela),
         );
-        self.run_op("light.set_profile", params);
         self.status(&format!("light profile: {name}"));
+        self.run_op("light.set_profile", params);
     }
 
     fn pick_material_image(&mut self, map: u32) {
@@ -12605,8 +12676,8 @@ impl App {
             "uid",
             kreate_reflect::PropertyValue::Text(uid.raw().to_string()),
         );
-        self.run_op("material.set_image", params);
         self.status(&format!("{}: {name}", slot.tag()));
+        self.run_op("material.set_image", params);
     }
 
     /// Runs the drivers if the document changed since they last ran.
@@ -12614,67 +12685,11 @@ impl App {
         if self.doc.version() == self.driven_at {
             return;
         }
-        if self.doc.drive() > 0 {
-            self.redraw.set(RedrawReason::SCENE_CHANGED);
-        }
-        // A rigged robot's joints, where its bones now stand.
-        if self.doc.sync_robot_rigs() > 0 {
-            self.redraw.set(RedrawReason::SCENE_CHANGED);
-        }
-        // What the parameters hold, where they have it, after whatever moved.
-        if self.doc.apply_parameters() > 0 {
-            self.redraw.set(RedrawReason::SCENE_CHANGED);
-        }
-        if self.solve_active_sketch() {
+        if kreate::evaluate::settle(&mut self.doc) {
             self.redraw.set(RedrawReason::SCENE_CHANGED);
         }
         // After the run, so the run's own writes are not a change to answer.
         self.driven_at = self.doc.version();
-    }
-
-    /// After any edit, the active sketch's constraints hold again: a point
-    /// dragged by hand settles where they let it, as a CAD sketcher's does.
-    /// Like the drivers, not a step of its own — the edit's undo puts back a
-    /// sketch that was solved, and the solve is the same every time.
-    fn solve_active_sketch(&mut self) -> bool {
-        let Some(id) = self.doc.selection.active else {
-            return false;
-        };
-        let Some(object) = self.doc.object(id) else {
-            return false;
-        };
-        if object.sketch.is_empty() {
-            return false;
-        }
-        let Some(mesh_id) = object.mesh() else {
-            return false;
-        };
-        let constraints = object.sketch.clone();
-        let Some(mesh) = self.doc.mesh(mesh_id) else {
-            return false;
-        };
-        let before: Vec<glam::DVec2> = mesh
-            .positions()
-            .iter()
-            .map(|p| glam::DVec2::new(p.x as f64, p.y as f64))
-            .collect();
-        let mut points = before.clone();
-        kreate_scene::sketch::solve(&mut points, &constraints);
-        if points
-            .iter()
-            .zip(&before)
-            .all(|(a, b)| a.distance(*b) < 1e-7)
-        {
-            return false;
-        }
-        let Some(mesh) = self.doc.mesh_mut(mesh_id) else {
-            return false;
-        };
-        for (p, q) in mesh.positions_mut().iter_mut().zip(&points) {
-            p.x = q.x as f32;
-            p.y = q.y as f32;
-        }
-        true
     }
 
     /// Moves the clock to `frame` and plays every animation there.
@@ -12682,11 +12697,7 @@ impl App {
         if !frame.is_finite() {
             return;
         }
-        self.doc.animate(frame);
-        // What follows a curve moves with the clock whether or not anything
-        // is keyed: put where this frame has it, not left to the drivers'
-        // next run.
-        self.doc.follow_paths();
+        kreate::evaluate::pose(&mut self.doc, frame);
         if let Some(time) = kreate_math::SceneTime::new(frame, self.doc.playback.fps) {
             // The modifier stack's time too, so anything that reads the clock
             // is evaluated at the frame on screen.
@@ -12784,8 +12795,8 @@ impl App {
             "uid",
             kreate_reflect::PropertyValue::Text(uid.raw().to_string()),
         );
-        self.run_op("node.set_image", params);
         self.status(&format!("image texture: {name}"));
+        self.run_op("node.set_image", params);
     }
 
     /// Takes one of the active material's textures off.
@@ -12881,8 +12892,8 @@ impl App {
             "uid",
             kreate_reflect::PropertyValue::Text(uid.raw().to_string()),
         );
-        self.run_op("material.set_image", params);
         self.status(&format!("reloaded {name}"));
+        self.run_op("material.set_image", params);
     }
 
     /// Parameters naming the slot the Material tab is showing.
@@ -13000,10 +13011,8 @@ impl App {
         self.cancel_curve_drag();
         self.sketch_drag_session = None;
         self.sketching = Default::default();
-        // So were a render, which put its camera and frame back into the new
-        // one, and a bake, whose result landed on it as a step.
-        self.finish_render_job("render stopped");
-        self.finish_bridge_render();
+        // So was a bake, whose result landed on the new one as a step. A
+        // render is of a copy, and goes on.
         if let Some(job) = self.bake_job.take() {
             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -13012,6 +13021,7 @@ impl App {
         // document's.
         self.ai_preview_docs = None;
         self.ai_trial_after = None;
+        self.ai_stopped = None;
         self.ui.ai_pending = None;
         self.ui.ai_pending_decision = None;
         self.chat_turns.clear();
@@ -13024,7 +13034,16 @@ impl App {
             *cursor = 0;
         }
         self.doc_generation += 1;
-        self.doc = document;
+        // A large document, and what every step in it has kept, is half a
+        // second's work to let go of. Nobody has to wait for that.
+        let gone = (
+            std::mem::replace(&mut self.doc, document),
+            std::mem::replace(&mut self.history, History::new()),
+            std::mem::take(&mut self.evaluated),
+            std::mem::replace(&mut self.modifiers, kreate_scene::ModifierCache::new()),
+            std::mem::take(&mut self.pick),
+        );
+        std::thread::spawn(move || drop(gone));
         self.seed_korchestra_synced();
         // Local view named objects of the scene that went; in the new one the
         // same numbers are other objects, or none.
@@ -13035,13 +13054,9 @@ impl App {
             self.doc.set_uid_site(site);
         }
         self.collab_may_enter(OpMode::RESTING);
-        self.history = History::new();
         self.edit.clear();
         self.op_ctx.mode = OpMode::RESTING;
 
-        self.pick = kreate::pick::PickCache::default();
-        self.modifiers = kreate_scene::ModifierCache::new();
-        self.evaluated.clear();
         self.hover = None;
         self.drag_select = None;
         self.ui.adjust_params = None;
@@ -13273,34 +13288,15 @@ impl App {
     }
 
     fn evaluate_scene(&mut self) {
-        self.evaluated = self.modifiers.evaluate_scene(&self.doc, &self.eval_ctx());
-        let mut moved_any = false;
-        let eval_snapshot: Vec<(ObjectId, Arc<MeshData>)> = self
-            .evaluated
-            .iter()
-            .filter(|(id, _)| {
-                self.doc
-                    .objects()
-                    .any(|(_, o)| o.parent == Some(*id) && o.host_face.is_some())
-            })
-            .map(|(id, m)| (*id, m.clone()))
-            .collect();
-        for (id, mesh) in eval_snapshot {
-            if kreate_scene::topo::sync_face_attached_sketches(&mut self.doc, id, &mesh) > 0 {
-                moved_any = true;
-            }
-        }
-        if moved_any {
-            self.evaluated = self.modifiers.evaluate_scene(&self.doc, &self.eval_ctx());
-        }
+        let ctx = self.eval_ctx();
+        self.evaluated = kreate::evaluate::evaluate(&mut self.doc, &mut self.modifiers, &ctx);
         // A boolean too big to finish leaves its input as it was; said once.
         if kreate_scene::modifier::take_boolean_gave_up() {
             let message = self.ui.catalog.get("boolean-too-complex");
             self.status(&message);
         }
         // What `H` hid is hidden in edit mode only: every other object, and
-        // every object outside edit mode, is drawn whole. A copy without the
-        // hide layers, kept per input so an unchanged mesh is not copied again.
+        // every object outside edit mode, is drawn whole.
         let editing: Vec<_> =
             if self.op_ctx.mode.acts_on() == kreate_ops::mode::ActsOn::MeshElements {
                 kreate_ops::ops::mesh::edit_targets(&self.doc)
@@ -13310,21 +13306,7 @@ impl App {
             } else {
                 Vec::new()
             };
-        let mut unhidden = Vec::new();
-        for (id, mesh) in self.evaluated.iter_mut() {
-            if editing.contains(id) || !kreate_mesh::selection::any_hidden(mesh) {
-                continue;
-            }
-            let shown = self
-                .unhidden
-                .iter()
-                .find(|(input, _)| Arc::ptr_eq(input, mesh))
-                .map(|(_, out)| out.clone())
-                .unwrap_or_else(|| Arc::new(kreate_mesh::selection::without_hidden(mesh)));
-            unhidden.push((mesh.clone(), shown.clone()));
-            *mesh = shown;
-        }
-        self.unhidden = unhidden;
+        self.unhidden.show(&mut self.evaluated, &editing);
         self.cut_sections(&editing);
         // Local view: only what it was entered with is drawn or picked.
         if let Some((aside, _)) = &self.local_view {
@@ -13397,6 +13379,10 @@ impl App {
     fn sync_gpu(&mut self) {
         let interactive_reshape = self.sculpt_stroke.is_some() || self.gesture.is_some();
         let Some(gfx) = self.gfx.as_mut() else { return };
+        // The tracer reads the same meshes the same way: what is read here
+        // it is given.
+        let traced = gfx.viewport.shading == kreate_render::ShadingMode::Rendered
+            && gfx.viewport.wants_path_trace_scene();
         // Once the sculpt stroke or modal drag settles, drop any reshaped
         // meshes so they re-extract cleanly with exact sharp-angle splits and
         // fresh cached edge topology bits.
@@ -13432,6 +13418,7 @@ impl App {
                 let cpu = RenderMeshCpu::extract(rest);
                 let mesh = GpuMesh::upload(
                     &gfx.gpu.device,
+                    &gfx.gpu.queue,
                     &gfx.viewport.layouts,
                     &cpu,
                     Vec4::new(0.72, 0.73, 0.76, 1.0),
@@ -13482,6 +13469,9 @@ impl App {
                     .skin
                     .set_preserve_volume(&gfx.gpu.queue, preserve_volume);
                 entry.skin.dispatch(encoder, &gfx.deformer);
+                // Uploaded with the rest pose's box, which a character that
+                // walked away is no longer in.
+                entry.mesh.bounds = shown.bounds();
                 entry.shown = shown.clone();
             }
             skinned.push(entry);
@@ -13573,7 +13563,13 @@ impl App {
             } else {
                 let cpu = RenderMeshCpu::extract(mesh);
                 let color = gpu_mesh.color;
-                *gpu_mesh = GpuMesh::upload(&gfx.gpu.device, &gfx.viewport.layouts, &cpu, color);
+                *gpu_mesh = GpuMesh::upload(
+                    &gfx.gpu.device,
+                    &gfx.gpu.queue,
+                    &gfx.viewport.layouts,
+                    &cpu,
+                    color,
+                );
                 *held = mesh.clone();
             }
         }
@@ -13623,7 +13619,13 @@ impl App {
                 // dropped slot is not among this plan's uploads, and the
                 // object would be gone from this frame.
                 let color = gpu_mesh.color;
-                *gpu_mesh = GpuMesh::upload(&gfx.gpu.device, &gfx.viewport.layouts, &cpu, color);
+                *gpu_mesh = GpuMesh::upload(
+                    &gfx.gpu.device,
+                    &gfx.gpu.queue,
+                    &gfx.viewport.layouts,
+                    &cpu,
+                    color,
+                );
             }
             *held = mesh.clone();
             // First interactive frame for this mesh: arm GPU Reshape for
@@ -13641,6 +13643,9 @@ impl App {
                     });
                 }
             }
+            if traced {
+                self.path_trace_shapes.take(mesh, cpu);
+            }
         }
         if let Some(encoder) = reshaped {
             gfx.gpu.queue.submit([encoder.finish()]);
@@ -13652,17 +13657,27 @@ impl App {
                 next.push(entry);
             }
         }
-        for arc in &plan.uploads {
-            let cpu = RenderMeshCpu::extract(arc);
-            let c = PALETTE[next.len() % PALETTE.len()];
-            let uploaded = GpuMesh::upload(
-                &gfx.gpu.device,
-                &gfx.viewport.layouts,
-                &cpu,
-                Vec4::new(c[0], c[1], c[2], 1.0),
-            );
-            next.push((arc.clone(), uploaded));
-        }
+        let new: Vec<(&MeshData, Vec4)> = plan
+            .uploads
+            .iter()
+            .zip(next.len()..)
+            .map(|(mesh, i)| {
+                let [r, g, b] = PALETTE[i % PALETTE.len()];
+                (mesh.as_ref(), Vec4::new(r, g, b, 1.0))
+            })
+            .collect();
+        let uploaded = GpuMesh::upload_all(
+            &gfx.gpu.device,
+            &gfx.gpu.queue,
+            &gfx.viewport.layouts,
+            &new,
+            |i, cpu| {
+                if traced {
+                    self.path_trace_shapes.take(&plan.uploads[i], cpu);
+                }
+            },
+        );
+        next.extend(plan.uploads.iter().cloned().zip(uploaded));
         gfx.meshes = next;
     }
 
@@ -14032,6 +14047,8 @@ impl App {
                 );
                 viewport.apply_quality_profile(gfx.gpu.caps.quality_profile());
                 viewport.path_trace_allowed = gfx.gpu.info.can_path_trace();
+                viewport.build_aside = true;
+                viewport.path_trace_clean = true;
                 ExtraView {
                     viewport,
                     target,
@@ -14040,7 +14057,7 @@ impl App {
                     rect_px: (0.0, 0.0, 0.0, 0.0),
                     size,
                     fresh: true,
-                    solid_images: Vec::new(),
+                    adapting: Default::default(),
                 }
             });
             view.rect_px = (
@@ -15974,339 +15991,7 @@ impl App {
         );
     }
 
-    /// Runs what the console was given, and tells the console what happened.
-    /// Asks for a text file of script lines and runs it, as the console would.
-    ///
-    /// Through `run_script`, so every line is its own undo step and a failing
-    /// line is reported in the console and does not stop the rest.
-    fn run_script_file(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Script", &["txt", "kscript", "py"])
-            .set_title("Run Script")
-            .pick_file()
-        else {
-            return;
-        };
-        match std::fs::read_to_string(&path) {
-            Ok(source) => self.run_script(&source),
-            Err(e) => self.status(&format!("cannot read {}: {e}", path.display())),
-        }
-    }
-
-    fn run_script(&mut self, source: &str) {
-        self.run_script_reporting(source);
-    }
-
-    /// Answers live scene queries (`bbox("Cube")`, `size("Cube")`, `pos("Cube")`,
-    /// `param("width")`) for [`kreate_ops::program::unroll_with`].
-    fn script_scene_query(&self, fn_name: &str, arg: &str) -> Option<kreate_ops::program::Value> {
-        use kreate_ops::program::Value;
-        if fn_name == "param" {
-            return self
-                .doc
-                .design
-                .parameters
-                .iter()
-                .find(|p| p.name == arg)
-                .map(|p| Value::Number(p.value));
-        }
-        let (id, obj) = if arg.is_empty() {
-            let id = self.doc.selection.active?;
-            (id, self.doc.object(id)?)
-        } else {
-            self.doc.objects().find(|(_, o)| o.name == arg)?
-        };
-        match fn_name {
-            "pos" => {
-                let t = obj.transform.translation;
-                Some(Value::Tuple(vec![t.x, t.y, t.z]))
-            }
-            "bbox" => {
-                let (lo, hi) = self.doc.object_world_bounds(id)?;
-                Some(Value::Tuple(vec![lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]))
-            }
-            "size" => {
-                let (lo, hi) = self.doc.object_world_bounds(id)?;
-                let d = hi - lo;
-                Some(Value::Tuple(vec![d.x, d.y, d.z]))
-            }
-            _ => None,
-        }
-    }
-
-    /// Runs a script as `run_script` does, and says what became of each line:
-    /// the line, the history entry it became or why it did not, and the
-    /// objects it made.
-    ///
-    /// One line at a time rather than the whole script to the history at
-    /// once, because a line may change the mode (see `kreate::appcall`) and
-    /// every line after it has to run in the mode it left.
-    fn run_script_reporting(&mut self, source: &str) -> Vec<ScriptLine> {
-        use kreate_ui::console::{ConsoleLine, LineKind};
-        let mut report = Vec::new();
-        let mut errors = 0;
-        let mut skipped = 0;
-        // Names, loops, conditionals, f-strings and scene queries unrolled into
-        // one call a line first (see `kreate_ops::program`).
-        let unrolled;
-        let source = if kreate_ops::program::needs_unrolling(source) {
-            let unrolled_res = {
-                let this = &*self;
-                kreate_ops::program::unroll_with(source, &|fn_name, arg| {
-                    this.script_scene_query(fn_name, arg)
-                })
-            };
-            match unrolled_res {
-                Ok(lines) => {
-                    unrolled = lines.join("\n");
-                    unrolled.as_str()
-                }
-                Err(e) => {
-                    self.ui.console_log.push(ConsoleLine {
-                        text: e.clone(),
-                        kind: LineKind::Error,
-                    });
-                    return vec![ScriptLine {
-                        text: source.lines().next().unwrap_or("").trim().to_string(),
-                        result: Err(e),
-                        created: Vec::new(),
-                        materials: Vec::new(),
-                        images: Vec::new(),
-                    }];
-                }
-            }
-        } else {
-            source
-        };
-        // The last object a line made, for `$last` in the lines after it.
-        let mut last_made: Option<String> = None;
-        for text in source.lines() {
-            let with_last = match &last_made {
-                Some(name) if text.contains("$last") => text.replace("$last", name),
-                _ => text.to_string(),
-            };
-            let trimmed = with_last.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            // After a failure the rest is not run: every line after it was
-            // written for a document the failed line would have made, and
-            // running them anyway only buries the one error that matters
-            // under a column of ones it caused.
-            if errors > 0 {
-                skipped += 1;
-                report.push(ScriptLine {
-                    text: trimmed.to_string(),
-                    result: Err("skipped: an earlier line failed".to_string()),
-                    created: Vec::new(),
-                    materials: Vec::new(),
-                    images: Vec::new(),
-                });
-                continue;
-            }
-            let before: std::collections::HashSet<_> = self
-                .doc
-                .objects()
-                .filter_map(|(id, _)| self.doc.object_uid(id))
-                .collect();
-            let materials_before: std::collections::HashSet<_> = self
-                .doc
-                .materials()
-                .filter_map(|(id, _)| self.doc.material_uid(id))
-                .collect();
-            let images_before: std::collections::HashSet<_> = self
-                .doc
-                .images()
-                .filter_map(|(id, _)| self.doc.image_uid(id))
-                .collect();
-            self.ui.console_log.push(ConsoleLine {
-                text: trimmed.to_string(),
-                kind: LineKind::Input,
-            });
-            // What the line had done for it before it ran, said with its
-            // result: the object it named selected, the mode it needed
-            // entered.
-            let mut notes: Vec<String> = Vec::new();
-            let (line_text, target) =
-                kreate_ops::script::take_object_target(&self.registry, trimmed);
-            let targeted = match target {
-                Some(name) => self.select_for_line(&name, &mut notes),
-                None => Ok(()),
-            };
-            let result =
-                match targeted.and_then(|()| self.enter_mode_for_line(&line_text, &mut notes)) {
-                    Err(e) => Err(e),
-                    Ok(()) => match kreate::appcall::parse(&line_text) {
-                        Some(Ok(call)) => self.run_app_call(call),
-                        Some(Err(e)) => Err(e),
-                        None => {
-                            let _ = kreate_ops::report::take();
-                            let outcome = self
-                                .history
-                                .run_script(
-                                    &self.registry,
-                                    &mut self.doc,
-                                    Some(&mut self.edit),
-                                    &self.op_ctx,
-                                    &line_text,
-                                )
-                                .pop();
-                            let said = kreate_ops::report::take();
-                            let with = |base: String| match &said {
-                                Some(s) => format!("{base}: {s}"),
-                                None => base,
-                            };
-                            match outcome.map(|o| o.result) {
-                                Some(Ok(kreate_ops::OpResult::Finished)) => {
-                                    Ok(with("finished".to_string()))
-                                }
-                                Some(Ok(other)) => Ok(with(format!("{other:?}"))),
-                                Some(Err(e)) => Err(e.to_string()),
-                                None => continue,
-                            }
-                        }
-                    },
-                };
-            let result = match result {
-                Ok(r) if !notes.is_empty() => Ok(format!("{r} ({})", notes.join(", "))),
-                other => other,
-            };
-            match &result {
-                Ok(r) if r == "finished" => {}
-                Ok(other) => self.ui.console_log.push(ConsoleLine {
-                    // i18n-exempt: an operator outcome is API text
-                    text: other.clone(),
-                    kind: LineKind::Note,
-                }),
-                Err(e) => {
-                    errors += 1;
-                    self.ui.console_log.push(ConsoleLine {
-                        text: e.clone(),
-                        kind: LineKind::Error,
-                    });
-                }
-            }
-            let created: Vec<(String, u64)> = self
-                .doc
-                .objects()
-                .filter_map(|(id, o)| {
-                    let uid = self.doc.object_uid(id)?;
-                    (!before.contains(&uid)).then(|| (o.name.clone(), uid.raw()))
-                })
-                .collect();
-            if let Some((name, _)) = created.last() {
-                last_made = Some(name.clone());
-            }
-            let made_materials = self
-                .doc
-                .materials()
-                .filter_map(|(id, m)| {
-                    let uid = self.doc.material_uid(id)?;
-                    (!materials_before.contains(&uid)).then(|| (m.name.clone(), uid.raw()))
-                })
-                .collect();
-            let made_images = self
-                .doc
-                .images()
-                .filter_map(|(id, i)| {
-                    let uid = self.doc.image_uid(id)?;
-                    (!images_before.contains(&uid)).then(|| (i.name.clone(), uid.raw()))
-                })
-                .collect();
-            report.push(ScriptLine {
-                text: trimmed.to_string(),
-                result,
-                created,
-                materials: made_materials,
-                images: made_images,
-            });
-        }
-        // The echo above is what was typed; the history line the console
-        // draws beneath it is what it became. A line that ran is not shown
-        // twice as the same thing.
-        if skipped > 0 {
-            self.ui.console_log.push(ConsoleLine {
-                // i18n-exempt: script output is API text
-                text: format!("{skipped} line(s) after it not run"),
-                kind: LineKind::Note,
-            });
-        }
-        if errors > 0 {
-            self.status(&format!(
-                "script: a line failed; {skipped} after it not run"
-            ));
-        }
-        self.redraw.set(RedrawReason::SCENE_CHANGED);
-        report
-    }
-
     /// A script line the application answers rather than an operator.
-    /// Selects the object a script line named with `object=`, making it
-    /// the active one, so the line acts on it. Out of edit mode first when
-    /// it is another object than the one being edited: the mesh operators
-    /// after it go back in by themselves.
-    fn select_for_line(&mut self, name: &str, notes: &mut Vec<String>) -> Result<(), String> {
-        let Some(id) = self
-            .doc
-            .objects()
-            .find(|(_, o)| o.name == name)
-            .map(|(id, _)| id)
-        else {
-            return Err(format!(
-                "no object called {name:?}: get_scene lists the names (a second \"Cube\" is \"Cube.001\")"
-            ));
-        };
-        if self.doc.selection.active == Some(id) && self.doc.selection.objects.len() == 1 {
-            return Ok(());
-        }
-        if self.op_ctx.mode != OpMode::RESTING && self.doc.selection.active != Some(id) {
-            self.run_app_call(kreate::appcall::AppCall::ModeSet("object".into()))?;
-            notes.push("left edit mode".into());
-        }
-        let mut p = PropertyMap::new();
-        p.set("name", PropertyValue::Text(name.to_string()));
-        self.run_op("object.select", p);
-        notes.push(format!("{name} selected"));
-        Ok(())
-    }
-
-    /// Switches mode for a script line that needs another one: a mesh.* or
-    /// uv.* line out of edit mode enters it on the active mesh, an object.*
-    /// line in edit mode leaves it. The commonest error a script met, and
-    /// one with only one fix.
-    fn enter_mode_for_line(&mut self, line: &str, notes: &mut Vec<String>) -> Result<(), String> {
-        let body = line
-            .trim()
-            .strip_prefix("kreate.ops.")
-            .unwrap_or(line.trim());
-        let Some(id) = body.split('(').next().map(str::trim) else {
-            return Ok(());
-        };
-        let Some(info) = self.registry.get(id) else {
-            return Ok(());
-        };
-        if info.poll(&self.op_ctx, &self.doc) {
-            return Ok(());
-        }
-        let elements = self.op_ctx.mode.edits_elements();
-        let wants_elements = id.starts_with("mesh.") || id.starts_with("uv.");
-        let has_mesh = kreate_ops::mode::Has::of(&self.doc).mesh
-            || self
-                .doc
-                .selection
-                .objects
-                .iter()
-                .any(|o| self.doc.object(*o).and_then(|o| o.mesh()).is_some());
-        if wants_elements && !elements && has_mesh {
-            self.run_app_call(kreate::appcall::AppCall::ModeSet("edit".into()))?;
-            notes.push("entered edit mode".into());
-        } else if !wants_elements && id.starts_with("object.") && elements {
-            self.run_app_call(kreate::appcall::AppCall::ModeSet("object".into()))?;
-            notes.push("left edit mode".into());
-        }
-        Ok(())
-    }
-
     fn run_app_call(&mut self, call: kreate::appcall::AppCall) -> Result<String, String> {
         use kreate::appcall::AppCall;
         match call {
@@ -16381,11 +16066,65 @@ impl App {
                     uid.raw()
                 ))
             }
+            AppCall::OpenMaterial { path, name } => {
+                let asked = std::path::Path::new(&path);
+                // One picture of a set stands for all of it.
+                let folder = match asked.is_file() {
+                    true => asked.parent().unwrap_or(asked),
+                    false => asked,
+                };
+                if !folder.is_dir() {
+                    return Err(format!("no folder {path}"));
+                }
+                let maps = kreate::assets::local_maps(folder);
+                let name = match name.trim() {
+                    "" => folder.file_name().map_or("Material".into(), |n| {
+                        n.to_string_lossy().replace(['_', '-'], " ")
+                    }),
+                    name => name.to_string(),
+                };
+                let made = kreate::assets::material_from_maps(&mut self.doc, &name, &maps);
+                let made = made.ok_or_else(|| {
+                    format!(
+                        "{} has no picture whose name says it is the colour: a set's files are \
+                         named by what they are, wood_color.jpg, wood_roughness.jpg, \
+                         wood_normal.jpg. For one picture by itself: image.open and \
+                         material.set_image",
+                        folder.display()
+                    )
+                })?;
+                let uid = self.doc.material_uid(made);
+                let uid = uid.ok_or("the material has no identity")?;
+                let found = [
+                    ("colour", &maps.color),
+                    ("roughness", &maps.roughness),
+                    ("metal", &maps.metallic),
+                    ("normal", &maps.normal),
+                ];
+                let found = found.iter().filter(|(_, file)| file.is_some());
+                let found: Vec<&str> = found.map(|(what, _)| *what).collect();
+                Ok(format!(
+                    "material {name:?} of {} uid={}",
+                    found.join(", "),
+                    uid.raw()
+                ))
+            }
         }
     }
 
     /// Ctrl+C: the selected objects, as text the application keeps.
     fn copy_selection(&mut self) {
+        // In pose mode what is copied is the pose.
+        if self.op_ctx.mode.acts_on() == kreate_ops::mode::ActsOn::Bones {
+            match kreate_ops::ops::pose_copy::copied(&self.doc) {
+                Some((text, count)) => {
+                    self.pose_clipboard = Some(text);
+                    self.status(&format!("copied the pose of {count} bone(s)"));
+                }
+                None => self.status("no bones to copy a pose from"),
+            }
+            return;
+        }
         if self.doc.selection.is_empty() {
             self.status("nothing selected to copy");
             return;
@@ -16399,6 +16138,18 @@ impl App {
             }
             Err(e) => self.status(&format!("could not copy: {e}")),
         }
+    }
+
+    /// Ctrl+V in pose mode, and Ctrl+Shift+V for the other side.
+    fn paste_pose(&mut self, mirrored: bool) {
+        let Some(text) = self.pose_clipboard.clone() else {
+            self.status("no pose copied yet");
+            return;
+        };
+        let mut params = PropertyMap::new();
+        params.set("data", PropertyValue::Text(text));
+        params.set("mirrored", PropertyValue::Bool(mirrored));
+        self.run_op("pose.paste", params);
     }
 
     /// Ctrl+V: whatever Ctrl+C took, through the paste operator.
@@ -16599,6 +16350,7 @@ impl App {
             // move caps its own step (`MAX_TRANSITION_STEP`), so a long gap
             // does not teleport through it.
             .map_or(1.0 / 60.0, |dt| dt.clamp(1e-4, 1.0));
+        self.since_last_frame = dt;
         let moving = self.motion.advance(&mut self.camera, dt);
         if moving {
             self.redraw.set(RedrawReason::CAMERA_MOVED);
@@ -16608,14 +16360,23 @@ impl App {
 
     fn render(&mut self) {
         let began = std::time::Instant::now();
+        let first = self.last_frame.is_none();
         self.render_frame();
         // A frame of more than a second is the window not answering: said
         // in the log, for working out afterwards what it was doing.
         let took = began.elapsed();
+        if first {
+            tracing::info!(
+                "first frame in {:.2} s ({})",
+                took.as_secs_f64(),
+                self.stages.last()
+            );
+        }
         if took.as_secs_f64() >= 1.0 {
             tracing::warn!(
-                "slow frame: {:.1} s, mode {:?}, last step {:?}",
+                "slow frame: {:.1} s ({}), mode {:?}, last step {:?}",
                 took.as_secs_f64(),
+                self.stages.last(),
                 self.op_ctx.mode,
                 self.history.last().map(|e| e.op_id.clone())
             );
@@ -16623,6 +16384,7 @@ impl App {
     }
 
     fn render_frame(&mut self) {
+        self.stages.begin();
         // Every length the panels show and every number typed into one is in
         // the open document's unit.
         kreate_reflect::set_display_length_unit(self.doc.design.length_unit);
@@ -16640,9 +16402,12 @@ impl App {
             // ends without moving would never land.
             self.redraw.set(RedrawReason::HOVER_CHANGED);
         }
+        self.stages.mark("camera");
         self.evaluate_scene();
+        self.stages.mark("scene");
         self.sync_gpu();
         let pre_ui_scene_stamp = self.eval_scene_stamp();
+        self.stages.mark("meshes");
         // Before the interface borrows anything: the panel reads this, and it
         // has to be settled while `self` is still free.
         self.publish_uv_view();
@@ -16926,6 +16691,7 @@ impl App {
                 );
             })
         };
+        self.stages.mark("interface");
         let ime = output.platform_output.ime.is_some();
         #[cfg(target_os = "android")]
         {
@@ -16973,6 +16739,7 @@ impl App {
         self.apply_keymap_edits();
         self.save_workspaces();
         self.drain_ui_commands();
+        self.watch_chat_box();
         // The asset browser's requests go out from here too, not only when a
         // job wakes the loop: the first list and the first pictures are
         // asked for by drawing the panel, with nothing yet running to wake it.
@@ -17020,13 +16787,7 @@ impl App {
                 self.redraw.set(RedrawReason::SETTINGS);
             }
         }
-        // Not while a render runs: the picture is the render's size, not the
-        // panel's, and following the panel restarted its samples every frame.
-        if self.render_job.is_none()
-            && wanted != self.wanted_viewport
-            && wanted.0 > 0
-            && wanted.1 > 0
-        {
+        if wanted != self.wanted_viewport && wanted.0 > 0 && wanted.1 > 0 {
             self.wanted_viewport = wanted;
             self.redraw.set(RedrawReason::RESIZE);
         }
@@ -17124,6 +16885,7 @@ impl App {
                 None
             };
 
+        self.stages.mark("commands");
         let Some(gfx) = self.gfx.as_mut() else { return };
 
         // Texture changes go up before the surface is asked for, not with the
@@ -17163,9 +16925,9 @@ impl App {
             None => None,
         };
         // A hidden window has no frame to draw into, and normally that means
-        // nothing is drawn. Not while a capture or a render waits on the
-        // viewport: it draws offscreen regardless, and only the window's own
-        // picture is skipped.
+        // nothing is drawn. Not while a capture waits on the viewport: it
+        // draws offscreen regardless, and only the window's own picture is
+        // skipped.
         if frame.is_none() && !self.capturing {
             // Nothing was drawn with them, so what egui retired can go now.
             for id in &output.textures_delta.free {
@@ -17178,6 +16940,7 @@ impl App {
                 .create_view(&wgpu::TextureViewDescriptor::default())
         });
 
+        self.stages.mark("waiting");
         // One draw entry per *object*, sharing GPU geometry by the identity of the
         // evaluated mesh — so a thousand linked duplicates cost a thousand
         // transforms. Driven from the evaluated scene rather than from the
@@ -17290,48 +17053,27 @@ impl App {
                     .collect()
             })
             .collect();
-        let want: Vec<(kreate_scene::document::ImageId, u64)> = images
-            .iter()
-            .filter_map(|i| Some((*i, self.doc.image(*i)?.revision())))
-            .collect();
-        // Every view keeps its own copy, so one opened since the images last
-        // changed is still without them.
-        let wanting =
-            want != self.solid_images || gfx.extra.values().any(|v| v.solid_images != want);
-        if (textured || !images.is_empty()) && wanting {
-            let pixels: Vec<(u32, u32, Vec<u8>)> = images
+        if textured || !images.is_empty() {
+            // The renderer knows those it has already.
+            let pictures: Vec<_> = images
                 .iter()
-                .filter_map(|i| self.doc.image(*i))
-                .map(|img| {
-                    (
-                        img.width(),
-                        img.height(),
-                        kreate::materials::encoded_rgba(img, img.color_space),
-                    )
+                .filter_map(|i| {
+                    let space = self.doc.image(*i)?.color_space;
+                    Some(kreate::pictures::of(&self.doc, *i, space))
                 })
                 .collect();
-            let sources: Vec<kreate_render::solid_textures::SolidImage<'_>> = pixels
-                .iter()
-                .map(|(w, h, p)| kreate_render::solid_textures::SolidImage {
-                    width: *w,
-                    height: *h,
-                    pixels: p,
-                })
-                .collect();
-            if want != self.solid_images {
-                gfx.viewport
-                    .set_solid_images(&gfx.gpu.device, &gfx.gpu.queue, &sources);
+            let (device, queue) = (&gfx.gpu.device, &gfx.gpu.queue);
+            gfx.viewport.set_solid_images(device, queue, &pictures);
+            for v in gfx.extra.values_mut() {
+                v.viewport.set_solid_images(device, queue, &pictures);
             }
-            for v in gfx.extra.values_mut().filter(|v| v.solid_images != want) {
-                v.viewport
-                    .set_solid_images(&gfx.gpu.device, &gfx.gpu.queue, &sources);
-                v.solid_images = want.clone();
-            }
-            self.solid_images = want;
         }
         // A boolean's cutter is drawn as edges, or it would cover the very
         // cut it makes. See `boolean_cutters`.
         let cutters = kreate_scene::modifier::boolean_cutters(&self.doc);
+        // Asked for every draw: reading the whole selection each time made a
+        // big scene with everything selected drop frames.
+        let picked = self.doc.selection.lookup();
         let mesh_index: std::collections::HashMap<usize, &GpuMesh> = gfx
             .meshes
             .iter()
@@ -17387,7 +17129,7 @@ impl App {
                         .with_clips(&slot_clips[at])
                         .selected(
                             self.op_ctx.mode.acts_on() == kreate_ops::mode::ActsOn::Objects
-                                && self.doc.selection.contains(*id),
+                                && picked.contains(id),
                         )
                         .active(self.doc.selection.active == Some(*id))
                         .wire_only(cutters.contains(id))
@@ -17403,14 +17145,12 @@ impl App {
                         // false, so without this the mesh actually being edited
                         // would be the one thing eligible to have its overlays
                         // faded — precisely backwards.
-                        .editing(
-                            self.op_ctx.mode.edits_elements()
-                                && self.doc.selection.contains(*id),
-                        ),
+                        .editing(self.op_ctx.mode.edits_elements() && picked.contains(id)),
                 );
             }
         }
 
+        self.stages.mark("draws");
         let mut encoder = gfx
             .gpu
             .device
@@ -17424,8 +17164,40 @@ impl App {
         // The overlay set, asked of the mode. `== EditMesh` said the wrong
         // thing: sculpt and weight-paint modes will also be editing a mesh
         // and will also not want element dots.
-        gfx.viewport.show_elements = self.op_ctx.mode.shows_elements() && !self.rendering_still;
-        gfx.viewport.needs_pick_depth = !self.rendering_still;
+        gfx.viewport.show_elements = self.op_ctx.mode.shows_elements();
+        // How far a path-traced view is refined: until it is as good as it
+        // gets, unless a capture waits for it, or a render wants the device.
+        // Denoised, a few dozen samples are fit to be seen.
+        let samples = if self.capturing {
+            Some(if kreate_render::oidn::available() {
+                32
+            } else {
+                128
+            })
+        } else {
+            self.rendering.as_ref().map(|_| 16)
+        };
+        // And how much of that a frame takes on, the views that are traced
+        // sharing the time there is.
+        let at_work = !self.capturing
+            && (navigating
+                || self.playing.is_some()
+                || self.walk.as_ref().is_some_and(|w| w.moving())
+                || self.touched_at.is_some_and(|at| at.elapsed() < AT_REST));
+        let seconds = if at_work {
+            TRACING_AT_WORK
+        } else {
+            TRACING_AT_REST
+        };
+        let tracing = |view: &Viewport| view.path_tracing() || view.awaits_tracer();
+        let traced = gfx.views().filter(|(v, _)| tracing(v)).count();
+        let seconds = Some(seconds / traced.max(1) as f64);
+        gfx.viewport.sample_cap = samples;
+        gfx.viewport.path_trace_seconds = seconds;
+        for view in gfx.extra.values_mut() {
+            view.viewport.sample_cap = samples;
+            view.viewport.path_trace_seconds = seconds;
+        }
         // A tolerance chosen in pixels is a tolerance chosen for one screen
         // density; without this, picking on a high-density display is a third as
         // forgiving as it was designed to be.
@@ -17466,6 +17238,7 @@ impl App {
             statistics: self.ui.show_stats,
             dimensions: self.ui.show_dimensions,
             cursor: self.ui.show_cursor,
+            motion_path: self.ui.show_motion_path,
             ambient_occlusion: gfx.viewport.ambient_occlusion,
             xray: gfx.viewport.xray,
             outline: gfx.viewport.show_outline,
@@ -17489,60 +17262,15 @@ impl App {
         for v in gfx.extra.values_mut() {
             v.viewport.optics_settings = self.ui.optics;
         }
-        let room = self.ui.studio_preset;
-        let sky_key = |s: &kreate_render::studio::SkyParams| -> [u32; 7] {
-            [
-                s.elevation_deg.to_bits(),
-                s.azimuth_deg.to_bits(),
-                s.turbidity.to_bits(),
-                s.altitude_m.to_bits(),
-                s.ozone.to_bits(),
-                s.dust.to_bits(),
-                s.sun_disc_intensity.to_bits(),
-            ]
-        };
-        // The room in use: custom physical sky, interactive HDRI Light Studio pins,
-        // one of the program's rooms, or a picture of the user's.
-        let pin_base = (!self.ui.studio_solo_dark).then_some(room);
-        let pin_yaw_rad = self.ui.hdri_rotation_deg.to_radians();
-        let studio = if self.ui.custom_sky {
-            StudioKey::Sky(sky_key(&self.ui.sky_params))
-        } else if self.ui.studio_pins_active {
-            StudioKey::Pinned(kreate_render::studio::pins_fingerprint(
-                pin_base,
-                &self.ui.studio_pins,
-                pin_yaw_rad,
-            ))
-        } else {
-            match &self.ui.environment_file {
-                Some(file) => StudioKey::File(file.clone()),
-                None => StudioKey::Room(room),
-            }
-        };
-        let custom = matches!(studio, StudioKey::File(_));
-        let is_sky = matches!(studio, StudioKey::Sky(_));
-        let is_pinned = matches!(studio, StudioKey::Pinned(_));
+        // Which light of the program's that is: a room, a sky, pinned-up
+        // softboxes, or a picture of the user's.
+        let studio = self.ui.studio();
         let preview = match gfx.viewport.shading {
-            kreate_render::ShadingMode::Material if is_sky => {
-                Some(scenelights::physical_sky_preview(&self.ui.sky_params))
-            }
-            kreate_render::ShadingMode::Material if is_pinned => Some(
-                scenelights::pinned_studio_preview(pin_base, &self.ui.studio_pins, pin_yaw_rad),
-            ),
-            kreate_render::ShadingMode::Material if custom => Some(scenelights::file_environment()),
             kreate_render::ShadingMode::Material => {
-                Some(scenelights::material_preview_in(self.camera.rotation, room))
+                Some(studio.material_preview(&self.doc, self.camera.rotation))
             }
-            kreate_render::ShadingMode::Rendered if scenelights::uses_studio(&self.doc) => {
-                Some(if is_sky {
-                    scenelights::physical_sky_preview(&self.ui.sky_params)
-                } else if is_pinned {
-                    scenelights::pinned_studio_preview(pin_base, &self.ui.studio_pins, pin_yaw_rad)
-                } else if custom {
-                    scenelights::file_environment()
-                } else {
-                    scenelights::rendered_studio_in(&self.doc, room)
-                })
+            kreate_render::ShadingMode::Rendered if studio_rendered => {
+                Some(studio.preview(&self.doc))
             }
             _ => None,
         };
@@ -17570,48 +17298,23 @@ impl App {
                 let upload = self.studio_environment.as_ref() != Some(&studio);
                 // Its picture, with its size: the room's own, or the file's
                 // — read once, when it comes into use.
-                let pixels: Option<(u32, u32, Vec<u8>)> = if upload || fresh {
-                    match &studio {
-                        StudioKey::Sky(_) => Some((
-                            kreate_render::studio::WIDTH,
-                            kreate_render::studio::HEIGHT,
-                            kreate_render::studio::equirect_sky(&self.ui.sky_params),
-                        )),
-                        StudioKey::Pinned(_) => Some((
-                            kreate_render::studio::WIDTH,
-                            kreate_render::studio::HEIGHT,
-                            kreate_render::studio::equirect_with_pins(
-                                pin_base,
-                                &self.ui.studio_pins,
-                                pin_yaw_rad,
-                            ),
-                        )),
-                        StudioKey::Room(room) => Some((
-                            kreate_render::studio::WIDTH,
-                            kreate_render::studio::HEIGHT,
-                            kreate_render::studio::equirect_of(*room),
-                        )),
-                        StudioKey::File(file) => {
-                            match kreate_io::load_image_file(file, kreate_scene::ColorSpace::Srgb) {
-                                Ok(image) => Some((
-                                    image.width(),
-                                    image.height(),
-                                    kreate::environment::pixels_of(&image),
-                                )),
-                                Err(e) => {
-                                    // Gone, or not a picture: back to the
-                                    // room, and said.
-                                    self.ui.status =
-                                        Some(format!("cannot read {}: {e}", file.display()));
-                                    self.ui.environment_file = None;
-                                    None
-                                }
-                            }
+                let ahead = &mut self.studio_ahead;
+                let pixels = (upload || fresh)
+                    .then(|| match ahead.take() {
+                        Some((of, made)) if of == studio => {
+                            made.join().unwrap_or_else(|_| studio.picture())
                         }
-                    }
-                } else {
-                    None
-                };
+                        _ => studio.picture(),
+                    })
+                    .and_then(|picture| {
+                        // Gone, or not a picture: back to the room, and said.
+                        picture
+                            .map_err(|e| {
+                                self.ui.status = Some(e);
+                                self.ui.environment_file = None;
+                            })
+                            .ok()
+                    });
                 gfx.viewport.set_world(preview.world);
                 if upload {
                     if let Some((width, height, pixels)) = &pixels {
@@ -17711,67 +17414,18 @@ impl App {
                 && self.materials_cache_key == Some(mat_key);
             if !materials_current {
                 let materials = kreate::materials::Materials::compile(&self.doc);
-                let transmissive: Vec<f32> = materials
-                    .compiled
-                    .iter()
-                    .map(|c| c.transmission())
-                    .collect();
-                gfx.viewport.set_transmissive(&transmissive);
-                for v in gfx.extra.values_mut() {
-                    v.viewport.set_transmissive(&transmissive);
-                }
                 let same = self
                     .materials
                     .as_ref()
                     .is_some_and(|held| held.same_code_as(&materials));
+                let (device, queue) = (&gfx.gpu.device, &gfx.gpu.queue);
+                let mut all: Vec<&mut Viewport> = std::iter::once(&mut gfx.viewport)
+                    .chain(gfx.extra.values_mut().map(|v| &mut v.viewport))
+                    .collect();
                 if same && !fresh {
-                    for (i, compiled) in materials.compiled.iter().enumerate() {
-                        gfx.viewport.set_material_constants(
-                            &gfx.gpu.queue,
-                            i,
-                            &compiled.constants,
-                            &compiled.image_slots,
-                        );
-                        for v in gfx.extra.values_mut() {
-                            v.viewport.set_material_constants(
-                                &gfx.gpu.queue,
-                                i,
-                                &compiled.constants,
-                                &compiled.image_slots,
-                            );
-                        }
-                    }
+                    materials.refresh(&mut all, queue);
                 } else {
-                    // The pixels first and the borrows after, because a material
-                    // source borrows them — untiling into a temporary inside the
-                    // map would hand over a reference to something dropped at the
-                    // end of the closure.
-                    let pixels: Vec<Vec<kreate::materials::TextureImage>> = materials
-                        .compiled
-                        .iter()
-                        .map(|c| kreate::materials::pixels_for(&self.doc, c))
-                        .collect();
-                    let images: Vec<Vec<kreate_render::material::SourceImage<'_>>> = pixels
-                        .iter()
-                        .map(|set| set.iter().map(|i| i.source()).collect())
-                        .collect();
-                    let sources: Vec<kreate_render::viewport::MaterialSource<'_>> = materials
-                        .compiled
-                        .iter()
-                        .zip(&images)
-                        .map(|(c, images)| kreate_render::viewport::MaterialSource {
-                            wgsl: &c.wgsl,
-                            constants: &c.constants,
-                            image_slots: &c.image_slots,
-                            images,
-                        })
-                        .collect();
-                    gfx.viewport
-                        .set_materials(&gfx.gpu.device, &gfx.gpu.queue, &sources);
-                    for v in gfx.extra.values_mut() {
-                        v.viewport
-                            .set_materials(&gfx.gpu.device, &gfx.gpu.queue, &sources);
-                    }
+                    materials.hand_to(&mut all, device, queue);
                 }
                 self.materials = Some(materials);
                 self.materials_cache_key = Some(mat_key);
@@ -17780,215 +17434,43 @@ impl App {
             gfx.viewport.path_trace_lens = self
                 .camera_view
                 .and(self.camera_view_object)
-                .and_then(|id| match self.doc.object(id).map(|o| &o.data) {
-                    Some(kreate_scene::document::ObjectData::Camera(c)) => self.doc.camera(*c),
-                    _ => None,
-                })
-                .and_then(|c| {
-                    let f = c.f_stop?;
-                    Some(kreate_render::pathtrace::Lens {
-                        radius: (c.focal_length_mm / 1000.0 / f / 2.0) as f32,
-                        focus: c.focus_distance as f32,
-                    })
-                });
+                .and_then(|id| kreate::stills::lens_of(&self.doc, id));
             // The path tracer's scene, rebuilt when what it is made of
-            // changed — not when the camera moved.
+            // changed — not when the camera moved. The material preview is
+            // never traced, and does without the objects.
             if gfx.viewport.wants_path_trace_scene() {
                 if let Some(materials) = self.materials.as_ref() {
                     let panels = scenelights::area_panels(&self.doc);
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    // Cutters have no surface in the picture, as in the
-                    // viewport's own passes.
-                    let cutters = kreate_scene::modifier::boolean_cutters(&self.doc);
-                    let traced = || {
-                        self.evaluated
-                            .iter()
-                            .filter(|(id, _)| !cutters.contains(id))
+                    let whole = kreate::traced::Scene {
+                        doc: &self.doc,
+                        evaluated: &self.evaluated,
+                        materials,
+                        panels: &panels,
                     };
-                    for (id, mesh) in traced() {
-                        (Arc::as_ptr(mesh) as usize).hash(&mut h);
-                        for v in self.doc.world_transform(*id).to_cols_array() {
-                            v.to_bits().hash(&mut h);
+                    let held = self.path_trace_key.filter(|_| !fresh);
+                    let (scene, key) = match gfx.viewport.shading {
+                        kreate_render::ShadingMode::Rendered => (whole, whole.key()),
+                        _ => whole.while_not_traced(held),
+                    };
+                    if held != Some(key) {
+                        let (device, queue) = (&gfx.gpu.device, &gfx.gpu.queue);
+                        let mut all: Vec<&mut Viewport> = std::iter::once(&mut gfx.viewport)
+                            .chain(gfx.extra.values_mut().map(|v| &mut v.viewport))
+                            .collect();
+                        let same_structure = held.map(|(s, _)| s) == Some(key.0);
+                        if !(same_structure && scene.refresh(&mut all, queue)) {
+                            scene.hand_to(&mut self.path_trace_shapes, &mut all, device, queue);
                         }
-                        materials.index_of(&self.doc, *id).hash(&mut h);
-                        materials.slots_of(&self.doc, *id).hash(&mut h);
-                    }
-                    for p in &panels {
-                        for v in p.radiance {
-                            v.to_bits().hash(&mut h);
-                        }
-                        for pos in &p.positions {
-                            for v in pos {
-                                v.to_bits().hash(&mut h);
-                            }
-                        }
-                        for v in p.transform.to_cols_array() {
-                            v.to_bits().hash(&mut h);
-                        }
-                    }
-                    let mut sh = h.clone();
-                    materials.tracer_structure_key(&self.doc).hash(&mut sh);
-                    let structure_key = sh.finish();
-                    materials.tracer_key(&self.doc).hash(&mut h);
-                    let full_key = h.finish();
-
-                    let same_structure =
-                        !fresh && self.path_trace_key.map(|(s, _)| s) == Some(structure_key);
-                    let same_full =
-                        !fresh && self.path_trace_key == Some((structure_key, full_key));
-
-                    if !same_full {
-                        let mut updated_in_place = false;
-                        if same_structure {
-                            let (mut surfaces, values) = materials.for_tracer_values(&self.doc);
-                            surfaces.extend(panels.iter().map(|p| {
-                                kreate_render::pathtrace::PtSurface {
-                                    base_color: [0.0; 3],
-                                    roughness: 1.0,
-                                    emission: p.radiance,
-                                    one_sided: true,
-                                    ..Default::default()
-                                }
-                            }));
-                            let mut ok = gfx.viewport.update_path_trace_surfaces(
-                                &gfx.gpu.queue,
-                                &surfaces,
-                                &values,
-                            );
-                            for v in gfx.extra.values_mut() {
-                                ok &= v.viewport.update_path_trace_surfaces(
-                                    &gfx.gpu.queue,
-                                    &surfaces,
-                                    &values,
-                                );
-                            }
-                            updated_in_place = ok;
-                        }
-                        self.path_trace_key = Some((structure_key, full_key));
-                        if !updated_in_place {
-                            let traced_materials = materials.for_tracer(&self.doc);
-                            let images = &traced_materials.images;
-                            let mut surfaces = traced_materials.surfaces.clone();
-                            // Each area light as the glowing panel it is, one-sided,
-                            // each with a surface of its own after the materials'.
-                            let first_panel = surfaces.len() as u32;
-                            surfaces.extend(panels.iter().map(|p| {
-                                kreate_render::pathtrace::PtSurface {
-                                    base_color: [0.0; 3],
-                                    roughness: 1.0,
-                                    emission: p.radiance,
-                                    one_sided: true,
-                                    ..Default::default()
-                                }
-                            }));
-                            // Each mesh read once, however many objects show it:
-                            // linked copies hand the tracer the same slices,
-                            // which it stores once and places at each.
-                            type Shape = (
-                                Vec<[f32; 3]>,
-                                Vec<[f32; 2]>,
-                                Vec<kreate_math::Vec3>,
-                                Vec<u32>,
-                                Vec<u32>,
-                                Vec<kreate_render::mesh_gpu::Submesh>,
-                            );
-                            let mut shapes: std::collections::HashMap<usize, Shape> =
-                                std::collections::HashMap::new();
-                            for (_, mesh) in traced() {
-                                shapes.entry(Arc::as_ptr(mesh) as usize).or_insert_with(|| {
-                                    let cpu = kreate_render::RenderMeshCpu::extract(mesh);
-                                    (
-                                        cpu.positions.iter().map(|p| p.0).collect(),
-                                        cpu.uvs.clone(),
-                                        cpu.normals
-                                            .iter()
-                                            .map(|n| kreate_render::mesh_gpu::oct_decode(*n))
-                                            .collect(),
-                                        cpu.indices,
-                                        cpu.colors,
-                                        cpu.submeshes,
-                                    )
-                                });
-                            }
-                            let placed: Vec<_> = traced()
-                                .map(|(id, mesh)| {
-                                    let shape = &shapes[&(Arc::as_ptr(mesh) as usize)];
-                                    (
-                                        Arc::as_ptr(mesh) as usize,
-                                        self.doc.world_transform(*id),
-                                        materials.index_of(&self.doc, *id),
-                                        materials.runs_of(&self.doc, *id, &shape.5),
-                                    )
-                                })
-                                .collect();
-                            let mut meshes: Vec<kreate_render::pathtrace::PtMesh<'_>> = placed
-                                .iter()
-                                .map(|(key, transform, surface, runs)| {
-                                    let (positions, uvs, normals, indices, colors, _) =
-                                        &shapes[key];
-                                    kreate_render::pathtrace::PtMesh {
-                                        positions,
-                                        uvs,
-                                        normals,
-                                        colors,
-                                        indices,
-                                        transform: *transform,
-                                        surface: *surface,
-                                        runs,
-                                    }
-                                })
-                                .collect();
-                            let panel_uvs: Vec<Vec<[f32; 2]>> = panels
-                                .iter()
-                                .map(|p| vec![[0.0f32; 2]; p.positions.len()])
-                                .collect();
-                            meshes.extend(panels.iter().zip(&panel_uvs).enumerate().map(
-                                |(i, (p, uvs))| kreate_render::pathtrace::PtMesh {
-                                    positions: &p.positions,
-                                    uvs,
-                                    normals: &p.normals,
-                                    colors: &[],
-                                    indices: &p.indices,
-                                    transform: p.transform,
-                                    surface: first_panel + i as u32,
-                                    runs: &[],
-                                },
-                            ));
-                            let pt_images: Vec<kreate_render::pathtrace::PtImage<'_>> = images
-                                .iter()
-                                .map(|i| kreate_render::pathtrace::PtImage {
-                                    width: i.width,
-                                    height: i.height,
-                                    pixels: &i.pixels,
-                                    color: i.kind == kreate_render::material::TextureKind::Color,
-                                })
-                                .collect();
-                            gfx.viewport.set_path_trace_scene(
-                                &gfx.gpu.device,
-                                &gfx.gpu.queue,
-                                &meshes,
-                                &surfaces,
-                                &pt_images,
-                                &traced_materials.materials(),
-                            );
-                            for v in gfx.extra.values_mut() {
-                                v.viewport.set_path_trace_scene(
-                                    &gfx.gpu.device,
-                                    &gfx.gpu.queue,
-                                    &meshes,
-                                    &surfaces,
-                                    &pt_images,
-                                    &traced_materials.materials(),
-                                );
-                            }
-                        }
+                        self.path_trace_key = Some(key);
                     }
                 }
-            } else if self.path_trace_key.take().is_some() {
-                gfx.viewport.clear_path_trace(&gfx.gpu.device);
-                for v in gfx.extra.values_mut() {
-                    v.viewport.clear_path_trace(&gfx.gpu.device);
+            } else {
+                self.path_trace_shapes.clear();
+                if self.path_trace_key.take().is_some() {
+                    gfx.viewport.clear_path_trace(&gfx.gpu.device);
+                    for v in gfx.extra.values_mut() {
+                        v.viewport.clear_path_trace(&gfx.gpu.device);
+                    }
                 }
             }
             // With the distance each lamp is worth computing to, which is
@@ -18004,26 +17486,48 @@ impl App {
                     .set_lights(&gfx.gpu.device, &gfx.gpu.queue, v.camera.eye(), &lights);
             }
             // The bridge between §2.2's photometric lights and §2.1's display
-            // transform: without it a sunlit scene saturates every pixel. The
-            // scene camera's, not the viewport camera's — the exposure is a
-            // property of the shot and not of how the user is looking around.
-            // What the user is looking at. A spot reading on the subject,
-            // which is what a photographer takes and what keeps the walls from
-            // changing brightness as the camera turns.
-            let shot = scenelights::shot(&self.doc, self.time.rate(), self.camera.pivot);
-            // The preview's light is its own, so its exposure is too.
-            let exposure = preview
-                .as_ref()
-                .map_or(shot.exposure as f32, |p| p.exposure);
-            let display = kreate_render::display::Display {
-                view: self.ui.view_transform,
-                exposure,
+            // transform: without it a sunlit scene saturates every pixel. By
+            // the dials of the camera the shot is taken through, and by a
+            // spot reading on what the user is looking at, which is what a
+            // photographer takes and what keeps the walls from changing
+            // brightness as the view turns.
+            let lens = self
+                .camera_view_object
+                .or_else(|| kreate::stills::camera_of(&self.doc, None));
+            let metering = scenelights::Metering::of(
+                &self.doc,
+                lens,
+                preview.as_ref(),
+                self.time.rate(),
+                self.camera.pivot,
+            );
+            // A traced picture knows of the walls between: what is in it has
+            // its say, each view's in its own, going over as an eye does. A
+            // picture somebody waits for is what it is to be at once.
+            let seconds = match self.capturing {
+                true => f64::INFINITY,
+                false => self.since_last_frame,
             };
-            gfx.viewport.set_display(&gfx.gpu.queue, display);
+            let mut metered = false;
+            let mut expose = |v: &mut Viewport, eye: &mut scenelights::Adapting| {
+                v.path_trace_meter = metering.reads_picture();
+                let read = v.light_in_picture().filter(|_| v.path_trace_meter);
+                if read.is_none() {
+                    *eye = Default::default();
+                }
+                let shot = metering.shot(read.map(|lux| eye.to(f64::from(lux), seconds)));
+                let display = kreate_render::display::Display {
+                    view: self.ui.view_transform,
+                    exposure: shot.exposure as f32,
+                };
+                v.set_display(&gfx.gpu.queue, display);
+                metered = shot.metered;
+            };
             for v in gfx.extra.values_mut() {
-                v.viewport.set_display(&gfx.gpu.queue, display);
+                expose(&mut v.viewport, &mut v.adapting);
                 v.fresh = false;
             }
+            expose(&mut gfx.viewport, &mut gfx.adapting);
             // What the header reports, from the same answer the picture was
             // made with.
             let active_cam_id = self
@@ -18044,9 +17548,11 @@ impl App {
             self.ui.view_status = kreate::shell::ViewStatus {
                 overlays,
                 shading: gfx.viewport.shading,
-                exposure,
-                metered: shot.metered && preview.is_none(),
+                exposure: gfx.viewport.display().exposure,
+                metered,
                 samples: gfx.viewport.path_trace_samples(),
+                tracer_preparing: gfx.viewport.path_trace_preparing(),
+                tracer_failed: gfx.viewport.path_trace_failure(),
                 orthographic: matches!(
                     self.camera.projection,
                     kreate_render::Projection::Orthographic
@@ -18057,6 +17563,7 @@ impl App {
                 camera_from_marker,
             };
         } else {
+            self.path_trace_shapes.clear();
             if self.path_trace_key.take().is_some() {
                 gfx.viewport.clear_path_trace(&gfx.gpu.device);
                 for v in gfx.extra.values_mut() {
@@ -18095,6 +17602,7 @@ impl App {
             };
         }
 
+        self.stages.mark("lighting");
         // The lamps and cameras, as lines and rings for the renderer to draw
         // against its depth — see `glyphs`. Rebuilt each frame: a handful of
         // objects, and a copy of their transforms would be one more thing to
@@ -18115,18 +17623,35 @@ impl App {
                 .filter(|id| !aside.contains(id))
                 .collect()
         });
-        let (mut marker_lines, marker_points) = if self.rendering_still {
-            Default::default()
-        } else {
-            kreate::glyphs::markers_only(&self.doc, shown, local.as_deref())
-        };
-        if !self.rendering_still {
-            marker_lines.extend(collab::peer_lines(
-                self.session.as_ref(),
-                &self.doc,
-                &self.evaluated,
-            ));
+        let (mut marker_lines, mut marker_points) =
+            kreate::glyphs::markers_only(&self.doc, shown, local.as_deref());
+        marker_lines.extend(collab::peer_lines(
+            self.session.as_ref(),
+            &self.doc,
+            &self.evaluated,
+        ));
+        let followed = self
+            .doc
+            .selection
+            .active
+            .filter(|id| self.ui.show_motion_path && self.doc.is_shown(*id))
+            .map(|object| kreate::motion::Follow {
+                object,
+                bone: (self.op_ctx.mode.acts_on() == kreate_ops::mode::ActsOn::Bones)
+                    .then(|| self.doc.object(object)?.pose.active.clone())
+                    .flatten(),
+            });
+        if self
+            .motion_path
+            .follow(&self.doc, followed, self.playing.is_some())
+        {
+            self.redraw.set(RedrawReason::UI);
         }
+        self.motion_path.draw(
+            self.doc.playback.frame,
+            &mut marker_lines,
+            &mut marker_points,
+        );
         gfx.viewport.set_markers(
             &gfx.gpu.device,
             &gfx.gpu.queue,
@@ -18138,30 +17663,10 @@ impl App {
         // 3D into the offscreen target...
         gfx.viewport
             .prepare(&gfx.gpu.device, &gfx.gpu.queue, &self.camera, &mut draws);
+        self.stages.mark("preparing");
         // Baked smoke and fire at this frame: each shown gas domain's grid.
         // After `prepare`, which settles the size and depth they march to.
-        let now = self.doc.playback.frame;
-        let volumes: Vec<kreate_render::volume::VolumeData<'_>> = self
-            .doc
-            .objects()
-            .filter(|(id, _)| self.doc.is_shown(*id))
-            .filter_map(|(_, o)| {
-                let Some(kreate_scene::physics::Fluid::Domain(d)) = o.physics.fluid else {
-                    return None;
-                };
-                let (track, at) = self.doc.physics_cache.gas_at(o.uid, now)?;
-                Some(kreate_render::volume::VolumeData {
-                    cells: track.cells.map(|c| c as u32),
-                    smoke: &at.smoke,
-                    flame: &at.flame,
-                    min: track.bounds.min.as_dvec3(),
-                    max: track.bounds.max.as_dvec3(),
-                    smoke_color: d.smoke_color.as_vec3().to_array(),
-                    detail: d.detail as f32,
-                    time: (now / self.doc.playback.fps.max(1.0)) as f32,
-                })
-            })
-            .collect();
+        let volumes = kreate::stills::volumes_at(&self.doc, self.doc.playback.frame);
         gfx.viewport
             .set_volumes(&gfx.gpu.device, &gfx.gpu.queue, &self.camera, &volumes);
         gfx.viewport.render(&mut encoder, &gfx.target.view, &draws);
@@ -18248,8 +17753,10 @@ impl App {
             let preview = gfx.material_preview.get_or_insert_with(|| {
                 kreate::material_preview::MaterialPreview::new(
                     &gfx.gpu.device,
+                    &gfx.gpu.queue,
                     &mut gfx.egui_renderer,
                 )
+                .build_aside()
             });
             preview.configure(
                 &gfx.gpu.device,
@@ -18271,6 +17778,7 @@ impl App {
             self.ui.material_preview = Some(preview.id);
         }
 
+        self.stages.mark("drawing");
         // ...then the interface over the surface, with the target as an image.
         let paint_jobs = self
             .egui_ctx
@@ -18307,31 +17815,16 @@ impl App {
                 .render(&mut pass.forget_lifetime(), &paint_jobs, &screen);
         }
 
+        self.stages.mark("painting");
+        let commands = encoder.finish();
+        self.stages.mark("encoding");
         gfx.gpu
             .queue
-            .submit(extra.into_iter().chain(Some(encoder.finish())));
+            .submit(extra.into_iter().chain(Some(commands)));
         if let Some(frame) = frame {
             frame.present();
         }
-        // An EXR render's object ids, once its camera has settled: the
-        // picking pass over this frame's depth, read back. Once a picture,
-        // because what is where does not change while the samples add up.
-        if let Some(job) = self.render_job.as_mut() {
-            if job.settings.format == kreate_scene::render::OutputFormat::Exr
-                && job.drawn >= 3
-                && job.ids.is_none()
-            {
-                match gfx.viewport.read_object_ids(
-                    &gfx.gpu.device,
-                    &gfx.gpu.queue,
-                    &self.camera,
-                    &draws,
-                ) {
-                    Ok(ids) => job.ids = Some(ids),
-                    Err(e) => tracing::warn!(error = %e, "no object ids for the render"),
-                }
-            }
-        }
+        self.stages.mark("submitting");
         // Only after submit: mapping a buffer whose copy has not been submitted
         // waits for a command that will never arrive.
         gfx.pick_target.after_submit();
@@ -18356,7 +17849,8 @@ impl App {
         }
 
         if let Some(t) = self.input.first_event_at.take() {
-            self.latency.record(t.elapsed().as_secs_f32() * 1000.0);
+            self.latency
+                .record(t.elapsed().as_secs_f32() * 1000.0, &mut self.stages);
         }
 
         // Last, once the frame is submitted and nothing is still reading the
@@ -18602,15 +18096,6 @@ impl App {
     }
 
     fn handle_key(&mut self, code: KeyCode, repeat: bool, event_loop: &ActiveEventLoop) {
-        // A render takes Escape first: it is the one way out of a long one.
-        if code == KeyCode::Escape && self.render_job.is_some() {
-            self.finish_render_job("render stopped");
-            return;
-        }
-        if code == KeyCode::Escape && self.bridge_render.is_some() {
-            self.finish_bridge_render();
-            return;
-        }
         // The modal stack, first. §2.1 puts it at the top of the pipeline and
         // this is why: while a transform runs, `X` means "constrain to X" and
         // `Escape` means "cancel the transform" — not "delete" and not "quit".
@@ -18747,10 +18232,15 @@ impl App {
         // broken.
         match code {
             // `Escape` cancels, and outside a gesture, a pie or a search there
-            // is nothing to cancel — so it does nothing, as in Blender. It used
-            // to quit, which is what a Blender user's hand does after every
-            // transform: a session lost to the key that means "never mind".
+            // is nothing to cancel but a render — so it does nothing, as in
+            // Blender. It used to quit, which is what a Blender user's hand
+            // does after every transform: a session lost to the key that means
+            // "never mind".
             KeyCode::Escape => {
+                if self.escape_stops_render() {
+                    self.stop_render();
+                    return;
+                }
                 // And a binding waiting for its key stops waiting.
                 if self.ui.capturing.take().is_some() {
                     self.redraw.set(RedrawReason::UI);
@@ -19360,6 +18850,8 @@ impl App {
                     .unwrap_or(0);
                 self.export_drawing(view as u32);
             }
+            "app.parameters_import" => self.import_parameters(),
+            "app.parameters_export" => self.export_parameters(),
             // The Object tab's Mesh Check: what is wrong with the active
             // mesh, in the world, and then where.
             "app.mesh_check" => {
@@ -19403,6 +18895,10 @@ impl App {
             }
             "view.toggle_dimensions" => {
                 self.ui.show_dimensions = !self.ui.show_dimensions;
+                self.redraw.set(RedrawReason::UI);
+            }
+            "view.toggle_motion_path" => {
+                self.ui.show_motion_path = !self.ui.show_motion_path;
                 self.redraw.set(RedrawReason::UI);
             }
             "view.toggle_cursor" => {
@@ -19555,7 +19051,17 @@ impl App {
             // keeps the text. Paste is, and goes through the history with that
             // text as its parameter — see `object.paste` on why.
             "edit.copy" => self.copy_selection(),
-            "edit.paste" => self.paste_clipboard(),
+            "edit.paste" => {
+                let mirrored = action
+                    .params
+                    .get("mirrored")
+                    .and_then(PropertyValue::as_bool);
+                if self.op_ctx.mode.acts_on() == kreate_ops::mode::ActsOn::Bones {
+                    self.paste_pose(mirrored.unwrap_or(false));
+                } else {
+                    self.paste_clipboard();
+                }
+            }
             "file.new" => self.new_document(),
             "file.open" => self.open_document(),
             "file.save" => self.save_document(false),
@@ -19661,18 +19167,11 @@ impl App {
             "file.run_script" => self.run_script_file(),
             "view.frame_all" => self.frame_all(),
             "view.toggle_edit_mode" => self.toggle_edit_mode(),
-            "render.image" => self.start_render_job(false),
-            "render.animation" => self.start_render_job(true),
-            "render.turntable" => self.start_turntable_job(self.ui.turntable_frames),
+            "render.image" => self.start_render(false),
+            "render.animation" => self.start_render(true),
+            "render.turntable" => self.start_turntable(self.ui.turntable_frames),
             "render.view" => self.show_last_render(),
-            // The render window's Stop, and the menu's: what Escape does.
-            "render.stop" => {
-                if self.render_job.is_some() {
-                    self.finish_render_job("render stopped");
-                } else {
-                    self.status("nothing is rendering");
-                }
-            }
+            "render.stop" => self.stop_render(),
             // The sidebar's View tab: the viewport's focal length, in mm.
             "view.set_lens" => {
                 if let Some(PropertyValue::Float(mm)) = action.params.get("lens") {
@@ -20050,24 +19549,24 @@ fn assets_search(
     Ok(json!({ "source": source.tag(), "kind": kind.tag(), "found": found }))
 }
 
-/// Where an import is to land and how tall, and who is waiting for it.
+/// How an import or an asset is to land, and who is waiting for it.
 #[derive(Default)]
 struct ImportWish {
     /// The middle of its base, in the world; beside what is there if none.
     location: Option<DVec3>,
     /// Its height in metres; the file's if none.
     height: Option<f64>,
-    /// A connector call waiting to be told what arrived.
-    reply: Option<kreate::bridge::Request>,
-}
-
-impl ImportWish {
-    /// Tells whoever waits, once.
-    fn answer(&mut self, result: Result<serde_json::Value, String>) {
-        if let Some(reply) = self.reply.take() {
-            reply.answer(result);
-        }
-    }
+    /// What it is called, as one thing; its parts by the file's names if
+    /// none.
+    name: Option<String>,
+    /// A material: the names of what it goes on; the active object if none.
+    onto: Vec<String>,
+    /// The line its licence asks for.
+    credit: Option<String>,
+    /// What an assistant asked for it by, if one did.
+    asked: Option<String>,
+    /// Its call, if it waits to be told what arrived, with what is news to it.
+    reply: Option<(kreate::bridge::Request, Option<serde_json::Value>)>,
 }
 
 /// One answer in the chat panel, by the undo history around it.
@@ -20110,19 +19609,9 @@ struct Importing {
     opening: bool,
     /// The document and version it was asked for over.
     over: (u64, u64),
+    /// Once for each of them it is added; none when it is to be opened.
+    wishes: Vec<ImportWish>,
     progress: std::sync::Arc<kreate_io::scene_file::ReadProgress>,
-}
-
-/// What became of one line of a script.
-struct ScriptLine {
-    text: String,
-    /// What the line became, or why it did not run.
-    result: Result<String, String>,
-    /// The objects it made, by name and uid.
-    created: Vec<(String, u64)>,
-    /// And the materials and images.
-    materials: Vec<(String, u64)>,
-    images: Vec<(String, u64)>,
 }
 
 impl App {
@@ -20196,6 +19685,7 @@ impl ApplicationHandler for App {
         }
         self.serve_chat();
         self.serve_arrivals();
+        self.follow_render();
     }
 
     /// Android: the native window under the surface is gone.
@@ -20257,13 +19747,18 @@ impl ApplicationHandler for App {
             self.ui.resolution_scale = kreate::prefs::default_resolution_scale(scale_factor as f32);
         }
 
+        let mut laps = Laps::new();
+        let studio = self.ui.studio();
+        let of = studio.clone();
+        self.studio_ahead = Some((studio, std::thread::spawn(move || of.picture())));
         let opts = GpuOptions::default();
-        let instance = kreate_render::Gpu::create_instance(&opts);
-        let surface = instance
-            .create_surface(window.clone())
-            .expect("create surface");
-        let gpu = pollster::block_on(kreate_render::Gpu::new(instance, &opts, Some(&surface)))
-            .expect("initialise GPU");
+        let (gpu, surface) = pollster::block_on(kreate_render::Gpu::start(&opts, |instance| {
+            instance.create_surface(window.clone()).map(Some)
+        }))
+        .expect("initialise GPU");
+        let surface = surface.expect("made of the window");
+        kreate_render::pathtrace::wake(&gpu.device);
+        laps.lap("graphics");
         println!("GPU: {}\n", gpu.info.describe());
         self.ui.gpu_name = gpu.info.describe();
 
@@ -20317,6 +19812,7 @@ impl ApplicationHandler for App {
             &progress,
         );
         window.set_visible(true);
+        laps.lap("window");
 
         // Size the initial 3D viewport targets with `resolution_scale` right
         // away so high-DPI phones do not allocate full 3×–4× targets at start-up.
@@ -20329,12 +19825,13 @@ impl ApplicationHandler for App {
         let target = ViewportTarget::new(&gpu.device, &mut egui_renderer, init_w, init_h);
         let warming = self.ui.catalog.get("splash-warming");
         let opening = self.ui.catalog.get("splash-opening");
-        // The compiling holds this thread for seconds, so the splash is drawn
-        // from another meanwhile: about sixty frames a second, the bar easing
-        // toward each step's mark. The device is shared between threads by
-        // design, and nothing here touches the surface or the renderer while
-        // the painter has them.
-        let viewport = std::thread::scope(|scope| {
+        let launch = self.launch.take();
+        // This thread is held up by the compiling, and by a large document,
+        // so the splash is drawn from another meanwhile: about sixty frames a
+        // second, the bar easing toward each step's mark. The device is shared
+        // between threads by design, and nothing here touches the surface or
+        // the renderer while the painter has them.
+        let (viewport, (pick_target, region, deformer), launched) = std::thread::scope(|scope| {
             let painter = scope.spawn(|| {
                 while !progress.finished() {
                     splash.draw(
@@ -20350,6 +19847,18 @@ impl ApplicationHandler for App {
                     std::thread::sleep(std::time::Duration::from_millis(16));
                 }
             });
+            // Built with the rest of the pipelines rather than when the first
+            // drag starts, for the same reason `warm_up` exists below: a
+            // driver compiles a compute pipeline on first dispatch, and paying
+            // for three of them on the frame the user presses `G` puts the
+            // cost exactly where it is most visible.
+            let others = scope.spawn(|| {
+                (
+                    kreate_render::PickTarget::new(&gpu.device, target.size.0, target.size.1),
+                    kreate_render::RegionSelect::new(&gpu.device),
+                    kreate_render::Deformer::new(&gpu.device),
+                )
+            });
             let mut viewport = Viewport::new(
                 &gpu.device,
                 ViewportTarget::FORMAT,
@@ -20359,12 +19868,22 @@ impl ApplicationHandler for App {
             let profile = gpu.caps.quality_profile();
             viewport.apply_quality_profile(profile);
             tracing::info!(
-                "GPU quality tier: {} (max_tex={}, pt_batch={})",
+                "GPU quality tier: {} (max_tex={}, tex_budget={} MB, pt_pixels={})",
                 profile.tier.name(),
                 profile.max_texture_size,
-                profile.path_trace_batch
+                profile.texture_budget >> 20,
+                profile.path_trace_pixels
             );
             viewport.path_trace_allowed = gpu.info.can_path_trace();
+            // Shaders take a driver from half a second to several, and a
+            // large picture its time to be read: the window goes on
+            // meanwhile, with something simpler in their place. The path
+            // tracer's built lately are kept, so going back and forth between
+            // two scenes builds none again.
+            viewport.build_aside = true;
+            kreate_render::pathtrace::keep_shaders(8);
+            // And denoised as it refines, where there is the denoiser for it.
+            viewport.path_trace_clean = true;
             // A moving view smoothed as a still one is: see
             // `Viewport::temporal_aa`.
             viewport.temporal_aa = !cfg!(target_os = "android");
@@ -20391,10 +19910,16 @@ impl ApplicationHandler for App {
             // exactly when the user starts interacting.
             progress.step(warming, 0.9);
             viewport.warm_up(&gpu.device, &gpu.queue);
+            let others = others
+                .join()
+                .unwrap_or_else(|why| std::panic::resume_unwind(why));
+            laps.lap("renderer");
             progress.step(opening, 1.0);
+            let launched = launch.map(Launch::read);
             progress.finish();
             let _ = painter.join();
-            viewport
+            laps.lap("document");
+            (viewport, others, launched)
         });
         // The last frame, full: the painter may have stopped short of it.
         splash.draw(
@@ -20409,14 +19934,6 @@ impl ApplicationHandler for App {
         );
         drop(splash);
 
-        let pick_target = kreate_render::PickTarget::new(&gpu.device, target.size.0, target.size.1);
-        let region = kreate_render::RegionSelect::new(&gpu.device);
-        // Built with the rest of the pipelines rather than when the first drag
-        // starts, for the same reason `warm_up` exists above: a driver compiles
-        // a compute pipeline on first dispatch, and paying for three of them on
-        // the frame the user presses `G` puts the cost exactly where it is most
-        // visible.
-        let deformer = kreate_render::Deformer::new(&gpu.device);
         self.gfx = Some(Gfx {
             surface: Some(surface),
             config,
@@ -20434,20 +19951,41 @@ impl ApplicationHandler for App {
             extra: std::collections::BTreeMap::new(),
             material_preview: None,
             material_preview_busy: false,
+            adapting: Default::default(),
         });
         self.window = Some(window);
-        // A document opened at launch keeps the view it was saved with; a
-        // new one is framed.
-        match self.file.view() {
-            Some(view) => {
-                self.camera = view;
-                self.motion = kreate_render::CameraMotion::new(view);
-            }
+        // A document named at launch is opened as any other is, and keeps the
+        // view it was saved with; a new one is framed.
+        match launched {
+            Some((path, read)) => self.take_opened(&path, read),
             None => self.frame_all(),
         }
+        laps.lap("scene");
+        tracing::info!("up in {laps}");
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let touched = matches!(
+            event,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::PinchGesture { .. }
+                | WindowEvent::PanGesture { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Touch(_)
+                | WindowEvent::Resized(_)
+        );
+        if touched {
+            self.touched_at = Some(Instant::now());
+        }
+        // A render leaves the device to whoever is at work here.
+        if let Some(rendering) = &self.rendering {
+            let moving = self.motion.is_animating() || self.playing.is_some();
+            if touched || (moving && matches!(event, WindowEvent::RedrawRequested)) {
+                rendering.touched();
+            }
+        }
         // Android sends fingers alone, and the viewport and its tools listen
         // to the mouse: one finger is the left button, two turn and zoom the
         // view, three move it. See `kreate::touch`.
@@ -21031,23 +20569,14 @@ impl ApplicationHandler for App {
                 self.run_drivers();
                 if self.redraw.any() {
                     self.restart_mean_if_changed();
-                    // Cleared before rendering and stepping the render job, not
-                    // after: `advance_camera`, UI commands, and the render job
-                    // all request follow-up frames during this pass. Clearing
-                    // afterwards wiped `CAMERA_MOVED` (stalling timed moves
-                    // like Numpad 0 partway) and dropped follow-up redraws.
+                    // Cleared before rendering, not after: `advance_camera` and
+                    // UI commands request follow-up frames during this pass.
+                    // Clearing afterwards wiped `CAMERA_MOVED` (stalling timed
+                    // moves like Numpad 0 partway) and dropped follow-up
+                    // redraws.
                     self.redraw.clear();
                     self.render();
-                    self.advance_render_job();
-                    self.advance_bridge_render();
-                    self.denoise_still_view();
-                    if self.render_job.is_some()
-                        || self.bridge_render.is_some()
-                        || self
-                            .gfx
-                            .as_ref()
-                            .is_some_and(|g| g.viewport.accumulating() || g.material_preview_busy)
-                    {
+                    if self.gfx.as_ref().is_some_and(Gfx::refining) {
                         self.redraw.set(RedrawReason::ACCUMULATE);
                     }
                 }
@@ -21071,6 +20600,7 @@ impl ApplicationHandler for App {
         self.collab_tick();
         self.poll_bake();
         self.publish_imports();
+        self.follow_render();
         self.poll_korchestra_sync();
         let downloaded = self
             .update_ready
@@ -21134,445 +20664,23 @@ impl ApplicationHandler for App {
     }
 }
 
-/// Computed 2-rank anti-aliased Cryptomatte channels and manifest attributes.
-struct CryptomatteLayer {
-    id0: Vec<f32>,
-    cov0: Vec<f32>,
-    id1: Vec<f32>,
-    cov1: Vec<f32>,
-    attributes: Vec<(String, String)>,
-}
-
-/// Builds 5-tap edge-antialiased 2-rank Cryptomatte channels (`id0, cov0, id1, cov1`)
-/// and MurmurHash3 manifest attributes for `layer_name` (`"CryptoObject"` or `"CryptoMaterial"`).
-fn build_cryptomatte_layer(
-    w: u32,
-    h: u32,
-    layer_name: &str,
-    labels: &[Option<String>],
-) -> CryptomatteLayer {
-    let n = (w as usize) * (h as usize);
-    let mut id0 = vec![0.0f32; n];
-    let mut cov0 = vec![0.0f32; n];
-    let mut id1 = vec![0.0f32; n];
-    let mut cov1 = vec![0.0f32; n];
-    let hashed: Vec<Option<f32>> = labels
-        .iter()
-        .map(|s| s.as_deref().map(kreate_io::exr::cryptomatte_id))
-        .collect();
-    let wi = w as isize;
-    let hi = h as isize;
-    // 5-tap cross filter (center weight 0.6, 4 cardinal neighbours 0.1 each):
-    // interior pixels stay pure rank-0 (cov0 = 1.0, cov1 = 0.0) while object /
-    // material boundaries receive clean 2-rank coverage for compositors.
-    let taps: [(isize, isize, f32); 5] = [
-        (0, 0, 0.6),
-        (-1, 0, 0.1),
-        (1, 0, 0.1),
-        (0, -1, 0.1),
-        (0, 1, 0.1),
-    ];
-    for y in 0..hi {
-        for x in 0..wi {
-            let mut entries: [(f32, f32); 5] = [(0.0, 0.0); 5];
-            let mut count = 0usize;
-            for (dx, dy, weight) in taps {
-                let sx = (x + dx).clamp(0, wi - 1) as usize;
-                let sy = (y + dy).clamp(0, hi - 1) as usize;
-                let Some(id) = hashed[sy * (w as usize) + sx] else {
-                    continue;
-                };
-                if let Some(slot) = entries[..count]
-                    .iter_mut()
-                    .find(|e| e.0.to_bits() == id.to_bits())
-                {
-                    slot.1 += weight;
-                } else {
-                    entries[count] = (id, weight);
-                    count += 1;
-                }
-            }
-            entries[..count].sort_by(|a, b| b.1.total_cmp(&a.1));
-            let i = (y as usize) * (w as usize) + (x as usize);
-            if count >= 1 {
-                id0[i] = entries[0].0;
-                cov0[i] = entries[0].1;
-            }
-            if count >= 2 {
-                id1[i] = entries[1].0;
-                cov1[i] = entries[1].1;
-            }
-        }
-    }
-    let mut names: Vec<&str> = labels.iter().filter_map(|s| s.as_deref()).collect();
-    names.sort_unstable();
-    names.dedup();
-    let attributes = kreate_io::exr::cryptomatte_attributes(layer_name, &names);
-    CryptomatteLayer {
-        id0,
-        cov0,
-        id1,
-        cov1,
-        attributes,
-    }
-}
-
-/// A render's Multi-AOV Float32 ZIP16 OpenEXR: `R/G/B/A`, `Z`, `N.X/Y/Z`,
-/// `Albedo.R/G/B`, `Diffuse.R/G/B`, `Specular.R/G/B`, `Emission.R/G/B`,
-/// plus 5-tap 2-rank `CryptoObject00` and `CryptoMaterial00` with manifests.
-fn exr_of(
-    p: &kreate_render::viewport::RenderPasses,
-    objects: Option<&[Option<String>]>,
-    materials: Option<&[Option<String>]>,
-) -> Vec<u8> {
-    use kreate_io::exr::Channel;
-    let n = p.combined.len();
-    let pick = |f: &dyn Fn(usize) -> f32| -> Vec<f32> { (0..n).map(f).collect() };
-    let r = pick(&|i| p.combined[i][0]);
-    let g = pick(&|i| p.combined[i][1]);
-    let b = pick(&|i| p.combined[i][2]);
-    let a = pick(&|i| p.combined[i][3]);
-    let nx = pick(&|i| p.normal[i][0]);
-    let ny = pick(&|i| p.normal[i][1]);
-    let nz = pick(&|i| p.normal[i][2]);
-    let has_aovs = p.albedo.len() == n
-        && p.diffuse.len() == n
-        && p.specular.len() == n
-        && p.emission.len() == n;
-    let (ar, ag, ab, dr, dg, db, sr, sg, sb, er, eg, eb) = if has_aovs {
-        (
-            pick(&|i| p.albedo[i][0]),
-            pick(&|i| p.albedo[i][1]),
-            pick(&|i| p.albedo[i][2]),
-            pick(&|i| p.diffuse[i][0]),
-            pick(&|i| p.diffuse[i][1]),
-            pick(&|i| p.diffuse[i][2]),
-            pick(&|i| p.specular[i][0]),
-            pick(&|i| p.specular[i][1]),
-            pick(&|i| p.specular[i][2]),
-            pick(&|i| p.emission[i][0]),
-            pick(&|i| p.emission[i][1]),
-            pick(&|i| p.emission[i][2]),
-        )
-    } else {
-        (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-    };
-    fn channel<'a>(name: &'a str, values: &'a [f32], full_float: bool) -> Channel<'a> {
-        Channel {
-            name,
-            values,
-            full_float,
-        }
-    }
-    let crypto_obj = objects
-        .filter(|o| o.len() == n)
-        .map(|o| build_cryptomatte_layer(p.width, p.height, "CryptoObject", o));
-    let crypto_mat = materials
-        .filter(|m| m.len() == n)
-        .map(|m| build_cryptomatte_layer(p.width, p.height, "CryptoMaterial", m));
-
-    let mut attributes: Vec<(String, String)> = Vec::new();
-    if let Some(ref co) = crypto_obj {
-        attributes.extend(co.attributes.iter().cloned());
-    }
-    if let Some(ref cm) = crypto_mat {
-        attributes.extend(cm.attributes.iter().cloned());
-    }
-    let strings: Vec<(&str, &str)> = attributes
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-
-    let mut channels = vec![
-        channel("R", &r, true),
-        channel("G", &g, true),
-        channel("B", &b, true),
-        channel("A", &a, true),
-        channel("Z", &p.depth, true),
-        channel("N.X", &nx, true),
-        channel("N.Y", &ny, true),
-        channel("N.Z", &nz, true),
-    ];
-    if has_aovs {
-        channels.extend([
-            channel("Albedo.R", &ar, true),
-            channel("Albedo.G", &ag, true),
-            channel("Albedo.B", &ab, true),
-            channel("Diffuse.R", &dr, true),
-            channel("Diffuse.G", &dg, true),
-            channel("Diffuse.B", &db, true),
-            channel("Specular.R", &sr, true),
-            channel("Specular.G", &sg, true),
-            channel("Specular.B", &sb, true),
-            channel("Emission.R", &er, true),
-            channel("Emission.G", &eg, true),
-            channel("Emission.B", &eb, true),
-        ]);
-    }
-    if let Some(ref co) = crypto_obj {
-        channels.extend([
-            channel("CryptoObject00.R", &co.id0, true),
-            channel("CryptoObject00.G", &co.cov0, true),
-            channel("CryptoObject00.B", &co.id1, true),
-            channel("CryptoObject00.A", &co.cov1, true),
-        ]);
-    }
-    if let Some(ref cm) = crypto_mat {
-        channels.extend([
-            channel("CryptoMaterial00.R", &cm.id0, true),
-            channel("CryptoMaterial00.G", &cm.cov0, true),
-            channel("CryptoMaterial00.B", &cm.id1, true),
-            channel("CryptoMaterial00.A", &cm.cov1, true),
-        ]);
-    }
-    kreate_io::exr::write_zip16(p.width, p.height, &channels, &strings)
-}
-
-/// A render under way: F12's still, or Ctrl+F12's frames.
-///
-/// Run a frame at a time by the ordinary frame loop rather than in a loop of
-/// its own, so the window stays alive: the picture refines in the viewport,
-/// the status line counts the samples, and Escape stops it.
-struct RenderJob {
-    camera: kreate_scene::document::ObjectId,
-    settings: kreate_scene::render::RenderSettings,
-    /// The frame being rendered and the last one, for an animation.
-    frames: Option<(i32, i32)>,
-    /// Where files go when the settings name no place.
-    folder: std::path::PathBuf,
-    saved: SavedView,
-    started: Instant,
-    /// When sampling began and how far along it was then, for the time left.
-    sampling: Option<(Instant, f32)>,
-    /// Whether the viewport has been given the render's look: a frame after
-    /// the start, so "preparing" is on screen while the renderer is built.
-    look: bool,
-    /// Frames drawn since this picture started: its first frames still show
-    /// the last one's samples.
-    drawn: u32,
-    /// Which object each pixel shows, read once the camera has settled, for
-    /// an EXR's Cryptomatte. See `Viewport::read_object_ids`.
-    ids: Option<Vec<u32>>,
-    /// Motion blur, when the settings ask for it and the camera's shutter is
-    /// open: the picture as the mean of pictures across the shutter.
-    blur: Option<Blur>,
-    /// High-resolution tiled rendering (`> 1024px`) so 4K/8K frames stay
-    /// within a small GPU accumulation target and stitch seamlessly.
-    tiles: Option<TileGrid>,
-    written: Vec<std::path::PathBuf>,
-    /// An animation being written as one MP4, opened at its first frame.
-    video: Option<kreate::video::Video>,
-    /// Whether this picture has been through Open Image Denoise: once its
-    /// samples are in, and before it is written. See `advance_render_job`.
-    denoised: bool,
-    /// Optional 1-click 360° turntable camera orbit around the subject.
-    turntable: Option<TurntableOrbit>,
-}
-
-/// Camera orbit parameters for a 1-click 360° product turntable render.
-#[derive(Clone, Copy, Debug)]
-struct TurntableOrbit {
-    center: glam::DVec3,
-    radius: f64,
-    height: f64,
-    start_angle: f64,
-    total_frames: u32,
-}
-
-/// Tiled 4K/8K path-traced render state: renders 1024x1024 tiles sequentially
-/// and stitches scene-linear color, depth, normal, Multi-AOVs, and OIDN guides.
-struct TileGrid {
-    full_w: u32,
-    full_h: u32,
-    /// `(offset_x, offset_y, tile_w, tile_h)` for each tile.
-    rects: Vec<[u32; 4]>,
-    index: usize,
-    combined: Vec<[f32; 4]>,
-    albedo: Vec<[f32; 3]>,
-    normal_oidn: Vec<[f32; 3]>,
-    normal_pass: Vec<[f32; 3]>,
-    depth: Vec<f32>,
-    diffuse: Vec<[f32; 3]>,
-    specular: Vec<[f32; 3]>,
-    emission: Vec<[f32; 3]>,
-    material_ids: Vec<u32>,
-    exposure: f32,
-    done: bool,
-}
-
-impl TileGrid {
-    const TILE_SIZE: u32 = 1024;
-
-    fn new(full_w: u32, full_h: u32) -> Self {
-        let mut rects = Vec::new();
-        let mut y = 0u32;
-        while y < full_h {
-            let th = Self::TILE_SIZE.min(full_h - y);
-            let mut x = 0u32;
-            while x < full_w {
-                let tw = Self::TILE_SIZE.min(full_w - x);
-                rects.push([x, y, tw, th]);
-                x += tw;
-            }
-            y += th;
-        }
-        let n = (full_w as usize) * (full_h as usize);
-        Self {
-            full_w,
-            full_h,
-            rects,
-            index: 0,
-            combined: vec![[0.0; 4]; n],
-            albedo: vec![[0.0; 3]; n],
-            normal_oidn: vec![[0.0; 3]; n],
-            normal_pass: vec![[0.0; 3]; n],
-            depth: vec![0.0; n],
-            diffuse: vec![[0.0; 3]; n],
-            specular: vec![[0.0; 3]; n],
-            emission: vec![[0.0; 3]; n],
-            material_ids: vec![0; n],
-            exposure: 0.0,
-            done: false,
-        }
-    }
-
-    fn current_rect(&self) -> Option<[u32; 4]> {
-        self.rects.get(self.index).copied()
-    }
-
-    fn current_uniform(&self) -> Option<[u32; 4]> {
-        self.current_rect()
-            .map(|[x, y, _, _]| [x, y, self.full_w, self.full_h])
-    }
-
-    fn reset(&mut self) {
-        self.index = 0;
-        self.done = false;
-        self.combined.fill([0.0; 4]);
-        self.albedo.fill([0.0; 3]);
-        self.normal_oidn.fill([0.0; 3]);
-        self.normal_pass.fill([0.0; 3]);
-        self.depth.fill(0.0);
-        self.diffuse.fill([0.0; 3]);
-        self.specular.fill([0.0; 3]);
-        self.emission.fill([0.0; 3]);
-        self.material_ids.fill(0);
-    }
-}
-
-/// Motion blur in progress: which moment of the shutter is being drawn, and
-/// the sum of those drawn so far.
-struct Blur {
-    step: u32,
-    /// How many moments this render takes: see `Blur::steps_for`.
-    steps: u32,
-    /// How long the shutter is open, as a fraction of a frame.
-    shutter: f64,
-    /// The frame the shutter is centred on.
-    base: f64,
-    sum: Vec<[f32; 4]>,
-    /// Averaged OIDN albedo & normal guides across shutter moments.
-    albedo_sum: Vec<[f32; 3]>,
-    normal_sum: Vec<[f32; 3]>,
-    /// Optional OIDN-denoised final linear mean (`[r, g, b, a]`).
-    denoised_mean: Option<Vec<[f32; 4]>>,
-}
-
-impl Blur {
-    /// The most moments across the shutter. Each gets an equal share of the
-    /// samples, so the render costs what it did without blur.
-    const STEPS: u32 = 16;
-
-    /// The fewest samples a moment gets: what the denoiser needs to clean
-    /// a picture, which it does from the samples' own spread. Sixteen
-    /// moments of one sample each averaged to sixteen samples of noise no
-    /// denoiser had seen whole.
-    const MIN_SAMPLES: u32 = 16;
-
-    /// How many moments a render of `samples` takes: four to sixteen, each
-    /// with a share of the samples where they are many enough.
-    fn steps_for(samples: u32) -> u32 {
-        (samples / Self::MIN_SAMPLES).clamp(4, Self::STEPS)
-    }
-
-    /// How many samples each moment of a render of `samples` takes: its
-    /// share, and never fewer than the denoiser needs — so a draft with
-    /// motion blur costs more than one without, rather than speckling.
-    fn samples_each(samples: u32) -> u32 {
-        (samples / Self::steps_for(samples)).max(Self::MIN_SAMPLES)
-    }
-
-    /// The time of moment `step` of `steps`: the middles of equal slices of
-    /// the shutter, centred on `base`.
-    fn time(base: f64, shutter: f64, step: u32, steps: u32) -> f64 {
-        base + shutter * ((step as f64 + 0.5) / steps.max(1) as f64 - 0.5)
-    }
-}
-
-/// The view a render borrows, to give back.
-struct SavedView {
-    camera: kreate_render::Camera,
-    motion: kreate_render::CameraMotion,
-    camera_view: Option<kreate_render::Camera>,
-    camera_view_object: Option<kreate_scene::document::ObjectId>,
-    wanted_viewport: (u32, u32),
-    look: (
-        kreate_render::ShadingMode,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        Option<u32>,
-        bool,
-    ),
-    frame: f64,
-}
-
-type DenoiseOutcome = Result<(kreate_render::pathtrace::Gathered, Vec<[f32; 3]>), String>;
-
-/// An in-flight bridge `"render"` request stepped one batch per frame so the
-/// main window stays responsive.
-struct BridgeRender {
-    request: kreate::bridge::Request,
-    since: Option<serde_json::Value>,
-    object: ObjectId,
-    size: (u32, u32),
-    path: std::path::PathBuf,
-    limit: std::time::Duration,
-    started: Instant,
-    drawn: u32,
-    saved: SavedView,
-    own_filter: bool,
-    denoise_rx: Option<std::sync::mpsc::Receiver<DenoiseOutcome>>,
-    denoise_done: bool,
-    summed: u32,
-    finished: bool,
-}
-
 /// Completed background HTTP lookup for a bridge `"add_asset"` call.
 struct ResolvedAsset {
     request: kreate::bridge::Request,
     since: Option<serde_json::Value>,
-    resolution: &'static str,
-    location: Option<DVec3>,
-    height: Option<f64>,
-    waiting: bool,
+    asked: AssetAsked,
     entry: Result<kreate::assets::Entry, String>,
+}
+
+/// An asset an assistant asks for, read from its call.
+struct AssetAsked {
+    source: kreate::assets::Source,
+    kind: kreate::assets::Kind,
+    id: String,
+    resolution: &'static str,
+    wish: ImportWish,
+    /// Whether it is answered when it has landed.
+    waiting: bool,
 }
 
 fn finish_bridge_request(
@@ -21580,8 +20688,10 @@ fn finish_bridge_request(
     since: Option<serde_json::Value>,
     mut result: Result<serde_json::Value, String>,
 ) {
-    if let (Some(since), Ok(serde_json::Value::Object(o))) = (since, &mut result) {
-        o.insert("user_changes_since_your_last_call".into(), since);
+    if let (Some(serde_json::Value::Object(news)), Ok(serde_json::Value::Object(o))) =
+        (since, &mut result)
+    {
+        o.extend(news);
     }
     request.answer(result);
 }
@@ -22069,42 +21179,82 @@ fn snap_step(unit: kreate_scene::design::LengthUnit) -> f64 {
     }
 }
 
-/// Builds the starting document, from a file if one was named.
-/// Loads the document named on the command line, or a starter scene.
-///
-/// Returns the file state alongside it, so a `.kreate` opened from the command
-/// line knows where it came from and Ctrl+S writes back to it. Without that, the
-/// most natural way to open a document — dragging it onto the executable — would
-/// produce a document that cannot be saved without a dialog.
-fn load_document_and_file(path: Option<&str>) -> (Document, DocumentFile) {
-    if let Some(path) = path {
-        let path = std::path::Path::new(path);
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("kreate"))
-        {
-            match DocumentFile::open(path) {
-                Ok(pair) => return pair,
-                // Reported and then carried on with an empty document, rather
-                // than refusing to start. An application that will not open
-                // because of the file it was asked to open leaves the user with
-                // no way to open a different one.
-                Err(e) => {
-                    tracing::error!("cannot open {}: {e}", path.display());
-                    return (load_document(None), DocumentFile::new());
-                }
-            }
-        }
-    }
-    (load_document(path), DocumentFile::new())
+/// What a new document holds.
+fn new_document() -> Document {
+    let mut doc = Document::new();
+    kreate::startup::starting_scene(&mut doc);
+    doc
 }
 
-fn load_document(path: Option<&str>) -> Document {
-    let mut doc = Document::new();
-    if path.is_none() {
-        kreate::startup::starting_scene(&mut doc);
+/// The document named on the command line — or dropped on the program, or
+/// opened from the system's file browser — being read on a thread of its own
+/// while the window comes up.
+///
+/// One that cannot be read is said so once there is a window to say it in, and
+/// the starting scene stays: a program that will not start because of the file
+/// it was given leaves no way to open another.
+struct Launch {
+    path: std::path::PathBuf,
+    reading: std::thread::JoinHandle<Result<(Document, DocumentFile), String>>,
+}
+
+impl Launch {
+    fn of(path: std::path::PathBuf) -> Self {
+        let its = path.clone();
+        Self {
+            path,
+            reading: std::thread::spawn(move || DocumentFile::open(&its)),
+        }
     }
-    doc
+
+    /// What it came to, waited for if need be.
+    fn read(self) -> (std::path::PathBuf, Result<(Document, DocumentFile), String>) {
+        let read = self
+            .reading
+            .join()
+            .unwrap_or_else(|_| Err("reading it stopped half way".into()));
+        (self.path, read)
+    }
+}
+
+/// A thread on which a studio's picture is made: see
+/// [`scenelights::Studio::picture`].
+type StudioPicture = std::thread::JoinHandle<Result<(u32, u32, Vec<u8>), String>>;
+
+/// How long the stretches of something took, one after another, for the log.
+struct Laps {
+    start: Instant,
+    last: Instant,
+    laps: Vec<(&'static str, std::time::Duration)>,
+}
+
+impl Laps {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            start: now,
+            last: now,
+            laps: Vec::new(),
+        }
+    }
+
+    /// Ends the stretch under way, which was `what`.
+    fn lap(&mut self, what: &'static str) {
+        let now = Instant::now();
+        self.laps.push((what, now - self.last));
+        self.last = now;
+    }
+}
+
+impl std::fmt::Display for Laps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.2} s", (self.last - self.start).as_secs_f64())?;
+        for (i, (what, took)) in self.laps.iter().enumerate() {
+            let sign = if i == 0 { ": " } else { ", " };
+            write!(f, "{sign}{what} {:.2}", took.as_secs_f64())?;
+        }
+        Ok(())
+    }
 }
 
 /// Files an export names, written in the folder beside it: a stage's
@@ -22122,8 +21272,34 @@ fn write_beside(path: &std::path::Path, files: &[(String, Vec<u8>)]) -> Result<(
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Before anything else: this process may be the dump writer for another
+    // one, which waits for it, and in which case it must not open a window,
+    // load a document, or claim a session.
+    if let Some(socket) = kreate::crashreport::reporter_socket(&args) {
+        kreate::crashreport::run_reporter(&socket);
+    }
+
+    let headless = headless::asked(&args);
+    let asks = |long: &str, short: &str| args.iter().any(|a| a == long || a == short);
+    let (help, version) = (asks("--help", "-h"), asks("--version", "-V"));
+    if headless || help || version {
+        headless::speak_up();
+    }
+    if help {
+        println!("{}", headless::USAGE);
+        return;
+    }
+    if version {
+        println!("kreate {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     // To the console and to the day's file in the settings folder's `logs`.
-    kreate::logs::init();
+    match headless {
+        true => kreate::logs::init_quiet(),
+        false => kreate::logs::init(),
+    }
 
     // The computer's fonts, listed on the side: the first text's font menu
     // then opens at once rather than after a second's look through them.
@@ -22131,145 +21307,39 @@ fn main() {
         kreate_mesh::text::fonts();
     });
 
-    // The interface is in English. `--lang ko` still switches it, for the
-    // Korean catalogue that is kept and tested.
-    let args: Vec<String> = std::env::args().skip(1).collect();
-
-    // Before anything else, and before the window: this process may be the dump
-    // writer for another one, in which case it must not open a window, load a
-    // document, or claim a session.
-    if let Some(socket) = kreate::crashreport::reporter_socket(&args) {
-        kreate::crashreport::run_reporter(&socket);
-    }
-
     // An update downloaded last time goes in before anything opens; when it
-    // did, the new version is already starting and this one steps aside.
-    if kreate::update::apply_staged(&args) {
-        return;
-    }
-
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("kreate {}", env!("CARGO_PKG_VERSION"));
+    // did, the new version is already starting and this one steps aside. A
+    // run without a window leaves it for later: who started that one waits
+    // for it, not for another.
+    if !headless && kreate::update::apply_staged(&args) {
         return;
     }
 
     install_panic_hook();
     // Held for the life of `main`. Dropping it detaches the handler and lets the
     // reporter exit, which is what should happen on a clean shutdown.
-    let _crash_reporter = kreate::crashreport::install();
+    let crash_reporter = kreate::crashreport::install();
 
     // After the reporter is attached, so the crash it causes is one the reporter
     // can see. Debug builds only.
+    // A number after it is how many seconds to run first.
     #[cfg(debug_assertions)]
-    if args.iter().any(|a| a == "--crash-now") {
+    if let Some(at) = args.iter().position(|a| a == "--crash-now") {
+        if let Some(seconds) = args.get(at + 1).and_then(|s| s.parse().ok()) {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+        }
         kreate::crashreport::crash_on_purpose();
     }
 
-    // Headless batch scripting: `kreate --headless --script <file> [scene.kreate] [--save <out.kreate>]`
-    if args.iter().any(|a| a == "--headless") {
-        std::process::exit(run_headless(&args));
+    // Without a window: a script, an export, a render. See `headless`.
+    if headless {
+        let code = headless::run(&args);
+        // `exit` drops nothing, and the reporter is another process.
+        drop(crash_reporter);
+        std::process::exit(code);
     }
 
     run(EventLoop::new().expect("create event loop"), args);
-}
-
-/// Runs a Kreate operator script headlessly without creating a window or GPU
-/// context, optionally opening a `.kreate` scene and saving the modified result.
-fn run_headless(args: &[String]) -> i32 {
-    let mut script_path: Option<std::path::PathBuf> = None;
-    let mut save_path: Option<std::path::PathBuf> = None;
-    let mut input_path: Option<std::path::PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--headless" => {}
-            "--script" | "-s" => {
-                i += 1;
-                if let Some(p) = args.get(i) {
-                    script_path = Some(std::path::PathBuf::from(p));
-                }
-            }
-            "--save" | "-o" => {
-                i += 1;
-                if let Some(p) = args.get(i) {
-                    save_path = Some(std::path::PathBuf::from(p));
-                }
-            }
-            "--lang" => {
-                i += 1;
-            }
-            other if !other.starts_with('-') => {
-                input_path = Some(std::path::PathBuf::from(other));
-            }
-            other => {
-                eprintln!("unknown headless argument: {other}");
-                return 2;
-            }
-        }
-        i += 1;
-    }
-    let Some(script_path) = script_path else {
-        eprintln!(
-            "usage: kreate --headless --script <file> [input.kreate] [--save <output.kreate>]"
-        );
-        return 2;
-    };
-    let source = match std::fs::read_to_string(&script_path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("failed to read script {}: {e}", script_path.display());
-            return 1;
-        }
-    };
-    let mut doc = if let Some(ref input) = input_path {
-        match std::fs::File::open(input)
-            .map_err(|e| e.to_string())
-            .and_then(|f| kreate_io::container::read(f).map_err(|e| e.to_string()))
-        {
-            Ok(loaded) => loaded.document,
-            Err(e) => {
-                eprintln!("failed to open {}: {e}", input.display());
-                return 1;
-            }
-        }
-    } else {
-        Document::new()
-    };
-    let mut registry = kreate_ops::OperatorRegistry::new();
-    kreate_ops::register_builtin(&mut registry);
-    let mut history = kreate_ops::History::new();
-    let ctx = kreate_ops::Context::default();
-    let mut failed = 0usize;
-    for outcome in history.run_script(&registry, &mut doc, None, &ctx, &source) {
-        match outcome.result {
-            Ok(res) => {
-                println!("line {}: ok ({res:?})", outcome.line);
-            }
-            Err(err) => {
-                eprintln!("line {}: error: {err} — {}", outcome.line, outcome.text);
-                failed += 1;
-            }
-        }
-    }
-    if let Some(ref out) = save_path {
-        let bytes = match kreate_io::container::write(&doc, &Default::default(), &[]) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("failed to serialize scene: {e}");
-                return 1;
-            }
-        };
-        if let Err(e) = std::fs::write(out, &bytes) {
-            eprintln!("failed to write {}: {e}", out.display());
-            return 1;
-        }
-        println!("saved {}", out.display());
-    }
-    if failed > 0 {
-        1
-    } else {
-        0
-    }
 }
 
 /// The shell on `event_loop` until it is closed: the desktop's `main`
@@ -22277,6 +21347,8 @@ fn run_headless(args: &[String]) -> i32 {
 /// (apps/kreate-android) with the activity's loop.
 pub fn run(event_loop: EventLoop<()>, args: Vec<String>) {
     let mut path = None;
+    // The interface is in English. `--lang ko` still switches it, for the
+    // Korean catalogue that is kept and tested.
     let mut cli_lang: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
@@ -22297,7 +21369,21 @@ pub fn run(event_loop: EventLoop<()>, args: Vec<String>) {
     );
 
     println!("{HELP}\n");
-    let (doc, file) = load_document_and_file(path.as_deref());
+    let named = path.as_deref().map(std::path::Path::new);
+    let a_document = |p: &std::path::Path| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("kreate"))
+    };
+    let launch = named
+        .filter(|p| a_document(p))
+        .map(|p| Launch::of(p.to_path_buf()));
+    // A scene file named is brought into an empty document; the starting
+    // scene is there for all else.
+    let doc = if named.is_none_or(a_document) {
+        new_document()
+    } else {
+        Document::new()
+    };
     // A file Android's picker brings in wakes the loop to take it.
     if cfg!(target_os = "android") {
         let proxy = std::sync::Mutex::new(event_loop.create_proxy());
@@ -22308,7 +21394,7 @@ pub fn run(event_loop: EventLoop<()>, args: Vec<String>) {
         });
     }
     let mut app = App::new(doc, &locale);
-    app.file = file;
+    app.launch = launch;
     if path.is_some() {
         app.ui.welcome_open = false;
     }
@@ -22341,14 +21427,8 @@ pub fn run(event_loop: EventLoop<()>, args: Vec<String>) {
             let _ = proxy.send_event(());
         }
     }));
-    if let Some(ref cli_path) = path {
-        let p = std::path::Path::new(cli_path);
-        if !p
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("kreate"))
-        {
-            app.open_dropped(p);
-        }
+    if let Some(scene) = named.filter(|p| !a_document(p)) {
+        app.open_dropped(scene);
     }
     let assets_proxy = std::sync::Mutex::new(event_loop.create_proxy());
     app.assets = Some(kreate::assets::Library::new(move || {
@@ -22382,6 +21462,8 @@ pub fn run(event_loop: EventLoop<()>, args: Vec<String>) {
         }));
     }
     event_loop.run_app(&mut app).expect("run");
+    // They hold the graphics device, which goes with the app.
+    kreate_render::pathtrace::keep_shaders(0);
 }
 
 /// What a check for updates came to, in words.
@@ -22537,6 +21619,7 @@ impl AppParams {
             | "object.add_armature"
             | "object.add_gear"
             | "object.add_text"
+            | "object.add_room"
             | "object.add_wall"
             | "object.add_door"
             | "object.add_window"
@@ -22582,9 +21665,11 @@ fn with_autokey(frame: Option<f64>, op_id: &str, params: &PropertyMap) -> Proper
             | "object.rotate"
             | "object.scale"
             | "object.set_transform"
+            | "object.look_at"
             | "pose.translate"
             | "pose.rotate"
             | "pose.scale"
+            | "pose.paste"
     );
     if let (Some(frame), true) = (frame, transforms) {
         if out.get("autokey").is_none() {
@@ -22635,6 +21720,58 @@ fn offered(mode: ShadingMode) -> ShadingMode {
     }
 }
 
+/// Writes an RGBA8 render buffer to `path`, stripping alpha to RGB8 when the
+/// target extension is JPEG (whose encoder rejects 4-channel buffers).
+fn save_render_image(
+    path: &std::path::Path,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+) -> Result<(), image::ImageError> {
+    let is_jpeg = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    if is_jpeg {
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        }
+        image::save_buffer(path, &rgb, w, h, image::ColorType::Rgb8)
+    } else {
+        image::save_buffer(path, rgba, w, h, image::ColorType::Rgba8)
+    }
+}
+
+/// Converts a tessellated `MeshData` placed by `world` into a faceted OCCT
+/// `Shape` so mesh-only parts can be combined with exact analytical B-rep
+/// parts during mixed-assembly STEP export and assembly-wide HLR projection.
+fn mesh_to_occt_shape(mesh: &MeshData, world: glam::DAffine3) -> Option<kreate_occt::Shape> {
+    if !kreate_occt::available() || mesh.num_faces() == 0 {
+        return None;
+    }
+    let positions: Vec<[f64; 3]> = mesh
+        .positions()
+        .iter()
+        .map(|p| world.transform_point3(p.as_dvec3()).to_array())
+        .collect();
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+    for f in 0..mesh.num_faces() {
+        let ring = mesh.face_verts(f);
+        if ring.len() < 3 {
+            continue;
+        }
+        for i in 1..ring.len() - 1 {
+            tris.push([ring[0], ring[i], ring[i + 1]]);
+        }
+    }
+    kreate_occt::Shape::from_triangles(&positions, &tris)
+}
+
+#[cfg(test)]
+mod assistant_tests;
 #[cfg(test)]
 mod tests {
     #[test]
@@ -23030,7 +22167,7 @@ mod tests {
     use super::*;
 
     /// An application with no window, which is all the input state machine needs.
-    fn app() -> App {
+    pub(super) fn app() -> App {
         // Nothing a test does lands in the user's own folders.
         kreate::prefs::keep_to_a_test_folder();
         let mut registry = OperatorRegistry::new();
@@ -23215,6 +22352,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Asked for twice before it came, an asset comes twice, each where it was
+    /// wanted; a material goes on what is named; and whoever did not wait
+    /// hears what arrived with the next answer, as its own work.
+    #[test]
+    fn what_the_connector_asks_for_comes_as_often_and_where_it_was_wanted() {
+        use serde_json::json;
+        let dir =
+            std::env::temp_dir().join(format!("kreate-connector-twice-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Red_brick")).expect("made");
+        let cube = kreate_mesh::primitives::cube(1.0);
+        let parts = [
+            ("Object_4".to_string(), &cube),
+            ("Object_5".to_string(), &cube),
+        ];
+        let chair = dir.join("office_chair.obj");
+        std::fs::write(&chair, kreate_io::write_obj(&parts, Default::default())).expect("written");
+        let colour = dir.join("Red_brick").join("brick_color.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([150, 40, 30, 255]))
+            .save(&colour)
+            .expect("written");
+        let mut app = app();
+        app.assets = Some(kreate::assets::Library::new(|| {}));
+        app.ui.asset_folders = vec![dir.clone()];
+        app.ai_mark = Some((app.history.cursor(), app.scene_snapshot()));
+        for x in [2.0, -2.0] {
+            let place = json!({"kind": "model", "source": "local", "id": chair.display().to_string(),
+                               "location": [x, 0.0, 0.0], "height": 1.0});
+            app.bridge_call("add_asset", &place).expect("asked for");
+        }
+        let start = std::time::Instant::now();
+        while app.ai_arrived.len() < 2 && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.serve_assets();
+            app.serve_imports();
+        }
+        let news = app.news_for_assistant().expect("something came");
+        assert!(
+            news.get("user_changes_since_your_last_call").is_none(),
+            "{news}"
+        );
+        let came = &news["arrived_since_your_last_call"];
+        for (at, name, x) in [(0, "office chair", 2.0), (1, "office chair.001", -2.0)] {
+            let it = &came[at]["added"][0];
+            assert_eq!(it["name"], json!(name), "{came}");
+            assert_eq!(it["parts"], json!(2), "one thing of two parts: {came}");
+            let middle = it["min"][0].as_f64().unwrap() + it["size"][0].as_f64().unwrap() / 2.0;
+            assert!((middle - x).abs() < 1e-3, "{came}");
+        }
+        assert!(app.news_for_assistant().is_none(), "told once");
+
+        // A material, on what is called so; a wrong name is told at once.
+        let id = json!(dir.join("Red_brick").display().to_string());
+        let brick =
+            |on: &str| json!({"kind": "material", "source": "local", "id": id, "objects": [on]});
+        let why = app.bridge_call("add_asset", &brick("Wall*")).unwrap_err();
+        assert!(why.contains("Wall*"), "{why}");
+        app.bridge_call("add_asset", &brick("Object_4*"))
+            .expect("asked for");
+        let start = std::time::Instant::now();
+        while app.ai_arrived.is_empty() && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.serve_assets();
+        }
+        let told = app.ai_arrived.pop().expect("answered");
+        assert_eq!(told["material"], json!("Red brick"), "{told}");
+        for (id, o) in app.doc.objects() {
+            let on = app
+                .doc
+                .material_id_at(id, 0)
+                .and_then(|m| app.doc.material(m));
+            let brick = on.is_some_and(|m| m.name == "Red brick");
+            assert_eq!(brick, o.name.starts_with("Object_4"), "{}", o.name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// File ▸ Import reads the file off the main thread and adds it as one
     /// step whose script line names the file — not the file's bytes.
     #[test]
@@ -23274,6 +22487,25 @@ mod tests {
         assert!(shot.is_err(), "no window to draw in");
         assert!(app.doc.object(other).expect("other").visible, "shown again");
         assert!(!app.file.is_modified(&app.doc), "still saved");
+        // At other frames, and back at this one.
+        app.set_frame(5.0);
+        app.file.still_saved(&app.doc);
+        let moving =
+            serde_json::json!({ "frames": [10, 20.5], "views": ["front"], "only": ["K*"] });
+        assert!(ask(&mut app, moving).is_err_and(|e| e.contains("window")));
+        assert_eq!(app.doc.playback.frame, 5.0);
+        assert!(app.doc.object(other).expect("other").visible, "shown again");
+        assert!(!app.file.is_modified(&app.doc), "still saved");
+        for (bad, why) in [
+            (
+                serde_json::json!({ "frames": [1, 2, 3, 4, 5], "views": ["front", "top"] }),
+                "10",
+            ),
+            (serde_json::json!({ "frames": ["one"] }), "numbers"),
+            (serde_json::json!({ "frames": [] }), "one to"),
+        ] {
+            assert!(ask(&mut app, bad).is_err_and(|e| e.contains(why)), "{why}");
+        }
     }
 
     #[test]
@@ -23475,6 +22707,132 @@ mod tests {
         assert_eq!(app.doc.objects().count(), before + 2, "nothing taken back");
     }
 
+    /// What is said in the middle of an answer stands under what was there
+    /// to read then, and the answer goes on where it was: it is not cut in
+    /// two, and what it says next is another.
+    #[test]
+    fn words_said_in_an_answer_do_not_cut_it_in_two() {
+        use kreate::claude::Event;
+        use kreate_ui::chat::{ChatDoing, ChatMessage, ChatRole};
+        let mut app = app();
+        let part = |words: &str| Event::TextPart(words.into());
+        let thinks = |words: &str| Event::Thinking(words.into());
+        app.chat_heard(vec![thinks("A cup, "), thinks("of clay.")]);
+        let doing = |app: &App| app.ui.chat_work.doing.clone();
+        assert_eq!(doing(&app), ChatDoing::Thinking("A cup, of clay.".into()));
+        assert!(app.ui.chat_log.is_empty(), "a thought is not said");
+
+        app.chat_heard(vec![part("\n\nI start "), part("with the")]);
+        assert_eq!(doing(&app), ChatDoing::Working);
+        app.ui.chat_log.push(ChatMessage {
+            role: ChatRole::User,
+            text: "in red".into(),
+        });
+        let usage = Event::Usage {
+            input: 10,
+            output: 5,
+            cost: None,
+        };
+        app.chat_heard(vec![part(" body."), usage, part("Red it is.")]);
+        app.chat_heard(vec![Event::Calling("run_script".into())]);
+        assert_eq!(doing(&app), ChatDoing::Calling("run_script".into()));
+        app.chat_heard(vec![Event::Tool {
+            name: "run_script".into(),
+            detail: "kreate.ops.object.hide()".into(),
+        }]);
+        assert_eq!(doing(&app), ChatDoing::Working);
+        let log = app.ui.chat_log.iter().map(|m| (m.role, m.text.as_str()));
+        assert_eq!(
+            log.collect::<Vec<_>>(),
+            [
+                (ChatRole::Claude, "I start with the body."),
+                (ChatRole::User, "in red"),
+                (ChatRole::Claude, "Red it is."),
+                (ChatRole::Tool, "run_script: kreate.ops.object.hide()"),
+            ]
+        );
+    }
+
+    /// What an answer cannot take in waits for its end, in the order it was
+    /// said. It goes then by itself, but not after an answer that was stopped
+    /// or failed; what does not go is back in the box, whole.
+    #[test]
+    fn what_waits_for_an_answer_goes_after_it_or_back_in_the_box() {
+        use kreate::attach::{Attachment, Said};
+        use kreate::claude::{Chat, Event, Provider};
+        use kreate_ui::chat::ChatRole;
+        let mut app = app();
+        let note = |name: &str| Attachment::from_bytes(name.into(), b"8 cm".to_vec()).unwrap();
+        app.chat_waiting = Some(Said::new("then a saucer", &[note("size.txt")]));
+        app.chat_attachments.push(note("more.txt"));
+        app.chat_send("of the same clay".into());
+        let waits = "then a saucer\n\nof the same clay\n[size.txt]\n[more.txt]";
+        assert_eq!(app.ui.chat_work.waiting.as_deref(), Some(waits));
+        assert!(app.ui.chat_log.is_empty() && app.chat_attachments.is_empty());
+
+        // Stopped: before what is being typed, with its files.
+        app.ui.chat_input = "and".into();
+        app.chat_attachments.push(note("last.txt"));
+        app.chat_heard(vec![Event::Done(Some("stopped".into()))]);
+        assert_eq!(app.ui.chat_input, "then a saucer\n\nof the same clay\nand");
+        let names: Vec<_> = app
+            .chat_attachments
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(names, ["size.txt", "more.txt", "last.txt"]);
+        assert_eq!(app.ui.chat_attachments.len(), 3);
+        assert_eq!(app.ui.chat_work.waiting, None);
+        assert_eq!(app.ui.chat_log.len(), 1, "that it stopped");
+
+        // Taken back by hand.
+        app.ui.chat_input.clear();
+        app.chat_waiting = Some(Said::new("in blue", &[]));
+        app.ui.queue.push(kreate_ui::Command::ChatTakeBack);
+        app.drain_ui_commands();
+        assert_eq!(app.ui.chat_input, "in blue");
+        assert!(app.chat_waiting.is_none());
+
+        // Answered: it goes. Here nobody can be asked, which is said.
+        let mut chat = Chat::new(|| {});
+        chat.set_provider(Provider::Ollama);
+        app.chat = Some(chat);
+        app.ui.chat_input.clear();
+        app.chat_waiting = Some(Said::new("in green", &[]));
+        app.chat_heard(vec![Event::Done(None)]);
+        assert_eq!(app.ui.chat_log.last().unwrap().role, ChatRole::Error);
+        assert_eq!(app.ui.chat_input, "in green");
+        assert!(app.chat_waiting.is_none() && !app.ui.chat_busy);
+    }
+
+    /// A conversation with another assistant is another one: it is not
+    /// written over the page the last is kept on.
+    #[test]
+    fn another_assistants_conversation_has_a_page_of_its_own() {
+        use kreate::attach::Said;
+        use kreate::claude::{Chat, Provider};
+        use kreate_ui::chat::{ChatMessage, ChatRole};
+        let mut app = app();
+        app.chat = Some(Chat::new(|| {}));
+        app.ui.chat_log.push(ChatMessage {
+            role: ChatRole::User,
+            text: "a cup".into(),
+        });
+        app.save_chat();
+        assert!(app.chat_record.is_some());
+        app.chat_streaming = Some(0);
+        app.chat_waiting = Some(Said::new("and a saucer", &[]));
+        let ollama = Provider::ALL.iter().position(|p| *p == Provider::Ollama);
+        app.ui.queue.push(kreate_ui::Command::ChatProvider {
+            index: ollama.unwrap(),
+        });
+        app.drain_ui_commands();
+        assert!(app.chat_record.is_none(), "the page is full");
+        assert!(app.ui.chat_log.is_empty() && app.chat_streaming.is_none());
+        assert_eq!(app.ui.chat_input, "and a saucer", "what was not said yet");
+        Provider::default().save();
+    }
+
     /// A model imported twice, both times made at the origin, lands in two
     /// places: the second is not hidden inside the first.
     #[test]
@@ -23605,7 +22963,7 @@ mod tests {
         };
         let mut file = DocumentFile::new();
         file.set_view(&saved);
-        file.save(&path, &load_document(None)).expect("saved");
+        file.save(&path, &new_document()).expect("saved");
 
         let mut app = app();
         app.camera.distance = 40.0;
@@ -24064,6 +23422,201 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What a script asks is answered from what is on the screen, as the
+    /// lines before have left it: modifiers on, turned as it is turned, a
+    /// group by what is under it. And a line is worth what it made.
+    #[test]
+    fn a_script_asks_about_the_scene_it_has_made() {
+        let mut app = app();
+        let report = app.run_script_reporting(
+            "\
+def say(*x): pass
+",
+        );
+        assert!(report[0].result.is_err(), "a def takes no `*`");
+        let report = app.run_script_reporting(
+            "\
+box = kreate.ops.object.add_primitive(shape='cube', size=1m, location=(2, 0, 50cm))
+print(box, size(box), center(box), bbox(box).max.z, pos(box))
+kreate.ops.object.set_transform(object=box, rotation=(0, 0, 45deg))
+print(f'{size(box).x:.4f} {rot(box).z:.4f}')
+kreate.ops.object.modifier_add(kind='array', count=3)
+print(f'{size(box).x:.2f}')
+group = kreate.ops.object.add_empty(name='Group')
+kreate.ops.object.select(name=[box, group])
+kreate.ops.object.parent()
+print(size('Group') == size(box), selected(), active())
+print(objects('Gr*'), exists('Nobody'), len(objects()))
+wood = kreate.ops.material.new(name='Oak')
+print(wood == material('Oak'))
+print(size('Grup'))",
+        );
+        let said: Vec<&str> = report
+            .iter()
+            .filter(|l| l.printed)
+            .map(|l| l.result.as_deref().unwrap())
+            .collect();
+        let failed: Vec<_> = report.iter().filter(|l| l.result.is_err()).collect();
+        assert_eq!(said[0], "Cube (1, 1, 1) (2, 0, 0.5) 1 (2, 0, 0.5)");
+        assert_eq!(said[1], "1.4142 0.7854", "as wide as it is turned");
+        assert!(said[2].parse::<f64>().unwrap() > 2.0, "{}", said[2]);
+        assert_eq!(said[3], "True [\"Cube\", \"Group\"] Group");
+        assert_eq!(said[4], "[\"Group\"] False 2");
+        assert_eq!(said[5], "True");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].at, 14);
+        let why = failed[0].result.as_ref().unwrap_err();
+        assert!(why.contains("did you mean Group"), "{why}");
+        // The box get_scene gives is the one a script is told, once the
+        // scene is shown as the script left it.
+        app.evaluate_scene();
+        let scene = app.bridge_call("scene", &serde_json::json!({})).unwrap();
+        let cube = &scene["objects"][0];
+        let wide =
+            cube["bounds"]["max"][0].as_f64().unwrap() - cube["bounds"]["min"][0].as_f64().unwrap();
+        assert!(
+            (wide - said[2].parse::<f64>().unwrap()).abs() < 0.01,
+            "{cube}"
+        );
+    }
+
+    /// A line says of what it makes its name, its place and what it is made
+    /// of, acts on several objects at once, and is worth the thing itself and
+    /// not a part of it. A material that nothing is made of is told.
+    #[test]
+    fn a_line_says_all_there_is_to_say_of_what_it_makes() {
+        let mut app = app();
+        let run = |app: &mut App, script: &str| {
+            let out = app.bridge_call("run", &serde_json::json!({ "script": script }));
+            out.unwrap()
+        };
+        let out = run(
+            &mut app,
+            "\
+for name, color in [('Oak', '#a07040'), ('Ink', (0.02, 0.02, 0.03))]:
+    kreate.ops.material.new(name=name, color=color, roughness=0.6)
+top = kreate.ops.object.add_primitive(shape='cube', name='Top', dimensions=(1.2m, 60cm, 4cm), location=(0, 0, 70cm), material='Oak')
+for i, (x, y) in enumerate([(-1, -1), (1, -1), (1, 1), (-1, 1)]):
+    kreate.ops.object.add_primitive(shape='cylinder', name=f'Leg_{i}', dimensions=(5cm, 5cm, 68cm), location=(x * 55cm, y * 25cm, 34cm), material='Oak', parent=top)
+door = kreate.ops.object.add_door(name='Door', location=(3, 0, 0))
+kreate.ops.object.translate(object=['Leg_0', 'Leg_1'], translation=(0, 0, 1cm))
+print(top, door, size('Top'), len(objects('Leg_*')))
+",
+        );
+        let lines = out["lines"].as_array().unwrap();
+        assert!(lines.iter().all(|l| l["ok"] == true), "{out}");
+        let said = lines.last().unwrap()["result"].as_str().unwrap();
+        assert_eq!(said, "Top Door (1.2, 0.6, 0.04) 4");
+        assert_eq!(out["warnings"].as_array().unwrap().len(), 1, "{out}");
+        let warning = out["warnings"][0].as_str().unwrap();
+        assert!(warning.starts_with("on no object yet: Ink;"), "{warning}");
+        let of = |name: &str| {
+            let mut all = app.doc.objects();
+            all.find(|(_, o)| o.name == name).unwrap().0
+        };
+        assert_eq!(app.doc.object(of("Leg_3")).unwrap().parent, Some(of("Top")));
+        assert_eq!(
+            app.doc.selection.objects.to_vec(),
+            [of("Leg_0"), of("Leg_1")]
+        );
+        // One that cannot be finished leaves nothing of itself.
+        let count = app.doc.object_count();
+        let out = run(
+            &mut app,
+            "kreate.ops.object.add_empty(name='Pivot', material='Oak')",
+        );
+        assert_eq!(out["lines"][0]["ok"], false, "{out}");
+        assert_eq!(app.doc.object_count(), count);
+    }
+
+    /// An assistant's script with mistakes in it runs not at all and has all
+    /// of them told; one that stops half way is mended by its lines, what ran
+    /// of it undone and all of it run again.
+    #[test]
+    fn a_script_that_stopped_is_mended_by_its_lines() {
+        let mut app = app();
+        app.run_op("object.add_primitive", two_metre_cube());
+        app.run_op("object.add_empty", PropertyMap::new());
+        app.undo();
+        let run = |app: &mut App, params: serde_json::Value| app.bridge_call("run", &params);
+        let json = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let out = run(
+            &mut app,
+            serde_json::json!({ "script": "\
+for i in range(3):
+    kreate.ops.object.add_primitve(shape=\"cube\", location=(i, 0, 0))
+    kreate.ops.object.rename(nme=f\"Step_{i}\")
+kreate.ops.object.delete(object=\"Step_9\")" }),
+        )
+        .unwrap();
+        let lines = out["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert_eq!((&lines[0]["at"], &lines[1]["at"]), (&json("2"), &json("3")));
+        assert_eq!(out["nothing_run"], true);
+        assert_eq!(app.doc.object_count(), 1);
+        assert!(app.history.can_redo(), "nothing was done");
+        // Mended, it runs up to the object there is not.
+        let out = run(
+            &mut app,
+            serde_json::json!({ "fix": [
+                { "line": 2, "text": "kreate.ops.object.add_primitive(shape=\"cube\", location=(i, 0, 0))" },
+                { "line": 3, "text": "    kreate.ops.object.rename(name=f\"Step_{i}\")" },
+            ] }),
+        )
+        .unwrap();
+        let lines = out["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 7, "{out}");
+        assert_eq!(lines[6]["at"], 4);
+        assert!(out.get("nothing_run").is_none());
+        assert_eq!(app.doc.object_count(), 4);
+        // Again: the three are not made twice.
+        let fix = serde_json::json!({ "fix": [{ "line": 4, "text":
+            "kreate.ops.object.delete(object=\"Step_1\")" }] });
+        let out = run(&mut app, fix.clone()).unwrap();
+        assert!(out["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["ok"] == true));
+        assert_eq!(
+            out["changes"]["added"].as_array().unwrap().len(),
+            2,
+            "{out}"
+        );
+        assert_eq!(app.doc.object_count(), 3);
+        let why = run(&mut app, fix.clone()).unwrap_err();
+        assert!(why.contains("send it whole"), "{why}");
+        // Changed by someone meanwhile, it is not taken back over their work.
+        run(
+            &mut app,
+            serde_json::json!({ "script":
+            "kreate.ops.object.add_empty()\nkreate.ops.object.delete(object=\"Nobody\")" }),
+        )
+        .unwrap();
+        app.run_op("object.add_primitive", two_metre_cube());
+        let count = app.doc.object_count();
+        let why = run(&mut app, fix).unwrap_err();
+        assert!(why.contains("has been changed"), "{why}");
+        assert_eq!(app.doc.object_count(), count);
+        // A person who approves changes is shown none that fail.
+        app.ui.chat_approve = true;
+        let out = run(
+            &mut app,
+            serde_json::json!({ "script":
+            "kreate.ops.object.add_empty()\nkreate.ops.object.delete(object=\"Nobody\")" }),
+        )
+        .unwrap();
+        assert!(out.get("pending_approval").is_none() && app.ui.ai_pending.is_none());
+        assert_eq!(app.doc.object_count(), count);
+        let out = run(
+            &mut app,
+            serde_json::json!({ "fix": { "line": 2, "text": "" } }),
+        )
+        .unwrap();
+        assert!(out["pending_approval"].is_string(), "{out}");
+        assert_eq!(app.doc.object_count(), count);
+    }
+
     /// A script with names and a loop runs as its unrolled lines, and
     /// `$last` names the object the line before made.
     #[test]
@@ -24113,8 +23666,11 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
     /// with a line that runs it.
     #[test]
     fn operators_are_found_by_words_in_either_language() {
-        let app = app();
-        let found = |words: &str| app.operators_search(words);
+        let mut app = app();
+        let mut found = |words: &str| {
+            let asked = serde_json::json!({ "search": words });
+            app.bridge_call("operators", &asked).unwrap()
+        };
         let hole = found("구멍");
         let ids: Vec<&str> = hole["operators"]
             .as_array()
@@ -24128,8 +23684,8 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
             .as_str()
             .unwrap()
             .contains("mirror"));
-        let example = mirror["operators"][0]["example"].as_str().unwrap();
-        assert!(example.starts_with("kreate.ops."), "{example}");
+        let call = mirror["operators"][0]["call"].as_str().unwrap();
+        assert!(call.starts_with("kreate.ops."), "{call}");
         assert_eq!(found("zzzz-nothing")["matched"], 0);
     }
 
@@ -24183,20 +23739,14 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
 
         // Atomic: the second line fails, so the first is taken back too.
         let cursor = app.history.cursor();
-        let out = run(
-            &mut app,
-            "kreate.ops.object.add_primitive(shape=\"cube\")\nkreate.ops.no_such.operator()",
-            serde_json::json!({ "atomic": true }),
-        );
+        let half = "kreate.ops.object.add_primitive(shape=\"cube\")\n\
+                    kreate.ops.object.delete(object=\"Nobody\")";
+        let out = run(&mut app, half, serde_json::json!({ "atomic": true }));
         assert!(out["rolled_back"].is_string(), "{out}");
         assert_eq!(app.doc.objects().count(), objects);
         assert_eq!(app.history.cursor(), cursor);
         // Without it, the line that worked stays.
-        run(
-            &mut app,
-            "kreate.ops.object.add_primitive(shape=\"cube\")\nkreate.ops.no_such.operator()",
-            serde_json::json!({}),
-        );
+        run(&mut app, half, serde_json::json!({}));
         assert_eq!(app.doc.objects().count(), objects + 1);
     }
 
@@ -24410,6 +23960,48 @@ kreate.ops.object.set_transform(object=\"Cube.001\", location=(3, 0, 2))",
         assert!(report[0].result.as_ref().unwrap_err().contains("Nobody"));
     }
 
+    /// A rig is built, bound and posed by lines that say nothing of modes:
+    /// each enters the one it needs, and what is wrong names what there is.
+    #[test]
+    fn a_rigs_lines_enter_the_modes_they_need() {
+        let mut app = app();
+        let report = app.run_script_reporting(
+            "kreate.ops.object.add_primitive(size=2.0, name=\"Body\")
+kreate.ops.object.add_armature(name=\"Rig\", bone=\"Root\", tail=(0, 0, 1))
+kreate.ops.armature.bone_add(name=\"Top\", parent=\"Root\", connected=True, tail=(0, 0, 2))
+kreate.ops.object.bind_armature(objects=[\"Body\", \"Rig\"])
+kreate.ops.pose.select_all(action=\"all\", object=\"Rig\")
+kreate.ops.pose.point_at(bone=\"Top\", direction=(1, 0, 0))
+kreate.ops.object.origin_set(kind=\"origin_to_geometry\", object=\"Body\")",
+        );
+        let said: Vec<&str> = report
+            .iter()
+            .map(|l| {
+                l.result
+                    .as_deref()
+                    .unwrap_or_else(|e| panic!("{}: {e}", l.text))
+            })
+            .collect();
+        assert!(said[2].contains("entered edit mode"), "{said:?}");
+        assert!(said[3].contains("Body, Rig selected"), "{said:?}");
+        assert!(said[4].contains("entered pose mode"), "{said:?}");
+        assert!(!said[5].contains("mode"), "{said:?}");
+        assert!(said[6].contains("left pose mode"), "{said:?}");
+        assert_eq!(app.op_ctx.mode, OpMode::RESTING);
+        let body = app.doc.objects().find(|(_, o)| o.name == "Body").unwrap().1;
+        assert!(body.skin.is_some(), "bound");
+
+        // Not the rig, but the thing beside it, is active.
+        let report = app.run_script_reporting("kreate.ops.pose.select_all(object=\"Body\")");
+        let why = report[0].result.as_ref().unwrap_err();
+        assert!(why.contains("object=\"Rig\""), "{why}");
+        let report = app.run_script_reporting(
+            "kreate.ops.pose.point_at(object=\"Rig\", bone=\"Tip\", direction=(1, 0, 0))",
+        );
+        let why = report[0].result.as_ref().unwrap_err();
+        assert!(why.contains("did you mean Top"), "{why}");
+    }
+
     /// A line that changed nothing is answered as cancelled with why, and
     /// the lines after it still run: a script is not stopped by a no-op.
     #[test]
@@ -24448,6 +24040,22 @@ kreate.ops.object.add_primitive(size=2.0)" }),
         assert!(report[0].result.is_ok(), "{:?}", report[0].result);
         assert!(app.op_ctx.mode.edits_elements());
         assert_eq!(app.doc.selection.active, Some(cube));
+    }
+
+    #[test]
+    fn what_an_operator_says_of_it_is_shown_in_the_window() {
+        // Said to scripts alone, a check that found nothing and a menu item
+        // with nothing to do looked like dead buttons.
+        let mut app = app();
+        app.run_op("object.add_primitive", two_metre_cube());
+        assert_eq!(app.ui.status, None);
+        app.run_op("mesh.repair_manifold", PropertyMap::new());
+        let said = app.ui.status.take().expect("it says something");
+        assert!(said.contains("the mesh is clean"), "{said}");
+        // Once: what comes next has its own to say, or nothing.
+        app.run_op("object.add_empty", PropertyMap::new());
+        let said = app.ui.status.take().unwrap_or_default();
+        assert!(!said.contains("clean"), "{said}");
     }
 
     /// STEP, the parts list and a drawing, all in the scene's unit; two
@@ -27179,115 +26787,5 @@ kreate.ops.object.add_primitive(size=2.0)" }),
         // Orthonormal right-handed basis check.
         assert!(normal_b[0].dot(normal_b[2]).abs() < 1e-4);
         assert!((normal_b[0].cross(normal_b[1]) - normal_b[2]).length() < 1e-4);
-    }
-}
-
-/// Writes an RGBA8 render buffer to `path`, stripping alpha to RGB8 when the
-/// target extension is JPEG (whose encoder rejects 4-channel buffers).
-fn save_render_image(
-    path: &std::path::Path,
-    w: u32,
-    h: u32,
-    rgba: &[u8],
-) -> Result<(), image::ImageError> {
-    let is_jpeg = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
-    if is_jpeg {
-        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-        for &[r, g, b, _] in rgba.as_chunks::<4>().0 {
-            rgb.push(r);
-            rgb.push(g);
-            rgb.push(b);
-        }
-        image::save_buffer(path, &rgb, w, h, image::ColorType::Rgb8)
-    } else {
-        image::save_buffer(path, rgba, w, h, image::ColorType::Rgba8)
-    }
-}
-
-/// Converts a tessellated `MeshData` placed by `world` into a faceted OCCT
-/// `Shape` so mesh-only parts can be combined with exact analytical B-rep
-/// parts during mixed-assembly STEP export and assembly-wide HLR projection.
-fn mesh_to_occt_shape(mesh: &MeshData, world: glam::DAffine3) -> Option<kreate_occt::Shape> {
-    if !kreate_occt::available() || mesh.num_faces() == 0 {
-        return None;
-    }
-    let positions: Vec<[f64; 3]> = mesh
-        .positions()
-        .iter()
-        .map(|p| world.transform_point3(p.as_dvec3()).to_array())
-        .collect();
-    let mut tris: Vec<[u32; 3]> = Vec::new();
-    for f in 0..mesh.num_faces() {
-        let ring = mesh.face_verts(f);
-        if ring.len() < 3 {
-            continue;
-        }
-        for i in 1..ring.len() - 1 {
-            tris.push([ring[0], ring[i], ring[i + 1]]);
-        }
-    }
-    kreate_occt::Shape::from_triangles(&positions, &tris)
-}
-
-/// Which studio the views are lit by: one of the program's rooms, or an
-/// HDRI file of the user's.
-#[derive(Clone, Debug, PartialEq)]
-enum StudioKey {
-    Room(kreate_render::studio::Preset),
-    File(std::path::PathBuf),
-    Sky([u32; 7]),
-    Pinned(u64),
-}
-
-#[cfg(test)]
-mod phase4_exr_tests {
-    use super::*;
-
-    #[test]
-    fn phase4_multi_aov_exr_and_two_rank_cryptomatte_round_trip() {
-        let (w, h) = (4u32, 4u32);
-        let n = (w * h) as usize;
-        let passes = kreate_render::viewport::RenderPasses {
-            width: w,
-            height: h,
-            combined: vec![[0.5, 0.25, 0.125, 1.0]; n],
-            normal: vec![[0.0, 0.0, 1.0]; n],
-            depth: vec![2.5; n],
-            albedo: vec![[0.8, 0.7, 0.6]; n],
-            diffuse: vec![[0.3, 0.15, 0.05]; n],
-            specular: vec![[0.2, 0.1, 0.075]; n],
-            emission: vec![[0.0, 0.0, 0.0]; n],
-            material_ids: (0..n).map(|i| if i % 4 < 2 { 1 } else { 2 }).collect(),
-        };
-        let objects: Vec<Option<String>> = (0..n)
-            .map(|i| Some(if i % 4 < 2 { "Prism" } else { "Floor" }.to_string()))
-            .collect();
-        let materials: Vec<Option<String>> = (0..n)
-            .map(|i| Some(if i % 4 < 2 { "Glass" } else { "Matte" }.to_string()))
-            .collect();
-
-        let bytes = exr_of(&passes, Some(&objects), Some(&materials));
-        assert!(bytes.len() > 256 && &bytes[0..4] == b"\x76\x2f\x31\x01");
-        let layer = build_cryptomatte_layer(w, h, "CryptoObject", &objects);
-        let edge = w as usize + 1;
-        assert!(
-            layer.cov0[edge] > 0.5 && layer.cov1[edge] > 0.0,
-            "boundary pixel should carry rank-0 and rank-1 Cryptomatte coverage: cov0={}, cov1={}",
-            layer.cov0[edge],
-            layer.cov1[edge]
-        );
-        let mat_layer = build_cryptomatte_layer(w, h, "CryptoMaterial", &materials);
-        assert!(
-            mat_layer
-                .attributes
-                .iter()
-                .any(|(k, v)| k.ends_with("/manifest")
-                    && v.contains("Glass")
-                    && v.contains("Matte")),
-            "CryptoMaterial manifest must include both materials"
-        );
     }
 }

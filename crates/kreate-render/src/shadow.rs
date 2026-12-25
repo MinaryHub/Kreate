@@ -30,6 +30,7 @@
 //! a geometric one. The shape below takes a bounding box, so a cascade is the
 //! same function called with a smaller one.
 
+use crate::kept::{number_of, recording, Candidate, Formats, Kept};
 use kreate_math::Aabb;
 
 /// The camera a shadow map is rendered from.
@@ -793,6 +794,111 @@ pub const SHADOW_RESOLUTION: u32 = 512;
 #[cfg(not(target_os = "android"))]
 pub const SHADOW_RESOLUTION: u32 = 1024;
 
+/// A number for a few others, by which to tell whether they are still the
+/// same. Not to be kept: another build may give another.
+#[derive(Clone, Copy, Debug)]
+pub struct Mark(u64);
+
+impl Default for Mark {
+    fn default() -> Self {
+        Self(0x243f_6a88_85a3_08d3)
+    }
+}
+
+impl Mark {
+    #[must_use]
+    pub fn and(self, value: u64) -> Self {
+        // Murmur's finish, which spreads each bit over all of them: numbers
+        // that differ in their last place are what this is asked about.
+        let mut h = self.0.rotate_left(23) ^ value;
+        h = (h ^ (h >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h = (h ^ (h >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        Self(h ^ (h >> 33))
+    }
+
+    #[must_use]
+    pub fn and_all(self, values: impl IntoIterator<Item = u64>) -> Self {
+        values.into_iter().fold(self, Self::and)
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// For whatever can be hashed. A frame asks this of every draw, which the
+/// standard library's hasher — made to withstand somebody choosing what goes
+/// in — takes a millisecond for in a large scene.
+impl std::hash::Hasher for Mark {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for part in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..part.len()].copy_from_slice(part);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        *self = self.and(value);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
+/// What a layer's map was drawn from, to tell whether it is still right.
+///
+/// A lamp's map is the same wherever the camera is, and most frames move
+/// nothing but the camera: drawn again each frame, the lamps of a lit room
+/// cost more than everything seen in it.
+#[derive(Clone, Copy, Debug)]
+pub struct Drawn {
+    /// The light, and which of its faces.
+    pub light: u64,
+    /// Everything that casts, in the frame or not.
+    pub scene: u64,
+    /// What casts in this frame.
+    pub seen: u64,
+    /// The frame, about the eye it was drawn from.
+    pub view: ShadowView,
+    pub eye: glam::DVec3,
+}
+
+impl Drawn {
+    /// The frame, about `eye`: the map holds distances from the light, which
+    /// the eye has no part in. Only the matrix that finds a place in it has.
+    pub fn about(&self, eye: glam::DVec3) -> ShadowView {
+        let moved = (eye - self.eye).as_vec3();
+        ShadowView {
+            view_proj: self.view.view_proj * glam::Mat4::from_translation(moved),
+            ..self.view
+        }
+    }
+}
+
+/// What of a light its maps are drawn from: where it is and where it shines.
+/// Not how much, in what colour or from how wide a source, which is asked
+/// where the map is read.
+pub fn mark_of(light: &crate::lights::PlacedLight) -> u64 {
+    let (cone, _) = light.cone.unwrap_or((-1.0, 0.0));
+    Mark::default()
+        .and(u64::from(light.falloff == crate::lights::Falloff::Parallel))
+        .and_all(light.position.to_array().map(f64::to_bits))
+        .and_all(light.direction.to_array().map(|v| u64::from(v.to_bits())))
+        .and(u64::from(cone.to_bits()))
+        .get()
+}
+
+/// Whether a packed light is a parallel one, whose frames follow the view.
+pub fn is_parallel(light: &crate::lights::GpuLight) -> bool {
+    light.falloff == PARALLEL_FALLOFF
+}
+
 /// The depth maps, and the pass that fills them.
 pub struct ShadowMaps {
     depth: wgpu::Texture,
@@ -814,6 +920,15 @@ pub struct ShadowMaps {
     cut: wgpu::RenderPipeline,
     object_stride: u32,
     object_capacity: u32,
+    /// The draws' uniforms before they go up, all in one: a write of its own
+    /// for each was a third of the time a frame of a big scene took.
+    staging: Vec<u8>,
+    /// What each layer holds. Written where the pass is recorded, which has
+    /// the maps only to read: a frame that is prepared may still not be drawn.
+    drawn: std::cell::RefCell<Vec<Option<Drawn>>>,
+    /// Each layer's draws, recorded once for many frames: a sun's maps are
+    /// drawn again whenever the camera moves.
+    kept: std::cell::RefCell<Vec<Kept>>,
 }
 
 /// The most shadow maps a frame will draw.
@@ -841,15 +956,16 @@ pub const MAX_SHADOWS: usize = 32;
 /// lights, so the floor has its shadow however many lamps take theirs.
 pub const GROUND_LAYER: usize = MAX_SHADOWS - 1;
 
-/// One draw into a shadow map: which object slot, its geometry, and — for a
-/// cut-out — its UVs.
+/// One draw into a shadow map: which object slot, and its geometry.
 pub struct ShadowDraw<'a> {
     pub index: u32,
-    pub positions: &'a wgpu::Buffer,
-    pub indices: &'a wgpu::Buffer,
-    pub triangles: u32,
+    pub mesh: &'a crate::viewport::GpuMesh,
+    /// Whether it is in the light's frame. One that is not need not be drawn,
+    /// and casts nothing if it is.
+    pub inside: bool,
     pub see_through: bool,
-    pub uvs: Option<&'a wgpu::Buffer>,
+    /// Whether it is a cut-out, whose picture is read by its UVs.
+    pub cut: bool,
 }
 
 impl ShadowMaps {
@@ -1047,6 +1163,21 @@ impl ShadowMaps {
             object_bind,
             object_stride: stride,
             object_capacity: 8,
+            staging: Vec::new(),
+            drawn: std::cell::RefCell::new(vec![None; MAX_SHADOWS]),
+            kept: std::cell::RefCell::new((0..MAX_SHADOWS).map(|_| Kept::default()).collect()),
+        }
+    }
+
+    /// What `layer` holds, if anything was drawn into it.
+    pub fn drawn(&self, layer: usize) -> Option<Drawn> {
+        self.drawn.borrow().get(layer).copied().flatten()
+    }
+
+    /// Notes what `layer` holds from now on.
+    pub fn keep(&self, layer: usize, drawn: Drawn) {
+        if let Some(slot) = self.drawn.borrow_mut().get_mut(layer) {
+            *slot = Some(drawn);
         }
     }
 
@@ -1108,11 +1239,27 @@ impl ShadowMaps {
         self.object_capacity = capacity;
     }
 
-    /// Writes one draw's model matrix, how much light passes through it, and
+    /// Makes ready for `count` draws' [`ShadowMaps::set_object`].
+    pub fn begin_objects(&mut self, count: usize) {
+        let needed = count * self.object_stride as usize;
+        if self.staging.len() < needed {
+            self.staging.resize(needed, 0);
+        }
+    }
+
+    /// Sends the first `count` draws' uniforms. For a frame that draws a map:
+    /// nothing else reads them.
+    pub fn flush_objects(&self, queue: &wgpu::Queue, count: usize) {
+        if count > 0 {
+            let bytes = &self.staging[..count * self.object_stride as usize];
+            queue.write_buffer(&self.objects, 0, bytes);
+        }
+    }
+
+    /// Notes one draw's model matrix, how much light passes through it, and
     /// the frame's seed for the texels that drop out.
     pub fn set_object(
-        &self,
-        queue: &wgpu::Queue,
+        &mut self,
         index: u32,
         model: &glam::Mat4,
         see_through: f32,
@@ -1128,11 +1275,9 @@ impl ShadowMaps {
             data[18] = layer as f32;
             data[19] = clip;
         }
-        queue.write_buffer(
-            &self.objects,
-            (self.object_stride * index) as u64,
-            bytemuck::cast_slice(&data),
-        );
+        let at = (self.object_stride * index) as usize;
+        let bytes = bytemuck::cast_slice(&data);
+        self.staging[at..at + bytes.len()].copy_from_slice(bytes);
     }
 
     /// Writes the light's view-projection for one layer.
@@ -1148,19 +1293,22 @@ impl ShadowMaps {
 
     /// Renders one layer's depth.
     ///
-    /// `draws` yields `(index, positions, indices, triangles)` — the index is
-    /// the slot [`ShadowMaps::set_object`] wrote, so the two cannot disagree
-    /// about which matrix belongs to which draw.
+    /// A draw's index is the slot [`ShadowMaps::set_object`] wrote, so the two
+    /// cannot disagree about which matrix belongs to which draw; they come in
+    /// the order of it, out of a frame's `total`.
     ///
-    /// A draw that brings its UVs is a cut-out, read against `cut_images`.
-    pub fn encode<'a>(
+    /// A cut-out is read against `cut_images`.
+    pub fn encode(
         &self,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         layer: usize,
         cut_images: &wgpu::BindGroup,
-        draws: impl IntoIterator<Item = ShadowDraw<'a>>,
+        total: usize,
+        draws: &[ShadowDraw<'_>],
     ) {
-        let Some(view) = self.layers.get(layer) else {
+        let (Some(view), Some(globals)) = (self.layers.get(layer), self.globals_binds.get(layer))
+        else {
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1180,46 +1328,72 @@ impl ShadowMaps {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
-        let Some(globals) = self.globals_binds.get(layer) else {
-            return;
+        // Solid, hashed or cut out.
+        let pipeline_of = |draw: &ShadowDraw| match (draw.cut, draw.see_through) {
+            (true, _) => &self.cut,
+            (false, true) => &self.hashed,
+            (false, false) => &self.pipeline,
         };
-        pass.set_bind_group(0, globals, &[]);
-        pass.set_bind_group(2, cut_images, &[]);
-        // 0 solid, 1 hashed, 2 cut-out: the pipeline bound now.
-        let mut bound = 0u8;
-        for draw in draws {
-            let ShadowDraw {
-                index,
-                positions,
-                indices,
-                triangles,
-                see_through,
-                uvs,
-            } = draw;
-            if triangles == 0 {
-                continue;
+        let list: Vec<Candidate> = draws
+            .iter()
+            .filter(|draw| draw.mesh.counts.triangles > 0)
+            .map(|draw| Candidate {
+                at: draw.index,
+                mark: Mark::default()
+                    .and(draw.mesh.made)
+                    .and(u64::from(draw.mesh.counts.triangles))
+                    .and(u64::from(draw.see_through))
+                    .and(u64::from(draw.cut))
+                    .get(),
+                needed: draw.inside,
+                triangles: draw.mesh.counts.triangles,
+            })
+            .collect();
+        let common = Mark::default()
+            .and(number_of(globals))
+            .and(number_of(cut_images))
+            .and(number_of(&self.object_bind));
+        let record = recording(|to, which| {
+            to.set_bind_group(0, globals, &[]);
+            to.set_bind_group(2, cut_images, &[]);
+            for index in which {
+                let Ok(at) = draws.binary_search_by_key(index, |draw| draw.index) else {
+                    continue;
+                };
+                let draw = &draws[at];
+                to.set_pipeline(pipeline_of(draw));
+                to.set_bind_group(1, &self.object_bind, &[self.object_stride * index]);
+                let a = &draw.mesh.arrays;
+                match draw.cut {
+                    true => to.set_vertices(&[&a.positions, &a.uvs]),
+                    false => to.set_vertices(&[&a.positions]),
+                }
+                to.draw_corners(a, 0..draw.mesh.counts.triangles * 3, 0..1);
             }
-            let want = match (uvs.is_some(), see_through) {
-                (true, _) => 2,
-                (false, true) => 1,
-                (false, false) => 0,
-            };
-            if want != bound {
-                pass.set_pipeline(match want {
-                    2 => &self.cut,
-                    1 => &self.hashed,
-                    _ => &self.pipeline,
-                });
-                bound = want;
-            }
-            pass.set_bind_group(1, &self.object_bind, &[self.object_stride * index]);
-            if let Some(uvs) = uvs {
-                pass.set_vertex_buffer(1, uvs.slice(..));
-            }
-            pass.set_vertex_buffer(0, positions.slice(..));
-            pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..triangles * 3, 0, 0..1);
+        });
+        self.kept.borrow_mut()[layer].play(
+            device,
+            &mut pass,
+            Formats {
+                label: "shadow",
+                colors: &[],
+            },
+            common,
+            total,
+            &list,
+            &record,
+        );
+    }
+
+    /// How many draws were recorded since the frame began.
+    pub(crate) fn draws_recorded(&self) -> usize {
+        self.kept.borrow().iter().map(Kept::recorded).sum()
+    }
+
+    /// Says that another frame begins. See [`Kept::next_frame`].
+    pub fn next_frame(&mut self) {
+        for kept in self.kept.get_mut() {
+            kept.next_frame();
         }
     }
 }

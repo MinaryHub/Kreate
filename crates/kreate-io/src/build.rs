@@ -1509,34 +1509,14 @@ fn build_animations(
     }
 }
 
-/// Euler angles for `q`, chosen to be nearest the previous key's.
-///
-/// Every rotation has two XYZ Euler triples, and each angle any number of whole
-/// turns; the plain conversion picks within ±π, so a spin past half a turn
-/// would jump back by a full one between two keys and the curve would play the
-/// long way round. Of the two triples, each unwrapped to the previous one, the
-/// closer wins.
+/// Euler angles for `q`, chosen to be nearest the previous key's: a spin past
+/// half a turn would otherwise jump back by a whole one between two keys, and
+/// the curve would play the long way round.
 pub(crate) fn continuous_euler(
     q: kreate_math::DQuat,
     previous: Option<kreate_math::DVec3>,
 ) -> kreate_math::DVec3 {
-    use std::f64::consts::{PI, TAU};
-    let e = kreate_scene::animation::to_euler(q);
-    let Some(p) = previous else { return e };
-    let unwrap = |v: kreate_math::DVec3| {
-        kreate_math::DVec3::new(
-            v.x + ((p.x - v.x) / TAU).round() * TAU,
-            v.y + ((p.y - v.y) / TAU).round() * TAU,
-            v.z + ((p.z - v.z) / TAU).round() * TAU,
-        )
-    };
-    let a = unwrap(e);
-    let b = unwrap(kreate_math::DVec3::new(e.x + PI, PI - e.y, e.z + PI));
-    if (a - p).length_squared() <= (b - p).length_squared() {
-        a
-    } else {
-        b
-    }
+    kreate_scene::animation::nearest_euler(q, previous.unwrap_or_default())
 }
 
 /// The file's materials as datablocks, in the file's order, with their images.
@@ -1649,6 +1629,41 @@ fn to_transform(affine: kreate_math::DAffine3) -> kreate_math::DTransform {
     kreate_math::DTransform::from_affine(affine)
 }
 
+/// The picture each of the three channels of a packed one is from, and which
+/// channel of it: the last two are roughness and metal.
+type Packed = [Option<(ImageId, usize)>; 3];
+
+/// Roughness and metal that come from pictures of their own, or from other
+/// channels than the formats have them in, and what each is multiplied by,
+/// metal first. `None` where they do not, or where something else feeds one.
+fn packed_of(
+    graph: &kreate_scene::shader::ShaderGraph,
+    beyond: &[usize],
+) -> Option<(Packed, (f32, f32))> {
+    use kreate_scene::shader::NodeKind;
+    if !beyond.iter().any(|s| matches!(s, 1 | 2)) {
+        return None;
+    }
+    let surface = graph.output()?;
+    let NodeKind::Surface {
+        metallic,
+        roughness,
+        ..
+    } = graph.nodes[surface].kind
+    else {
+        return None;
+    };
+    let part = |socket: usize, own: f32| match graph.incoming(surface, socket) {
+        None => Some((None, own)),
+        Some(_) => {
+            let from = graph.plain_input(socket)?;
+            Some((from.image.zip(from.channel), from.by.r))
+        }
+    };
+    let (metal, rough) = (part(1, metallic)?, part(2, roughness)?);
+    Some(([None, rough.0, metal.0], (metal.1, rough.1)))
+}
+
 /// Turns a document into a scene an exporter can write.
 ///
 /// The inverse of [`build_into`], and the half that did not exist: an export
@@ -1671,7 +1686,7 @@ pub fn scene_from_document(doc: &Document) -> (ExportScene<'_>, Vec<LossyNote>) 
     let mut materials = Vec::new();
     // Each image once, however many materials and slots use it, so a file
     // carries one copy of a shared texture — the sharing the document had.
-    let mut images: Vec<ImportImage> = Vec::new();
+    let images = std::cell::RefCell::new(Vec::<ImportImage>::new());
     let mut image_index: std::collections::HashMap<ImageId, usize> =
         std::collections::HashMap::new();
     let mut texture = |map: MaterialMap, id: Option<ImageId>, notes: &mut Vec<LossyNote>| {
@@ -1688,6 +1703,7 @@ pub fn scene_from_document(doc: &Document) -> (ExportScene<'_>, Vec<LossyNote>) 
                 ),
             });
         }
+        let mut images = images.borrow_mut();
         let index = images.len();
         images.push(ImportImage {
             name: image.name.clone(),
@@ -1698,73 +1714,100 @@ pub fn scene_from_document(doc: &Document) -> (ExportScene<'_>, Vec<LossyNote>) 
         image_index.insert(id, index);
         Some(index)
     };
+    // Roughness and metal out of a node graph, in one picture.
+    let mut packed_index: std::collections::HashMap<Packed, usize> =
+        std::collections::HashMap::new();
     for (id, material) in doc.materials() {
-        if material.graph.is_some() {
-            // glTF has no node graphs; a material is a standard surface and
-            // nothing else. What goes out is the flat surface the material
-            // had, which is what the graph was made from — and may no longer
-            // be what it draws.
+        // What a material without nodes can say, which is all these formats
+        // have: of one with nodes, the numbers and the pictures that go into
+        // its surface plainly.
+        let kreate_scene::document::Flat {
+            material: flat,
+            mut beyond,
+        } = material.flat();
+        let (mut metallic, mut roughness) = (flat.metallic, flat.roughness);
+        let mut numbers = texture(
+            MaterialMap::MetallicRoughness,
+            flat.metallic_roughness_image,
+            &mut notes,
+        );
+        let apart = material.graph.as_ref().and_then(|g| packed_of(g, &beyond));
+        if let Some((parts, by)) = apart {
+            use crate::image_import::Reading;
+            let index = match packed_index.get(&parts) {
+                Some(index) => Some(*index),
+                None => {
+                    let read = parts.map(|part| {
+                        let (image, channel) = part?;
+                        Some((doc.image(image)?, Reading::Channel(channel)))
+                    });
+                    let name = read.iter().flatten().next().map(|(i, _)| i.name.clone());
+                    crate::image_import::packed(read).map(|(width, height, pixels)| {
+                        images.borrow_mut().push(ImportImage {
+                            name: name.unwrap_or_default(),
+                            width,
+                            height,
+                            pixels,
+                        });
+                        let index = images.borrow().len() - 1;
+                        packed_index.insert(parts, index);
+                        index
+                    })
+                }
+            };
+            if index.is_some() {
+                numbers = index;
+                (metallic, roughness) = by;
+                beyond.retain(|s| !matches!(s, 1 | 2));
+            }
+        }
+        if !beyond.is_empty() {
             notes.push(LossyNote::Unsupported {
                 what: format!(
-                    "{}: uses a node graph, which glTF cannot hold; its flat surface was written",
+                    "{}: its nodes draw more than the file can hold; its plain colour, numbers and pictures were written",
                     material.name
                 ),
             });
         }
         material_index.insert(id, materials.len());
         materials.push(ImportMaterial {
-            name: material.name.clone(),
+            name: flat.name.clone(),
             base_color: [
-                material.base_color.r,
-                material.base_color.g,
-                material.base_color.b,
-                material.alpha,
+                flat.base_color.r,
+                flat.base_color.g,
+                flat.base_color.b,
+                flat.alpha,
             ],
-            metallic: material.metallic,
-            roughness: material.roughness,
+            metallic,
+            roughness,
             // The glow: its colour, and how bright as the extension's
             // multiplier — the datablock's strength, unchanged, so it comes
             // back the same number.
-            emissive: if material.emission_strength > 0.0 {
-                glam::Vec3::new(
-                    material.emission.r,
-                    material.emission.g,
-                    material.emission.b,
-                )
+            emissive: if flat.emission_strength > 0.0 {
+                glam::Vec3::new(flat.emission.r, flat.emission.g, flat.emission.b)
             } else {
                 glam::Vec3::ZERO
             },
-            base_color_texture: texture(
-                MaterialMap::BaseColor,
-                material.base_color_image,
-                &mut notes,
-            ),
-            metallic_roughness_texture: texture(
-                MaterialMap::MetallicRoughness,
-                material.metallic_roughness_image,
-                &mut notes,
-            ),
-            normal_texture: texture(MaterialMap::Normal, material.normal_image, &mut notes),
-            emissive_texture: texture(MaterialMap::Emission, material.emission_image, &mut notes),
-            occlusion_texture: texture(
-                MaterialMap::Occlusion,
-                material.occlusion_image,
-                &mut notes,
-            ),
-            occlusion_strength: material.occlusion_strength,
-            normal_scale: material.normal_strength,
-            emissive_strength: if material.emission_strength > 0.0 {
-                material.emission_strength
+            base_color_texture: texture(MaterialMap::BaseColor, flat.base_color_image, &mut notes),
+            metallic_roughness_texture: numbers,
+            normal_texture: texture(MaterialMap::Normal, flat.normal_image, &mut notes),
+            emissive_texture: texture(MaterialMap::Emission, flat.emission_image, &mut notes),
+            occlusion_texture: texture(MaterialMap::Occlusion, flat.occlusion_image, &mut notes),
+            occlusion_strength: flat.occlusion_strength,
+            normal_scale: flat.normal_strength,
+            emissive_strength: if flat.emission_strength > 0.0 {
+                flat.emission_strength
             } else {
                 1.0
             },
-            transmission: material.transmission,
-            ior: material.ior,
-            alpha_clip: material.alpha_clip,
-            double_sided: material.double_sided,
-            layers: material.surface_layers(),
+            transmission: flat.transmission,
+            ior: flat.ior,
+            alpha_clip: flat.alpha_clip,
+            double_sided: flat.double_sided,
+            layers: flat.layers,
         });
     }
+    let images = images.into_inner();
 
     let mut meshes: Vec<(String, &kreate_mesh::MeshData)> = Vec::new();
     let mut mesh_slots: Vec<Vec<Option<usize>>> = Vec::new();
@@ -2273,8 +2316,8 @@ fn export_animations(
         let transforms = frames
             .iter()
             .map(|frame| {
-                let mut t = object.transform;
-                kreate_scene::animation::apply_to_object(action, *frame, &mut t);
+                let (mut t, mut angles) = (object.transform, object.angles());
+                kreate_scene::animation::apply_to_object(action, *frame, &mut t, &mut angles);
                 // Folded as the rest placement is: see `ExportNode::transform`.
                 if object.parent.is_some() {
                     kreate_math::DTransform::from_affine(object.parent_inverse * t.to_affine())
@@ -2531,8 +2574,13 @@ fn export_animations(
                     let transforms: Vec<_> = sampled
                         .iter()
                         .map(|&frame| {
-                            let mut t = object.transform;
-                            kreate_scene::animation::apply_to_object(action, frame, &mut t);
+                            let (mut t, mut angles) = (object.transform, object.angles());
+                            kreate_scene::animation::apply_to_object(
+                                action,
+                                frame,
+                                &mut t,
+                                &mut angles,
+                            );
                             if object.parent.is_some() {
                                 kreate_math::DTransform::from_affine(
                                     object.parent_inverse * t.to_affine(),

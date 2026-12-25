@@ -522,6 +522,44 @@ fn moving_a_curve_point_by_script_takes_its_handles_along() {
     }
 }
 
+/// A path for a camera is a list of places: smooth through them, or straight
+/// from one to the next, and round again when it is closed.
+#[test]
+fn a_curve_goes_through_the_points_it_is_given() {
+    let mut b = Bench::new();
+    let points = "[(0, 0, 1), (2, 0, 1.5), (2, 3, 2), (0, 3, 1)]";
+    for (more, passes, segments) in [
+        ("", true, 3),
+        (", closed=True", true, 4),
+        (", shape=\"path\"", true, 3),
+        (", shape=\"nurbs\"", false, 3),
+    ] {
+        b.run(&format!(
+            "object.add_curve(points={points}, location=(0, 0, 1){more})"
+        ));
+        let o = b.doc.object(b.active()).unwrap();
+        let curve = o.curve.as_ref().unwrap();
+        assert_eq!(o.transform.translation, DVec3::Z, "{more}");
+        assert_eq!(curve.splines[0].segment_count(), segments, "{more}");
+        let (run, _) = curve.sampled().remove(0);
+        let on_it = |p: DVec3| run.iter().any(|s| s.position.distance(p) < 1e-9);
+        assert!(on_it(DVec3::new(0.0, 0.0, 1.0)), "{more}");
+        assert_eq!(on_it(DVec3::new(2.0, 3.0, 2.0)), passes, "{more}");
+    }
+    for (line, why) in [
+        ("points=[(0, 0, 1)]", "at least two"),
+        ("points=[(0, 0, 1), (1, 0, 0)], closed=True", "three"),
+        (
+            "shape=\"circle\", points=[(0, 0, 1), (1, 0, 0)]",
+            "no points",
+        ),
+    ] {
+        let told = b.line(&format!("object.add_curve({line})"));
+        let told = told.expect_err(line);
+        assert!(told.contains(why), "{line}: {told}");
+    }
+}
+
 // --- edge slide ----------------------------------------------------------------
 
 /// A slide begins where the pointer is, at nothing yet: that is a start, and
@@ -920,4 +958,103 @@ fn a_renamed_shape_key_keeps_its_driver() {
     ));
     assert!(why.unwrap_err().contains("Grin"));
     assert_eq!(b.doc.object(id).unwrap().shape_keys[1].name, second);
+}
+
+// --- importing ----------------------------------------------------------------------------
+
+/// A file of `doc` beside the others of these tests, by the way a script
+/// writes its path.
+fn as_a_file(doc: &Document, name: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("kreate-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.kreate"));
+    let bytes = kreate_io::container::write(doc, &Default::default(), &[]).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// What a file brings is one thing by the name it is given: two parts hang
+/// from an empty at their foot, and one part alone takes the name itself.
+#[test]
+fn what_is_imported_goes_by_one_name() {
+    // Two cubes a metre across, side by side: 3 × 1 × 1, on the ground at x = 1.
+    let mut file = Document::new();
+    for (name, x) in [("Seat", 0.5), ("Back", 2.5)] {
+        let id = file.add_mesh_object(name, kreate_mesh::primitives::cube(1.0));
+        file.object_mut(id).unwrap().transform.translation = DVec3::new(x, 0.0, 0.5);
+    }
+    let pair = as_a_file(&file, "pair");
+    let mut b = Bench::new();
+    b.run(&format!(
+        "object.import(path=\"{pair}\", name=\"Chair\", height=2, offset=(10, 0, 0))"
+    ));
+    let chair = b.active();
+    let top = b.doc.object(chair).unwrap();
+    assert_eq!(top.name, "Chair");
+    // Twice as tall, about the file's origin, then moved: its foot's middle.
+    assert_eq!(top.transform.translation, DVec3::new(13.0, 0.0, 0.0));
+    let parts: Vec<ObjectId> = b.doc.selection.objects.clone();
+    assert_eq!(parts.len(), 3, "all of it is selected");
+    for id in parts.into_iter().filter(|id| *id != chair) {
+        let part = b.doc.object(id).unwrap();
+        assert_eq!(part.parent, Some(chair), "{}", part.name);
+        let x = if part.name == "Seat" { 11.0 } else { 15.0 };
+        let at = b.doc.world_transform(id).translation;
+        assert!(
+            (at - DVec3::new(x, 0.0, 1.0)).length() < 1e-9,
+            "{} at {at}",
+            part.name
+        );
+    }
+    // Without a name, apart as the file has them.
+    b.run(&format!("object.import(path=\"{pair}\")"));
+    let apart: Vec<_> = b.doc.selection.objects.clone();
+    assert_eq!(apart.len(), 2);
+    assert!(apart
+        .iter()
+        .all(|id| b.doc.object(*id).unwrap().parent.is_none()));
+
+    // One thing takes the name, numbered when another has it.
+    let mut file = Document::new();
+    let body = file.add_mesh_object("Object_4", kreate_mesh::primitives::cube(1.0));
+    let knob = file.add_mesh_object("Object_5", kreate_mesh::primitives::cube(0.1));
+    file.object_mut(knob).unwrap().parent = Some(body);
+    let one = as_a_file(&file, "one");
+    b.run(&format!("object.import(path=\"{one}\", name=\"Chair\")"));
+    let top = b.doc.object(b.active()).unwrap();
+    assert_eq!(
+        top.name, "Chair.001",
+        "what the other hangs from is the active one"
+    );
+    assert!(top.mesh().is_some(), "and no empty was put over it");
+}
+
+/// What a file moves by keys of its own plays where it was put, in the size
+/// it was given.
+#[test]
+fn an_animated_import_plays_where_it_was_put() {
+    let mut maker = Bench::new();
+    maker.run(
+        "object.add_primitive(shape=\"cube\", size=1)
+         anim.keys_set(target=\"Cube/location/x\", frames=[1, 11], values=[0, 1], interpolation=\"linear\")",
+    );
+    let file = as_a_file(&maker.doc, "moving");
+    let mut b = Bench::new();
+    b.run(&format!(
+        "object.import(path=\"{file}\", height=2, offset=(0, 5, 0))"
+    ));
+    let held = b.active();
+    assert_eq!(b.doc.object(held).unwrap().name, "moving");
+    let cube = b.doc.objects().find(|(_, o)| o.name == "Cube").unwrap().0;
+    let at = |b: &mut Bench, frame: f64| {
+        b.doc.playback.frame = frame;
+        b.doc.animate(frame);
+        b.doc.world_transform(cube).translation
+    };
+    let (first, last) = (at(&mut b, 1.0), at(&mut b, 11.0));
+    assert!((first - DVec3::new(0.0, 5.0, first.z)).length() < 1e-9);
+    assert!(
+        (last - DVec3::new(2.0, 5.0, last.z)).length() < 1e-9,
+        "{last}"
+    );
 }

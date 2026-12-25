@@ -89,8 +89,13 @@ fn measure_lights(gpu: &Gpu, lights: &[PlacedLight]) -> f64 {
     viewport.show_wireframe = false;
 
     let floor = RenderMeshCpu::extract(&kreate_mesh::primitives::plane(24.0));
-    let floor =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &floor, glam::Vec4::ONE);
+    let floor = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &floor,
+        glam::Vec4::ONE,
+    );
     let camera = Camera {
         distance: 26.0,
         ..Camera::default()
@@ -118,8 +123,8 @@ fn measure_lights(gpu: &Gpu, lights: &[PlacedLight]) -> f64 {
         &[kreate_render::viewport::MaterialSource {
             wgsl: &compiled.wgsl,
             constants: &compiled.constants,
-            image_slots: &compiled.image_slots,
-            images: &[],
+            pictures: &[],
+            meanwhile: None,
         }],
     );
 
@@ -174,6 +179,10 @@ fn what_lights_cost_and_what_culling_saves() {
         eprintln!("no GPU adapter; skipping");
         return;
     };
+
+    // Once for nothing: a card that has been idle takes the first frames at a
+    // fraction of its clock, and one light came out dearer than all of them.
+    measure(&gpu, 64);
 
     let counts = [1usize, 16, 64, 256];
     let mut times = Vec::new();

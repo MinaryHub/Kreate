@@ -26,7 +26,7 @@ struct PtParams {
     right: vec4<f32>,
     up: vec4<f32>,
     // x: the lens's radius in metres, zero for a pinhole. y: the distance in
-    // focus, in metres.
+    // focus, in metres. z: the light that is shown as white.
     lens: vec4<f32>,
     // The region traced, in pixels.
     size: vec2<u32>,
@@ -57,22 +57,57 @@ struct PtParams {
     // (offset_x, offset_y, full_width, full_height). Zero full size means
     // untiled rendering of `pt.size`.
     tile: vec4<u32>,
+    // Which of the lights are suns — light from one direction — the first
+    // four; `PT_NONE` for none. They are aimed at apart from the lamps.
+    suns: vec4<u32>,
+    // x: the first row traced, `pt_main` counting from there.
+    turn: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> pt: PtParams;
-// Each vertex where its mesh keeps it — in the world for the meshes placed
-// once, in their own space for the ones placed many times — and its normal
-// there. `pt_world` and `pt_normal_world` carry them out through a placing.
+// Each vertex where its mesh keeps it, in its own space, and its normal
+// there: `pt_world` and `pt_normal_world` carry them out through a placing.
+// Only a mesh its placing flattens is kept in the world.
 @group(0) @binding(1) var<storage, read> pt_positions: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> pt_normals: array<vec4<f32>>;
 // a, b, c, and the material.
 @group(0) @binding(3) var<storage, read> pt_triangles: array<vec4<u32>>;
-// Five per material: base colour and metallic; roughness, the base colour
-// image's layer, the metallic-roughness image's (-1 for none) and the
-// transmission; emission and index of refraction; one-sidedness, material,
-// alpha clip, shadow catcher; dispersion strength and Abbe number.
+// Five per surface: base colour and metallic; roughness, where the base colour
+// image is, where the metallic-roughness image is (-1 for none) and the
+// transmission; emission and index of refraction, below zero for a thin
+// sheet; what it does as an area light's panel (`PT_LAMP`, zero when it is
+// none), kind of material (one past it, zero for none), alpha clip, shadow
+// catcher; dispersion strength — or of a panel how narrow it shines, see
+// `pt_lamp_beam` — and Abbe number, where the material's constants begin, and
+// whether its code may cut parts of it away.
 const PT_SURFACE: u32 = 5u;
 const PT_AUX_STRIDE: u32 = 6u;
+// Glass rougher than this scatters what goes through it, and light through it
+// is not where it would be without it.
+const PT_FROSTED: f32 = 0.1;
+// How much a shiny surface is softened, as the highlight's width, where a
+// path meets it that something matt has spread already. The sun a chrome leg
+// throws on a wall is a bright spot few paths find, and each that does is a
+// white speck: a little wider it is found by many, and the wall is lit by as
+// much. What the camera sees, straight or in a mirror, is never softened, nor
+// is glass, which would let less light into a room. Blender's Cycles does the
+// same, by more: its Filter Glossy.
+const PT_SOFTEN: f32 = 0.3;
+// After a bounce a picture is read over this share of the way between where
+// the path went and where it might as well have gone, instead of over a pixel.
+// Nothing seen by its reflection on something matt shows its texels, and read
+// one by one, all over a picture of 4096 squared, they are never in the cache:
+// a room of such pictures took six times as long. Every renderer that can
+// afford large pictures does it; Arnold calls it the diffuse texture blur.
+const PT_BLUR: f32 = 0.1;
+// And what a material cuts away by its own code over this share of a pixel.
+// The alpha of a leaf and of the gap beside it, read as one, is under the
+// threshold: a far tree would lose its twigs, and then its leaves.
+const PT_CUT: f32 = 0.25;
+// How wide a path has been spread, in radians, when the bumps of what it meets
+// are left out. Each is its pattern worked out three times over, and the light
+// that comes back off a wall is that of a level one.
+const PT_LEVEL: f32 = 0.05;
 @group(0) @binding(6) var<storage, read> pt_surfaces: array<vec4<f32>>;
 // Two per pixel: the radiance's sum and how many samples; the first
 // surface's colour summed and the radiance's luminance squared summed. The
@@ -80,10 +115,10 @@ const PT_AUX_STRIDE: u32 = 6u;
 // it and the adaptive sampling read the noise from.
 @group(0) @binding(7) var<storage, read_write> pt_sum: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read> pt_uvs: array<vec2<f32>>;
-// The images, one per layer at one size: colour (sRGB, decoded by the
-// sampler) and data (metallic and roughness, as stored).
-@group(0) @binding(9) var pt_colour_images: texture_2d_array<f32>;
-@group(0) @binding(10) var pt_data_images: texture_2d_array<f32>;
+// How the images are read. `pt_image`, `pt_colour_image` and `pt_data_image`,
+// and the images themselves, are appended: each by its number
+// (`pathtrace_numbered.wgsl`), or as a layer of one of two textures
+// (`pathtrace_layers.wgsl`) where a device cannot.
 @group(0) @binding(11) var pt_image_sampler: sampler;
 // The glowing triangles: x the triangle's index (its bits), y where it ends
 // in the cumulative distribution of area times luminance, z the placing it
@@ -95,9 +130,12 @@ const PT_AUX_STRIDE: u32 = 6u;
 // Every material's constants, one after another: what the compiled materials
 // read where the viewport's read their own uniform. See `pt_material`.
 @group(0) @binding(14) var<storage, read> pt_material_values: array<vec4<f32>>;
-// Each vertex in its object's own space, two to a vertex: the position, then
-// the normal. What a procedural texture is read at, so that it sits on the
-// object here as it does in the viewport.
+// Where the constants of the material about to be run begin: many materials
+// are one function, told apart by this. Set before `pt_material` is called.
+var<private> pt_values_at: u32;
+// The vertices kept in the world, as they are in their object's own space: two
+// to a vertex, the position, then the normal. A procedural texture is read
+// there, so that it sits on the object here as it does in the viewport.
 @group(0) @binding(15) var<storage, read> pt_local: array<vec4<f32>>;
 // Each vertex's colour, a byte a channel, red lowest: what multiplies the
 // surface's base colour, white where the mesh has none.
@@ -117,9 +155,19 @@ struct PtInstance {
     local: array<vec4<f32>, 3>,
     root: u32,
     first: u32,
-    pad0: u32,
-    pad1: u32,
+    // Which of the scene's meshes it is, from one on; and what it is, in the
+    // bits below.
+    mesh: u32,
+    marks: u32,
 };
+// Kept in the world, its own space in `pt_local`.
+const PT_FLATTENED: u32 = 1u;
+// A thing, which every ray meets, or the panel of an area light, which only a
+// path does: it is where light comes from and not an object, and the light of
+// the sun or of another lamp goes through it. One in a window would keep the
+// day out of the room.
+const PT_THING: u32 = 2u;
+const PT_PANEL: u32 = 4u;
 @group(0) @binding(19) var<storage, read> pt_instances: array<PtInstance>;
 
 fn pt_point_through(m: array<vec4<f32>, 3>, p: vec3<f32>) -> vec3<f32> {
@@ -251,44 +299,32 @@ fn pt_hash(x: u32) -> u32 {
 // so the mean converges faster than white noise's `1/sqrt(n)` — the same
 // picture in fewer samples, and less for the denoiser to guess at.
 //
-// Burley's "Practical Hash-based Owen Scrambling" (JCGT 2020): four
-// dimensions of Sobol, Owen-scrambled per pixel by a hash, and every further
-// four the same four again with the sample order shuffled by another hash —
-// so dimensions in a group are stratified together and groups are
-// independent. A draw is uniform whatever it is used for, so a path that
-// branches and takes more or fewer numbers stays unbiased; dimensions are
-// laid out per bounce (`pt_dimensions`) so that the same use lands on the
-// same dimension from sample to sample, which is where the gain is.
+// Burley's "Practical Hash-based Owen Scrambling" (JCGT 2020), by twos: each
+// draw is Sobol's first two dimensions, taken in an order shuffled and with
+// values scrambled by a hash of the pixel and the draw. So a draw of two is
+// stratified over both and over each, and no two draws know of each other. A
+// draw is uniform whatever it is used for, so a path that branches and takes
+// more or fewer stays unbiased; draws are laid out per bounce
+// (`pt_dimensions`) so that the same use lands on the same draw from sample
+// to sample, which is where the gain is.
+//
+// And without a table. Sobol's first dimension is the index with its bits
+// reversed, its second the index times Pascal's triangle modulo two — which
+// is five shifts and exclusive ors (Ahmed, "An Implementation Algorithm of 2D
+// Sobol Sequence Fast, Elegant, and Compact", EGSR 2024). A table of direction
+// numbers, looked up by a computed index, lives in each thread's own memory,
+// the slowest there is: walking one a bit at a time, twice a number, was four
+// fifths of what a sample took.
 
-// The first four Sobol dimensions' direction numbers (Joe & Kuo), 32 each.
-const PT_SOBOL: array<u32, 128> = array<u32, 128>(
-    0x80000000u, 0x40000000u, 0x20000000u, 0x10000000u, 0x08000000u, 0x04000000u, 0x02000000u, 0x01000000u,
-    0x00800000u, 0x00400000u, 0x00200000u, 0x00100000u, 0x00080000u, 0x00040000u, 0x00020000u, 0x00010000u,
-    0x00008000u, 0x00004000u, 0x00002000u, 0x00001000u, 0x00000800u, 0x00000400u, 0x00000200u, 0x00000100u,
-    0x00000080u, 0x00000040u, 0x00000020u, 0x00000010u, 0x00000008u, 0x00000004u, 0x00000002u, 0x00000001u,
-    0x80000000u, 0xc0000000u, 0xa0000000u, 0xf0000000u, 0x88000000u, 0xcc000000u, 0xaa000000u, 0xff000000u,
-    0x80800000u, 0xc0c00000u, 0xa0a00000u, 0xf0f00000u, 0x88880000u, 0xcccc0000u, 0xaaaa0000u, 0xffff0000u,
-    0x80008000u, 0xc000c000u, 0xa000a000u, 0xf000f000u, 0x88008800u, 0xcc00cc00u, 0xaa00aa00u, 0xff00ff00u,
-    0x80808080u, 0xc0c0c0c0u, 0xa0a0a0a0u, 0xf0f0f0f0u, 0x88888888u, 0xccccccccu, 0xaaaaaaaau, 0xffffffffu,
-    0x80000000u, 0xc0000000u, 0x60000000u, 0x90000000u, 0xe8000000u, 0x5c000000u, 0x8e000000u, 0xc5000000u,
-    0x68800000u, 0x9cc00000u, 0xee600000u, 0x55900000u, 0x80680000u, 0xc09c0000u, 0x60ee0000u, 0x90550000u,
-    0xe8808000u, 0x5cc0c000u, 0x8e606000u, 0xc5909000u, 0x6868e800u, 0x9c9c5c00u, 0xeeee8e00u, 0x5555c500u,
-    0x8000e880u, 0xc0005cc0u, 0x60008e60u, 0x9000c590u, 0xe8006868u, 0x5c009c9cu, 0x8e00eeeeu, 0xc5005555u,
-    0x80000000u, 0xc0000000u, 0x20000000u, 0x50000000u, 0xf8000000u, 0x74000000u, 0xa2000000u, 0x93000000u,
-    0xd8800000u, 0x25400000u, 0x59e00000u, 0xe6d00000u, 0x78080000u, 0xb40c0000u, 0x82020000u, 0xc3050000u,
-    0x208f8000u, 0x51474000u, 0xfbea2000u, 0x75d93000u, 0xa0858800u, 0x914e5400u, 0xdbe79e00u, 0x25db6d00u,
-    0x58800080u, 0xe54000c0u, 0x79e00020u, 0xb6d00050u, 0x800800f8u, 0xc00c0074u, 0x200200a2u, 0x50050093u
-);
-
-// Which sample of this pixel this is, the pixel's scramble, and the next
-// dimension to draw.
+// Which sample of this pixel this is, its bits reversed; the pixel's
+// scramble; and the next draw.
 var<private> pt_index: u32;
 var<private> pt_seed: u32;
-var<private> pt_dim: u32;
+var<private> pt_draw: u32;
 
 // Laine and Karras's hash, which permutes a value's bits the way a nested
 // uniform scramble does when the bits are reversed around it.
-fn pt_lk_permute(x0: u32, seed: u32) -> u32 {
+fn pt_permute(x0: u32, seed: u32) -> u32 {
     var x = x0 + seed;
     x ^= x * 0x6c50b47cu;
     x ^= x * 0xb82f1e52u;
@@ -297,37 +333,48 @@ fn pt_lk_permute(x0: u32, seed: u32) -> u32 {
     return x;
 }
 
-fn pt_owen(x: u32, seed: u32) -> u32 {
-    return reverseBits(pt_lk_permute(reverseBits(x), seed));
-}
-
-fn pt_sobol(index: u32, dim: u32) -> u32 {
-    var x = 0u;
-    for (var bit = 0u; bit < 32u; bit = bit + 1u) {
-        if (((index >> bit) & 1u) != 0u) {
-            x ^= PT_SOBOL[dim * 32u + bit];
-        }
-    }
+// Sobol's second dimension of index `i`, its bits reversed.
+fn pt_pascal(i: u32) -> u32 {
+    var x = i;
+    x ^= (x & 0xffff0000u) >> 16u;
+    x ^= (x & 0xff00ff00u) >> 8u;
+    x ^= (x & 0xf0f0f0f0u) >> 4u;
+    x ^= (x & 0xccccccccu) >> 2u;
+    x ^= (x & 0xaaaaaaaau) >> 1u;
     return x;
 }
 
-// Starts this bounce's dimensions: the same uses take the same dimensions
-// on every sample. `step` counts the loop's turns, bounces and glass alike.
-// Never back: a turn that drew more than its 32 (a march through smoke)
-// must not hand the next turn numbers it has already used.
+// Bits as a number from zero up to one: 24 of them, so that it stays below
+// one in `f32`.
+fn pt_unit(bits: u32) -> f32 {
+    return f32(bits >> 8u) / 16777216.0;
+}
+
+// Starts this bounce's draws: the same uses take the same ones on every
+// sample. `step` counts the loop's turns, bounces and glass alike. Never
+// back: a turn that drew more than its 32 (a march through smoke) must not
+// hand the next turn numbers it has already used.
 fn pt_dimensions(step: u32) {
-    pt_dim = max(pt_dim, 8u + step * 32u);
+    pt_draw = max(pt_draw, 8u + step * 32u);
 }
 
 fn pt_random() -> f32 {
-    let group = pt_dim >> 2u;
-    let d = pt_dim & 3u;
-    pt_dim = pt_dim + 1u;
-    let group_seed = pt_hash(pt_seed ^ pt_hash(group + 0x9e3779b9u));
-    let index = pt_owen(pt_index, group_seed);
-    let x = pt_owen(pt_sobol(index, d), pt_hash(group_seed + d + 1u));
-    // 24 bits, so the result is below one in `f32`.
-    return f32(x >> 8u) / 16777216.0;
+    let seed = pt_hash(pt_seed ^ (pt_draw * 0x9e3779b9u));
+    pt_draw = pt_draw + 1u;
+    let i = reverseBits(pt_permute(pt_index, seed));
+    return pt_unit(reverseBits(pt_permute(i, seed * 0x2c1b3c6du + 0x297a2d39u)));
+}
+
+// Two numbers, stratified together: what a point on a disc or a direction is
+// made from.
+fn pt_random2() -> vec2<f32> {
+    let seed = pt_hash(pt_seed ^ (pt_draw * 0x9e3779b9u));
+    pt_draw = pt_draw + 1u;
+    let i = reverseBits(pt_permute(pt_index, seed));
+    return vec2<f32>(
+        pt_unit(reverseBits(pt_permute(i, seed * 0x2c1b3c6du + 0x297a2d39u))),
+        pt_unit(reverseBits(pt_permute(pt_pascal(i), seed * 0x5851f42du + 0x14057b7eu))),
+    );
 }
 
 // --- intersection -------------------------------------------------------------
@@ -348,26 +395,67 @@ struct PtHit {
 const PT_NONE: u32 = 0xffffffffu;
 const PT_NOWHERE: vec2<u32> = vec2<u32>(0xffffffffu, 0xffffffffu);
 
-// Whether a ray that reaches triangle `index` at `(u, v)` stops there.
-fn pt_admit(index: u32, u: f32, v: f32, any: bool) -> bool {
+// What an area light's panel does, in bits: it is one, and the camera sees it.
+// Beside these it has the lamps' own `FLAG_SHADOW`, `FLAG_DIFFUSE` and
+// `FLAG_SPECULAR`.
+const PT_LAMP: u32 = 64u;
+const PT_LAMP_SEEN: u32 = 32u;
+
+// What the glass in a shadow ray's way makes of its light: how much of each
+// colour it lets by; and the way its faces point, summed — nothing where the
+// way out undoes the bend of the way in, as through a pane, so that light
+// goes on as it came. Then the last face let by, should a device tell of it
+// again.
+var<private> pt_veil: vec3<f32>;
+var<private> pt_bend: vec3<f32>;
+var<private> pt_veiled: vec2<u32>;
+
+// Whether a ray going `dir` stops where it reaches triangle `index` of the
+// placing `inst`, at `(u, v)`.
+fn pt_admit(inst: u32, index: u32, u: f32, v: f32, dir: vec3<f32>, any: bool) -> bool {
     let tri = pt_triangles[index];
-    // A shadow ray passes through a see-through surface as often as light
-    // does: always through clear glass, a fifth of the time through a
-    // fifth-transmissive one, so its shadow is four fifths dark. Untinted —
-    // the caustic a real block would focus is a path no shadow ray can find,
-    // and a black shadow under a window is the worse of the two errors.
-    if (any && pt_random() < pt_surfaces[tri.w * PT_SURFACE + 1u].w) {
-        return false;
+    // A shadow ray goes on through glass, straight, and is the dimmer for it:
+    // by what the glass does not let through, what each face turns back, and
+    // the glass's colour, taken on the way in as the path takes it.
+    if (PT_GLASS && any) {
+        let m = tri.w * PT_SURFACE;
+        let passes = pt_surfaces[m + 1u].w;
+        if (passes > 0.0) {
+            if (pt_veiled.x == inst && pt_veiled.y == index) {
+                return false;
+            }
+            let n = pt_normal_world(
+                inst,
+                pt_normals[tri.x].xyz * (1.0 - u - v) + pt_normals[tri.y].xyz * u + pt_normals[tri.z].xyz * v,
+            );
+            let facing = dot(n, dir);
+            let ior = pt_surfaces[m + 2u].w;
+            var veil = vec3<f32>(passes * (1.0 - pt_fresnel_dielectric(abs(facing), 1.0 / abs(ior))));
+            if (facing < 0.0) {
+                veil *= pt_surfaces[m].rgb;
+            }
+            pt_veil *= veil;
+            if (max(max(pt_veil.r, pt_veil.g), pt_veil.b) > 1e-3) {
+                pt_veiled = vec2<u32>(inst, index);
+                // A thin sheet bends nothing; a rough one scatters.
+                if (pt_surfaces[m + 1u].x > PT_FROSTED) {
+                    pt_bend = vec3<f32>(1e3);
+                } else if (ior > 0.0) {
+                    pt_bend += n;
+                }
+                return false;
+            }
+        }
     }
     // A cut-out: where its picture is clear there is nothing to hit — for
     // the camera's rays and the shadows' alike, so a leaf casts a leaf's
     // shadow and not its card's.
     let cut = pt_surfaces[tri.w * PT_SURFACE + 3u].z;
-    let layer = pt_surfaces[tri.w * PT_SURFACE + 1u].y;
-    if (cut > 0.0 && layer >= 0.0) {
+    let picture = pt_surfaces[tri.w * PT_SURFACE + 1u].y;
+    if (cut > 0.0 && picture >= 0.0) {
         let w = 1.0 - u - v;
         let at = fract(pt_uvs[tri.x] * w + pt_uvs[tri.y] * u + pt_uvs[tri.z] * v);
-        let alpha = textureSampleLevel(pt_colour_images, pt_image_sampler, vec2<f32>(at.x, 1.0 - at.y), i32(layer), 0.0).a;
+        let alpha = pt_colour_image(picture, vec2<f32>(at.x, 1.0 - at.y)).a;
         if (alpha < cut) {
             return false;
         }
@@ -376,9 +464,31 @@ fn pt_admit(index: u32, u: f32, v: f32, any: bool) -> bool {
 }
 
 // `pt_trace`, the nearest hit or `t` < 0 (`any` stops at the first: a
-// shadow ray), is appended: walked through the scene's own trees
-// (`pathtrace_bvh.wgsl`), or asked of the device's ray tracing
-// (`pathtrace_rq.wgsl`) where it has some.
+// shadow ray) of what `meets` says, `PT_THING` or that and `PT_PANEL`, is
+// appended: walked through the scene's own trees (`pathtrace_bvh.wgsl`), or
+// asked of the device's ray tracing (`pathtrace_rq.wgsl`) where it has some.
+
+// How much of the light from `reach` away along `dir` gets here, of each
+// colour: nothing past a solid thing, and what the glass in between leaves.
+//
+// Through glass that turns light, a lamp or a sun still shines straight: the
+// light it would gather elsewhere is found by no other way, and a black
+// shadow under a vase is the worse of the two errors. What a path can also
+// bounce into — the sky, a glowing panel — it finds through that glass as the
+// glass truly bends it, so `straight` is asked for: only where the glass
+// leaves the light its way is it counted here, and then not by the path.
+fn pt_shines(origin: vec3<f32>, dir: vec3<f32>, reach: f32, skip: vec2<u32>, straight: bool) -> vec3<f32> {
+    pt_veil = vec3<f32>(1.0);
+    pt_bend = vec3<f32>(0.0);
+    pt_veiled = PT_NOWHERE;
+    if (pt_trace(origin, dir, reach, true, PT_THING, skip).t >= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    if (PT_GLASS && straight && dot(pt_bend, pt_bend) > 4e-4) {
+        return vec3<f32>(0.0);
+    }
+    return pt_veil;
+}
 
 // --- shading ------------------------------------------------------------------
 
@@ -409,6 +519,23 @@ fn pt_luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+// `1 - cos(a)`, for an `a` of up to a quarter turn. A sun's half a degree
+// leaves a cosine short of one by a hundred thousandth, which is less than what
+// a device's own `cos` may be off by: on Intel's graphics a sun had no width,
+// and its shadows no soft edge.
+fn pt_versine(a: f32) -> f32 {
+    let x = a * a;
+    return 0.5 * x * (1.0 - x / 12.0 * (1.0 - x / 30.0 * (1.0 - x / 56.0 * (1.0 - x / 90.0))));
+}
+
+// A direction to a point of a sun's disc, about its middle, which is `z`.
+fn pt_on_sun(versine: f32, u: vec2<f32>) -> vec3<f32> {
+    let short = u.x * versine;
+    let sin_t = sqrt(max(short * (2.0 - short), 0.0));
+    let a = 6.2831853 * u.y;
+    return vec3<f32>(sin_t * cos(a), sin_t * sin(a), 1.0 - short);
+}
+
 // --- glowing surfaces as lights ------------------------------------------------
 //
 // A small bright panel found only by paths that happen to bounce into it is a
@@ -419,37 +546,6 @@ fn pt_luminance(c: vec3<f32>) -> f32 {
 // and the two shares add up to one: nothing is counted twice and each way
 // carries the cases it is good at (aiming for small lights and rough
 // surfaces, bouncing for big lights and mirrors).
-
-// How often each way of aiming is taken — at a lamp, at a glowing triangle,
-// at the environment's bright part: every one that exists, at every surface.
-// One of them by turns left a studio's softboxes unaimed-at at half its
-// surfaces and its key lamp at the other half: twice the grain for the same
-// samples, and a shadow ray is the cheap part of a sample.
-fn pt_aim_ways() -> f32 {
-    return 1.0;
-}
-
-// How often a surface aims at a glowing triangle.
-fn pt_emitter_share() -> f32 {
-    if (pt.emitter_count == 0u) {
-        return 0.0;
-    }
-    return 1.0 / pt_aim_ways();
-}
-
-fn pt_env_share() -> f32 {
-    if (pt.env.z == 0u) {
-        return 0.0;
-    }
-    return 1.0 / pt_aim_ways();
-}
-
-fn pt_lamp_share() -> f32 {
-    if (pt.light_count == 0u) {
-        return 0.0;
-    }
-    return 1.0 / pt_aim_ways();
-}
 
 // --- the environment as a light -------------------------------------------------
 //
@@ -495,7 +591,8 @@ fn pt_env_pdf(dir: vec3<f32>) -> f32 {
 fn pt_env_sample() -> vec3<f32> {
     let columns = pt.env.x;
     let rows = pt.env.y;
-    let ur = pt_random();
+    let u_cell = pt_random2();
+    let ur = u_cell.x;
     var lo = 0u;
     var hi = rows - 1u;
     loop {
@@ -510,7 +607,7 @@ fn pt_env_sample() -> vec3<f32> {
         }
     }
     let row = lo;
-    let uc = pt_random();
+    let uc = u_cell.y;
     lo = 0u;
     hi = columns - 1u;
     loop {
@@ -525,8 +622,9 @@ fn pt_env_sample() -> vec3<f32> {
         }
     }
     let column = lo;
-    let u = (f32(column) + pt_random()) / f32(columns);
-    let v = (f32(row) + pt_random()) / f32(rows);
+    let inside = pt_random2();
+    let u = (f32(column) + inside.x) / f32(columns);
+    let v = (f32(row) + inside.y) / f32(rows);
     let theta = v * 3.14159265;
     let phi = (u - 0.5) * 6.2831853;
     let local = vec3<f32>(sin(theta) * sin(phi), -sin(theta) * cos(phi), cos(theta));
@@ -559,7 +657,112 @@ fn pt_emitter_pdf(le: vec3<f32>, dist2: f32, cos_l: f32) -> f32 {
     if (pt.emitter_total <= 0.0 || cos_l <= 1e-6) {
         return 0.0;
     }
-    return pt_emitter_share() * pt_luminance(le) / pt.emitter_total * dist2 / cos_l;
+    return pt_luminance(le) / pt.emitter_total * dist2 / cos_l;
+}
+
+// How much of its glow a panel of narrowness `k` sends off its face at an
+// angle whose cosine is `c`: all of it at zero, and with more as much as gets
+// past the slats of the grid before a softbox. Cycles has the same.
+fn pt_lamp_beam(k: f32, c: f32) -> f32 {
+    return max(1.0 - k * sqrt(max(1.0 - c * c, 0.0)) / max(c, 1e-6), 0.0);
+}
+
+// How much of its glow a panel gives a path that comes upon its face, of each
+// colour. One the camera looks at (`sight`) is seen or not. One that throws no
+// shadow is aimed at through whatever is in the way, as no path gets there: a
+// path from a surface that aimed (`aimed`) has all of its light already. And
+// one left out of what surfaces scatter, or of what they mirror, gives the
+// rest: `diffuse` is how much of what the last one sent on this way was
+// scattered.
+fn pt_lamp_gives(lamp: u32, sight: bool, aimed: bool, diffuse: vec3<f32>) -> vec3<f32> {
+    if (sight) {
+        return vec3<f32>(select(0.0, 1.0, (lamp & PT_LAMP_SEEN) != 0u));
+    }
+    if (aimed && (lamp & FLAG_SHADOW) == 0u) {
+        return vec3<f32>(0.0);
+    }
+    return select(vec3<f32>(0.0), diffuse, (lamp & FLAG_DIFFUSE) != 0u)
+        + select(vec3<f32>(0.0), 1.0 - diffuse, (lamp & FLAG_SPECULAR) != 0u);
+}
+
+struct PtGlowAim {
+    l: vec3<f32>,
+    reach: f32,
+    // The light arriving over the chance of having picked it: zero for none.
+    e: vec3<f32>,
+    // That chance per solid angle, as a bounce that finds the same triangle
+    // works it out: `pt_emitter_pdf`. Zero for a light no bounce counts.
+    chance: f32,
+    // The triangle, to let a ray to it by; a panel is in no ray's way.
+    picked: vec2<u32>,
+    // What the light is let do, as a lamp's flags say.
+    flags: u32,
+};
+
+// A point on a glowing triangle, picked for a surface at `p`: two looked at
+// and one kept, by how much light each would give with nothing in the way.
+fn pt_aim_at_glow(p: vec3<f32>, n: vec3<f32>, geometric: vec3<f32>, own: vec2<u32>) -> PtGlowAim {
+    var out: PtGlowAim;
+    out.l = vec3<f32>(0.0);
+    out.reach = 0.0;
+    out.e = vec3<f32>(0.0);
+    out.chance = 0.0;
+    out.picked = PT_NOWHERE;
+    out.flags = 0u;
+    let looked = select(1u, 2u, pt.emitter_count > 1u);
+    var total = 0.0;
+    var held = 0.0;
+    for (var c = 0u; c < looked; c = c + 1u) {
+        let which = pt_random2();
+        let entry = pt_emitters[pt_pick_emitter(which.x)];
+        let picked = vec2<u32>(bitcast<u32>(entry.z), bitcast<u32>(entry.x));
+        let et = pt_triangles[picked.y];
+        let ea = pt_world(picked.x, et.x);
+        let eb = pt_world(picked.x, et.y);
+        let ec = pt_world(picked.x, et.z);
+        let r12 = pt_random2();
+        let r1 = sqrt(r12.x);
+        let r2 = r12.y;
+        let to = ea * (1.0 - r1) + eb * (r1 * (1.0 - r2)) + ec * (r1 * r2) - p;
+        let dist2 = dot(to, to);
+        let l = to * inverseSqrt(max(dist2, 1e-12));
+        let cos_l = abs(dot(normalize(cross(eb - ea, ec - ea)), l));
+        var le = pt_surfaces[et.w * PT_SURFACE + 2u].rgb;
+        let lamp = u32(pt_surfaces[et.w * PT_SURFACE + 3u].x);
+        // A panel lights only what its normals face.
+        if (lamp != 0u) {
+            let front = pt_normal_world(picked.x, pt_normals[et.x].xyz + pt_normals[et.y].xyz + pt_normals[et.z].xyz);
+            if (dot(front, -l) <= 0.0) {
+                le = vec3<f32>(0.0);
+            }
+        }
+        if (all(picked == own) || dot(l, geometric) <= 0.0 || cos_l <= 1e-6) {
+            continue;
+        }
+        let chance = pt_emitter_pdf(le, dist2, cos_l);
+        if (!(chance > 0.0)) {
+            continue;
+        }
+        if (lamp != 0u) {
+            le *= pt_lamp_beam(pt_surfaces[et.w * PT_SURFACE + 4u].x, cos_l);
+        }
+        let gives = pt_luminance(le) * (max(dot(n, l), 0.0) + 0.05 * max(dot(geometric, l), 0.0));
+        let w = gives / chance;
+        total += w;
+        if (w > 0.0 && which.y * total < w) {
+            held = gives;
+            out.l = l;
+            out.reach = sqrt(dist2);
+            out.e = le;
+            out.chance = select(chance, 0.0, lamp != 0u && (lamp & FLAG_SHADOW) == 0u);
+            out.picked = select(picked, PT_NOWHERE, (pt_instances[picked.x].marks & PT_PANEL) != 0u);
+            out.flags = select(lamp, FLAG_SHADOW | FLAG_DIFFUSE | FLAG_SPECULAR, lamp == 0u);
+        }
+    }
+    if (held > 0.0) {
+        out.e *= total / f32(looked) / held;
+    }
+    return out;
 }
 
 // --- below the surface ---------------------------------------------------------
@@ -614,8 +817,9 @@ struct PtWalk {
 
 // Henyey-Greenstein phase function sampling about travel direction `d`.
 fn pt_sample_hg(d: vec3<f32>, g: f32) -> vec3<f32> {
-    let u1 = pt_random();
-    let u2 = pt_random();
+    let u12 = pt_random2();
+    let u1 = u12.x;
+    let u2 = u12.y;
     var cos_t = 1.0 - 2.0 * u1;
     if (abs(g) > 1e-3) {
         let sq = (1.0 - g * g) / max(1.0 - g + 2.0 * g * u1, 1e-6);
@@ -649,10 +853,10 @@ fn pt_walk(entry: vec3<f32>, inward: vec3<f32>, s: Surface, home_instance: u32) 
     // In by a cosine-weighted direction about the inward normal: the light
     // that crosses a rough boundary.
     let frame = pt_orthonormal(inward);
-    let r1 = pt_random();
-    let r2 = pt_random();
+    let r12 = pt_random2();
+    let r1 = r12.x;
     let r = sqrt(r1);
-    let phi = 6.2831853 * r2;
+    let phi = 6.2831853 * r12.y;
     var d = frame * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - r1, 0.0)));
     var at = entry;
     for (var k = 0u; k < 256u; k = k + 1u) {
@@ -677,7 +881,7 @@ fn pt_walk(entry: vec3<f32>, inward: vec3<f32>, s: Surface, home_instance: u32) 
         var exit_at = at;
         var exit_t = 0.0;
         for (var skip_try = 0u; skip_try < 4u; skip_try = skip_try + 1u) {
-            let met = pt_trace(step_origin, d, remaining, false, step_skip);
+            let met = pt_trace(step_origin, d, remaining, false, PT_THING, step_skip);
             if (met.t < 0.0) {
                 break;
             }
@@ -721,84 +925,160 @@ fn pt_walk(entry: vec3<f32>, inward: vec3<f32>, s: Surface, home_instance: u32) 
     return out;
 }
 
+// Light `k` of the scene, whose light goes on for ever. The distance it is said
+// to end at (`lights::PlacedLight::range`) is for the rasterised view, which
+// adds up every lamp at every pixel. Here one is chosen, and the lamps of a
+// room are not cut short for the sun outside it being so much brighter.
+fn pt_light(k: u32) -> Light {
+    var light = light_at(k);
+    light.amount.w = 0.0;
+    return light;
+}
+
 // --- choosing a lamp ---------------------------------------------------------
 //
-// Chosen at random among the lamps, a lamp a hundred times brighter than
-// another, or a hundred times nearer, was still chosen as often — and the
-// samples spent on the dim one were the noise. So each is chosen in
-// proportion to the light it would give this point if nothing were in the
-// way: its illuminance here, on the side the surface faces. A tenth of the
-// chance is spread evenly, so a lamp the estimate says nothing of (a large
-// one just below the horizon, whose disc still reaches over it) is still
-// found, and the sum stays unbiased. Past a few dozen lamps the estimate
-// costs more than it saves, and the choice is even.
+// One shadow ray goes to one lamp, so which one is most of the noise. Each is
+// chosen in proportion to what it would add here with nothing in the way: how
+// much light arrives, how the surface faces it, and roughly how much of that
+// goes on toward the eye — the diffuse colour, and a highlight as wide as the
+// surface and the lamp together make it. In one pass over the lamps, each
+// taking the place of the one held by its share of the sum so far, so every
+// lamp is looked at once and the BRDF is asked about one.
+//
+// The suns are not among them. A sun is a hundred times a lamp, and indoors a
+// wall is nearly always in the way of it: chosen from one hat, the lamps that
+// do light a room got one sample in a hundred. So a sun has a ray of its own.
+//
+// A scene of more lamps than are worth looking at one by one is looked at in
+// even strides from a random start: every lamp comes up as often, and the
+// choice is made among those that did.
 
 const PT_LAMPS_WEIGHED: u32 = 64u;
 
 struct PtLampChoice {
+    // `PT_NONE` when nothing lights the point.
     k: u32,
     // The chance it was chosen.
     p: f32,
 };
 
-fn pt_lamp_weight(k: u32, at: vec3<f32>, geometric: vec3<f32>) -> f32 {
-    let light = lights[k];
-    if ((light.flags & FLAG_GEOMETRY) != 0u) {
-        // Aimed at as glowing geometry instead: never as a lamp.
+fn pt_lamp_weight(k: u32, at: vec3<f32>, q: Seen, geometric: vec3<f32>) -> f32 {
+    let light = pt_light(k);
+    // Aimed at as glowing geometry instead, or as a sun: never as a lamp.
+    if ((light.flags & FLAG_GEOMETRY) != 0u || any(pt.suns == vec4<u32>(k))) {
         return 0.0;
     }
-    let facing = max(dot(direction_to(light, at), geometric), 0.0);
-    return pt_luminance(illuminance_at(light, at)) * facing;
+    let e = pt_luminance(illuminance_at(light, at));
+    let to = direction_to(light, at);
+    if (!(e > 0.0) || dot(to, geometric) <= 0.0) {
+        return 0.0;
+    }
+    // How big the lamp looks from here: it reaches over the edge of what the
+    // surface faces, and widens the highlight.
+    var size = light.direction.w;
+    if (light.falloff != FALLOFF_PARALLEL) {
+        size = min(light.position.w / max(length(light.position.xyz - at), 1e-6), 1.0);
+    }
+    let nol = clamp((dot(q.normal, to) + size) / (1.0 + size), 0.0, 1.0);
+    let h = normalize(q.view + to);
+    let noh = clamp(dot(q.normal, h), 0.0, 1.0);
+    let voh = clamp(dot(q.view, h), 0.0, 1.0);
+    let m = 1.0 - voh;
+    let grazing = m * m * m * m * m;
+    let wide = min(q.alpha + 0.5 * size, 1.0);
+    let f0 = pt_luminance(q.f0);
+    var gloss = distribution(noh, wide) * (f0 + (1.0 - f0) * grazing);
+    if (q.coat > 0.0) {
+        gloss += q.coat * distribution(noh, min(q.coat_alpha + 0.5 * size, 1.0))
+            * (q.coat_f0 + (1.0 - q.coat_f0) * grazing);
+    }
+    // Smith's shadowing, near enough: Hammon's one lerp.
+    gloss *= 0.5 / max(mix(2.0 * nol * q.nov, nol + q.nov, wide), 1e-4);
+    var takes = 0.0;
+    if (lights_diffuse(light)) {
+        takes += pt_luminance(q.albedo) * INV_PI;
+    }
+    if (lights_specular(light)) {
+        takes += gloss;
+    }
+    // Never less than a little of what arrives: what the estimate has no
+    // word for — a sheen, a film's colours — must not be a rare bright speck.
+    return e * (nol * takes + 0.005);
 }
 
-fn pt_pick_lamp(at: vec3<f32>, geometric: vec3<f32>, u: f32) -> PtLampChoice {
+fn pt_pick_lamp(at: vec3<f32>, q: Seen, geometric: vec3<f32>, u0: f32) -> PtLampChoice {
+    var choice = PtLampChoice(PT_NONE, 0.0);
     let n = pt.light_count;
-    let even = 1.0 / f32(n);
-    var choice: PtLampChoice;
-    choice.k = min(u32(u * f32(n)), n - 1u);
-    choice.p = even;
-    if (n > PT_LAMPS_WEIGHED) {
-        return choice;
+    let looked = min(n, PT_LAMPS_WEIGHED);
+    var start = 0.0;
+    if (n > looked) {
+        start = pt_random();
     }
+    var u = u0;
     var total = 0.0;
-    for (var k = 0u; k < n; k = k + 1u) {
-        total += pt_lamp_weight(k, at, geometric);
-    }
-    if (!(total > 0.0)) {
-        return choice;
-    }
-    // Walk the mixture's cumulative sum to `u`.
-    var sum = 0.0;
-    for (var k = 0u; k < n; k = k + 1u) {
-        let p = 0.9 * pt_lamp_weight(k, at, geometric) / total + 0.1 * even;
-        sum += p;
-        if (u < sum || k == n - 1u) {
-            choice.k = k;
-            choice.p = p;
-            break;
+    var held = 0.0;
+    for (var i = 0u; i < looked; i = i + 1u) {
+        var k = i;
+        if (n > looked) {
+            k = min(u32((f32(i) + start) * f32(n) / f32(looked)), n - 1u);
         }
+        let w = pt_lamp_weight(k, at, q, geometric);
+        if (w > 0.0) {
+            total += w;
+            // The one random number, stretched back over the side it fell.
+            let share = w / total;
+            if (u < share) {
+                choice.k = k;
+                held = w;
+                u = u / share;
+            } else {
+                u = (u - share) / (1.0 - share);
+            }
+            u = min(u, 0.99999994);
+        }
+    }
+    if (total > 0.0) {
+        choice.p = held / total * f32(looked) / f32(n);
     }
     return choice;
 }
 
-// Exact discrete probability that `pt_pick_lamp` chose lamp `lamp_idx` at `(at, geometric)`.
-fn pt_lamp_pick_prob(lamp_idx: u32, at: vec3<f32>, geometric: vec3<f32>) -> f32 {
-    let n = pt.light_count;
-    if (n == 0u) {
+// What a sun lights a surface facing `geometric` with: what the suns are
+// chosen between by. The surface's own look at it is left out, so that a
+// bounce that finds a sun's disc can tell how often it was aimed at.
+fn pt_sun_weight(k: u32, geometric: vec3<f32>) -> f32 {
+    if (k == PT_NONE) {
         return 0.0;
     }
-    let even = 1.0 / f32(n);
-    if (n > PT_LAMPS_WEIGHED) {
-        return even;
-    }
-    var total = 0.0;
-    for (var k = 0u; k < n; k = k + 1u) {
-        total += pt_lamp_weight(k, at, geometric);
-    }
+    return pt_luminance(lights[k].amount.rgb) * max(-dot(lights[k].direction.xyz, geometric), 0.0);
+}
+
+fn pt_sun_weights(geometric: vec3<f32>) -> vec4<f32> {
+    return vec4<f32>(
+        pt_sun_weight(pt.suns.x, geometric),
+        pt_sun_weight(pt.suns.y, geometric),
+        pt_sun_weight(pt.suns.z, geometric),
+        pt_sun_weight(pt.suns.w, geometric),
+    );
+}
+
+fn pt_pick_sun(geometric: vec3<f32>, u: f32) -> PtLampChoice {
+    let w = pt_sun_weights(geometric);
+    let total = w.x + w.y + w.z + w.w;
     if (!(total > 0.0)) {
-        return even;
+        return PtLampChoice(PT_NONE, 0.0);
     }
-    return 0.9 * pt_lamp_weight(lamp_idx, at, geometric) / total + 0.1 * even;
+    let at = u * total;
+    if (at < w.x) {
+        return PtLampChoice(pt.suns.x, w.x / total);
+    }
+    if (at < w.x + w.y) {
+        return PtLampChoice(pt.suns.y, w.y / total);
+    }
+    if (at < w.x + w.y + w.z || w.w <= 0.0) {
+        return PtLampChoice(pt.suns.z, w.z / total);
+    }
+    return PtLampChoice(pt.suns.w, w.w / total);
 }
 
 // Exact unpolarized dielectric Fresnel reflectance for `eta = n_i / n_t`.
@@ -832,45 +1112,23 @@ fn pt_vndf_k(v_local: vec3<f32>, ax: f32, ay: f32) -> f32 {
     return (1.0 - a2) * s2 / max(s2 + a2 * v_local.z * v_local.z, 1e-7);
 }
 
-// Exact solid-angle PDF of Bounded VNDF reflection for an isotropic GGX lobe.
-fn pt_vndf_pdf_iso(nov: f32, noh: f32, alpha: f32) -> f32 {
-    let vz = clamp(nov, 1e-4, 1.0);
-    let a = clamp(alpha, 0.0, 1.0);
-    let a2 = a * a;
-    let s = 1.0 + sqrt(max(1.0 - vz * vz, 0.0));
-    let s2 = s * s;
-    let k = (1.0 - a2) * s2 / max(s2 + a2 * vz * vz, 1e-7);
-    let len = sqrt(vz * vz * (1.0 - a2) + a2);
-    return distribution(noh, alpha) / max(2.0 * (len + k * vz), 1e-7);
-}
-
-// Exact solid-angle PDF of Bounded VNDF reflection for a stretched GGX lobe.
-fn pt_vndf_pdf_aniso(
-    tov: f32,
-    bov: f32,
-    nov: f32,
-    toh: f32,
-    boh: f32,
-    noh: f32,
-    at: f32,
-    ab: f32,
-) -> f32 {
-    let vz = clamp(nov, 1e-4, 1.0);
-    let a = clamp(min(at, ab), 0.0, 1.0);
-    let a2 = a * a;
-    let s = 1.0 + sqrt(max(tov * tov + bov * bov, 0.0));
-    let s2 = s * s;
-    let k = (1.0 - a2) * s2 / max(s2 + a2 * vz * vz, 1e-7);
-    let len = sqrt((at * tov) * (at * tov) + (ab * bov) * (ab * bov) + vz * vz);
-    return distribution_stretched(toh, boh, noh, at, ab) / max(2.0 * (len + k * vz), 1e-7);
+// The chance, per solid angle, that the bounded sampling below picks a mirror
+// direction, over the distribution at its half vector: `1 / (2 (|v'| + k v_z))`,
+// which only the view decides. `v_local` in the lobe's own frame.
+fn pt_vndf_spread(v_local: vec3<f32>, ax: f32, ay: f32) -> f32 {
+    let vz = clamp(v_local.z, 1e-4, 1.0);
+    let k = pt_vndf_k(vec3<f32>(v_local.xy, vz), ax, ay);
+    let len = length(vec3<f32>(ax * v_local.x, ay * v_local.y, vz));
+    return 1.0 / max(2.0 * (len + k * vz), 1e-7);
 }
 
 // Spherical-cap VNDF half-vector in tangent space (`+Z` = normal).
 // When `bounded` is true, applies Tokuyoshi & Eto (2023) reflection capping;
 // when false, samples the full Dupuy & Benyoub (2023) VNDF needed for glass.
 fn pt_vndf_local(v_local: vec3<f32>, ax: f32, ay: f32, bounded: bool) -> vec3<f32> {
-    let u1 = pt_random();
-    let u2 = pt_random();
+    let u12 = pt_random2();
+    let u1 = u12.x;
+    let u2 = u12.y;
     let vz = max(v_local.z, 1e-4);
     let v_std = normalize(vec3<f32>(ax * v_local.x, ay * v_local.y, vz));
     let phi = 6.2831853 * u1;
@@ -883,68 +1141,78 @@ fn pt_vndf_local(v_local: vec3<f32>, ax: f32, ay: f32, bounded: bool) -> vec3<f3
     return normalize(vec3<f32>(ax * h_std.x, ay * h_std.y, max(h_std.z, 1e-6)));
 }
 
-// The probability per solid angle that the bounce sampling below picks `l`:
-// the specular lobe's Bounded VNDF density and the cosine lobe's, mixed as
-// the sampler mixes them.
-fn pt_bsdf_pdf(s: Surface, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> f32 {
-    let nol = dot(n, l);
-    let nov = dot(n, v);
-    if (nol <= 0.0 || nov <= 0.0) {
-        return 0.0;
-    }
-    let lobes = pt_lobes(s, n, v);
-    let h = normalize(v + l);
-    let noh = max(dot(n, h), 1e-4);
-    // The BRDF's own width, floor and all, so the samples are spread as the
-    // lobe they stand for is.
-    let alpha = surface_alpha(s);
-    let st = stretch(s, n, alpha);
-    var spec = 0.0;
+// A surface seen from where a path came from: the BRDF's half that no light
+// changes, and what the chance of bouncing each way is made of.
+struct PtSeen {
+    brdf: Seen,
+    frame: mat3x3<f32>,
+    // How a bounce is shared between the lobes: see `pt_lobes`.
+    lobes: vec3<f32>,
+    // See `pt_vndf_spread`: the surface's own lobe, and the varnish's.
+    spread: f32,
+    coat_spread: f32,
+};
+
+// The BRDF toward `l`, and the chance per solid angle that the bounce
+// sampling picks it: the specular lobes' bounded visible normals and the
+// diffuse's cosine, mixed as the sampler mixes them.
+struct PtToward {
+    diffuse: vec3<f32>,
+    specular: vec3<f32>,
+    chance: f32,
+};
+
+fn pt_seen(s: Surface, n: vec3<f32>, v: vec3<f32>) -> PtSeen {
+    var q: PtSeen;
+    q.brdf = brdf_seen(s, n, v);
+    q.frame = pt_orthonormal(n);
+    q.lobes = pt_lobes(q.brdf, s);
+    let nov = max(dot(n, v), 1e-4);
+    let v_local = vec3<f32>(dot(q.frame[0], v), dot(q.frame[1], v), nov);
+    let st = q.brdf.stretch;
     if (st.on) {
-        spec = pt_vndf_pdf_aniso(
-            dot(st.along, v),
-            dot(st.across, v),
-            nov,
-            dot(st.along, h),
-            dot(st.across, h),
-            noh,
-            st.at,
-            st.ab,
-        );
+        q.spread = pt_vndf_spread(vec3<f32>(dot(st.along, v), dot(st.across, v), nov), st.at, st.ab);
     } else {
-        spec = pt_vndf_pdf_iso(nov, noh, alpha);
+        q.spread = pt_vndf_spread(v_local, q.brdf.alpha, q.brdf.alpha);
     }
-    var pdf = lobes.y * spec + lobes.z * nol / PI;
-    if (lobes.x > 0.0) {
-        let ca = pt_coat_alpha(s);
-        pdf += lobes.x * pt_vndf_pdf_iso(nov, noh, ca);
+    q.coat_spread = 0.0;
+    if (q.lobes.x > 0.0) {
+        q.coat_spread = pt_vndf_spread(v_local, q.brdf.coat_alpha, q.brdf.coat_alpha);
     }
-    return pdf;
+    return q;
+}
+
+fn pt_toward(q: PtSeen, l: vec3<f32>) -> PtToward {
+    let r = brdf_toward(q.brdf, l);
+    var out: PtToward;
+    out.diffuse = r.diffuse;
+    out.specular = r.specular;
+    out.chance = 0.0;
+    let nol = dot(q.brdf.normal, l);
+    if (nol > 0.0 && q.brdf.facing > 0.0) {
+        out.chance = q.lobes.x * r.coat_facets * q.coat_spread
+            + q.lobes.y * r.facets * q.spread
+            + q.lobes.z * nol * INV_PI;
+    }
+    return out;
 }
 
 // How a bounce is shared between the lobes: x the varnish, y the surface's
 // specular, z its diffuse — summing to one. By how much each reflects from
 // this view, roughly: a varnish takes its Fresnel share (at least a little,
 // so a sharp one is found), and below it the split there always was.
-fn pt_lobes(s: Surface, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+fn pt_lobes(q: Seen, s: Surface) -> vec3<f32> {
     var p_coat = 0.0;
-    if (s.coat > 0.0) {
-        let nov = clamp(dot(n, v), 1e-4, 1.0);
-        let m = 1.0 - nov;
-        let cf0 = dielectric_f0(s.coat_ior, 1.0);
-        let f = cf0 + (1.0 - cf0) * m * m * m * m * m;
-        p_coat = clamp(clamp(s.coat, 0.0, 1.0) * (0.25 + f), 0.05, 0.6);
+    if (q.coat > 0.0) {
+        let m = 1.0 - q.nov;
+        let f = q.coat_f0 + (1.0 - q.coat_f0) * m * m * m * m * m;
+        p_coat = clamp(q.coat * (0.25 + f), 0.05, 0.6);
     }
     var p_spec = clamp(mix(0.15, 1.0, s.metallic) * (1.0 - 0.5 * s.roughness), 0.1, 0.95);
     // A sheen is broad, and the cosine lobe stands for it: on a metal, where
     // that lobe would hardly be chosen, it is given its share.
-    p_spec = min(p_spec, 1.0 - 0.4 * sheen_weight(s));
+    p_spec = min(p_spec, 1.0 - 0.4 * q.sheen);
     return vec3<f32>(p_coat, (1.0 - p_coat) * p_spec, (1.0 - p_coat) * (1.0 - p_spec));
-}
-
-fn pt_coat_alpha(s: Surface) -> f32 {
-    let r = clamp(s.coat_roughness, MIN_ROUGHNESS, 1.0);
-    return r * r;
 }
 
 // Ray-traced CAD micro-edge normal rounding (Cycles-style bevel shader):
@@ -971,8 +1239,9 @@ fn pt_bevel_normal(
     let ax_b = -frame[0] * sp + frame[1] * cp;
     var sum = n;
     for (var i = 0u; i < 4u; i = i + 1u) {
-        let u1 = pt_random();
-        let u2 = pt_random();
+        let u12 = pt_random2();
+        let u1 = u12.x;
+        let u2 = u12.y;
         let rad = r * sqrt(u1);
         let ang = 6.2831853 * u2;
         let dx = rad * cos(ang);
@@ -989,7 +1258,7 @@ fn pt_bevel_normal(
             ray_dir = ax_t;
             ray_o = p + ax_b * dx + geometric * dy - ax_t * r;
         }
-        let h = pt_trace(ray_o, ray_dir, 2.0 * r, false, PT_NOWHERE);
+        let h = pt_trace(ray_o, ray_dir, 2.0 * r, false, PT_THING, PT_NOWHERE);
         if (h.t >= 0.0 && h.instance == home_instance) {
             let hp = ray_o + ray_dir * h.t;
             let dist = length(hp - p);
@@ -1013,20 +1282,6 @@ fn pt_bevel_normal(
     return normalize(sum);
 }
 
-// A Bounded VNDF half vector for a stretched GGX lobe.
-fn pt_ggx_half_stretched(st: Stretch, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
-    let v_local = vec3<f32>(dot(st.along, v), dot(st.across, v), max(dot(n, v), 1e-4));
-    let h_local = pt_vndf_local(v_local, st.at, st.ab, true);
-    return normalize(st.along * h_local.x + st.across * h_local.y + n * h_local.z);
-}
-
-// A Bounded VNDF half vector about `frame`'s Z, for isotropic `alpha`.
-fn pt_ggx_half(frame: mat3x3<f32>, v: vec3<f32>, alpha: f32) -> vec3<f32> {
-    let v_local = vec3<f32>(dot(frame[0], v), dot(frame[1], v), max(dot(frame[2], v), 1e-4));
-    let h_local = pt_vndf_local(v_local, alpha, alpha, true);
-    return normalize(frame * h_local);
-}
-
 fn pt_power(a: f32, b: f32) -> f32 {
     let a2 = a * a;
     let b2 = b * b;
@@ -1034,7 +1289,7 @@ fn pt_power(a: f32, b: f32) -> f32 {
 }
 
 fn pt_volume_on() -> bool {
-    return pt_volumes.info.x > 0u;
+    return PT_SMOKE && pt_volumes.info.x > 0u;
 }
 
 // Where a ray is inside any gas's box: from x to y, empty when y <= x.
@@ -1234,8 +1489,9 @@ fn pt_hg_phase(cos_theta: f32, g: f32) -> f32 {
 }
 
 fn pt_hg_sample(dir: vec3<f32>, g: f32) -> vec3<f32> {
-    let u1 = pt_random();
-    let u2 = pt_random();
+    let u12 = pt_random2();
+    let u1 = u12.x;
+    let u2 = u12.y;
     var cos_t = 1.0 - 2.0 * u1;
     if (abs(g) > 1e-3) {
         let sq = (1.0 - g * g) / max(1.0 - g + 2.0 * g * u1, 1e-4);
@@ -1356,7 +1612,7 @@ fn pt_mnee_caustic(
     is_parallel: bool,
     hero_ch: i32,
 ) -> vec3<f32> {
-    let first = pt_trace(start, to_light, reach, false, PT_NOWHERE);
+    let first = pt_trace(start, to_light, reach, false, PT_THING, PT_NOWHERE);
     if (first.t < 0.0) {
         return vec3<f32>(0.0);
     }
@@ -1392,7 +1648,7 @@ fn pt_mnee_caustic(
             break;
         }
         let d_in = d_in_raw / len_in;
-        let h1 = pt_trace(start, d_in, reach, false, PT_NOWHERE);
+        let h1 = pt_trace(start, d_in, reach, false, PT_THING, PT_NOWHERE);
         if (h1.t < 0.0) {
             break;
         }
@@ -1416,7 +1672,7 @@ fn pt_mnee_caustic(
             break;
         }
         // Trace inside glass to exit interface.
-        let h2 = pt_trace(p1, r1, reach, false, vec2<u32>(h1.instance, h1.triangle));
+        let h2 = pt_trace(p1, r1, reach, false, PT_THING, vec2<u32>(h1.instance, h1.triangle));
         if (h2.t < 0.0) {
             break;
         }
@@ -1442,9 +1698,10 @@ fn pt_mnee_caustic(
             if (align > 0.96) {
                 // Verify unobstructed exit from refractor to lamp.
                 let rem = select(length(light_world - p2) * 0.999, 1e30, is_parallel);
-                if (pt_trace(p2, l_goal, rem, true, vec2<u32>(h2.instance, h2.triangle)).t < 0.0) {
+                let on = pt_shines(p2, l_goal, rem, vec2<u32>(h2.instance, h2.triangle), false);
+                if (any(on > vec3<f32>(0.0))) {
                     let focus = smoothstep(0.96, 0.998, align) * 2.5;
-                    best_trans = tint0 * ((1.0 - f1) * (1.0 - f2) * trans0 * focus);
+                    best_trans = on * tint0 * ((1.0 - f1) * (1.0 - f2) * trans0 * focus);
                 }
             }
         }
@@ -1459,31 +1716,36 @@ fn pt_mnee_caustic(
     return best_trans;
 }
 
+// Whether any of the three is infinite or not a number. By the bits: what a
+// comparison makes of one is the compiler's to choose.
+fn pt_no_number(v: vec3<f32>) -> bool {
+    return any((bitcast<vec3<u32>>(v) & vec3<u32>(0x7f800000u)) == vec3<u32>(0x7f800000u));
+}
+
 @compute @workgroup_size(8, 8)
-fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
+fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
+    let id = vec2<u32>(here.x, here.y + pt.turn.x);
     if (id.x >= pt.size.x || id.y >= pt.size.y) {
         return;
     }
     let pixel = id.y * pt.size.x + id.x;
-    pt_seed = pt_hash(pixel * 9781u + 1u);
-    pt_index = pt.sample;
-    pt_dim = 0u;
+    let full_w = select(pt.size.x, pt.tile.z, pt.tile.z > 0u);
+    let full_h = select(pt.size.y, pt.tile.w, pt.tile.w > 0u);
+    // By where it is in the whole picture: a band of one is what the picture
+    // in one piece has there, and not the noise of the band above over again.
+    pt_seed = pt_hash(((id.y + pt.tile.y) * full_w + id.x + pt.tile.x) * 9781u + 1u);
+    pt_index = reverseBits(max(pt.sample, 1u) - 1u);
+    pt_draw = 0u;
 
-    // What this pixel has so far, read before it is added to.
-    var before = vec4<f32>(0.0);
-    var before_stats = vec4<f32>(0.0);
-    if (pt.sample > 1u) {
-        before = pt_sum[pixel * 2u];
-        before_stats = pt_sum[pixel * 2u + 1u];
-    }
     // Adaptive sampling: a pixel whose mean is already quiet takes no more.
     // Never before 32 of its own, and every sixteenth sample goes to every
     // pixel anyway — a pixel that has not yet met a rare bright path looks
     // quiet and is not.
-    if (pt.noise_threshold > 0.0 && before.w >= 32.0 && pt.sample % 16u != 0u) {
-        let n = before.w;
-        let mean = pt_luminance(before.rgb) / n;
-        let spread = max(before_stats.w / n - mean * mean, 0.0) / n;
+    if (pt.noise_threshold > 0.0 && pt.sample > 32u && pt.sample % 16u != 0u) {
+        let so_far = pt_sum[pixel * 2u];
+        let n = max(so_far.w, 1.0);
+        let mean = pt_luminance(so_far.rgb) / n;
+        let spread = select(1e30, max(pt_sum[pixel * 2u + 1u].w / n - mean * mean, 0.0) / n, so_far.w >= 32.0);
         if (sqrt(spread) < pt.noise_threshold * max(mean, 1e-4)) {
             return;
         }
@@ -1494,11 +1756,10 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
     // evenly over the pixel's square — a box lets an edge step from one
     // pixel to the next, where the bell carries a little of each into its
     // neighbour, as a film renderer's filter does.
-    let bell = min(sqrt(-2.0 * log(max(pt_random(), 1e-6))) * 0.4, 1.25);
-    let around = 6.2831853 * pt_random();
+    let spot = pt_random2();
+    let bell = min(sqrt(-2.0 * log(max(spot.x, 1e-6))) * 0.4, 1.25);
+    let around = 6.2831853 * spot.y;
     let jitter = vec2<f32>(0.5) + bell * vec2<f32>(cos(around), sin(around));
-    let full_w = select(pt.size.x, pt.tile.z, pt.tile.z > 0u);
-    let full_h = select(pt.size.y, pt.tile.w, pt.tile.w > 0u);
     let ndc = vec2<f32>(
         (f32(id.x + pt.tile.x) + jitter.x) / f32(full_w) * 2.0 - 1.0,
         1.0 - (f32(id.y + pt.tile.y) + jitter.y) / f32(full_h) * 2.0,
@@ -1514,18 +1775,23 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (pt.lens.x > 0.0) {
         let forward = normalize(cross(pt.up.xyz, pt.right.xyz));
         let focus = origin + dir * (pt.lens.y / max(dot(dir, forward), 1e-4));
-        let r = sqrt(pt_random()) * pt.lens.x;
-        let a = 6.2831853 * pt_random();
+        let on_lens = pt_random2();
+        let r = sqrt(on_lens.x) * pt.lens.x;
+        let a = 6.2831853 * on_lens.y;
         origin += pt.right.xyz * (r * cos(a)) + pt.up.xyz * (r * sin(a));
         dir = normalize(focus - origin);
     }
 
-    // How wide a pixel is, as an angle: the ray cone a texture is read over.
+    // How wide a pixel is, as an angle: the cone a texture is read over.
     // A bump reads its height one pixel's width across and one down, as the
     // viewport does from its derivatives.
     let beside = pt.inv_view_proj * vec4<f32>(ndc + vec2<f32>(2.0 / f32(full_w), 0.0), 0.5, 1.0);
     let spread = length(normalize(beside.xyz / beside.w - near.xyz / near.w) - normalize(mid.xyz / mid.w - near.xyz / near.w));
     var travelled = 0.0;
+    // How wide the cone is where the path has got to, and how much wider it
+    // gets with every metre: a pixel's, until a bounce spreads it.
+    var cone = 0.0;
+    var widens = spread;
 
     var radiance = vec3<f32>(0.0);
     var throughput = vec3<f32>(1.0);
@@ -1546,12 +1812,9 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
     // 0 = direct/primary (not yet bounced), 1 = primary diffuse bounce, 2 = primary specular/glass bounce.
     var first_lobe = 0u;
     var first_mat_id = 0u;
+    var first_mesh = 0u;
     // Hero RGB wavelength channel for unbiased Cauchy spectral dispersion (-1 = polychromatic).
     var hero_ch = -1;
-    // Per-pixel temporal ReSTIR-DI reservoir state written to pt_aux[+4/+5].w.
-    var res_lamp = 0u;
-    var res_m = 0u;
-    var res_w = 0.0;
     // Negative uses binary `met_surface`; shadow catchers set exact shadow matte alpha.
     var coverage_alpha = -1.0;
     // Where that first surface is, from the eye, and which way it faces.
@@ -1566,8 +1829,26 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
     var skip = PT_NOWHERE;
     // The probability per solid angle the last bounce had of going where it
     // went, for weighting a glow it finds; negative when the light-aiming
-    // could not have found it (the camera's ray, glass), and it counts whole.
+    // could not have found it (the camera's ray), and it counts whole.
     var last_pdf = -1.0;
+    // How far the path has come since that bounce, which way it set out, and
+    // whether it has met glass on the way. A light it finds is one the aiming
+    // found too only while it still goes as it set out: a pane leaves it so, a
+    // lens does not.
+    //
+    // What is kept here is carried through every step of the path, and costs
+    // time at each: two or three numbers fewer are a hundredth of a sample's.
+    var flown = 0.0;
+    var aimed_dir = vec3<f32>(0.0);
+    var glassy = false;
+    // The least chance per solid angle any bounce had of going where it went:
+    // small once the light has been spread by something matt. See
+    // `PT_SOFTEN`.
+    var narrowest = 1e30;
+    // How much of what the last surface sent on this way it scattered, and did
+    // not mirror, a byte for each colour: for the area lights that are left
+    // out of the one or the other. What glass turns back is mirrored.
+    var diffused = 0u;
     // Whether the way the path is going was drawn by smoke, which had just
     // aimed at the lamps: a sun it finds that way is one it has counted.
     var sun_done = false;
@@ -1586,12 +1867,16 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
     // Nested dielectrics stack (index 0 = air: IOR 1.0, zero absorption).
     // Pushing/popping by surface index handles nested glass/liquid/ice
     // boundaries and restores enclosing Beer-Lambert absorption on exit.
+    // What the medium the path is in absorbs is in hand besides, in
+    // `absorbs`: an array looked up by a number worked out on the way is kept
+    // in the slowest memory there is, and this is asked at every step.
     var med_ior = array<f32, 4>(1.0, 1.0, 1.0, 1.0);
     var med_abs = array<vec3<f32>, 4>(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
     var med_mat = array<u32, 4>(PT_NONE, PT_NONE, PT_NONE, PT_NONE);
     var med_depth = 0u;
-    // Previous surface point/normal (eye-relative) for exact sun-disc MIS on sky miss.
-    var prev_hit_at = vec3<f32>(0.0);
+    var absorbs = vec3<f32>(0.0);
+    // Which way the last surface faced: how often it aimed at each sun, for
+    // weighing one that the bounce off it finds.
     var prev_hit_geo = vec3<f32>(0.0);
     // The path has walked below a surface and is leaving by the face it meets
     // next: that face is lit as the point the light comes out of, not
@@ -1604,14 +1889,14 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         pt_dimensions(step);
         step = step + 1u;
-        let hit = pt_trace(origin, dir, 1e30, false, skip);
+        let hit = pt_trace(origin, dir, 1e30, false, PT_THING | PT_PANEL, skip);
         skip = PT_NOWHERE;
         // A product shot's floor, met by the camera's ray before anything
         // else: the backdrop where it is, darkened where what stands on it
         // keeps the light off, and a faint mirror of what is above. Only the
         // camera's ray meets it — it is a backdrop, not a thing in the room,
         // and the light the scene's surfaces get is the room's as before.
-        if (pt.ground.y > 0.0 && pt.reproject.z == 0u && !floor_tried && bounce == 0u && sight) {
+        if (PT_FLOOR && pt.ground.y > 0.0 && pt.reproject.z == 0u && !floor_tried && bounce == 0u && sight) {
             floor_tried = true;
             let tg = select(-1.0, (pt.ground.x - origin.z) / dir.z, dir.z < -1e-6);
             // A face lying on the floor is in front of it: without the
@@ -1624,7 +1909,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 var lamp_all = 0.0;
                 var lamp_seen = 0.0;
                 for (var k = 0u; k < pt.light_count; k = k + 1u) {
-                    let light = lights[k];
+                    let light = pt_light(k);
                     if ((light.flags & FLAG_GEOMETRY) != 0u) {
                         continue;
                     }
@@ -1639,17 +1924,20 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                         reach = length(light.position.xyz - rel) * 0.999;
                     }
                     lamp_all += e;
-                    if (!casts_shadow(light) || pt_trace(g, to_light, reach, true, PT_NOWHERE).t < 0.0) {
+                    if (casts_shadow(light)) {
+                        lamp_seen += e * pt_luminance(pt_shines(g, to_light, reach, PT_NOWHERE, false));
+                    } else {
                         lamp_seen += e;
                     }
                 }
                 // The room: one direction over the sky, cosine weighted —
                 // the soft dark under and round a part.
-                let r1 = pt_random();
-                let phi = 6.2831853 * pt_random();
+                let r12 = pt_random2();
+                let r1 = r12.x;
+                let phi = 6.2831853 * r12.y;
                 let rr = sqrt(r1);
                 let up = vec3<f32>(rr * cos(phi), rr * sin(phi), sqrt(max(1.0 - r1, 0.0)));
-                let sky = select(1.0, 0.0, pt_trace(g, up, 1e30, true, PT_NOWHERE).t >= 0.0);
+                let sky = pt_luminance(pt_shines(g, up, 1e30, PT_NOWHERE, false));
                 var seen = sky;
                 if (lamp_all > 0.0) {
                     seen = mix(sky, lamp_seen / lamp_all, 0.6);
@@ -1727,7 +2015,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 throughput *= tint;
                 if (pt.light_count > 0u) {
                     let k = min(u32(pt_random() * f32(pt.light_count)), pt.light_count - 1u);
-                    let light = lights[k];
+                    let light = pt_light(k);
                     if ((light.flags & FLAG_GEOMETRY) == 0u) {
                         let rel = at - pt.eye.xyz;
                         let to_light = direction_to(light, rel);
@@ -1737,12 +2025,11 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                             reach = length(light.position.xyz - rel) * 0.999;
                         }
                         if (pt_luminance(e) > 0.0) {
-                            var lit = 1.0;
+                            var lit = vec3<f32>(1.0);
                             if (casts_shadow(light)) {
-                                if (pt_trace(at, to_light, reach, true, PT_NOWHERE).t >= 0.0) {
-                                    lit = 0.0;
-                                } else {
-                                    lit = pt_transmittance(at, to_light, reach);
+                                lit = pt_shines(at, to_light, reach, PT_NOWHERE, false);
+                                if (any(lit > vec3<f32>(0.0))) {
+                                    lit *= pt_transmittance(at, to_light, reach);
                                 }
                             }
                             let phase = pt_hg_phase(dot(dir, to_light), PT_VOLUME_G);
@@ -1759,7 +2046,10 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 origin = at;
                 dir = pt_hg_sample(dir, PT_VOLUME_G);
                 last_pdf = -1.0;
+                diffused = 0xffffffffu;
                 sun_done = true;
+                narrowest = 0.0;
+                widens = max(widens, PT_BLUR);
                 if (bounce >= 3u) {
                     let keep = clamp(max(max(throughput.r, throughput.g), throughput.b), 0.05, 0.95);
                     if (pt_random() > keep) {
@@ -1783,28 +2073,32 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 sky_c = throughput * backdrop_at(ndc.y);
             } else {
                 var weight = 1.0;
-                if (last_pdf >= 0.0 && pt.env.z != 0u) {
-                    weight = pt_power(last_pdf, pt_env_share() * pt_env_pdf(dir));
+                let as_aimed = !glassy || dot(dir, aimed_dir) > 0.99995;
+                if (last_pdf >= 0.0 && pt.env.z != 0u && as_aimed) {
+                    weight = pt_power(last_pdf, pt_env_pdf(dir));
                 }
                 sky_c = throughput * pt_environment(dir) * weight;
-                if ((bounce > 0u || !sight) && !sun_done && pt.light_count > 0u) {
-                    let lamp_share = pt_lamp_share();
-                    for (var k = 0u; k < pt.light_count; k = k + 1u) {
-                        let light = lights[k];
-                        if (light.falloff != FALLOFF_PARALLEL
-                            || (light.flags & FLAG_GEOMETRY) != 0u
-                            || light.direction.w <= 1e-4) {
-                            continue;
+                // A sun is aimed at straight through any glass (`pt_shines`),
+                // so one that the glass bent the path into is counted already.
+                if ((bounce > 0u || !sight) && !sun_done && (as_aimed || last_pdf < 0.0)) {
+                    for (var i = 0u; i < 4u; i = i + 1u) {
+                        let k = pt.suns[i];
+                        if (k == PT_NONE) {
+                            break;
                         }
-                        let cos_s = cos(light.direction.w);
-                        if (dot(dir, -light.direction.xyz) >= cos_s) {
-                            let omega = max(2.0 * PI * (1.0 - cos_s), 1e-7);
+                        let disc = lights[k].direction;
+                        let versine = pt_versine(disc.w);
+                        // How far the two are apart, squared, is twice that.
+                        let apart = dir + disc.xyz;
+                        if (disc.w > 1e-4 && dot(apart, apart) <= 2.0 * versine) {
+                            let omega = max(2.0 * PI * versine, 1e-7);
                             var sun_w = 1.0;
                             if (last_pdf >= 0.0) {
-                                let p_sun = pt_lamp_pick_prob(k, prev_hit_at, prev_hit_geo) * lamp_share / omega;
+                                let w = pt_sun_weights(prev_hit_geo);
+                                let p_sun = w[i] / max(w.x + w.y + w.z + w.w, 1e-20) / omega;
                                 sun_w = pt_power(last_pdf, p_sun);
                             }
-                            sky_c += throughput * (light.amount.rgb / omega) * sun_w;
+                            sky_c += throughput * (lights[k].amount.rgb / omega) * sun_w;
                         }
                     }
                 }
@@ -1820,15 +2114,21 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             break;
         }
         // Through a tinted medium, what it took over the way here.
-        throughput *= exp(-med_abs[med_depth] * hit.t);
+        if (PT_GLASS && any(absorbs > vec3<f32>(0.0))) {
+            throughput *= exp(-absorbs * hit.t);
+        }
         let tri = pt_triangles[hit.triangle];
         let w = 1.0 - hit.u - hit.v;
         let p = origin + dir * hit.t;
-        let a = pt_world(hit.instance, tri.x);
-        let e1w = pt_world(hit.instance, tri.y) - a;
-        let e2w = pt_world(hit.instance, tri.z) - a;
+        // The triangle where its mesh keeps it, and its edges carried out.
+        var la = pt_positions[tri.x].xyz;
+        var e1l = pt_positions[tri.y].xyz - la;
+        var e2l = pt_positions[tri.z].xyz - la;
+        let e1w = pt_vector_through(pt_instances[hit.instance].world, e1l);
+        let e2w = pt_vector_through(pt_instances[hit.instance].world, e2l);
         var geometric = normalize(cross(e1w, e2w));
-        var n = pt_normal_world(hit.instance, pt_normals[tri.x].xyz * w + pt_normals[tri.y].xyz * hit.u + pt_normals[tri.z].xyz * hit.v);
+        let nl = pt_normals[tri.x].xyz * w + pt_normals[tri.y].xyz * hit.u + pt_normals[tri.z].xyz * hit.v;
+        var n = pt_normal_world(hit.instance, nl);
         // Which side the path arrived from, before the normals are turned to
         // face it: glass bends the other way on the way out. Asked of the
         // mesh's normal, which points out of the solid; the winding of one
@@ -1841,6 +2141,55 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let turned = dot(n, geometric) < 0.0;
         let m = tri.w * PT_SURFACE;
         travelled += hit.t;
+        flown += hit.t;
+        cone += widens * hit.t;
+
+        // An area light's panel: light where it faces the path, and nothing
+        // in the way. The path goes on through it, the light taken along: the
+        // sky behind it is aimed at through it, and would be found that way
+        // and not this. Only to the camera is its face something, and an end.
+        //
+        // Here and not among the surfaces below, which it is none of.
+        let lamp = u32(pt_surfaces[m + 3u].x);
+        if (lamp != 0u) {
+            if (entering && !leaving_below) {
+                let looked_at = sight && bounce == 0u;
+                var em = throughput * pt_surfaces[m + 2u].rgb
+                    * pt_lamp_beam(pt_surfaces[m + 4u].x, abs(dot(geometric, dir)))
+                    * pt_lamp_gives(lamp, looked_at, last_pdf >= 0.0, unpack4x8unorm(diffused).rgb);
+                if (last_pdf >= 0.0 && (!glassy || dot(dir, aimed_dir) > 0.99995)) {
+                    em *= pt_power(last_pdf, pt_emitter_pdf(pt_surfaces[m + 2u].rgb, flown * flown, abs(dot(geometric, dir))));
+                }
+                radiance += em;
+                if (first_lobe == 0u) {
+                    emission_aov += em;
+                } else if (first_lobe == 1u) {
+                    diffuse_aov += em;
+                } else {
+                    specular_aov += em;
+                }
+                if (looked_at && (lamp & PT_LAMP_SEEN) != 0u) {
+                    if (!met_surface) {
+                        met_surface = true;
+                        first_at = vec4<f32>(p - pt.eye.xyz, 1.0);
+                        first_mat_id = tri.w + 1u;
+                        first_mesh = pt_instances[hit.instance].mesh;
+                    }
+                    if (!aux_captured) {
+                        aux_captured = true;
+                        first_albedo = clamp(throughput * 0.04, vec3<f32>(0.0), vec3<f32>(1.0));
+                        first_normal = select(n, -n, turned);
+                    }
+                    break;
+                }
+            }
+            origin = p;
+            skip = vec2<u32>(hit.instance, hit.triangle);
+            crossings += 1u;
+            // The floor again, from here on.
+            floor_tried = false;
+            continue;
+        }
 
         // The surface's own material, compiled from its graph — the code the
         // viewport runs — when it has one; light panels have none.
@@ -1850,27 +2199,33 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         // stretched highlight is measured from. Zero where the UVs give none.
         var uv_tangent = vec3<f32>(0.0);
         if (material_index > 0.0) {
-            let la = pt_local[tri.x * 2u].xyz;
-            let lb = pt_local[tri.y * 2u].xyz;
-            let lc = pt_local[tri.z * 2u].xyz;
-            let local_p = la * w + lb * hit.u + lc * hit.v;
-            let local_n = normalize(pt_local[tri.x * 2u + 1u].xyz * w + pt_local[tri.y * 2u + 1u].xyz * hit.u + pt_local[tri.z * 2u + 1u].xyz * hit.v);
+            var local_n = nl;
+            if ((pt_instances[hit.instance].marks & PT_FLATTENED) != 0u) {
+                la = pt_local[tri.x * 2u].xyz;
+                e1l = pt_local[tri.y * 2u].xyz - la;
+                e2l = pt_local[tri.z * 2u].xyz - la;
+                local_n = pt_local[tri.x * 2u + 1u].xyz * w + pt_local[tri.y * 2u + 1u].xyz * hit.u + pt_local[tri.z * 2u + 1u].xyz * hit.v;
+            }
+            local_n = normalize(local_n);
+            let local_p = la + e1l * hit.u + e2l * hit.v;
             let uva = pt_uvs[tri.x];
             let du1 = pt_uvs[tri.y] - uva;
             let du2 = pt_uvs[tri.z] - uva;
-            let uv = uva * w + pt_uvs[tri.y] * hit.u + pt_uvs[tri.z] * hit.v;
-            let e1l = lb - la;
-            let e2l = lc - la;
+            let uv = uva + du1 * hit.u + du2 * hit.v;
             let uv_det = du1.x * du2.y - du2.x * du1.y;
             if (abs(uv_det) > 1e-20) {
                 uv_tangent = (e1w * du2.y - e2w * du1.y) / uv_det;
             }
             // How much bigger the object is here than in its own space.
             let grow = sqrt(length(cross(e1w, e2w)) / max(length(cross(e1l, e2l)), 1e-30));
-            let width = max(spread * travelled, 1e-4) / max(grow, 1e-30);
+            // A leaf cut out of its card is as large however it is come upon:
+            // read over all of the card, its alpha would be that of neither.
+            let across = select(cone, spread * travelled * PT_CUT, pt_surfaces[m + 4u].w > 0.0);
+            let width = max(across, 1e-4) / max(grow, 1e-30);
             let around = pt_orthonormal(local_n);
             let pdx = around[0] * width;
             let pdy = around[1] * width;
+            pt_values_at = u32(pt_surfaces[m + 4u].z);
             made = pt_material(
                 u32(material_index) - 1u,
                 uv,
@@ -1881,10 +2236,14 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 pdx,
                 pdy,
                 abs(dot(n, dir)),
+                widens >= PT_LEVEL,
             );
             // Cut away (MASK) or stochastic translucency (BLEND): the path goes
             // on as if the triangle were not there, not counted as a bounce.
-            let pass_through = (made.clip > 0.0 && made.alpha < made.clip)
+            // Where the ray has asked the cut-out's picture itself, texel by
+            // texel, that stands: see `pt_solid`.
+            let asked = pt_surfaces[m + 3u].z > 0.0 && pt_surfaces[m + 1u].y >= 0.0;
+            let pass_through = (!asked && made.clip > 0.0 && made.alpha < made.clip)
                 || (made.clip == 0.0
                     && made.alpha < 0.999
                     && pt_random() > clamp(made.alpha, 0.0, 1.0));
@@ -1930,7 +2289,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         // CAD micro-edge normal rounding (Bevel shader node): probe same-instance
         // neighbors within `made.bevel_radius` so hard 90° edges catch highlights.
-        if (material_index > 0.0 && made.bevel_radius > 1e-5 && !leaving_below) {
+        if (PT_BEVEL && material_index > 0.0 && made.bevel_radius > 1e-5 && !leaving_below) {
             let n_bev = pt_bevel_normal(p, geometric, n, hit.instance, made.bevel_radius);
             if (dot(n_bev, -dir) > 0.05) {
                 n = n_bev;
@@ -1939,16 +2298,13 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         // A glowing surface adds its light wherever a path meets it — whole
         // when nothing could have aimed at it, weighted against the aiming
         // otherwise. See `pt_emitter_pdf`.
-        // A one-sided glow — an area light's panel — lights only the side its
-        // normals face, so a path arriving from behind finds nothing.
-        let lit_side = (entering || pt_surfaces[m + 3u].x == 0.0) && !leaving_below;
         let surface_glow = select(pt_surfaces[m + 2u].rgb, made.emission, material_index > 0.0);
-        let glow = select(vec3<f32>(0.0), surface_glow, lit_side);
+        let glow = select(surface_glow, vec3<f32>(0.0), leaving_below);
         if (pt_luminance(glow) > 0.0) {
             var weight = 1.0;
-            if (last_pdf >= 0.0) {
+            if (last_pdf >= 0.0 && (!glassy || dot(dir, aimed_dir) > 0.99995)) {
                 let cos_l = abs(dot(geometric, dir));
-                weight = pt_power(last_pdf, pt_emitter_pdf(pt_surfaces[m + 2u].rgb, hit.t * hit.t, cos_l));
+                weight = pt_power(last_pdf, pt_emitter_pdf(pt_surfaces[m + 2u].rgb, flown * flown, cos_l));
             }
             let em = throughput * glow * weight;
             radiance += em;
@@ -1966,7 +2322,9 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         s.metallic = pt_surfaces[m].a;
         s.roughness = extra.x;
         var mat_transmission = extra.w;
-        var mat_ior = pt_surfaces[m + 2u].w;
+        // Below zero for a thin sheet: a pane, a bubble.
+        var mat_ior = abs(pt_surfaces[m + 2u].w);
+        let sheet = pt_surfaces[m + 2u].w < 0.0;
         var mat_shadow_catcher = pt_surfaces[m + 3u].w;
         var mat_dispersion = pt_surfaces[m + 4u].x;
         var mat_dispersion_abbe = pt_surfaces[m + 4u].y;
@@ -1974,7 +2332,11 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             s = made.surface;
             s.tangent = uv_tangent;
             mat_transmission = clamp(made.transmission, 0.0, 1.0);
-            mat_ior = max(made.ior, 1.0);
+            // A sheet's own code says it bends nothing, as the viewport draws
+            // it; how much it reflects is by its real index.
+            if (!sheet) {
+                mat_ior = max(made.ior, 1.0);
+            }
             mat_shadow_catcher = max(mat_shadow_catcher, made.shadow_catcher);
             mat_dispersion = max(mat_dispersion, made.dispersion);
             if (made.dispersion > 0.0) {
@@ -1988,10 +2350,10 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             let at = fract(pt_uvs[tri.x] * w + pt_uvs[tri.y] * hit.u + pt_uvs[tri.z] * hit.v);
             let uv = vec2<f32>(at.x, 1.0 - at.y);
             if (extra.y >= 0.0) {
-                s.base_color *= textureSampleLevel(pt_colour_images, pt_image_sampler, uv, i32(extra.y), 0.0).rgb;
+                s.base_color *= pt_colour_image(extra.y, uv).rgb;
             }
             if (extra.z >= 0.0) {
-                let mr = textureSampleLevel(pt_data_images, pt_image_sampler, uv, i32(extra.z), 0.0);
+                let mr = pt_data_image(extra.z, uv);
                 s.roughness *= mr.g;
                 s.metallic *= mr.b;
             }
@@ -2002,6 +2364,27 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             + unpack4x8unorm(pt_colors[tri.z]) * hit.v;
         s.base_color *= tint.rgb;
         s.roughness = max(s.roughness, 0.02);
+        // Met by a path already spread wide, a shiny thing shines softly.
+        let bare_roughness = s.roughness;
+        if (narrowest < 1.0) {
+            let least = sqrt(PT_SOFTEN * sqrt(1.0 - narrowest));
+            s.roughness = max(s.roughness, least);
+            s.coat_roughness = max(s.coat_roughness, least);
+        }
+        // The layers no surface of the scene has, said outright, so that the
+        // shader built for it is without them: see `programs::Uses`.
+        if (!PT_COAT) {
+            s.coat = 0.0;
+        }
+        if (!PT_SHEEN) {
+            s.sheen_color = vec3<f32>(0.0);
+        }
+        if (!PT_ANISOTROPY) {
+            s.anisotropy = 0.0;
+        }
+        if (!PT_IRIDESCENCE) {
+            s.iridescence = 0.0;
+        }
         let surface_albedo = s.base_color * (1.0 - s.metallic) * 0.96
             + mix(vec3<f32>(0.04), s.base_color, s.metallic);
         // Primary hit (for coverage alpha and temporal reprojection): capture
@@ -2011,6 +2394,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             met_surface = true;
             first_at = vec4<f32>(p - pt.eye.xyz, 1.0);
             first_mat_id = tri.w + 1u;
+            first_mesh = pt_instances[hit.instance].mesh;
             // Fallback aux guides if a glass ray reflects or exits to sky.
             first_albedo = clamp(throughput * surface_albedo, vec3<f32>(0.0), vec3<f32>(1.0));
             first_normal = n;
@@ -2045,12 +2429,12 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         // seamlessly into the backdrop/HDRI (or outputs a pure shadow matte
         // alpha channel when rendering with transparent background). Indirect
         // bounces still see the mesh's diffuse surface for realistic bounce fill.
-        if (mat_shadow_catcher > 0.5 && bounce == 0u && sight && !emerging) {
+        if (PT_SHADOW_CATCHER && mat_shadow_catcher > 0.5 && bounce == 0u && sight && !emerging) {
             var unoccluded_lum = 0.0;
             var lit_lum = 0.0;
             let rel = p - pt.eye.xyz;
             for (var k = 0u; k < pt.light_count; k = k + 1u) {
-                let light = lights[k];
+                let light = pt_light(k);
                 if ((light.flags & FLAG_GEOMETRY) != 0u) {
                     continue;
                 }
@@ -2066,36 +2450,35 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 if (light.falloff == FALLOFF_PARALLEL) {
                     let spread = light.direction.w;
                     if (spread > 0.0) {
-                        let cos_t = 1.0 - pt_random() * (1.0 - cos(spread));
-                        let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
-                        let a = 6.2831853 * pt_random();
-                        aim = around * vec3<f32>(sin_t * cos(a), sin_t * sin(a), cos_t);
+                        aim = around * pt_on_sun(pt_versine(spread), pt_random2());
                     }
                 } else {
-                    let r = sqrt(pt_random()) * light.position.w;
-                    let a = 6.2831853 * pt_random();
+                    let on_disc = pt_random2();
+                    let r = sqrt(on_disc.x) * light.position.w;
+                    let a = 6.2831853 * on_disc.y;
                     let point = light.position.xyz + around * vec3<f32>(r * cos(a), r * sin(a), 0.0);
                     let offset = point - rel;
                     reach = length(offset) * 0.999;
                     aim = offset / max(length(offset), 1e-6);
                 }
                 unoccluded_lum += e;
-                if (!casts_shadow(light) || pt_trace(start, aim, reach, true, PT_NOWHERE).t < 0.0) {
+                if (casts_shadow(light)) {
+                    lit_lum += e * pt_luminance(pt_shines(start, aim, reach, PT_NOWHERE, false));
+                } else {
                     lit_lum += e;
                 }
             }
             // Sky ambient contribution (cosine-weighted hemisphere sample).
             let sc_frame = pt_orthonormal(n);
-            let r1 = pt_random();
-            let phi = 6.2831853 * pt_random();
+            let r12 = pt_random2();
+            let r1 = r12.x;
+            let phi = 6.2831853 * r12.y;
             let rr = sqrt(r1);
             let sky_dir = normalize(sc_frame * vec3<f32>(rr * cos(phi), rr * sin(phi), sqrt(max(1.0 - r1, 0.0))));
             let sky_lum = pt_luminance(pt_environment(sky_dir)) * PI;
             if (sky_lum > 0.0) {
                 unoccluded_lum += sky_lum;
-                if (pt_trace(start, sky_dir, 1e30, true, PT_NOWHERE).t < 0.0) {
-                    lit_lum += sky_lum;
-                }
+                lit_lum += sky_lum * pt_luminance(pt_shines(start, sky_dir, 1e30, PT_NOWHERE, false));
             }
             let shadow_factor = select(1.0, clamp(lit_lum / unoccluded_lum, 0.0, 1.0), unoccluded_lum > 1e-6);
             if (pt.reproject.z != 0u) {
@@ -2112,7 +2495,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         // From here the surface chooses where the path goes, not the smoke.
         sun_done = false;
-        let transmission = select(mat_transmission, 0.0, emerging);
+        let transmission = select(0.0, mat_transmission, PT_GLASS && !emerging);
 
         // Glass, chosen as often as the surface is glass: uses exact unpolarized
         // dielectric Fresnel, VNDF microfacet normal sampling with Smith G2/G1
@@ -2148,11 +2531,12 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
                 next_ior = med_ior[exit_idx - 1u];
             }
-            let eta = select(eff_ior / next_ior, cur_ior / eff_ior, entering);
+            // A sheet is met from the air on either side of it.
+            let eta = select(select(eff_ior / next_ior, cur_ior / eff_ior, entering), 1.0 / eff_ior, sheet);
             // Sample visible microfacet normal via full Dupuy-Benyoub VNDF
             // (unbounded, since refracted rays use microfacets across the full
             // visible hemisphere).
-            let alpha = s.roughness * s.roughness;
+            let alpha = bare_roughness * bare_roughness;
             let gframe = pt_orthonormal(n);
             let v_local = vec3<f32>(dot(gframe[0], v), dot(gframe[1], v), max(dot(n, v), 1e-4));
             var h = n;
@@ -2162,8 +2546,11 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             let cos_i = clamp(dot(v, h), 0.0, 1.0);
             let fresnel = pt_fresnel_dielectric(cos_i, eta);
-            let bent = refract(dir, h, eta);
             var next = reflect(dir, h);
+            // Through a sheet light goes on as it came, for the way out undoes
+            // the bend of the way in; a rough one spreads it as far to the
+            // other side as it does what it turns back.
+            let bent = select(refract(dir, h, eta), next - 2.0 * dot(next, n) * n, sheet);
             var through = false;
             if (dot(bent, bent) > 0.0 && pt_random() >= fresnel) {
                 next = bent;
@@ -2179,13 +2566,13 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             if (through) {
                 if (entering) {
                     throughput *= s.base_color;
-                    if (med_depth < 3u) {
+                    if (!sheet && med_depth < 3u) {
                         med_depth += 1u;
                         med_ior[med_depth] = eff_ior;
                         med_abs[med_depth] = pt_absorption(s);
                         med_mat[med_depth] = tri.w;
                     }
-                } else if (med_depth > 0u) {
+                } else if (!sheet && med_depth > 0u) {
                     // Remove `exit_idx` and preserve any enclosing/inner entries.
                     for (var si = exit_idx; si < med_depth; si = si + 1u) {
                         med_ior[si] = med_ior[si + 1u];
@@ -2194,6 +2581,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                     }
                     med_depth -= 1u;
                 }
+                absorbs = med_abs[med_depth];
                 // From the surface itself, leaving this triangle behind: an
                 // offset through would step past whatever lies flush against
                 // the far side.
@@ -2212,7 +2600,10 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             dir = normalize(next);
             crossings += 1u;
-            last_pdf = -1.0;
+            glassy = true;
+            if (bare_roughness > PT_FROSTED) {
+                aimed_dir = vec3<f32>(0.0);
+            }
             continue;
         }
         if (bounce == 1u && direct.x < 0.0) {
@@ -2226,7 +2617,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         // the solid, which it leaves by next turn. The rest of the time the
         // surface is shaded without that share of its diffuse lobe, which
         // the walk stands for.
-        let p_below = pt_below_chance(s);
+        let p_below = select(0.0, pt_below_chance(s), PT_SUBSURFACE);
         if (p_below > 0.0) {
             if (pt_random() < p_below) {
                 let share = specular_share(surface_f0(s), clamp(dot(n, v), 1e-4, 1.0), surface_lobe_roughness(s));
@@ -2246,6 +2637,7 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
                 skip = PT_NOWHERE;
                 leaving_below = true;
                 last_pdf = -1.0;
+                widens = max(widens, PT_BLUR);
                 continue;
             }
             throughput /= 1.0 - p_below;
@@ -2255,286 +2647,145 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             s.subsurface = 0.0;
         }
 
-        // Aim at a glowing triangle, or at a lamp: one of the two, its share
-        // made up by dividing by how often it is chosen.
-        let env_share = pt_env_share();
-        let aim_at_glow = pt.emitter_count > 0u;
-        let aim_at_sky = pt.env.z != 0u;
-        if (aim_at_sky) {
-            let l = pt_env_sample();
-            if (dot(l, geometric) > 0.0) {
-                let pdf = env_share * pt_env_pdf(l);
-                if (pdf > 0.0 && pt_trace(start, l, 1e30, true, PT_NOWHERE).t < 0.0) {
-                    let e = pt_environment_aimed(l) / pdf * pt_transmittance(start, l, 1e30);
-                    let weight = pt_power(pdf, pt_bsdf_pdf(s, n, v, l));
-                    let nol_e = max(dot(n, l), 0.0);
-                    if (nol_e > 0.0) {
-                        let ev = brdf_evaluate(s, n, v, l);
-                        let sc = throughput * e * (nol_e * weight);
-                        let dc = sc * ev.diffuse;
-                        let sp = sc * ev.specular;
-                        radiance += dc + sp;
-                        if (first_lobe == 0u) {
-                            diffuse_aov += dc;
-                            specular_aov += sp;
-                        } else if (first_lobe == 1u) {
-                            diffuse_aov += dc + sp;
-                        } else {
-                            specular_aov += dc + sp;
-                        }
-                    }
-                }
-            }
-        }
-        if (aim_at_glow) {
-            // 2-candidate Resampled Importance Sampling (RIS) over emissive
-            // triangles: picks candidates weighted by local solid-angle
-            // contribution (luminance * facing * cos_emit / dist^2) before
-            // casting a single shadow ray, while keeping Veach MIS unbiased.
-            let ris_m = select(1u, 2u, pt.emitter_count > 1u);
-            var w_sum = 0.0;
-            var win_picked = PT_NOWHERE;
-            var win_l = vec3<f32>(0.0);
-            var win_dist2 = 0.0;
-            var win_cos_l = 0.0;
-            var win_le = vec3<f32>(0.0);
-            var win_p_hat = 0.0;
-            for (var c = 0u; c < ris_m; c = c + 1u) {
-                let entry = pt_emitters[pt_pick_emitter(pt_random())];
-                let picked = vec2<u32>(bitcast<u32>(entry.z), bitcast<u32>(entry.x));
-                let et = pt_triangles[picked.y];
-                let ea = pt_world(picked.x, et.x);
-                let eb = pt_world(picked.x, et.y);
-                let ec = pt_world(picked.x, et.z);
-                let r1 = sqrt(pt_random());
-                let r2 = pt_random();
-                let u_res = pt_random();
-                let q = ea * (1.0 - r1) + eb * (r1 * (1.0 - r2)) + ec * (r1 * r2);
-                let face = cross(eb - ea, ec - ea);
-                let to = q - p;
-                let dist2 = dot(to, to);
-                let l = to * inverseSqrt(max(dist2, 1e-12));
-                let cos_l = abs(dot(normalize(face), l));
-                var le = pt_surfaces[et.w * PT_SURFACE + 2u].rgb;
-                // A one-sided panel lights only what its normals face.
-                if (pt_surfaces[et.w * PT_SURFACE + 3u].x != 0.0) {
-                    let front = pt_normal_world(picked.x, pt_normals[et.x].xyz + pt_normals[et.y].xyz + pt_normals[et.z].xyz);
-                    if (dot(front, -l) <= 0.0) {
-                        le = vec3<f32>(0.0);
-                    }
-                }
-                if (any(picked != vec2<u32>(hit.instance, hit.triangle))
-                    && dot(l, geometric) > 0.0
-                    && cos_l > 1e-6
-                    && pt_luminance(le) > 0.0) {
-                    let p_prop = pt_emitter_pdf(le, dist2, cos_l);
-                    let p_hat = pt_luminance(le) * (max(dot(n, l), 0.0) + 0.05 * max(dot(geometric, l), 0.0));
-                    let w_c = select(0.0, p_hat / p_prop, p_prop > 0.0);
-                    w_sum += w_c;
-                    if (w_c > 0.0 && (ris_m == 1u || u_res * w_sum <= w_c)) {
-                        win_picked = picked;
-                        win_l = l;
-                        win_dist2 = dist2;
-                        win_cos_l = cos_l;
-                        win_le = le;
-                        win_p_hat = p_hat;
-                    }
-                }
-            }
-            if (w_sum > 0.0 && win_p_hat > 0.0) {
-                let dist = sqrt(win_dist2);
-                let visible = pt_trace(start, win_l, dist * 0.999, true, win_picked).t < 0.0;
-                if (visible) {
-                    let inv_pdf = (w_sum / f32(ris_m)) / win_p_hat;
-                    let pdf_mis = pt_emitter_pdf(win_le, win_dist2, win_cos_l);
-                    let e = win_le * inv_pdf * pt_transmittance(start, win_l, dist);
-                    let weight = pt_power(pdf_mis, pt_bsdf_pdf(s, n, v, win_l));
-                    let nol_g = max(dot(n, win_l), 0.0);
-                    if (nol_g > 0.0) {
-                        let ev = brdf_evaluate(s, n, v, win_l);
-                        let sc = throughput * e * (nol_g * weight);
-                        let dc = sc * ev.diffuse;
-                        let sp = sc * ev.specular;
-                        radiance += dc + sp;
-                        if (first_lobe == 0u) {
-                            diffuse_aov += dc;
-                            specular_aov += sp;
-                        } else if (first_lobe == 1u) {
-                            diffuse_aov += dc + sp;
-                        } else {
-                            specular_aov += dc + sp;
-                        }
-                    }
-                }
-            }
-        }
-
-        // The flame, aimed at as a light of its own: without it a floor by a
-        // fire found the glow only when a bounce happened to go into it.
-        if (pt_volumes.info.y > 0u) {
-            let flame = pt_flame_light(p);
-            if (pt_luminance(flame.e) > 0.0 && dot(flame.l, geometric) > 0.0) {
-                if (pt_trace(start, flame.l, flame.reach * 0.999, true, PT_NOWHERE).t < 0.0) {
-                    let through = pt_transmittance(start, flame.l, flame.reach);
-                    let nol_f = max(dot(n, flame.l), 0.0);
-                    if (nol_f > 0.0) {
-                        let ev = brdf_evaluate(s, n, v, flame.l);
-                        let sc = throughput * flame.e * (through * nol_f);
-                        let dc = sc * ev.diffuse;
-                        let sp = sc * ev.specular;
-                        radiance += dc + sp;
-                        if (first_lobe == 0u) {
-                            diffuse_aov += dc;
-                            specular_aov += sp;
-                        } else if (first_lobe == 1u) {
-                            diffuse_aov += dc + sp;
-                        } else {
-                            specular_aov += dc + sp;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4-candidate BRDF-aware Lamp RIS + Temporal ReSTIR-DI + MNEE Refractive Caustics.
-        if (pt.light_count > 0u) {
-            let at = p - pt.eye.xyz;
-            let lamp_share = pt_lamp_share();
-            let ris_k = min(pt.light_count, 4u);
-            var win_k = 0u;
-            var win_p = 1.0;
-            var win_p_hat = 0.0;
-            var r_w_sum = 0.0;
-            var r_m = 0u;
-            for (var ci = 0u; ci < ris_k; ci = ci + 1u) {
-                let cand = pt_pick_lamp(at, geometric, pt_random());
-                let u_pick = pt_random();
-                let cl = lights[cand.k];
-                r_m += 1u;
-                if ((cl.flags & FLAG_GEOMETRY) != 0u) {
+        // What there is to aim at, all of it at every surface and each its own
+        // way: the environment's bright part, a glowing triangle, a flame, a
+        // sun, a lamp. One loop, so that there is one shadow ray and one look
+        // at the BRDF in the shader for all of them.
+        let q = pt_seen(s, n, v);
+        // The last surface of a path that has bounced all it may: no bounce
+        // follows to find a light the other way, so aiming counts whole.
+        let last = bounce > pt.max_bounces;
+        for (var way = 0u; way < 5u; way = way + 1u) {
+            var aim = vec3<f32>(0.0);
+            var reach = 1e30;
+            // The glowing triangle aimed at, which is not in its own way.
+            var picked = PT_NOWHERE;
+            // The light that arrives, over the chance of having aimed there;
+            // and that chance per solid angle, where a bounce could have
+            // found the same light: zero where none could.
+            var arrives = vec3<f32>(0.0);
+            var chance = 0.0;
+            var flags = FLAG_SHADOW | FLAG_DIFFUSE | FLAG_SPECULAR;
+            // The point of a lamp aimed at, for a caustic to bend toward, or
+            // that it has none: light from one direction.
+            var lamp_point = vec3<f32>(0.0);
+            var parallel = false;
+            if (way == 0u) {
+                if (pt.env.z == 0u) {
                     continue;
                 }
-                let cl_dir = direction_to(cl, at);
-                if (dot(cl_dir, geometric) <= 0.0) {
+                aim = pt_env_sample();
+                chance = pt_env_pdf(aim);
+                if (!(chance > 0.0)) {
                     continue;
                 }
-                let cl_e = illuminance_at(cl, at);
-                let p_hat = pt_luminance(brdf_shade(
-                    s, n, v, cl_dir, cl_e, lights_diffuse(cl), lights_specular(cl),
-                ));
-                let w_c = select(0.0, p_hat / max(cand.p, 1e-8), p_hat > 0.0);
-                r_w_sum += w_c;
-                if (w_c > 0.0 && (ris_k == 1u || u_pick * r_w_sum <= w_c)) {
-                    win_k = cand.k;
-                    win_p = cand.p;
-                    win_p_hat = p_hat;
+                arrives = pt_environment_aimed(aim) / chance;
+            } else if (way == 1u) {
+                if (pt.emitter_count == 0u) {
+                    continue;
                 }
-            }
-            // Temporal ReSTIR-DI reuse on primary bounce when camera moves or settles.
-            if (bounce == 1u && pt.light_count > 1u && pt.reproject.x != 0u) {
-                let qi = pt_reproject_pixel(first_at, first_normal);
-                if (qi >= 0) {
-                    let prev_base = pt.size.x * pt.size.y * 2u + u32(qi) * PT_AUX_STRIDE;
-                    let packed = bitcast<u32>(pt_prev[prev_base + 4u].w);
-                    let pk = packed & 0xffffu;
-                    let pm = min((packed >> 16u) & 0xffffu, 20u);
-                    let pw = pt_prev[prev_base + 5u].w;
-                    if (pm > 0u && pw > 0.0 && pk < pt.light_count) {
-                        let pl = lights[pk];
-                        if ((pl.flags & FLAG_GEOMETRY) == 0u) {
-                            let pl_dir = direction_to(pl, at);
-                            if (dot(pl_dir, geometric) > 0.0) {
-                                let pl_e = illuminance_at(pl, at);
-                                let p_hat_prev = pt_luminance(brdf_shade(
-                                    s, n, v, pl_dir, pl_e, lights_diffuse(pl), lights_specular(pl),
-                                ));
-                                let w_prev = p_hat_prev * pw * f32(pm);
-                                r_w_sum += w_prev;
-                                r_m += pm;
-                                if (w_prev > 0.0 && pt_random() * r_w_sum <= w_prev) {
-                                    win_k = pk;
-                                    win_p = pt_lamp_pick_prob(pk, at, geometric);
-                                    win_p_hat = p_hat_prev;
-                                }
-                            }
-                        }
+                let glow_at = pt_aim_at_glow(p, n, geometric, vec2<u32>(hit.instance, hit.triangle));
+                aim = glow_at.l;
+                reach = glow_at.reach * 0.999;
+                picked = glow_at.picked;
+                arrives = glow_at.e;
+                chance = glow_at.chance;
+                flags = glow_at.flags;
+            } else if (way == 2u) {
+                // The flame, aimed at as a light of its own: without it a
+                // floor by a fire found the glow only when a bounce happened
+                // to go into it.
+                if (!PT_SMOKE || pt_volumes.info.y == 0u) {
+                    continue;
+                }
+                let flame = pt_flame_light(p);
+                aim = flame.l;
+                reach = flame.reach * 0.999;
+                arrives = flame.e;
+            } else {
+                let at = p - pt.eye.xyz;
+                var choice: PtLampChoice;
+                if (way == 3u) {
+                    if (pt.suns.x == PT_NONE) {
+                        continue;
                     }
+                    choice = pt_pick_sun(geometric, pt_random());
+                } else {
+                    if (pt.light_count == 0u) {
+                        continue;
+                    }
+                    choice = pt_pick_lamp(at, q.brdf, geometric, pt_random());
                 }
-            }
-            let r_final_w = select(
-                0.0,
-                r_w_sum / max(f32(r_m) * win_p_hat, 1e-8),
-                r_w_sum > 0.0 && win_p_hat > 0.0 && r_m > 0u,
-            );
-            if (bounce == 1u && r_final_w > 0.0) {
-                res_lamp = win_k;
-                res_m = min(r_m, 20u);
-                res_w = r_final_w;
-            }
-            let light = lights[win_k];
-            let as_geometry = (light.flags & FLAG_GEOMETRY) != 0u;
-            let to_light = direction_to(light, at);
-            let inv_lamp_pdf = select(r_final_w / lamp_share, 1.0 / (win_p * lamp_share), ris_k == 1u && r_m <= 1u);
-            let e = illuminance_at(light, at) * inv_lamp_pdf;
-            if (!as_geometry && dot(to_light, geometric) > 0.0 && pt_luminance(e) > 0.0) {
-                var aim = to_light;
-                var reach = 1e30;
-                var sun_mis = 1.0;
+                if (choice.k == PT_NONE || !(choice.p > 0.0)) {
+                    continue;
+                }
+                let light = pt_light(choice.k);
+                flags = light.flags;
+                arrives = illuminance_at(light, at) / choice.p;
+                // Not at its middle: at a point on the disc it shows, which
+                // is what makes a shadow soft.
+                let to_light = direction_to(light, at);
                 let around = pt_orthonormal(to_light);
-                let is_parallel = light.falloff == FALLOFF_PARALLEL;
-                var light_world = pt.eye.xyz + light.position.xyz;
-                if (is_parallel) {
+                let on_disc = pt_random2();
+                parallel = light.falloff == FALLOFF_PARALLEL;
+                if (parallel) {
+                    aim = to_light;
                     let spread = light.direction.w;
                     if (spread > 0.0) {
-                        let cos_s = cos(spread);
-                        let cos_t = 1.0 - pt_random() * (1.0 - cos_s);
-                        let sin_t = sqrt(max(1.0 - cos_t * cos_t, 0.0));
-                        let a = 6.2831853 * pt_random();
-                        aim = around * vec3<f32>(sin_t * cos(a), sin_t * sin(a), cos_t);
-                        if (spread > 1e-4) {
-                            let omega = max(2.0 * PI * (1.0 - cos_s), 1e-7);
-                            let p_sun = win_p * lamp_share / omega;
-                            sun_mis = pt_power(p_sun, pt_bsdf_pdf(s, n, v, aim));
+                        let versine = pt_versine(spread);
+                        aim = around * pt_on_sun(versine, on_disc);
+                        if (way == 3u && spread > 1e-4) {
+                            chance = choice.p / max(2.0 * PI * versine, 1e-7);
                         }
                     }
                 } else {
-                    let r = sqrt(pt_random()) * light.position.w;
-                    let a = 6.2831853 * pt_random();
+                    let r = sqrt(on_disc.x) * light.position.w;
+                    let a = 6.2831853 * on_disc.y;
                     let point = light.position.xyz + around * vec3<f32>(r * cos(a), r * sin(a), 0.0);
-                    light_world = pt.eye.xyz + point;
                     let offset = point - at;
-                    reach = length(offset) * 0.999;
-                    aim = offset / max(length(offset), 1e-6);
-                }
-                let shade_dir = select(to_light, aim, dot(aim, geometric) > 0.0);
-                let lit = !casts_shadow(light) || pt_trace(start, aim, reach, true, PT_NOWHERE).t < 0.0;
-                let nol_l = max(dot(n, shade_dir), 0.0);
-                if (nol_l > 0.0) {
-                    var vis = vec3<f32>(0.0);
-                    if (lit) {
-                        let through = select(1.0, pt_transmittance(start, aim, reach), casts_shadow(light));
-                        vis = vec3<f32>(through * sun_mis);
-                    } else if (bounce <= 2u && s.roughness >= 0.15) {
-                        // Shadow ray blocked: try MNEE refractive caustic solver through glass occluders.
-                        vis = pt_mnee_caustic(start, aim, reach, light_world, is_parallel, hero_ch) * sun_mis;
-                    }
-                    if (pt_luminance(vis) > 0.0) {
-                        let ev = brdf_evaluate(s, n, v, shade_dir);
-                        let sc = throughput * e * vis * nol_l;
-                        let dc = select(vec3<f32>(0.0), sc * ev.diffuse, lights_diffuse(light));
-                        let sp = select(vec3<f32>(0.0), sc * ev.specular, lights_specular(light));
-                        radiance += dc + sp;
-                        if (first_lobe == 0u) {
-                            diffuse_aov += dc;
-                            specular_aov += sp;
-                        } else if (first_lobe == 1u) {
-                            diffuse_aov += dc + sp;
-                        } else {
-                            specular_aov += dc + sp;
-                        }
-                    }
+                    let far = max(length(offset), 1e-6);
+                    aim = offset / far;
+                    reach = far * 0.999;
+                    lamp_point = pt.eye.xyz + point;
                 }
             }
+            let nol = dot(n, aim);
+            if (nol <= 0.0 || dot(aim, geometric) <= 0.0 || !(pt_luminance(arrives) > 0.0)) {
+                continue;
+            }
+            // How much of it gets here.
+            var through = vec3<f32>(1.0);
+            if ((flags & FLAG_SHADOW) != 0u) {
+                through = pt_shines(start, aim, reach, picked, way < 2u);
+                if (any(through > vec3<f32>(0.0))) {
+                    through *= pt_transmittance(start, aim, reach);
+                } else if (PT_CAUSTICS && way >= 3u && bounce <= 2u && s.roughness >= 0.15) {
+                    // Something is in the way: glass may still bend it here.
+                    through = pt_mnee_caustic(start, aim, reach, lamp_point, parallel, hero_ch);
+                } else {
+                    continue;
+                }
+            }
+            let f = pt_toward(q, aim);
+            var weight = 1.0;
+            if (chance > 0.0 && !last) {
+                weight = pt_power(chance, f.chance);
+            }
+            let sc = throughput * arrives * through * (nol * weight);
+            let dc = select(vec3<f32>(0.0), sc * f.diffuse, (flags & FLAG_DIFFUSE) != 0u);
+            let sp = select(vec3<f32>(0.0), sc * f.specular, (flags & FLAG_SPECULAR) != 0u);
+            radiance += dc + sp;
+            if (first_lobe == 0u) {
+                diffuse_aov += dc;
+                specular_aov += sp;
+            } else if (first_lobe == 1u) {
+                diffuse_aov += dc + sp;
+            } else {
+                specular_aov += dc + sp;
+            }
+        }
+        if (last) {
+            break;
         }
 
         // The next direction: from one of the lobes — the varnish, the
@@ -2543,28 +2794,28 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         // going there. The same BRDF the lamps are shaded with, so the light
         // that comes by bounces is coupled, compensated and layered exactly
         // as the light that comes straight is.
-        let lobes = pt_lobes(s, n, v);
-        let frame = pt_orthonormal(n);
         var next = vec3<f32>(0.0);
         let lobe = pt_random();
-        let chose_spec = lobe < lobes.x + lobes.y;
+        let chose_spec = lobe < q.lobes.x + q.lobes.y;
         if (chose_spec) {
             // Bounded VNDF GGX: a visible half vector from the distribution —
             // the varnish's or the surface's — and the mirror of the view.
-            let st = stretch(s, n, surface_alpha(s));
-            if (lobe < lobes.x) {
-                next = reflect(-v, pt_ggx_half(frame, v, pt_coat_alpha(s)));
-            } else if (st.on) {
-                next = reflect(-v, pt_ggx_half_stretched(st, n, v));
-            } else {
-                next = reflect(-v, pt_ggx_half(frame, v, surface_alpha(s)));
+            var alpha = vec2<f32>(q.brdf.alpha);
+            var frame = q.frame;
+            if (lobe < q.lobes.x) {
+                alpha = vec2<f32>(q.brdf.coat_alpha);
+            } else if (q.brdf.stretch.on) {
+                alpha = vec2<f32>(q.brdf.stretch.at, q.brdf.stretch.ab);
+                frame = mat3x3<f32>(q.brdf.stretch.along, q.brdf.stretch.across, n);
             }
+            let v_local = vec3<f32>(dot(frame[0], v), dot(frame[1], v), max(dot(n, v), 1e-4));
+            next = reflect(-v, normalize(frame * pt_vndf_local(v_local, alpha.x, alpha.y, true)));
         } else {
-            let r1 = pt_random();
-            let r2 = pt_random();
+            let r12 = pt_random2();
+            let r1 = r12.x;
             let r = sqrt(r1);
-            let phi = 6.2831853 * r2;
-            next = frame * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - r1, 0.0)));
+            let phi = 6.2831853 * r12.y;
+            next = q.frame * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(1.0 - r1, 0.0)));
         }
         if (first_lobe == 0u) {
             first_lobe = select(1u, 2u, chose_spec);
@@ -2574,28 +2825,47 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         if (nol <= 0.0 || dot(next, geometric) <= 0.0) {
             break;
         }
-        let pdf = pt_bsdf_pdf(s, n, v, next);
-        if (!(pdf > 0.0)) {
+        let f = pt_toward(q, next);
+        if (!(f.chance > 0.0)) {
             break;
         }
-        let f = brdf_evaluate(s, n, v, next);
-        throughput *= (f.diffuse + f.specular) * nol / pdf;
-        last_pdf = pdf;
-        prev_hit_at = p - pt.eye.xyz;
+        throughput *= (f.diffuse + f.specular) * nol / f.chance;
+        diffused = pack4x8unorm(vec4<f32>(f.diffuse / max(f.diffuse + f.specular, vec3<f32>(1e-20)), 0.0));
+        last_pdf = f.chance;
+        narrowest = min(narrowest, f.chance);
+        widens = max(widens, PT_BLUR * inverseSqrt(PI * f.chance));
         prev_hit_geo = geometric;
         // Paths that carry little are ended, the survivors made heavier so the
-        // sum stays right.
-        if (bounce >= 3u) {
-            let keep = clamp(max(max(throughput.r, throughput.g), throughput.b), 0.05, 0.95);
-            if (pt_random() > keep) {
+        // sum stays right. By the root of what they carry and not before the
+        // fourth: ended sooner, a room lit round corners is the noisier by
+        // more than the time it saves.
+        if (bounce >= 4u) {
+            let keep = clamp(sqrt(max(max(throughput.r, throughput.g), throughput.b)), 0.05, 1.0);
+            if (pt_random() >= keep) {
                 break;
             }
             throughput /= keep;
         }
         origin = start;
         dir = normalize(next);
+        flown = 0.0;
+        aimed_dir = dir;
+        glassy = false;
     }
 
+    // A sample that came to no number — a sliver of a triangle with no
+    // normal to it, a chance that rounded to nothing — would stay in the sum
+    // for good, and the pixel black. It counts as one that found no light.
+    if (pt_no_number(radiance)) {
+        radiance = vec3<f32>(0.0);
+        direct = vec3<f32>(0.0);
+        diffuse_aov = vec3<f32>(0.0);
+        specular_aov = vec3<f32>(0.0);
+        emission_aov = vec3<f32>(0.0);
+    }
+    if (pt_no_number(first_normal)) {
+        first_normal = vec3<f32>(0.0);
+    }
     // A rare path that found a small bright light through a mirror would
     // stand out as a single white pixel for hundreds of samples. Capped, at
     // a level only such paths reach.
@@ -2608,44 +2878,53 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
         specular_aov *= s_cap;
         emission_aov *= s_cap;
     }
-    // Fireflies: the light that came by bounces, held to a multiple of what
-    // this pixel averages so far. A rare path into a small bright light is
-    // real light, but one sample of it is hundreds of times the mean and
-    // stands as a white speck for hundreds of samples more; held here it
-    // adds its share without the speck. Not before eight samples, when the
-    // mean is not yet a measure, and never the direct light.
+    // Fireflies. A rare path into a small bright light is real light, but one
+    // sample of it is hundreds of times what the pixel gets otherwise, and
+    // stands as a white speck until hundreds more are in. So no one path that
+    // came by bounces brings the pixel up by more than white is, nor by more
+    // than all it has; the direct light is never held.
+    //
+    // Both grow with the samples, so what is held back comes to nothing as
+    // they come in. A multiple of the pixel's mean, which does not grow, is
+    // what a wall lit by a patch of sun across the room lost its light by:
+    // the longer it was traced, the darker it was.
     if (direct.x < 0.0) {
         direct = radiance;
     }
+    // What the pixel has so far: read here, and not kept from the start for
+    // the whole of the path.
+    var before = vec4<f32>(0.0);
+    var before_stats = vec4<f32>(0.0);
+    if (pt.sample > 1u) {
+        before = pt_sum[pixel * 2u];
+        before_stats = pt_sum[pixel * 2u + 1u];
+    }
     let came_by_bounces = max(radiance - direct, vec3<f32>(0.0));
-    if (before.w >= 8.0) {
-        let most = 16.0 * max(pt_luminance(before.rgb) / before.w, 1e-6);
-        let li = pt_luminance(came_by_bounces);
-        if (li > most) {
-            let clamped = direct + came_by_bounces * (most / li);
-            let ratio = clamp(pt_luminance(clamped) / max(pt_luminance(radiance), 1e-6), 0.0, 1.0);
-            radiance = clamped;
-            diffuse_aov *= ratio;
-            specular_aov *= ratio;
-            emission_aov *= ratio;
-        }
+    let most = max(pt_luminance(before.rgb), pt.lens.z * max(before.w, 32.0));
+    let li = pt_luminance(came_by_bounces);
+    if (li > most) {
+        let clamped = direct + came_by_bounces * (most / li);
+        let ratio = clamp(pt_luminance(clamped) / max(pt_luminance(radiance), 1e-6), 0.0, 1.0);
+        radiance = clamped;
+        diffuse_aov *= ratio;
+        specular_aov *= ratio;
+        emission_aov *= ratio;
     }
     let rl = pt_luminance(radiance);
     let sample = vec4<f32>(radiance, 1.0);
     let stats = vec4<f32>(first_albedo, rl * rl);
     // The first hit, for the next view to find this pixel by, and primary-hit
-    // coverage alpha + accumulated shading normal + Multi-AOVs + ReSTIR reservoir
-    // into `pt_aux` (stride `PT_AUX_STRIDE = 6u`).
-    let hit_alpha = select(select(0.0, 1.0, met_surface), coverage_alpha, coverage_alpha >= 0.0);
+    // coverage alpha + accumulated shading normal + Multi-AOVs into `pt_aux`
+    // (stride `PT_AUX_STRIDE = 6u`).
     let abase = pixel * PT_AUX_STRIDE;
-    let res_packed = bitcast<f32>((res_lamp & 0xffffu) | ((res_m & 0xffffu) << 16u));
+    let hit_alpha = select(select(0.0, 1.0, met_surface), coverage_alpha, coverage_alpha >= 0.0);
     if (pt.sample <= 1u) {
         pt_aux[abase] = first_at;
         pt_aux[abase + 1u] = vec4<f32>(first_normal, hit_alpha);
         pt_aux[abase + 2u] = pt_carried(first_at, first_normal);
         pt_aux[abase + 3u] = vec4<f32>(diffuse_aov, f32(first_mat_id));
-        pt_aux[abase + 4u] = vec4<f32>(specular_aov, res_packed);
-        pt_aux[abase + 5u] = vec4<f32>(emission_aov, res_w);
+        pt_aux[abase + 4u] = vec4<f32>(specular_aov, f32(first_mesh));
+        pt_aux[abase + 5u] = vec4<f32>(emission_aov, 0.0);
         pt_sum[pixel * 2u] = sample;
         pt_sum[pixel * 2u + 1u] = stats;
     } else {
@@ -2657,10 +2936,11 @@ fn pt_main(@builtin(global_invocation_id) id: vec3<u32>) {
             pt_aux[abase] = first_at;
         }
         let mat_out = select(prev_diff.w, f32(first_mat_id), first_mat_id > 0u);
+        let mesh_out = select(prev_spec.w, f32(first_mesh), first_mesh > 0u);
         pt_aux[abase + 1u] = vec4<f32>(prev_aux1.xyz + first_normal, prev_aux1.w + hit_alpha);
         pt_aux[abase + 3u] = vec4<f32>(prev_diff.rgb + diffuse_aov, mat_out);
-        pt_aux[abase + 4u] = vec4<f32>(prev_spec.rgb + specular_aov, res_packed);
-        pt_aux[abase + 5u] = vec4<f32>(prev_emit.rgb + emission_aov, res_w);
+        pt_aux[abase + 4u] = vec4<f32>(prev_spec.rgb + specular_aov, mesh_out);
+        pt_aux[abase + 5u] = vec4<f32>(prev_emit.rgb + emission_aov, 0.0);
         pt_sum[pixel * 2u] = before + sample;
         pt_sum[pixel * 2u + 1u] = before_stats + stats;
     }

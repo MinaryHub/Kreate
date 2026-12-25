@@ -182,7 +182,8 @@ impl Document {
                                 variable: v.name.clone(),
                             })?
                     } else {
-                        crate::animation::read_object(&source.transform, &v.property)
+                        source
+                            .channel(&v.property)
                             .and_then(|x| (v.index < 3).then(|| x[v.index as usize]))
                             .ok_or_else(|| DriverError::BadProperty {
                                 variable: v.name.clone(),
@@ -257,7 +258,8 @@ impl Document {
                 let up = if y.z.abs() > 0.99 { DVec3::Y } else { DVec3::Z };
                 let x = y.cross(up).normalize_or(DVec3::X);
                 let z = x.cross(y);
-                kreate_math::DQuat::from_mat3(&kreate_math::DMat3::from_cols(x, y, z))
+                let along = kreate_math::DMat3::from_cols(x, y, z);
+                kreate_math::DQuat::from_mat3(&along) * path.front.to_y()
             });
             let Some(o) = self.object_untouched_mut(id) else {
                 continue;
@@ -270,6 +272,7 @@ impl Document {
             if let Some(q) = rotation {
                 if q.dot(o.transform.rotation).abs() < 1.0 - 1e-12 {
                     o.transform.rotation = q;
+                    o.keep_angles();
                     changed = true;
                 }
             }
@@ -321,15 +324,18 @@ impl Document {
                     "location" => o.transform.translation[index] = value,
                     "scale" => o.transform.scale[index] = value,
                     "rotation_euler" => {
-                        let mut e = crate::animation::to_euler(o.transform.rotation);
+                        // The other two angles as they were said, and not as
+                        // the turn reads back: past a quarter turn about Y
+                        // those are another two, and it went back again.
+                        let mut e = o.angles();
                         e[index] = value;
                         let q = crate::animation::from_euler(e);
-                        // Compared as rotations: the angles come back wrapped
-                        // into ±π, so comparing them would call every driven
-                        // spin past half a turn a change, every run.
+                        // Compared as rotations: a whole turn on is a new
+                        // angle and nothing that shows.
                         if q.dot(o.transform.rotation).abs() < 1.0 - 1e-15 {
                             o.transform.rotation = q;
                         }
+                        o.euler = e;
                     }
                     _ => {}
                 }

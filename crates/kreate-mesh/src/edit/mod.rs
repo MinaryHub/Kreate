@@ -12,6 +12,7 @@ pub mod bevel;
 pub mod bridge;
 pub mod delete;
 pub mod extrude;
+pub mod faces;
 pub mod fill;
 pub mod inset;
 pub mod join;
@@ -42,6 +43,7 @@ pub use extrude::{
     extrude_edges_and_verts, extrude_faces, extrude_selected_faces,
     extrude_selected_faces_along_normals, Extrusion, WireExtrusion,
 };
+pub use faces::{join_triangles, poke_faces, triangulate_faces};
 pub use fill::{fill, fill_selected, grid_fill, the_only_border, Fill, FillError};
 pub use inset::{inset_individual, inset_region, inset_selected, Inset};
 pub use join::{join, separate_selected, Part, Report as JoinReport};

@@ -7,6 +7,7 @@
 //! is not something a replay can know: a script that says "key at frame 12"
 //! has to mean frame 12 whatever the clock says when it runs.
 
+use kreate_math::DVec3;
 use kreate_ops_derive::OpParams;
 use kreate_scene::animation::{self, Action, Interpolation};
 use kreate_scene::{DocMut, Document};
@@ -53,6 +54,10 @@ pub struct InsertKeyframeParams {
     /// What to key.
     #[param(variants("loc_rot_scale", "location", "rotation", "scale"))]
     pub what: u32,
+    /// Bones of the active armature to key in place of the objects, in any
+    /// mode: their names with commas between them, "Arm*" for all that begin
+    /// so, "*" for every one.
+    pub bones: String,
 }
 
 impl Default for InsertKeyframeParams {
@@ -60,6 +65,7 @@ impl Default for InsertKeyframeParams {
         Self {
             frame: 1.0,
             what: 0,
+            bones: String::new(),
         }
     }
 }
@@ -92,7 +98,8 @@ impl Operator for InsertKeyframe {
         // In pose mode `I` keys the selected bones, as Blender's does — the
         // same key and the same keying sets, with a bone's rotation its
         // quaternion.
-        if posing(ctx) {
+        let named = params.bones.trim();
+        if posing(ctx) || !named.is_empty() {
             let properties = BONE_KEYING_SETS
                 .get(params.what as usize)
                 .copied()
@@ -100,7 +107,13 @@ impl Operator for InsertKeyframe {
             let Some(object) = crate::ops::pose::posed_object(doc.document()) else {
                 return Ok(OpResult::Cancelled);
             };
-            let bones = selected_bones(doc.document(), object);
+            let bones = match named {
+                "" => selected_bones(doc.document(), object),
+                named => bones_named(doc.document(), object, named)?,
+            };
+            if bones.is_empty() {
+                crate::report::say("no bone is selected: bones=\"*\" keys every one");
+            }
             let keyed = key_bones(doc.document_mut(), object, &bones, params.frame, properties);
             return Ok(if keyed {
                 OpResult::Finished
@@ -147,6 +160,54 @@ pub fn selected_bones(doc: &Document, object: kreate_scene::ObjectId) -> Vec<Str
         .collect()
 }
 
+/// The bones of the posed armature that `named` names, each once, in bone
+/// order.
+pub(super) fn bones_named(
+    doc: &Document,
+    object: kreate_scene::ObjectId,
+    named: &str,
+) -> Result<Vec<String>, OpError> {
+    let Some((_, armature)) = doc.armature_of(object) else {
+        return Ok(Vec::new());
+    };
+    let mut wanted = vec![false; armature.bones.len()];
+    for name in named.split([',', '\n']).map(str::trim) {
+        if name.is_empty() {
+            continue;
+        }
+        if name.contains(['*', '?']) {
+            let mut any = false;
+            for (bone, wanted) in armature.bones.iter().zip(&mut wanted) {
+                if crate::script::fits(name, &bone.name) {
+                    (*wanted, any) = (true, true);
+                }
+            }
+            if any {
+                continue;
+            }
+        }
+        wanted[super::bone_asked(armature, name)?] = true;
+    }
+    let all = armature.bones.iter().zip(wanted);
+    let all = all.filter(|(_, wanted)| *wanted);
+    Ok(all.map(|(bone, _)| bone.name.clone()).collect())
+}
+
+/// The action `object` plays, made and named after it if it has none.
+pub(super) fn object_action(
+    d: &mut Document,
+    object: kreate_scene::ObjectId,
+) -> Option<kreate_scene::ActionId> {
+    let o = d.object(object)?;
+    if let Some(there) = o.action.filter(|a| d.action(*a).is_some()) {
+        return Some(there);
+    }
+    let made = Action::new(format!("{}Action", o.name));
+    let made = d.add_action(made);
+    d.object_mut(object)?.action = Some(made);
+    Some(made)
+}
+
 /// Keys `properties` of each of `bones` of `object`'s pose at `frame`, on the
 /// object's action — made, named after it, if it has none.
 ///
@@ -168,17 +229,8 @@ pub fn key_bones(
         return false;
     }
     let pose = o.pose.clone();
-    let action = match o.action.filter(|a| d.action(*a).is_some()) {
-        Some(action) => action,
-        None => {
-            let action = d.add_action(Action::new(format!("{}Action", o.name)));
-            if let Some(o) = d.object_mut(object) {
-                o.action = Some(action);
-            }
-            action
-        }
-    };
-    let Some(action) = d.action_mut(action) else {
+    let action = object_action(d, object);
+    let Some(action) = action.and_then(|a| d.action_mut(a)) else {
         return false;
     };
     for bone in bones {
@@ -236,23 +288,13 @@ pub fn key_objects(
         let Some(object) = d.object(*id) else {
             continue;
         };
-        let transform = object.transform;
-        let action = match object.action.filter(|a| d.action(*a).is_some()) {
-            Some(action) => action,
-            None => {
-                let name = format!("{}Action", object.name);
-                let action = d.add_action(Action::new(name));
-                if let Some(o) = d.object_mut(*id) {
-                    o.action = Some(action);
-                }
-                action
-            }
-        };
-        let Some(action) = d.action_mut(action) else {
+        let is: Vec<Option<DVec3>> = properties.iter().map(|p| object.channel(p)).collect();
+        let action = object_action(d, *id);
+        let Some(action) = action.and_then(|a| d.action_mut(a)) else {
             continue;
         };
-        for property in properties {
-            let Some(value) = animation::read_object(&transform, property) else {
+        for (property, value) in properties.iter().zip(is) {
+            let Some(value) = value else {
                 continue;
             };
             for index in 0..3u8 {
@@ -427,7 +469,13 @@ fn escape(property: &str) -> String {
         .replace('/', "%2F")
 }
 
-fn unescape(property: &str) -> String {
+/// An object's name as the first part of a target, `Door/rotation/z`: with
+/// nothing in it that would end it.
+pub fn target_name(name: &str) -> String {
+    name.replace('%', "%25").replace('/', "%2F")
+}
+
+pub(super) fn unescape(property: &str) -> String {
     property
         .replace("%2F", "/")
         .replace("%20", " ")
@@ -958,7 +1006,8 @@ pub struct NlaStripParams {
     #[param(variants("nothing", "hold_forward", "hold"))]
     pub extend: u32,
     pub mute: bool,
-    /// How its values meet what is under it.
+    /// How its values meet what is under it: in its place, or laid on it. A
+    /// sway that is to go along with a walk is added.
     #[param(variants("replace", "add", "subtract", "multiply"))]
     pub blend: u32,
     /// Frames to ramp influence in from the strip's start.
@@ -1019,6 +1068,7 @@ impl Operator for NlaStripSet {
             .and_then(|id| doc.object(id))
             .is_some_and(|o| !o.nla.is_empty())
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1151,19 +1201,8 @@ fn property_action(
     match kind {
         // The active object's own transform: a diamond in the Object tab.
         kreate_scene::DatablockKind::Object => {
-            let o = d.object(object)?;
-            let value = animation::read_object(&o.transform, property)?
-                .to_array()
-                .to_vec();
-            let action = match o.action.filter(|a| d.action(*a).is_some()) {
-                Some(a) => a,
-                None => {
-                    let a = d.add_action(Action::new(format!("{}Action", o.name)));
-                    d.object_mut(object)?.action = Some(a);
-                    a
-                }
-            };
-            Some((action, value))
+            let value = d.object(object)?.channel(property)?.to_array().to_vec();
+            Some((object_action(d, object)?, value))
         }
         kreate_scene::DatablockKind::Material => {
             let id = d.material_id_at(object, slot as usize)?;
@@ -1265,16 +1304,8 @@ impl Operator for KeyProperty {
                 else {
                     return Ok(OpResult::Cancelled);
                 };
-                let o = d.object(object).expect("active");
-                let action = match o.action.filter(|a| d.action(*a).is_some()) {
-                    Some(a) => a,
-                    None => {
-                        let a = d.add_action(Action::new(format!("{}Action", o.name)));
-                        d.object_mut(object).expect("active").action = Some(a);
-                        a
-                    }
-                };
-                let Some(action) = d.action_mut(action) else {
+                let action = object_action(d, object);
+                let Some(action) = action.and_then(|a| d.action_mut(a)) else {
                     return Ok(OpResult::Cancelled);
                 };
                 action.curve_mut(&params.property, 0).insert(
@@ -1407,11 +1438,32 @@ pub fn curve_target(action_uid: u64, property: &str, index: u8) -> String {
 }
 
 pub(crate) fn parse_curve(text: &str) -> Option<(u64, String, u8)> {
+    let (uid, property, index) = parse_target(text)?;
+    Some((uid.parse().ok()?, property, index))
+}
+
+/// The same, with whose it is as it is written.
+pub(crate) fn parse_target(text: &str) -> Option<(String, String, u8)> {
     let mut parts = text.split('/');
-    let uid = parts.next()?.parse().ok()?;
+    let whose = unescape(parts.next()?);
     let property = unescape(parts.next()?);
-    let index = parts.next()?.parse().ok()?;
-    Some((uid, property, index))
+    let index = match parts.next() {
+        Some(component) => axis(component)?,
+        // A shape key has one value and no axes.
+        None if property.starts_with("shape:") => 0,
+        None => return None,
+    };
+    Some((whose, property, index))
+}
+
+/// Which component a letter or a number names.
+pub(super) fn axis(text: &str) -> Option<u8> {
+    match text.to_lowercase().as_str() {
+        "x" => Some(0),
+        "y" => Some(1),
+        "z" => Some(2),
+        index => index.parse().ok().filter(|i| *i < 4),
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]

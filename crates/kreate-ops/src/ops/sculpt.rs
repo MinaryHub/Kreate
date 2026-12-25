@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use kreate_math::Vec3;
+use kreate_math::{DMat3, DVec3, Vec3};
 use kreate_mesh::sculpt::{self, Alpha, Brush, Dab, Falloff, MaskAction, Stroke, StrokeCache};
 use kreate_scene::{DocMut, Document};
 
@@ -76,6 +76,7 @@ pub struct StrokeParams {
     ))]
     pub brush: u32,
     /// Where the brush touched: x, y, z and radius per dab, in the mesh's space.
+    #[param(unit = "length")]
     pub dabs: Vec<f64>,
     /// How hard the pen pressed at each dab, 0 to 1. Missing ones are 1.
     pub pressures: Vec<f64>,
@@ -84,6 +85,7 @@ pub struct StrokeParams {
     /// Carve instead of raise; shrink instead of swell.
     pub invert: bool,
     /// For a grab, how far it was dragged, in the mesh's space.
+    #[param(unit = "length")]
     pub grab: [f64; 3],
     /// Mirrored across X.
     pub mirror_x: bool,
@@ -679,9 +681,95 @@ fn fade(t: f64, curve: u32) -> f64 {
     }
 }
 
-/// Each vertex's normal, from the faces round it, weighted by their area.
-fn vertex_normals(mesh: &kreate_mesh::MeshData) -> Vec<Vec3> {
-    let p = mesh.positions();
+/// The active mesh as it stands in the scene: its vertices in the world's
+/// directions and metres, measured from the object's origin, so that nothing
+/// is lost of a small thing far away.
+///
+/// Shaping by number is said in the scene's coordinates, as is everything an
+/// assistant reads of it: a vertex's place, a bump's, where a picture's
+/// outline and the model's part.
+struct Standing {
+    origin: DVec3,
+    out: DMat3,
+    back: DMat3,
+}
+
+impl Standing {
+    fn of(doc: &Document) -> Result<Self, OpError> {
+        let world = doc.selection.active.map(|id| doc.world_transform(id));
+        let world = world.unwrap_or_default();
+        let volume = world.matrix3.determinant();
+        if volume == 0.0 || !volume.is_finite() {
+            return Err(OpError::Failed(
+                "the object is squashed flat: a scale of 0 leaves nothing to shape".into(),
+            ));
+        }
+        Ok(Self {
+            origin: world.translation,
+            out: world.matrix3,
+            back: world.matrix3.inverse(),
+        })
+    }
+
+    /// A place in the world.
+    fn place(&self, at: [f64; 3]) -> Vec3 {
+        (DVec3::from_array(at) - self.origin).as_vec3()
+    }
+
+    /// The same on the other side of the object's own X.
+    fn across(&self, v: Vec3) -> Vec3 {
+        let own = self.back * v.as_dvec3();
+        (self.out * DVec3::new(-own.x, own.y, own.z)).as_vec3()
+    }
+
+    fn vertices(&self, mesh: &kreate_mesh::MeshData) -> Vec<Vec3> {
+        let all = mesh.positions().iter();
+        all.map(|p| (self.out * p.as_dvec3()).as_vec3()).collect()
+    }
+
+    /// Puts the vertices that moved where they went, and leaves the others as
+    /// they are to the last bit.
+    fn put(&self, mesh: &mut kreate_mesh::MeshData, before: &[Vec3], after: &[Vec3]) {
+        let moved = before.iter().zip(after);
+        for (own, (from, to)) in mesh.positions_mut().iter_mut().zip(moved) {
+            if from != to {
+                *own = (self.back * to.as_dvec3()).as_vec3();
+            }
+        }
+    }
+
+    /// Says that nothing lies within `radius` of any of `places`, and where
+    /// the surface is: what to correct the line by.
+    fn missed(&self, vertices: &[Vec3], places: &[Vec3], radius: f32) -> OpError {
+        let mut nearest: Option<(f32, Vec3, Vec3)> = None;
+        for place in places {
+            for v in vertices {
+                let d = v.distance_squared(*place);
+                if nearest.is_none_or(|(least, _, _)| d < least) {
+                    nearest = Some((d, *place, *v));
+                }
+            }
+        }
+        let Some((_, place, vertex)) = nearest else {
+            return OpError::Failed("the mesh has no vertices".into());
+        };
+        let said = |v: Vec3| {
+            let at = v.as_dvec3() + self.origin;
+            let mm = |c: f64| (c * 1000.0).round() / 1000.0 + 0.0;
+            format!("({}, {}, {})", mm(at.x), mm(at.y), mm(at.z))
+        };
+        OpError::Failed(format!(
+            "nothing of the mesh lies within {radius} m of {}: its nearest vertex is at {}, \
+             in the world",
+            said(place),
+            said(vertex)
+        ))
+    }
+}
+
+/// Each vertex's normal, from the faces round it, weighted by their area,
+/// with the vertices at `p`. A mirrored object's faces turn the other way.
+fn vertex_normals(mesh: &kreate_mesh::MeshData, p: &[Vec3], mirrored: bool) -> Vec<Vec3> {
     let mut out = vec![Vec3::ZERO; p.len()];
     for f in 0..mesh.num_faces() {
         let ring = mesh.face_verts(f);
@@ -693,7 +781,8 @@ fn vertex_normals(mesh: &kreate_mesh::MeshData) -> Vec<Vec3> {
             }
         }
     }
-    out.iter().map(|n| n.normalize_or_zero()).collect()
+    let sign = if mirrored { -1.0 } else { 1.0 };
+    out.iter().map(|n| n.normalize_or_zero() * sign).collect()
 }
 
 /// Each vertex's neighbours along the edges.
@@ -714,7 +803,7 @@ fn neighbours(mesh: &kreate_mesh::MeshData) -> Vec<Vec<usize>> {
 pub struct DeformRegionParams {
     #[param(variants("push", "inflate", "move", "scale", "flatten", "smooth"))]
     pub action: u32,
-    /// The region's middle, in the mesh's own coordinates.
+    /// The region's middle, in the world.
     #[param(unit = "length")]
     pub center: [f64; 3],
     #[param(unit = "length", min = 0.0)]
@@ -724,13 +813,14 @@ pub struct DeformRegionParams {
     pub stretch: [f64; 3],
     /// Push and inflate: metres along the normal, out positive. Scale: the
     /// factor. Flatten and smooth: how much, 0 to 1.
+    #[param(unit = "measure")]
     pub amount: f64,
-    /// Move: how far, in the mesh's coordinates.
+    /// Move: how far, in the world.
     #[param(unit = "length")]
     pub offset: [f64; 3],
     #[param(variants("smooth", "linear", "constant", "sharp"))]
     pub falloff: u32,
-    /// The same on the other side of X.
+    /// The same on the other side of the object's own X.
     pub mirror_x: bool,
 }
 
@@ -752,7 +842,8 @@ impl Default for DeformRegionParams {
 /// Shapes a region of the active mesh by number: pushes it out or in by so
 /// many millimetres, swells it, moves it, scales it, flattens or smooths it,
 /// fading to nothing at the region's rim. The sculpt mask holds what it
-/// covers. What an assistant sculpts with, where a brush is a gesture.
+/// covers. Places and lengths are the scene's, however the object stands.
+/// What an assistant sculpts with, where a brush is a gesture.
 pub struct DeformRegion;
 
 impl Operator for DeformRegion {
@@ -785,19 +876,17 @@ impl Operator for DeformRegion {
             params.stretch[1].max(1e-6) as f32,
             params.stretch[2].max(1e-6) as f32,
         );
+        let standing = Standing::of(doc.document())?;
         let mask = sculpt::mask_of(m);
-        let normals = vertex_normals(m);
         let near = neighbours(m);
-        let before = m.positions().to_vec();
+        let before = standing.vertices(m);
+        let normals = vertex_normals(m, &before, standing.out.determinant() < 0.0);
         let mut after = before.clone();
         let centers: Vec<Vec3> = {
-            let c = Vec3::new(
-                params.center[0] as f32,
-                params.center[1] as f32,
-                params.center[2] as f32,
-            );
-            if params.mirror_x && c.x.abs() > 1e-6 {
-                vec![c, Vec3::new(-c.x, c.y, c.z)]
+            let c = standing.place(params.center);
+            let other = standing.across(c);
+            if params.mirror_x && c.distance(other) > 2e-6 {
+                vec![c, other]
             } else {
                 vec![c]
             }
@@ -843,13 +932,9 @@ impl Operator for DeformRegion {
                     }
                 }
                 2 => {
-                    let mut o = Vec3::new(
-                        params.offset[0] as f32,
-                        params.offset[1] as f32,
-                        params.offset[2] as f32,
-                    );
+                    let mut o = DVec3::from_array(params.offset).as_vec3();
                     if mirrored {
-                        o.x = -o.x;
+                        o = standing.across(o);
                     }
                     for &v in &inside {
                         after[v] += o * share[v];
@@ -894,19 +979,20 @@ impl Operator for DeformRegion {
             }
         }
         if touched == 0 {
-            return Err(OpError::Failed("no vertex is inside the region".into()));
+            return Err(standing.missed(&before, &centers, radius));
         }
         let Some(m) = doc.document_mut().mesh_mut(mesh) else {
             return Ok(OpResult::Cancelled);
         };
-        m.positions_mut().copy_from_slice(&after);
+        standing.put(m, &before, &after);
         Ok(OpResult::Finished)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct CreasePathParams {
-    /// The path, three numbers a point, in the mesh's own coordinates.
+    /// The path, three numbers a point, in the world.
+    #[param(unit = "length")]
     pub points: Vec<f64>,
     /// How far either side of the path the crease reaches.
     #[param(unit = "length", min = 0.0)]
@@ -917,6 +1003,7 @@ pub struct CreasePathParams {
     /// How sharp the bottom of the groove is, 0 (round) to 1 (a cut).
     #[param(min = 0.0, max = 1.0)]
     pub sharpness: f64,
+    /// The same on the other side of the object's own X.
     pub mirror_x: bool,
 }
 
@@ -955,13 +1042,9 @@ impl Operator for CreasePath {
         let Some(mesh) = active_mesh(doc.document()) else {
             return Ok(OpResult::Cancelled);
         };
-        let path: Vec<Vec3> = params
-            .points
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|c| Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32))
-            .collect();
+        let standing = Standing::of(doc.document())?;
+        let points = params.points.as_chunks::<3>().0.iter();
+        let path: Vec<Vec3> = points.map(|at| standing.place(*at)).collect();
         if path.is_empty() || params.radius <= 0.0 {
             return Err(OpError::Failed(
                 "a path of points and a radius are needed".into(),
@@ -971,15 +1054,15 @@ impl Operator for CreasePath {
             return Ok(OpResult::Cancelled);
         };
         let mask = sculpt::mask_of(m);
-        let normals = vertex_normals(m);
-        let before = m.positions().to_vec();
+        let before = standing.vertices(m);
+        let normals = vertex_normals(m, &before, standing.out.determinant() < 0.0);
         let mut after = before.clone();
         let radius = params.radius as f32;
         // Sharper means the depth stays near the path and falls off fast.
         let power = 1.0 + params.sharpness.clamp(0.0, 1.0) as f32 * 4.0;
         let mut paths = vec![path.clone()];
         if params.mirror_x {
-            paths.push(path.iter().map(|p| Vec3::new(-p.x, p.y, p.z)).collect());
+            paths.push(path.iter().map(|p| standing.across(*p)).collect());
         }
         let mut touched = 0;
         for path in &paths {
@@ -1009,14 +1092,12 @@ impl Operator for CreasePath {
             }
         }
         if touched == 0 {
-            return Err(OpError::Failed(
-                "the path does not pass near the surface".into(),
-            ));
+            return Err(standing.missed(&before, &paths.concat(), radius));
         }
         let Some(m) = doc.document_mut().mesh_mut(mesh) else {
             return Ok(OpResult::Cancelled);
         };
-        m.positions_mut().copy_from_slice(&after);
+        standing.put(m, &before, &after);
         Ok(OpResult::Finished)
     }
 }
@@ -1086,7 +1167,7 @@ pub struct DisplaceImageParams {
     #[param(min = 0.0)]
     pub tiles_per_metre: f64,
     /// Only round a point, when the radius is above zero: the middle, in the
-    /// mesh's coordinates, and how far, fading to nothing at the rim.
+    /// world, and how far, fading to nothing at the rim.
     #[param(unit = "length")]
     pub center: [f64; 3],
     #[param(unit = "length", min = 0.0)]
@@ -1132,22 +1213,18 @@ impl Operator for DisplaceImage {
         let Some(mesh) = active_mesh(doc.document()) else {
             return Ok(OpResult::Cancelled);
         };
-        let raw: u64 = params
-            .image
-            .trim()
-            .parse()
-            .map_err(|_| OpError::Failed("`image` is an image's uid".into()))?;
         let d = doc.document();
         let image = d
-            .image_by_uid(kreate_scene::Uid::from_raw(raw))
-            .and_then(|i| d.image(i))
-            .ok_or_else(|| OpError::Failed(format!("no image with uid {raw}")))?;
+            .image(super::image_asked(d, &params.image)?)
+            .ok_or_else(|| OpError::Failed("the image is gone".into()))?;
         let Some(m) = d.mesh(mesh) else {
             return Ok(OpResult::Cancelled);
         };
+        let standing = Standing::of(d)?;
         let n = m.num_verts() as usize;
         let mask = sculpt::mask_of(m);
-        let normals = vertex_normals(m);
+        let before = standing.vertices(m);
+        let normals = vertex_normals(m, &before, standing.out.determinant() < 0.0);
         // A vertex's UV: the mean of its corners'.
         let uvs: Option<Vec<glam::Vec2>> = (params.mapping == 0).then(|| {
             let corner = m
@@ -1183,14 +1260,18 @@ impl Operator for DisplaceImage {
                 "the mesh has no UVs: unwrap it, or use mapping=\"box\"".into(),
             ));
         }
-        let center = Vec3::new(
-            params.center[0] as f32,
-            params.center[1] as f32,
-            params.center[2] as f32,
-        );
+        let center = standing.place(params.center);
         let radius = params.radius as f32;
         let scale = params.tiles_per_metre.max(0.0) as f32;
-        let before = m.positions().to_vec();
+        // The picture is laid along the object's own axes, so that it turns
+        // with it, and repeats by the metre however the object is scaled.
+        let axes = [
+            standing.out.x_axis,
+            standing.out.y_axis,
+            standing.out.z_axis,
+        ];
+        let size = DVec3::from_array(axes.map(|a| a.length())).as_vec3() * scale;
+        let axes = axes.map(|a| a.normalize_or_zero().as_vec3());
         let mut after = before.clone();
         let mut touched = 0;
         for v in 0..n {
@@ -1210,8 +1291,9 @@ impl Operator for DisplaceImage {
                 None => {
                     // Three projections, weighted by how squarely the
                     // surface faces each axis.
-                    let p = before[v] * scale;
-                    let w = normals[v].abs().powf(4.0);
+                    let p = m.positions()[v] * size;
+                    let facing = Vec3::from_array(axes.map(|a| a.dot(normals[v])));
+                    let w = facing.abs().powf(4.0);
                     let total = (w.x + w.y + w.z).max(1e-6);
                     (sample(image, p.y, p.z) * w.x
                         + sample(image, p.x, p.z) * w.y
@@ -1224,12 +1306,15 @@ impl Operator for DisplaceImage {
             touched += 1;
         }
         if touched == 0 {
-            return Err(OpError::Failed("no vertex was moved".into()));
+            return Err(match radius > 0.0 {
+                true => standing.missed(&before, &[center], radius),
+                false => OpError::Failed("the sculpt mask holds every vertex".into()),
+            });
         }
         let Some(m) = doc.document_mut().mesh_mut(mesh) else {
             return Ok(OpResult::Cancelled);
         };
-        m.positions_mut().copy_from_slice(&after);
+        standing.put(m, &before, &after);
         Ok(OpResult::Finished)
     }
 }
@@ -1282,6 +1367,58 @@ mod tests {
             (top.z - 1.0).abs() < 1e-5,
             "outside the region, untouched: {top}"
         );
+    }
+
+    /// The numbers are the scene's: where the ball is seen, how large it is
+    /// seen, whichever way it stands.
+    #[test]
+    fn a_region_is_said_in_the_scene_however_the_object_stands() {
+        use kreate_math::DQuat;
+        let (mut d, mesh) = ball();
+        let id = d.selection.active.expect("active");
+        // Half as large, a quarter turn round Z, two metres along Y: the
+        // ball's own +X is the scene's +Y.
+        {
+            let o = d.object_mut(id).expect("object");
+            o.transform.translation = DVec3::new(0.0, 2.0, 0.0);
+            o.transform.rotation = DQuat::from_rotation_z(std::f64::consts::FRAC_PI_2);
+            o.transform.scale = DVec3::splat(0.5);
+        }
+        let before = d.mesh(mesh).expect("mesh").positions().to_vec();
+        let push = DeformRegionParams {
+            center: [0.0, 2.5, 0.0],
+            radius: 0.2,
+            amount: 0.1,
+            mirror_x: true,
+            ..Default::default()
+        };
+        let mut edit = DocMut::new(&mut d);
+        DeformRegion::execute(&push, &mut edit, &Context::default()).expect("ran");
+        let seen = |d: &kreate_scene::Document, to: DVec3| {
+            let world = d.world_transform(id);
+            let all = d.mesh(mesh).expect("mesh").positions().iter();
+            let all = all.map(|p| world.transform_point3(p.as_dvec3()));
+            all.min_by(|a, b| a.distance(to).total_cmp(&b.distance(to)))
+                .expect("one")
+        };
+        let near = seen(&d, DVec3::new(0.0, 2.7, 0.0));
+        assert!((near.y - 2.6).abs() < 0.005, "a tenth further out: {near}");
+        let far = seen(&d, DVec3::new(0.0, 1.3, 0.0));
+        assert!((far.y - 1.4).abs() < 0.005, "and on its other side: {far}");
+        let after = d.mesh(mesh).expect("mesh").positions();
+        let still = before.iter().zip(after).filter(|(a, b)| a == b).count();
+        assert!(still > before.len() / 2, "the rest is left to the last bit");
+
+        // A line that misses says where the surface is.
+        let mut edit = DocMut::new(&mut d);
+        let wide = DeformRegionParams {
+            center: [1.0, 2.0, 0.0],
+            ..push
+        };
+        let said = DeformRegion::execute(&wide, &mut edit, &Context::default());
+        let said = said.expect_err("nothing there").to_string();
+        assert!(said.contains("(1, 2, 0)"), "{said}");
+        assert!(said.contains("nearest vertex is at (0.5, 2, 0)"), "{said}");
     }
 
     #[test]

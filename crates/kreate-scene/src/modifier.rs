@@ -64,6 +64,7 @@ use kreate_mesh::MeshData;
 use kreate_reflect::Uid;
 
 use crate::document::{Document, ObjectId};
+use crate::feature::Feature;
 
 /// Everything an evaluation depends on besides its input geometry.
 ///
@@ -133,6 +134,10 @@ pub enum ModifierKind {
     Shrinkwrap(ShrinkwrapModifier),
     /// Area- and angle-weighted split normals written to `CUSTOM_NORMAL`.
     WeightedNormal(WeightedNormalParams),
+    /// A wall opened for the doors and windows set in it: those that hang
+    /// from the object. Found each time rather than listed, so one moved,
+    /// resized, copied or deleted takes its hole with it.
+    Openings,
     /// A modifier that moves the mesh according to the clock.
     ///
     /// Exists so that the cache's time-keyed path can be driven, and only in a
@@ -169,8 +174,19 @@ impl ModifierKind {
             ModifierKind::Decimate(_) => "decimate",
             ModifierKind::Shrinkwrap(_) => "shrinkwrap",
             ModifierKind::WeightedNormal(_) => "weighted_normal",
+            ModifierKind::Openings => "openings",
             #[cfg(test)]
             ModifierKind::Drift(_) => "drift",
+        }
+    }
+
+    /// The other object it reads: what a boolean cuts with, a path, a target.
+    pub fn reads(&self) -> Option<Uid> {
+        match self {
+            ModifierKind::Boolean(b) => Some(b.operand),
+            ModifierKind::PathArray(p) => Some(p.path),
+            ModifierKind::Shrinkwrap(s) => Some(s.target),
+            _ => None,
         }
     }
 
@@ -195,6 +211,7 @@ impl ModifierKind {
             ModifierKind::Decimate(_) => "modifier-decimate",
             ModifierKind::Shrinkwrap(_) => "modifier-shrinkwrap",
             ModifierKind::WeightedNormal(_) => "modifier-weighted-normal",
+            ModifierKind::Openings => "modifier-openings",
             #[cfg(test)]
             ModifierKind::Drift(_) => "modifier-drift",
         }
@@ -226,7 +243,8 @@ impl ModifierKind {
             | ModifierKind::Screw(_)
             | ModifierKind::Decimate(_)
             | ModifierKind::Shrinkwrap(_)
-            | ModifierKind::WeightedNormal(_) => false,
+            | ModifierKind::WeightedNormal(_)
+            | ModifierKind::Openings => false,
             #[cfg(test)]
             ModifierKind::Drift(_) => true,
         }
@@ -251,6 +269,7 @@ impl ModifierKind {
             ModifierKind::Screw(p) => screw(input, p),
             ModifierKind::Decimate(p) => decimate(input, p),
             ModifierKind::WeightedNormal(p) => weighted_normal(input, p),
+            ModifierKind::Openings => opened(input, operands),
             ModifierKind::Shrinkwrap(m) => match operands.iter().find(|o| o.uid == m.target) {
                 Some(operand) => {
                     let mut target = (*operand.mesh).clone();
@@ -305,6 +324,48 @@ impl ModifierKind {
     }
 }
 
+/// Whether an object is a door or a window, by the line that made it.
+pub fn is_opening(object: &crate::document::Object) -> bool {
+    object
+        .generator
+        .as_deref()
+        .is_some_and(|line| line.contains(".add_door(") || line.contains(".add_window("))
+}
+
+/// `input` with a hole for each door and window among `operands`.
+fn opened(input: &MeshData, operands: &[Operand]) -> MeshData {
+    let mut wall = input.clone();
+    let foot = input
+        .positions()
+        .iter()
+        .map(|p| p.z)
+        .fold(f32::INFINITY, f32::min);
+    for o in operands.iter().filter(|o| o.opening) {
+        let Some((mut lo, mut hi)) = kreate_mesh::arch::opening(&o.mesh) else {
+            continue;
+        };
+        // Through a wall somewhat thicker than the frame, and short of the
+        // one across the room.
+        let past = (hi.y - lo.y) * 0.5 + 0.02;
+        lo.y -= past;
+        hi.y += past;
+        // One that stands on the wall's foot goes through it: two faces in
+        // one plane leave a boolean to guess.
+        let sill = o.to_local.transform_point3(lo.as_dvec3()).z as f32;
+        if (sill - foot).abs() < 0.002 {
+            lo.z -= 0.005;
+        }
+        let mut cutter = kreate_mesh::arch::Pieces::default();
+        cutter.cuboid(lo, hi, 0);
+        let mut cutter = cutter.finish();
+        for p in cutter.positions_mut() {
+            *p = o.to_local.transform_point3(p.as_dvec3()).as_vec3();
+        }
+        wall = boolean_or_input(&wall, &cutter, BooleanOp::Difference);
+    }
+    wall
+}
+
 /// A boolean modifier's settings: the other object, by its identity so a
 /// rename does not break it, and what to do with it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -339,6 +400,8 @@ pub struct Operand {
     pub mesh: Arc<MeshData>,
     pub to_local: kreate_math::DAffine3,
     pub lines: Arc<Vec<[u32; 2]>>,
+    /// A door or a window of the object being evaluated.
+    pub opening: bool,
 }
 
 impl PartialEq for Operand {
@@ -538,11 +601,8 @@ fn operands_of(
     let mut out: Vec<Operand> = Vec::new();
     let to_local = doc.world_transform(id).inverse();
     for m in stack.iter().filter(|m| m.enabled) {
-        let uid = match m.kind {
-            ModifierKind::Boolean(b) => b.operand,
-            ModifierKind::PathArray(p) => p.path,
-            ModifierKind::Shrinkwrap(s) => s.target,
-            _ => continue,
+        let Some(uid) = m.kind.reads() else {
+            continue;
         };
         if out.iter().any(|o| o.uid == uid) {
             continue;
@@ -562,6 +622,7 @@ fn operands_of(
                 mesh: Arc::new(MeshData::from_faces(verts, &[])),
                 to_local: to_local * doc.world_transform(other),
                 lines: Arc::new(lines),
+                opening: false,
             });
             continue;
         }
@@ -580,9 +641,58 @@ fn operands_of(
             mesh,
             to_local: to_local * doc.world_transform(other),
             lines: Arc::new(lines),
+            opening: false,
         });
     }
+    if has_openings(stack) {
+        for (other, o) in doc.objects() {
+            if o.parent != Some(id) || !is_opening(o) {
+                continue;
+            }
+            let Some(mesh) = o.mesh().and_then(|m| doc.mesh_arc(m)) else {
+                continue;
+            };
+            out.push(Operand {
+                uid: o.uid,
+                mesh: mesh.clone(),
+                to_local: to_local * doc.world_transform(other),
+                lines: Arc::default(),
+                opening: true,
+            });
+        }
+    }
     out
+}
+
+/// Whether what `uid` shows comes of `drawing`: made from it, cut by what is,
+/// or standing in what does. Not asked of `host`, the part the drawing is on.
+fn comes_of(doc: &Document, uid: Uid, drawing: Uid, host: Uid) -> bool {
+    let mut seen = vec![host, uid];
+    let mut next = 1;
+    while let Some(uid) = seen.get(next).copied() {
+        next += 1;
+        if uid == drawing {
+            return true;
+        }
+        let Some(o) = doc.object_by_uid(uid).and_then(|id| doc.object(id)) else {
+            continue;
+        };
+        let made = o.features.iter().flat_map(Feature::references);
+        let read = o.modifiers.iter().filter_map(|m| m.kind.reads());
+        let above = o.parent.and_then(|p| doc.object_uid(p));
+        for uid in made.chain(read).chain(above) {
+            if !seen.contains(&uid) {
+                seen.push(uid);
+            }
+        }
+    }
+    false
+}
+
+fn has_openings(stack: &[ModifierInstance]) -> bool {
+    stack
+        .iter()
+        .any(|m| m.enabled && matches!(m.kind, ModifierKind::Openings))
 }
 
 /// Whether any enabled modifier in a stack reads the clock.
@@ -611,7 +721,8 @@ fn is_identity(stack: &[ModifierInstance]) -> bool {
 #[derive(Clone, Debug)]
 struct ShapeEntry {
     object: kreate_reflect::Uid,
-    input: Arc<MeshData>,
+    /// Held for its address: see [`Entry::_input`].
+    _input: Arc<MeshData>,
     keys: Vec<crate::shape::ShapeKey>,
     output: Arc<MeshData>,
     used: u64,
@@ -621,7 +732,8 @@ struct ShapeEntry {
 #[derive(Clone, Debug)]
 struct GeoEntry {
     object: kreate_reflect::Uid,
-    input: Arc<MeshData>,
+    /// Held for its address: see [`Entry::_input`].
+    _input: Arc<MeshData>,
     graph: crate::geonodes::GeoGraph,
     output: Arc<MeshData>,
     used: u64,
@@ -630,7 +742,6 @@ struct GeoEntry {
 /// A body built from its features: what it depended on and what it is.
 #[derive(Clone, Debug)]
 struct BodyEntry {
-    object: kreate_reflect::Uid,
     key: u64,
     output: Arc<MeshData>,
     used: u64,
@@ -642,7 +753,6 @@ struct BodyEntry {
 /// A mesh with its simulation laid on: what it was made from and of.
 #[derive(Clone, Debug)]
 struct SimEntry {
-    object: kreate_reflect::Uid,
     input: Arc<MeshData>,
     /// The bake it read, by address.
     cache: usize,
@@ -672,8 +782,11 @@ struct SkinEntry {
     used: u64,
 }
 
+#[derive(Clone)]
 struct Entry {
-    input: Arc<MeshData>,
+    /// What it was made from: held so that its address, the key this entry is
+    /// found by, stays its own.
+    _input: Arc<MeshData>,
     stack: Vec<ModifierInstance>,
     /// The other objects a boolean read, and where they were: a cutter that
     /// moves is a different result from the same stack.
@@ -692,46 +805,120 @@ struct Entry {
     used: u64,
 }
 
+/// Where a drawing on a part's face was last put, and on what.
+#[derive(Clone)]
+struct SeatEntry {
+    mesh: Arc<MeshData>,
+    at: [f64; 6],
+    used: u64,
+}
+
 /// Filters `operands` down to those referenced by enabled modifiers in `stack`.
 fn operands_for(stack: &[ModifierInstance], operands: &[Operand]) -> Vec<Operand> {
     let mut out: Vec<Operand> = Vec::new();
     for m in stack.iter().filter(|m| m.enabled) {
-        let uid = match m.kind {
-            ModifierKind::Boolean(b) => b.operand,
-            ModifierKind::PathArray(p) => p.path,
-            ModifierKind::Shrinkwrap(s) => s.target,
-            _ => continue,
+        let Some(uid) = m.kind.reads() else {
+            continue;
         };
         if out.iter().any(|o| o.uid == uid) {
             continue;
         }
-        if let Some(op) = operands.iter().find(|o| o.uid == uid) {
+        if let Some(op) = operands.iter().find(|o| o.uid == uid && !o.opening) {
             out.push(op.clone());
         }
+    }
+    if has_openings(stack) {
+        out.extend(operands.iter().filter(|o| o.opening).cloned());
     }
     out
 }
 
+/// Cached results, found by what they were made from: a mesh's address, or an
+/// object's uid.
+///
+/// Every object of the scene is looked up at every evaluation, so one list read
+/// through for each of them costs the square of the scene — in a building of
+/// five thousand parts with a bevel each, longer than a frame. A mesh can be
+/// keyed by its address for the reason it can be compared by it: the entry
+/// holds the mesh, so nothing else can come to live there.
+#[derive(Clone)]
+struct Kept<E>(std::collections::HashMap<u64, Vec<E>>);
+
+impl<E> Default for Kept<E> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+
+impl<E> Kept<E> {
+    fn of(&self, key: u64) -> &[E] {
+        self.0.get(&key).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn of_mut(&mut self, key: u64) -> &mut [E] {
+        self.0
+            .get_mut(&key)
+            .map(Vec::as_mut_slice)
+            .unwrap_or_default()
+    }
+
+    fn push(&mut self, key: u64, entry: E) {
+        self.0.entry(key).or_default().push(entry);
+    }
+
+    /// Keeps, of what was made from `key`, only what `keep` says.
+    fn retain_of(&mut self, key: u64, keep: impl FnMut(&E) -> bool) {
+        if let Some(list) = self.0.get_mut(&key) {
+            list.retain(keep);
+        }
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&E) -> bool) {
+        self.0.retain(|_, list| {
+            list.retain(&mut keep);
+            !list.is_empty()
+        });
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &E> {
+        self.0.values().flatten()
+    }
+
+    fn len(&self) -> usize {
+        self.0.values().map(Vec::len).sum()
+    }
+}
+
+/// The key of what is made from `mesh`.
+fn at(mesh: &Arc<MeshData>) -> u64 {
+    Arc::as_ptr(mesh) as usize as u64
+}
+
 /// Evaluated meshes, kept between frames.
 ///
-/// Owned by the application, not by the document — see the module docs.
-#[derive(Default)]
+/// Owned by the application, not by the document — see the module docs. A copy
+/// holds the same meshes, for a render that goes on beside the window.
+#[derive(Clone, Default)]
 pub struct ModifierCache {
-    entries: Vec<Entry>,
+    entries: Kept<Entry>,
     /// Intermediate prefix results (`stack[..k]` for `1 <= k < stack.len()`),
     /// kept so tweaking a tail modifier (e.g. Bevel width) reuses the evaluated
     /// upstream stack (e.g. Boolean + Subdivide) without recomputing it.
-    prefixes: Vec<Entry>,
+    prefixes: Kept<Entry>,
     /// Skinned meshes, one per object and input: see `ModifierCache::skinned`.
-    skins: Vec<SkinEntry>,
+    skins: Kept<SkinEntry>,
     /// Shape-key mixes, one per object and input.
-    shapes: Vec<ShapeEntry>,
+    shapes: Kept<ShapeEntry>,
     /// Geometry node results, one per object and input.
-    geo: Vec<GeoEntry>,
+    geo: Kept<GeoEntry>,
     /// Simulation results laid on, one per object.
-    sims: Vec<SimEntry>,
+    sims: Kept<SimEntry>,
     /// Bodies built from their features, one per object.
-    bodies: Vec<BodyEntry>,
+    bodies: Kept<BodyEntry>,
+    /// Bodies as they were when a drawing was made on them: see
+    /// [`ModifierCache::seat_drawings`].
+    earlier: Kept<BodyEntry>,
+    seats: Kept<SeatEntry>,
     /// Objects whose stack holds a boolean that gave up, as of their last
     /// evaluation: their picture is the input unchanged, and whoever asks
     /// after the scene is told so rather than left to see a cut that is
@@ -856,17 +1043,27 @@ impl ModifierCache {
     ) -> Option<Arc<MeshData>> {
         let object = doc.object(id)?;
         let stored = doc.mesh_arc(object.mesh()?)?;
-        let built;
         let base = if let Some(curve) = &object.curve {
-            built = self.curve_mesh(object.uid, curve);
-            &built
+            self.curve_mesh(object.uid, curve)
         } else if object.features.is_empty() {
-            stored
+            stored.clone()
         } else {
-            built = self.body(doc, id);
-            &built
+            self.body(doc, id)
         };
-        let operands = operands_of(doc, id, &object.modifiers, &mut |other| {
+        self.stacked(doc, id, &base, &object.modifiers, ctx)
+    }
+
+    /// What `stack` and the object's geometry nodes make of `base`.
+    fn stacked(
+        &mut self,
+        doc: &Document,
+        id: ObjectId,
+        base: &Arc<MeshData>,
+        stack: &[ModifierInstance],
+        ctx: &EvalCtx,
+    ) -> Option<Arc<MeshData>> {
+        let object = doc.object(id)?;
+        let operands = operands_of(doc, id, stack, &mut |other| {
             let o = doc.object(other)?;
             if let Some(curve) = &o.curve {
                 Some(self.curve_mesh(o.uid, curve))
@@ -876,11 +1073,159 @@ impl ModifierCache {
                 doc.mesh_arc(o.mesh()?).cloned()
             }
         });
-        let stacked = self.evaluate_with(base, &object.modifiers, ctx, &operands);
+        let stacked = self.evaluate_with(base, stack, ctx, &operands);
         Some(match &object.geometry_nodes {
             Some(graph) => self.noded(object.uid, &stacked, graph),
             None => stacked,
         })
+    }
+
+    /// Puts every drawing made on a part's face back on that face, where the
+    /// part has it now, and says how many went anywhere.
+    ///
+    /// The face is looked for on the part as it was when the drawing was made:
+    /// with what its timeline had by then, and without what comes of the
+    /// drawing itself. On the part as it is now, the nearest face to the
+    /// drawing of a boss is the boss's own top: the drawing climbed onto it,
+    /// the boss with the drawing, and so on at every evaluation.
+    pub fn seat_drawings(&mut self, doc: &mut Document, ctx: &EvalCtx) -> usize {
+        /// A drawing that moves takes along what is made from it, and the
+        /// timeline has that after it. What reads another part by a modifier
+        /// is on no timeline, and is right the next time round.
+        const ROUNDS: usize = 3;
+        let mut all = 0;
+        for _ in 0..ROUNDS {
+            let moved = self.seat_each(doc, ctx);
+            all += moved;
+            if moved == 0 {
+                break;
+            }
+        }
+        all
+    }
+
+    fn seat_each(&mut self, doc: &mut Document, ctx: &EvalCtx) -> usize {
+        let mut drawings: Vec<(u64, ObjectId, ObjectId)> = Vec::new();
+        for (id, o) in doc.objects() {
+            let (Some(face), Some(host)) = (o.host_face, o.parent) else {
+                continue;
+            };
+            let made = doc.object(host).into_iter().flat_map(|h| &h.features);
+            let first = made
+                .filter(|f| f.references().contains(&o.uid))
+                .map(|f| f.order)
+                .min();
+            // Moved before what the drawing was made on, it is still not on
+            // what is made from it.
+            let until = first.map_or(face.feature_order, |f| {
+                face.feature_order.min(f.saturating_sub(1))
+            });
+            drawings.push((until, id, host));
+        }
+        drawings.sort_by_key(|(until, ..)| *until);
+        let mut moved = 0;
+        for (until, id, host) in drawings {
+            let Some(mesh) = self.then(doc, host, id, until, ctx) else {
+                continue;
+            };
+            let Some(uid) = doc.object_uid(id).map(Uid::raw) else {
+                continue;
+            };
+            let near =
+                |a: &[f64; 6], b: &[f64; 6]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+            let now = crate::topo::seat_of(doc, id);
+            let held =
+                self.seats.of_mut(uid).iter_mut().find(|s| {
+                    Arc::ptr_eq(&s.mesh, &mesh) && now.is_some_and(|now| near(&now, &s.at))
+                });
+            if let Some(held) = held {
+                held.used = self.generation;
+                continue;
+            }
+            // Of a mesh of no features nothing says how it was before.
+            let any_part = doc.object(host).is_some_and(|o| o.features.is_empty());
+            moved += usize::from(crate::topo::seat(doc, id, &mesh, any_part));
+            let Some(at) = crate::topo::seat_of(doc, id) else {
+                continue;
+            };
+            let used = self.generation;
+            self.seats.retain_of(uid, |_| false);
+            self.seats.push(uid, SeatEntry { mesh, at, used });
+        }
+        moved
+    }
+
+    /// `host` as it was when `drawing` was made on it: with the features its
+    /// timeline had `until` then, and without what comes of the drawing.
+    /// `None` with the timeline rolled back to before that.
+    fn then(
+        &mut self,
+        doc: &Document,
+        host: ObjectId,
+        drawing: ObjectId,
+        until: u64,
+        ctx: &EvalCtx,
+    ) -> Option<Arc<MeshData>> {
+        let object = doc.object(host)?;
+        let drawing = doc.object_uid(drawing)?;
+        let of_it = |uid| comes_of(doc, uid, drawing, object.uid);
+        let stack = object.modifiers.iter();
+        let stack: Vec<ModifierInstance> = stack
+            .filter(|m| !m.kind.reads().is_some_and(of_it))
+            .copied()
+            .collect();
+        let features = object.features.iter().filter(|f| f.order <= until);
+        let features: Vec<Feature> = features.cloned().collect();
+        let whole = features.len() == object.features.len();
+        let marker = doc.design.rollback;
+        if features.iter().any(|f| marker.is_some_and(|r| f.order > r)) {
+            return None;
+        }
+        if whole && stack.len() == object.modifiers.len() {
+            return self.evaluated(doc, host, ctx);
+        }
+        let base = if let Some(curve) = &object.curve {
+            self.curve_mesh(object.uid, curve)
+        } else if object.features.is_empty() {
+            doc.mesh_arc(object.mesh()?)?.clone()
+        } else if features.is_empty() {
+            return None;
+        } else {
+            self.body_of(doc, host, &features)
+        };
+        self.stacked(doc, host, &base, &stack, ctx)
+    }
+
+    /// A body with only these of its features, built or found again.
+    fn body_of(&mut self, doc: &Document, id: ObjectId, features: &[Feature]) -> Arc<MeshData> {
+        let object = doc.object(id).expect("asked for by id");
+        let world = doc.world_transform(id);
+        let key = crate::feature::key(doc, features, world);
+        let uid = object.uid.raw();
+        let used = self.generation;
+        let kept = self.earlier.of_mut(uid).iter_mut().find(|e| e.key == key);
+        if let Some(e) = kept {
+            e.used = used;
+            self.hits += 1;
+            return e.output.clone();
+        }
+        // The whole body of a moment ago, when it has just got a feature more.
+        let whole = self.bodies.of(uid).iter().find(|e| e.key == key).cloned();
+        let entry = whole.unwrap_or_else(|| {
+            self.misses += 1;
+            let base_mesh = object.mesh().and_then(|m| doc.mesh(m));
+            let (built, status) =
+                crate::feature::body_with_status_base(doc, features, world, base_mesh);
+            BodyEntry {
+                key,
+                output: Arc::new(built),
+                used,
+                status,
+            }
+        });
+        let output = entry.output.clone();
+        self.earlier.push(uid, BodyEntry { used, ..entry });
+        output
     }
 
     /// `input` with the object's baked cloth vertices, particles and hair laid
@@ -936,9 +1281,8 @@ impl ModifierCache {
         };
         let cache_key = Arc::as_ptr(cache) as usize;
         let bases = doc.particle_slot_bases(id);
-        if let Some(entry) = self.sims.iter_mut().find(|e| {
-            e.object == uid
-                && Arc::ptr_eq(&e.input, &input)
+        if let Some(entry) = self.sims.of_mut(uid.raw()).iter_mut().find(|e| {
+            Arc::ptr_eq(&e.input, &input)
                 && e.cache == cache_key
                 && e.frame == frame
                 && e.physics == *physics
@@ -948,9 +1292,9 @@ impl ModifierCache {
             entry.used = self.generation;
             return entry.output.clone();
         }
-        let at = doc.playback.frame;
+        let now = doc.playback.frame;
         let mut mesh = (*input).clone();
-        if let Some(v) = cache.soft_at(uid, at) {
+        if let Some(v) = cache.soft_at(uid, now) {
             if v.len() == mesh.num_verts() as usize {
                 mesh.positions_mut().copy_from_slice(v);
             }
@@ -967,7 +1311,7 @@ impl ModifierCache {
                 }
                 m
             });
-            let particles = cache.particles_at(uid, i, at).map(|p| &p[..]);
+            let particles = cache.particles_at(uid, i, now).map(|p| &p[..]);
             if let Some(m) =
                 crate::physics::particles::system_mesh(&input, s, particles, shaped.as_ref())
             {
@@ -1028,18 +1372,20 @@ impl ModifierCache {
             joined
         };
         let output = Arc::new(output);
-        self.sims.retain(|e| e.object != uid);
-        self.sims.push(SimEntry {
-            object: uid,
-            input,
-            cache: cache_key,
-            frame,
-            physics: physics.clone(),
-            instances,
-            bases,
-            output: output.clone(),
-            used: self.generation,
-        });
+        self.sims.retain_of(uid.raw(), |_| false);
+        self.sims.push(
+            uid.raw(),
+            SimEntry {
+                input,
+                cache: cache_key,
+                frame,
+                physics: physics.clone(),
+                instances,
+                bases,
+                output: output.clone(),
+                used: self.generation,
+            },
+        );
         output
     }
 
@@ -1052,8 +1398,9 @@ impl ModifierCache {
     ) -> Arc<MeshData> {
         if let Some(entry) = self
             .geo
+            .of_mut(at(input))
             .iter_mut()
-            .find(|e| Arc::ptr_eq(&e.input, input) && e.graph.same_evaluation(graph))
+            .find(|e| e.graph.same_evaluation(graph))
         {
             entry.used = self.generation;
             return entry.output.clone();
@@ -1062,15 +1409,17 @@ impl ModifierCache {
             .evaluate(input)
             .map(Arc::new)
             .unwrap_or_else(|| Arc::new(MeshData::empty()));
-        self.geo
-            .retain(|e| e.object != object || !Arc::ptr_eq(&e.input, input));
-        self.geo.push(GeoEntry {
-            object,
-            input: input.clone(),
-            graph: graph.clone(),
-            output: output.clone(),
-            used: self.generation,
-        });
+        self.geo.retain_of(at(input), |e| e.object != object);
+        self.geo.push(
+            at(input),
+            GeoEntry {
+                object,
+                _input: input.clone(),
+                graph: graph.clone(),
+                output: output.clone(),
+                used: self.generation,
+            },
+        );
         output
     }
 
@@ -1086,8 +1435,9 @@ impl ModifierCache {
     ) -> Arc<MeshData> {
         if let Some(entry) = self
             .shapes
+            .of_mut(at(input))
             .iter_mut()
-            .find(|e| Arc::ptr_eq(&e.input, input) && e.keys == keys)
+            .find(|e| e.keys == keys)
         {
             entry.used = self.generation;
             return entry.output.clone();
@@ -1095,15 +1445,17 @@ impl ModifierCache {
         let output = crate::shape::mix(input, keys)
             .map(Arc::new)
             .unwrap_or_else(|| input.clone());
-        self.shapes
-            .retain(|e| e.object != object || !Arc::ptr_eq(&e.input, input));
-        self.shapes.push(ShapeEntry {
-            object,
-            input: input.clone(),
-            keys: keys.to_vec(),
-            output: output.clone(),
-            used: self.generation,
-        });
+        self.shapes.retain_of(at(input), |e| e.object != object);
+        self.shapes.push(
+            at(input),
+            ShapeEntry {
+                object,
+                _input: input.clone(),
+                keys: keys.to_vec(),
+                output: output.clone(),
+                used: self.generation,
+            },
+        );
         output
     }
 
@@ -1119,11 +1471,12 @@ impl ModifierCache {
         (armature, matrices): (crate::document::ArmatureId, Vec<kreate_math::DAffine3>),
         preserve_volume: bool,
     ) -> Arc<MeshData> {
-        if let Some(entry) = self.skins.iter_mut().find(|e| {
-            Arc::ptr_eq(&e.input, input)
-                && e.matrices == matrices
-                && e.preserve_volume == preserve_volume
-        }) {
+        if let Some(entry) = self
+            .skins
+            .of_mut(at(input))
+            .iter_mut()
+            .find(|e| e.matrices == matrices && e.preserve_volume == preserve_volume)
+        {
             entry.used = self.generation;
             return entry.output.clone();
         }
@@ -1132,16 +1485,18 @@ impl ModifierCache {
             .and_then(|a| crate::skin::skin_with(input, a, &matrices, preserve_volume))
             .map(Arc::new)
             .unwrap_or_else(|| input.clone());
-        self.skins
-            .retain(|e| e.object != object || !Arc::ptr_eq(&e.input, input));
-        self.skins.push(SkinEntry {
-            object,
-            input: input.clone(),
-            matrices,
-            preserve_volume,
-            output: output.clone(),
-            used: self.generation,
-        });
+        self.skins.retain_of(at(input), |e| e.object != object);
+        self.skins.push(
+            at(input),
+            SkinEntry {
+                object,
+                input: input.clone(),
+                matrices,
+                preserve_volume,
+                output: output.clone(),
+                used: self.generation,
+            },
+        );
         output
     }
 
@@ -1183,11 +1538,11 @@ impl ModifierCache {
         // Only recorded for a stack that reads the clock. An entry with no time
         // is valid at every time, which is what stops a still scene
         // re-evaluating when the frame changes; see [`Entry::at`].
-        let at = depends_on_time(stack).then_some(ctx.time);
+        let time = depends_on_time(stack).then_some(ctx.time);
+        let key = at(input);
         let generation = self.generation;
-        for p in &mut self.prefixes {
-            if Arc::ptr_eq(&p.input, input)
-                && p.stack.len() < stack.len()
+        for p in self.prefixes.of_mut(key) {
+            if p.stack.len() < stack.len()
                 && p.stack.as_slice() == &stack[..p.stack.len()]
                 && p.at == depends_on_time(&p.stack).then_some(ctx.time)
                 && p.operands == operands_for(&p.stack, operands)
@@ -1200,9 +1555,12 @@ impl ModifierCache {
         // `Arc::make_mut` copies on write only while a handle is shared, so an
         // entry storing an id would watch the document mutate in place behind an
         // unchanged pointer and go on serving stale geometry.
-        if let Some(entry) = self.entries.iter_mut().find(|e| {
-            Arc::ptr_eq(&e.input, input) && e.stack == stack && e.at == at && e.operands == operands
-        }) {
+        if let Some(entry) = self
+            .entries
+            .of_mut(key)
+            .iter_mut()
+            .find(|e| e.stack == stack && e.at == time && e.operands == operands)
+        {
             entry.used = generation;
             self.hits += 1;
             return entry.output.clone();
@@ -1222,14 +1580,10 @@ impl ModifierCache {
             let pops = operands_for(prefix, operands);
             if let Some(found) = self
                 .prefixes
+                .of_mut(key)
                 .iter_mut()
-                .chain(self.entries.iter_mut())
-                .find(|e| {
-                    Arc::ptr_eq(&e.input, input)
-                        && e.stack.as_slice() == prefix
-                        && e.at == pat
-                        && e.operands == pops
-                })
+                .chain(self.entries.of_mut(key))
+                .find(|e| e.stack.as_slice() == prefix && e.at == pat && e.operands == pops)
             {
                 found.used = generation;
                 best_k = k;
@@ -1250,15 +1604,18 @@ impl ModifierCache {
                 let pat = depends_on_time(prefix).then_some(ctx.time);
                 let pops = operands_for(prefix, operands);
                 self.prefixes
-                    .retain(|e| !(Arc::ptr_eq(&e.input, input) && e.stack.len() == prefix_len));
-                self.prefixes.push(Entry {
-                    input: input.clone(),
-                    stack: prefix.to_vec(),
-                    operands: pops,
-                    output: current.clone(),
-                    at: pat,
-                    used: generation,
-                });
+                    .retain_of(key, |e| e.stack.len() != prefix_len);
+                self.prefixes.push(
+                    key,
+                    Entry {
+                        _input: input.clone(),
+                        stack: prefix.to_vec(),
+                        operands: pops,
+                        output: current.clone(),
+                        at: pat,
+                        used: generation,
+                    },
+                );
             }
         }
 
@@ -1271,18 +1628,20 @@ impl ModifierCache {
         // that genuinely wants several frames at once — motion blur wants two,
         // a geometry cache wants all of them — asks explicitly, and that is what
         // a bake is.
-        if at.is_some() {
-            self.entries
-                .retain(|e| !(Arc::ptr_eq(&e.input, input) && e.stack == stack));
+        if time.is_some() {
+            self.entries.retain_of(key, |e| e.stack != stack);
         }
-        self.entries.push(Entry {
-            input: input.clone(),
-            stack: stack.to_vec(),
-            operands: operands.to_vec(),
-            output: output.clone(),
-            at,
-            used: generation,
-        });
+        self.entries.push(
+            key,
+            Entry {
+                _input: input.clone(),
+                stack: stack.to_vec(),
+                operands: operands.to_vec(),
+                output: output.clone(),
+                at: time,
+                used: generation,
+            },
+        );
         output
     }
 
@@ -1340,8 +1699,9 @@ impl ModifierCache {
         let uid = object.uid;
         if let Some(e) = self
             .bodies
+            .of_mut(uid.raw())
             .iter_mut()
-            .find(|e| e.object == uid && e.key == key)
+            .find(|e| e.key == key)
         {
             e.used = self.generation;
             self.hits += 1;
@@ -1352,14 +1712,16 @@ impl ModifierCache {
         let (built, status) =
             crate::feature::body_with_status_base(doc, &object.features, world, base_mesh);
         let output = Arc::new(built);
-        self.bodies.retain(|e| e.object != uid);
-        self.bodies.push(BodyEntry {
-            object: uid,
-            key,
-            output: output.clone(),
-            used: self.generation,
-            status,
-        });
+        self.bodies.retain_of(uid.raw(), |_| false);
+        self.bodies.push(
+            uid.raw(),
+            BodyEntry {
+                key,
+                output: output.clone(),
+                used: self.generation,
+                status,
+            },
+        );
         output
     }
 
@@ -1371,8 +1733,8 @@ impl ModifierCache {
         body: kreate_reflect::Uid,
     ) -> Option<&[crate::feature::FeatureStatus]> {
         self.bodies
-            .iter()
-            .find(|e| e.object == body)
+            .of(body.raw())
+            .first()
             .map(|e| e.status.as_slice())
     }
 
@@ -1386,8 +1748,9 @@ impl ModifierCache {
         let key = curve.key();
         if let Some(e) = self
             .bodies
+            .of_mut(uid.raw())
             .iter_mut()
-            .find(|e| e.object == uid && e.key == key)
+            .find(|e| e.key == key)
         {
             e.used = self.generation;
             self.hits += 1;
@@ -1395,14 +1758,16 @@ impl ModifierCache {
         }
         self.misses += 1;
         let output = Arc::new(curve.to_mesh());
-        self.bodies.retain(|e| e.object != uid);
-        self.bodies.push(BodyEntry {
-            object: uid,
-            key,
-            output: output.clone(),
-            used: self.generation,
-            status: Vec::new(),
-        });
+        self.bodies.retain_of(uid.raw(), |_| false);
+        self.bodies.push(
+            uid.raw(),
+            BodyEntry {
+                key,
+                output: output.clone(),
+                used: self.generation,
+                status: Vec::new(),
+            },
+        );
         output
     }
 
@@ -1420,6 +1785,8 @@ impl ModifierCache {
         self.geo.retain(|e| e.used == generation);
         self.sims.retain(|e| e.used == generation);
         self.bodies.retain(|e| e.used == generation);
+        self.earlier.retain(|e| e.used == generation);
+        self.seats.retain(|e| e.used == generation);
         self.generation += 1;
     }
 
@@ -1428,7 +1795,7 @@ impl ModifierCache {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.len() == 0
     }
 
     /// Cache hits and misses since the cache was created.

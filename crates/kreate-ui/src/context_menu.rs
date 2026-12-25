@@ -54,6 +54,20 @@ pub struct Group {
     pub entries: Vec<Entry>,
 }
 
+/// Draws `add` where `ui` stands now, with `height` points of room below that
+/// place, however little room the window around it has.
+///
+/// A window that sizes itself hands its contents the size it had the frame
+/// before, so a list in one that was short a moment ago would stay short. A
+/// `set_max_height` in the middle of a column is no way out: egui then starts
+/// the column again from its top, and the list lies over what was drawn there.
+pub fn with_room<R>(ui: &mut egui::Ui, height: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let here = ui.available_rect_before_wrap();
+    let room = egui::Rect::from_min_size(here.min, egui::vec2(here.width(), height));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(room), add)
+        .inner
+}
+
 /// Applies a consistent, refined visual style to an open dropdown or context
 /// menu popup: transparent idle rows, rounded accent-wash hover highlight,
 /// subtle spacing, and comfortable minimum width.
@@ -583,6 +597,47 @@ mod tests {
             description: String::new(),
             shortcut: shortcut.to_string(),
         }
+    }
+
+    #[test]
+    fn room_is_made_below_what_is_there_already() {
+        let ctx = egui::Context::default();
+        let run = |rows: usize| {
+            let (mut above, mut list) = (egui::Rect::ZERO, egui::Rect::ZERO);
+            for _ in 0..2 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(raw, |ui| {
+                    egui::Area::new(egui::Id::new("room"))
+                        .fixed_pos(egui::pos2(20.0, 20.0))
+                        .show(ui.ctx(), |ui| {
+                            above = ui.label("A heading").rect;
+                            list = with_room(ui, 300.0, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(300.0)
+                                    .show(ui, |ui| {
+                                        for row in 0..rows {
+                                            ui.label(format!("Row {row}"));
+                                        }
+                                    })
+                                    .inner_rect
+                            });
+                        });
+                });
+            }
+            (above, list)
+        };
+        let (above, short) = run(1);
+        assert!(short.top() >= above.bottom(), "{short:?} is over {above:?}");
+        // The window was short a frame ago, and the list gets its room anyway.
+        let (above, long) = run(100);
+        assert!(long.top() >= above.bottom(), "{long:?} is over {above:?}");
+        assert!((long.height() - 300.0).abs() < 1.0, "{long:?}");
     }
 
     #[test]

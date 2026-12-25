@@ -183,6 +183,10 @@ pub enum Unit {
     Count,
     /// A font, by its name: text offered as the fonts this computer has.
     Font,
+    /// A length or an angle, by what else is given: how far a joint goes that
+    /// turns or slides. A bare number, in metres or radians, that takes a unit
+    /// of either kind.
+    Measure,
 }
 
 /// The unit lengths are shown and typed in — the scene's, as Blender keeps it.
@@ -535,16 +539,36 @@ impl PropertyMap {
     /// it — and it costs nothing because the history already stores exactly
     /// `(op_id, params)`.
     pub fn to_script_call(&self, op_id: &str) -> String {
+        self.to_script_call_named(op_id, &[])
+    }
+
+    /// The same, with a choice by its name where `schema` has one for it:
+    /// `kind="hex_bolt"` says what `kind=1` leaves to be looked up, and reads
+    /// back as the same.
+    pub fn to_script_call_named(&self, op_id: &str, schema: &[PropertyDesc]) -> String {
         let mut s = String::new();
         let _ = write!(s, "kreate.ops.{op_id}(");
         for (i, (name, value)) in self.iter().enumerate() {
             if i > 0 {
                 s.push_str(", ");
             }
-            let _ = write!(s, "{name}={}", format_value(value));
+            let desc = schema.iter().find(|d| d.name == name);
+            let value = desc.map_or_else(|| format_value(value), |d| d.script_value(value));
+            let _ = write!(s, "{name}={value}");
         }
         s.push(')');
         s
+    }
+}
+
+impl PropertyDesc {
+    /// A value of this parameter as a script writes it, a choice by its name.
+    pub fn script_value(&self, value: &PropertyValue) -> String {
+        let name = match (&self.kind, value) {
+            (PropertyKind::Enum { variants }, PropertyValue::Enum(i)) => variants.get(*i as usize),
+            _ => None,
+        };
+        name.map_or_else(|| format_value(value), |name| format!("{name:?}"))
     }
 }
 

@@ -118,6 +118,7 @@ fn render(
     let cpu = RenderMeshCpu::extract(mesh);
     let uploaded = GpuMesh::upload(
         &gpu.device,
+        &gpu.queue,
         &viewport.layouts,
         &cpu,
         Vec4::new(0.45, 0.45, 0.47, 1.0),
@@ -262,6 +263,7 @@ fn render_preview_full(
     let cpu = RenderMeshCpu::extract(mesh);
     let uploaded = GpuMesh::upload(
         &gpu.device,
+        &gpu.queue,
         &viewport.layouts,
         &cpu,
         Vec4::new(0.45, 0.45, 0.47, 1.0),

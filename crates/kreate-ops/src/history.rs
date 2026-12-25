@@ -24,8 +24,8 @@
 
 use kreate_scene::{DocMut, Document, UndoPayload};
 
-use crate::operator::{Context, OpError, OpResult, OperatorRegistry};
-use crate::property::PropertyMap;
+use crate::operator::{Context, OpError, OpResult, OperatorInfo, OperatorRegistry};
+use crate::property::{PropertyDesc, PropertyMap, PropertyValue};
 
 /// An interactive operator in progress: an uncommitted transaction.
 ///
@@ -47,8 +47,12 @@ pub struct ModalSession {
     /// What the last successful apply recorded, which becomes the history
     /// entry's payload on commit.
     payload: UndoPayload,
+    /// What that alone keeps alive. See `HistoryEntry::held`.
+    held: usize,
     /// Hidden parameters at their defaults. See `HistoryEntry::quiet`.
     quiet: Vec<&'static str>,
+    /// See `HistoryEntry::schema`.
+    schema: &'static [PropertyDesc],
     /// Whether the document holds `params` now: not when the latest value was
     /// declined or failed, which leaves the document at the original.
     applied: bool,
@@ -74,6 +78,9 @@ pub struct HistoryEntry {
     pub label: String,
     /// What to restore in order to undo this.
     payload: UndoPayload,
+    /// What the payload alone keeps alive, in bytes, worked out when the entry
+    /// was put on the stack and once more when the next one was.
+    held: usize,
     /// Hidden parameters that were at their defaults, left out of the script
     /// line.
     ///
@@ -83,10 +90,48 @@ pub struct HistoryEntry {
     /// auto-keyed move still says so, because then the values are not the
     /// defaults.
     quiet: Vec<&'static str>,
+    /// What the line of a script left to be as it was, for an operator that
+    /// lets it: see [`crate::Operator::KEEPS`].
+    kept: Vec<&'static str>,
+    /// The operator's parameters, for a choice to be written by its name.
+    schema: &'static [PropertyDesc],
+}
+
+/// The number of the fewest digits that is `x` in single precision, for one
+/// that has no more than that.
+fn readable(x: f64) -> f64 {
+    let single = x as f32;
+    if f64::from(single) != x {
+        return x;
+    }
+    single.to_string().parse().unwrap_or(x)
+}
+
+/// `x` to a millionth, a small one to six digits: without what is left of the
+/// arithmetic it came by, 1.36 and not 1.3599999999999999, nor 0.449999988.
+fn rounded(x: f64) -> f64 {
+    let short = match x.abs() < 0.1 {
+        true => format!("{x:.5e}"),
+        false => format!("{x:.6}"),
+    };
+    short.parse().unwrap_or(x)
+}
+
+/// A value to be read, what was kept in single precision without the digits
+/// that came of it: 0.004, and not 0.004000000189989805.
+pub fn in_short(value: &PropertyValue) -> PropertyValue {
+    match value {
+        PropertyValue::Float(x) => PropertyValue::Float(readable(*x)),
+        PropertyValue::Vec3(v) => PropertyValue::Vec3(v.map(readable)),
+        PropertyValue::Floats(v) => {
+            PropertyValue::Floats(v.iter().copied().map(readable).collect())
+        }
+        other => other.clone(),
+    }
 }
 
 /// The hidden parameters of `info` that `full` leaves at their defaults.
-fn quiet_names(info: &crate::operator::OperatorInfo, full: &PropertyMap) -> Vec<&'static str> {
+fn quiet_names(info: &OperatorInfo, full: &PropertyMap) -> Vec<&'static str> {
     let defaults = info.defaults();
     info.schema
         .iter()
@@ -99,17 +144,19 @@ impl HistoryEntry {
     /// The script line that reproduces this operation.
     pub fn to_script_call(&self) -> String {
         if self.quiet.is_empty() {
-            return self.params.to_script_call(&self.op_id);
+            return self.params.to_script_call_named(&self.op_id, self.schema);
         }
         let mut shown = PropertyMap::new();
         for (name, value) in self.params.iter().filter(|(n, _)| !self.quiet.contains(n)) {
             shown.set(name, value.clone());
         }
-        shown.to_script_call(&self.op_id)
+        shown.to_script_call_named(&self.op_id, self.schema)
     }
 
     /// The script line for a person to read: any text value longer than
-    /// `max` bytes cut short and its length said.
+    /// `max` bytes cut short and its length said, and a number that was kept
+    /// in single precision without the digits that came of it: 0.1, and not
+    /// 0.10000000149011612.
     ///
     /// What the console and the status bar show. A paste carries the whole of
     /// what was pasted — an imported model is megabytes of it — and laying
@@ -117,24 +164,62 @@ impl HistoryEntry {
     /// font atlas until every label was garbled. The line itself, for
     /// replaying, is [`HistoryEntry::to_script_call`], whole.
     pub fn to_script_preview(&self, max: usize) -> String {
+        let hidden = |name: &str, _: &PropertyValue| self.quiet.contains(&name);
+        self.shown(max, usize::MAX, readable, hidden)
+    }
+
+    /// The preview for an assistant, that reads it to know what was done:
+    /// without what the operator does anyway, what a line had left as it was,
+    /// and most of a long list. `info` is the operator's own.
+    pub fn to_script_brief(&self, info: Option<&OperatorInfo>, max: usize) -> String {
+        /// So many numbers of a list still say something.
+        const NUMBERS: usize = 48;
+        let plain = info.filter(|i| !i.keeps).map(OperatorInfo::defaults);
+        let plain = plain.unwrap_or_default();
+        self.shown(max, NUMBERS, rounded, |name, value| {
+            self.quiet.contains(&name)
+                || self.kept.contains(&name)
+                || plain.get(name) == Some(value)
+        })
+    }
+
+    /// Its line, with texts past `max` bytes and lists past `most` numbers
+    /// cut, numbers as `number` puts them, and less what `leave_out` says.
+    fn shown(
+        &self,
+        max: usize,
+        most: usize,
+        number: fn(f64) -> f64,
+        leave_out: impl Fn(&str, &PropertyValue) -> bool,
+    ) -> String {
         let mut shown = PropertyMap::new();
-        for (name, value) in self.params.iter().filter(|(n, _)| !self.quiet.contains(n)) {
+        for (name, value) in self.params.iter().filter(|(n, v)| !leave_out(n, v)) {
             let value = match value {
                 // By bytes, which is free to ask: counting the characters of
                 // megabytes every frame is the cost this is here to avoid.
-                kreate_reflect::PropertyValue::Text(t) if t.len() > max => {
+                PropertyValue::Text(t) if t.len() > max => {
                     let head: String = t.chars().take(max).collect();
-                    kreate_reflect::PropertyValue::Text(format!("{head}… ({} bytes)", t.len()))
+                    PropertyValue::Text(format!("{head}… ({} bytes)", t.len()))
+                }
+                PropertyValue::Float(x) => PropertyValue::Float(number(*x)),
+                PropertyValue::Vec3(v) => PropertyValue::Vec3(v.map(number)),
+                PropertyValue::Floats(v) if v.len() > most => {
+                    let first: Vec<f64> = v[..6].iter().copied().map(number).collect();
+                    PropertyValue::Text(format!("{first:?}… ({} numbers)", v.len()))
+                }
+                PropertyValue::Ints(v) if v.len() > most => {
+                    PropertyValue::Text(format!("{:?}… ({} numbers)", &v[..6], v.len()))
                 }
                 other => other.clone(),
             };
             shown.set(name, value);
         }
-        shown.to_script_call(&self.op_id)
+        shown.to_script_call_named(&self.op_id, self.schema)
     }
 
+    /// What is given back when it is forgotten, about.
     pub fn bytes(&self) -> usize {
-        self.payload.bytes() + self.op_id.len() + self.label.len()
+        self.held + self.op_id.len() + self.label.len()
     }
 }
 
@@ -149,6 +234,23 @@ pub struct History {
     budget_bytes: usize,
     /// Entries dropped by the budget, for reporting rather than silence.
     evicted: usize,
+    /// How often an entry was added or altered, ever. See [`History::state`].
+    written: u64,
+}
+
+/// Where a history stood: see [`History::state`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryState {
+    /// Steps taken since the document was opened, the forgotten ones too.
+    steps: usize,
+    written: u64,
+}
+
+impl HistoryState {
+    /// Whether it has steps that `other` had not taken yet.
+    pub fn is_past(&self, other: HistoryState) -> bool {
+        self.steps > other.steps
+    }
 }
 
 impl Default for History {
@@ -183,6 +285,7 @@ impl History {
             cursor: 0,
             budget_bytes,
             evicted: 0,
+            written: 0,
         }
     }
 
@@ -211,30 +314,40 @@ impl History {
         self.cursor
     }
 
+    /// Where it stands now. The same answer later means that whatever was done
+    /// in between is undone again: no step was added, altered or taken back.
+    pub fn state(&self) -> HistoryState {
+        HistoryState {
+            steps: self.cursor + self.evicted,
+            written: self.written,
+        }
+    }
+
+    /// Whether the steps back to `then` are still there to be undone.
+    pub fn reaches(&self, then: HistoryState) -> bool {
+        self.evicted <= then.steps
+    }
+
+    /// Undoes what was done since it stood at `then`, and says whether it is
+    /// there again: a budget run through on the way has forgotten the steps
+    /// back.
+    ///
+    /// Counted from the first step ever, and not by [`History::cursor`], which
+    /// moves down when an old entry is forgotten: a batch that was to be undone
+    /// whole then kept its first steps.
+    pub fn undo_to(&mut self, doc: &mut Document, then: HistoryState) -> bool {
+        while self.cursor + self.evicted > then.steps && self.undo(doc) {}
+        self.cursor + self.evicted == then.steps
+    }
+
     /// How many entries the memory budget has discarded.
     pub fn evicted(&self) -> usize {
         self.evicted
     }
 
+    /// What the whole stack keeps alive beside the document, about.
     pub fn bytes(&self) -> usize {
-        fn collect<'a>(payload: &'a UndoPayload, docs: &mut Vec<&'a Document>, other: &mut usize) {
-            match payload {
-                UndoPayload::Snapshot(d) => docs.push(d),
-                UndoPayload::Multi(parts) => {
-                    for p in parts {
-                        collect(p, docs, other);
-                    }
-                }
-                _ => *other += payload.bytes(),
-            }
-        }
-        let mut docs = Vec::new();
-        let mut other = 0usize;
-        for entry in &self.entries {
-            other += entry.op_id.len() + entry.label.len();
-            collect(&entry.payload, &mut docs, &mut other);
-        }
-        Document::retained_bytes_across(docs) + other
+        self.entries.iter().map(HistoryEntry::bytes).sum()
     }
 
     /// The most recent applied entry, for the adjust-last-operation panel.
@@ -259,6 +372,13 @@ impl History {
         self.entries.truncate(keep);
         self.cursor = keep;
         self.entries.extend(tail);
+    }
+
+    /// Notes of the step just made what its line had left as it was.
+    pub(crate) fn left_as_it_was(&mut self, kept: Vec<&'static str>) {
+        if let Some(last) = self.entries.last_mut() {
+            last.kept = kept;
+        }
     }
 
     /// Dispatches an operator and records it if it finished.
@@ -327,7 +447,7 @@ impl History {
         // not let into the document — nor allowed to end the application,
         // which is what an assertion here did to anyone running a build with
         // the checks in.
-        let result = match (result, mesh_problems(doc, op_id)) {
+        let result = match (result, mesh_problems(doc, &payload, op_id)) {
             (Ok(OpResult::Finished), Some(problem)) => {
                 tracing::error!("{problem}");
                 Err(OpError::Failed(problem))
@@ -337,18 +457,17 @@ impl History {
 
         match result {
             Ok(OpResult::Finished) => {
-                // A redo branch that is no longer reachable.
-                self.entries.truncate(self.cursor);
                 let quiet = quiet_names(info, &full);
-                self.entries.push(HistoryEntry {
+                self.push(HistoryEntry {
                     op_id: op_id.to_string(),
                     params: full,
                     label,
+                    held: payload.bytes_beside(doc),
                     payload,
                     quiet,
+                    kept: Vec::new(),
+                    schema: info.schema,
                 });
-                self.cursor = self.entries.len();
-                self.enforce_budget();
                 Ok(OpResult::Finished)
             }
             // Anything else did not happen, so the document goes back to what it
@@ -418,7 +537,7 @@ impl History {
         let result = execute_guarded(registry, op_id, &full, &mut edit, ctx);
         let payload = edit.finish();
 
-        let result = match (result, mesh_problems(doc, op_id)) {
+        let result = match (result, mesh_problems(doc, &payload, op_id)) {
             (Ok(OpResult::Finished), Some(problem)) => {
                 tracing::error!("{problem}");
                 Err(OpError::Failed(problem))
@@ -433,7 +552,9 @@ impl History {
                 before,
                 sessions_before,
                 quiet: quiet_names(info, &full),
+                schema: info.schema,
                 params: full,
+                held: payload.bytes_beside(doc),
                 payload,
                 applied: true,
             })),
@@ -498,7 +619,7 @@ impl History {
         let result = execute_guarded(registry, &modal.op_id, &full, &mut edit, ctx);
         let payload = edit.finish();
 
-        let result = match (result, mesh_problems(doc, &modal.op_id)) {
+        let result = match (result, mesh_problems(doc, &payload, &modal.op_id)) {
             (Ok(OpResult::Finished), Some(problem)) => {
                 tracing::error!("{problem}");
                 Err(OpError::Failed(problem))
@@ -510,6 +631,7 @@ impl History {
             Ok(OpResult::Finished) => {
                 modal.quiet = quiet_names(info, &full);
                 modal.params = full;
+                modal.held = payload.bytes_beside(doc);
                 modal.payload = payload;
                 modal.applied = true;
                 Ok(())
@@ -544,16 +666,16 @@ impl History {
         if !modal.applied {
             return;
         }
-        self.entries.truncate(self.cursor);
-        self.entries.push(HistoryEntry {
+        self.push(HistoryEntry {
             op_id: modal.op_id,
             params: modal.params,
             label: modal.label,
+            held: modal.held,
             payload: modal.payload,
             quiet: modal.quiet,
+            kept: Vec::new(),
+            schema: modal.schema,
         });
-        self.cursor = self.entries.len();
-        self.enforce_budget();
     }
 
     /// Abandons the interactive operator, restoring the document.
@@ -574,7 +696,7 @@ impl History {
         };
         entry.payload.restore(doc);
         self.cursor = index;
-        if let Some(problem) = mesh_problems(doc, "<undo>") {
+        if let Some(problem) = mesh_problems(doc, &entry.payload, "<undo>") {
             tracing::error!("{problem}");
         }
         true
@@ -617,7 +739,9 @@ impl History {
         // The re-run may record a different payload than the first run did — for
         // instance if the mesh has since been compacted — so the stored one is
         // replaced rather than trusted.
-        self.entries[self.cursor].payload = payload;
+        let entry = &mut self.entries[self.cursor];
+        entry.held = payload.bytes_beside(doc);
+        entry.payload = payload;
         self.cursor += 1;
         Ok(true)
     }
@@ -653,8 +777,11 @@ impl History {
 
         match result {
             Ok(OpResult::Finished) => {
-                self.entries[index].params = full;
-                self.entries[index].payload = payload;
+                let entry = &mut self.entries[index];
+                entry.params = full;
+                entry.held = payload.bytes_beside(doc);
+                entry.payload = payload;
+                self.written += 1;
                 Ok(true)
             }
             other => {
@@ -683,6 +810,24 @@ impl History {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.cursor = 0;
+        self.written += 1;
+    }
+
+    /// Puts what was just done on top of the stack.
+    fn push(&mut self, entry: HistoryEntry) {
+        // A redo branch that is no longer reachable.
+        self.entries.truncate(self.cursor);
+        // The one below was sized beside the document as its operator left it.
+        // Not everything that writes a document is an operator - a played
+        // animation, a selection click - and what it keeps alive is what this
+        // one's own snapshot no longer has.
+        if let (Some(below), Some(now)) = (self.entries.last_mut(), entry.payload.snapshot()) {
+            below.held = below.payload.bytes_beside(now);
+        }
+        self.entries.push(entry);
+        self.cursor = self.entries.len();
+        self.written += 1;
+        self.enforce_budget();
     }
 
     /// Drops the oldest entries until the budget is met.
@@ -691,11 +836,15 @@ impl History {
     /// discard the operation the user just performed would make undo
     /// untrustworthy, which is worse than exceeding a soft limit.
     fn enforce_budget(&mut self) {
-        while self.bytes() > self.budget_bytes && self.entries.len() > 1 {
-            self.entries.remove(0);
-            self.cursor = self.cursor.saturating_sub(1);
-            self.evicted += 1;
+        let mut bytes = self.bytes();
+        let mut forgotten = 0;
+        while bytes > self.budget_bytes && self.entries.len() - forgotten > 1 {
+            bytes -= self.entries[forgotten].bytes();
+            forgotten += 1;
         }
+        self.entries.drain(..forgotten);
+        self.cursor = self.cursor.saturating_sub(forgotten);
+        self.evicted += forgotten;
     }
 }
 
@@ -727,7 +876,21 @@ fn execute_guarded(
     })
 }
 
-/// Validates every mesh in the document, in debug builds only.
+/// Whether what left `before` behind may have written the mesh `id`.
+#[cfg(debug_assertions)]
+fn may_have_written(before: &UndoPayload, doc: &Document, id: kreate_scene::MeshId) -> bool {
+    match before {
+        UndoPayload::Snapshot(was) => match (was.mesh_arc(id), doc.mesh_arc(id)) {
+            (Some(was), Some(now)) => !std::sync::Arc::ptr_eq(was, now),
+            _ => true,
+        },
+        UndoPayload::PositionDelta { mesh, .. } => *mesh == id,
+        UndoPayload::ImageTileDelta { .. } | UndoPayload::Nothing => false,
+        UndoPayload::Multi(parts) => parts.iter().any(|part| may_have_written(part, doc, id)),
+    }
+}
+
+/// Validates every mesh an operator wrote, in debug builds only.
 ///
 /// The single highest-return line in the project. A mesh kernel does not fail
 /// loudly: an operator leaves a subtly invalid mesh, three operators later
@@ -737,11 +900,16 @@ fn execute_guarded(
 ///
 /// Compiled out of release builds: the check is O(V + E + F) with a duplicate
 /// scan, which is nothing beside an operator but is not free on a 10 M-vertex
-/// mesh at interactive rates.
+/// mesh at interactive rates. Those `before` shows to be as they were are
+/// passed over: a script of a thousand lines about a scene of millions of
+/// triangles went over all of them a thousand times.
 #[inline]
-fn mesh_problems(doc: &Document, op_id: &str) -> Option<String> {
+fn mesh_problems(doc: &Document, before: &UndoPayload, op_id: &str) -> Option<String> {
     #[cfg(debug_assertions)]
     for (id, mesh) in doc.meshes() {
+        if !may_have_written(before, doc, id) {
+            continue;
+        }
         let violations = mesh.validate();
         if !violations.is_empty() {
             return Some(format!(
@@ -758,7 +926,7 @@ fn mesh_problems(doc: &Document, op_id: &str) -> Option<String> {
     }
     #[cfg(not(debug_assertions))]
     {
-        let _ = (doc, op_id);
+        let _ = (doc, before, op_id);
     }
     None
 }
@@ -1367,6 +1535,49 @@ mod tests {
         assert!(h.can_undo());
     }
 
+    /// A batch undone whole goes back to where it started though old entries
+    /// were forgotten meanwhile, and says so when it cannot.
+    #[test]
+    fn a_batch_is_undone_to_where_it_started() {
+        let r = registry();
+        let step = |h: &mut History, doc: &mut Document, by: f64| {
+            let ctx = Context::default();
+            h.dispatch(&r, doc, &ctx, "mesh.move_selected", &params(by))
+                .unwrap();
+        };
+        let mut doc = doc_with_selection();
+        let mut h = History::new();
+        for _ in 0..4 {
+            step(&mut h, &mut doc, 1.0);
+        }
+        let (then, was) = (h.state(), z_of(&doc, 0));
+        step(&mut h, &mut doc, 1.0);
+        step(&mut h, &mut doc, 1.0);
+        assert_ne!(h.state(), then);
+        h.budget_bytes = h.bytes() * 2 / 3;
+        step(&mut h, &mut doc, 1.0);
+        assert!(h.evicted() > 0 && h.cursor() < 7);
+        assert!(h.reaches(then) && h.state().is_past(then));
+        assert!(h.undo_to(&mut doc, then));
+        assert_eq!(z_of(&doc, 0), was);
+        // Redone and undone again it stands where it stood; another step in
+        // the same place is another state.
+        let here = h.state();
+        h.redo(&r, &mut doc, &Context::default()).unwrap();
+        assert_ne!(h.state(), here);
+        h.undo(&mut doc);
+        assert_eq!(h.state(), here);
+        h.undo(&mut doc);
+        step(&mut h, &mut doc, 3.0);
+        assert_ne!(h.state(), here);
+        h.budget_bytes = 0;
+        let then = h.state();
+        step(&mut h, &mut doc, 1.0);
+        step(&mut h, &mut doc, 1.0);
+        assert!(!h.reaches(then), "the steps back are forgotten");
+        assert!(!h.undo_to(&mut doc, then));
+    }
+
     #[test]
     fn the_most_recent_entry_is_never_evicted() {
         // A budget that could discard the operation just performed would make
@@ -1423,7 +1634,10 @@ mod tests {
             params,
             label: "Paste".into(),
             payload: UndoPayload::Snapshot(Box::new(Document::new())),
+            held: 0,
             quiet: Vec::new(),
+            kept: Vec::new(),
+            schema: &[],
         };
         let shown = entry.to_script_preview(20);
         assert!(shown.len() < 200, "{shown}");
@@ -1586,32 +1800,51 @@ mod tests {
         assert!(!history.undo(&mut doc));
     }
 
+    /// A mesh several snapshots have is charged once when it is replaced, and
+    /// not before; one of which only the positions are new, for those.
     #[test]
-    fn shared_retired_snapshot_mesh_is_counted_in_budget() {
-        let mut doc = Document::new();
-        let big = kreate_mesh::primitives::uv_sphere(1.0, 32, 24);
-        let expected_bytes = big.total_heap_bytes();
-        assert!(expected_bytes > 8_000, "sphere should be non-trivial");
-        let obj = doc.add_mesh_object("Sphere", big);
-        let mesh_id = doc.object(obj).unwrap().mesh().unwrap();
+    fn a_replaced_mesh_is_charged_once() {
+        let r = registry();
+        let ctx = Context::default();
+        let mut doc = doc_with_selection();
+        let mesh_id = doc.meshes().next().unwrap().0;
+        *doc.mesh_mut(mesh_id).unwrap() = kreate_mesh::primitives::uv_sphere(1.0, 64, 48);
+        let whole = doc.mesh(mesh_id).unwrap().memory_bytes();
+        let mut h = History::new();
+        let add = |h: &mut History, doc: &mut Document| {
+            h.dispatch(&r, doc, &ctx, "object.add_cube", &PropertyMap::new())
+                .unwrap();
+        };
+        for _ in 0..4 {
+            add(&mut h, &mut doc);
+        }
+        let shared = h.bytes();
+        assert!(shared < whole, "{shared} held of a live mesh of {whole}");
 
-        // Two snapshots share the exact same retired MeshData Arc, while the
-        // live document replaces it. `retained_bytes_across` must charge its
-        // full heap size once even though strong_count == 2.
-        let snap1 = doc.clone();
-        let snap2 = doc.clone();
-        // While live `doc` still holds it (strong_count == 3 > 2), not charged.
-        let while_live = Document::retained_bytes_across([&snap1, &snap2]);
+        // Replaced by something that is no operator: the last step has it.
+        *doc.mesh_mut(mesh_id).unwrap() = kreate_mesh::primitives::uv_sphere(1.0, 64, 48);
+        add(&mut h, &mut doc);
+        let replaced = h.bytes() - shared;
         assert!(
-            while_live < expected_bytes,
-            "live shared mesh must not be charged: {while_live} vs {expected_bytes}"
+            replaced >= whole && replaced < whole * 3 / 2,
+            "{replaced} held of a mesh of {whole}"
         );
-        // Retire the mesh in `doc`.
-        *doc.mesh_mut(mesh_id).unwrap() = kreate_mesh::primitives::cube(1.0);
-        let after_retire = Document::retained_bytes_across([&snap1, &snap2]);
+
+        // Moved: the faces are the same ones.
+        let before = h.bytes();
+        let mesh = doc.mesh_mut(mesh_id).unwrap();
+        mesh.positions_mut()[0].z += 1.0;
+        let positions = mesh.positions().len() * 12;
+        add(&mut h, &mut doc);
+        let moved = h.bytes() - before;
         assert!(
-            after_retire >= expected_bytes,
-            "retired mesh shared by 2 snapshots must be counted once: {after_retire} < {expected_bytes}"
+            moved >= positions && moved < positions + whole / 4,
+            "{moved} held of {positions} bytes of positions"
         );
+
+        // And what is forgotten is given back.
+        h.budget_bytes = h.bytes() - 1;
+        add(&mut h, &mut doc);
+        assert!(h.evicted() > 0 && h.bytes() <= h.budget_bytes);
     }
 }

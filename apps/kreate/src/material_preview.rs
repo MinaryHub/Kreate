@@ -13,8 +13,10 @@
 //! starts the viewport's running mean again and is drawn each frame until
 //! the mean is full, which is the same sixteen frames a still view takes.
 
-use kreate_render::viewport::{Draw, MaterialSource, Viewport};
-use kreate_render::{Camera, GpuMesh, RenderMeshCpu, ShadingMode};
+use std::sync::Arc;
+
+use kreate_render::viewport::{Draw, MaterialSource, Plain, Viewport};
+use kreate_render::{Camera, GpuMesh, Picture, RenderMeshCpu, ShadingMode};
 use kreate_scene::document::MaterialId;
 use kreate_scene::Document;
 
@@ -186,7 +188,7 @@ pub enum PreviewOf {
 struct Drawn {
     of: PreviewOf,
     compiled: kreate_shader::Compiled,
-    revisions: Vec<u64>,
+    pictures: Vec<Arc<Picture>>,
     display: kreate_render::display::Display,
     shape: PreviewShape,
     room: kreate_render::studio::Preset,
@@ -217,7 +219,11 @@ impl MaterialPreview {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
     const SAMPLED_AS: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-    pub fn new(device: &wgpu::Device, renderer: &mut egui_wgpu::Renderer) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &mut egui_wgpu::Renderer,
+    ) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("material preview"),
             size: wgpu::Extent3d {
@@ -247,6 +253,7 @@ impl MaterialPreview {
         viewport.show_wireframe = false;
         let ball = GpuMesh::upload(
             device,
+            queue,
             &viewport.layouts,
             &RenderMeshCpu::extract(&build_preview_mesh(PreviewShape::Sphere)),
             glam::Vec4::ONE,
@@ -291,6 +298,7 @@ impl MaterialPreview {
         if self.mesh_uploaded != shape {
             self.ball = GpuMesh::upload(
                 device,
+                queue,
                 &self.viewport.layouts,
                 &RenderMeshCpu::extract(&build_preview_mesh(shape)),
                 glam::Vec4::ONE,
@@ -319,14 +327,23 @@ impl MaterialPreview {
         self.camera = camera;
     }
 
+    /// Has a new material's shader and images made on other threads from now
+    /// on, the ball a plain one of its colour until they are there: for a
+    /// window, which goes on meanwhile.
+    pub fn build_aside(mut self) -> Self {
+        self.viewport.build_aside = true;
+        self
+    }
+
     /// The picture, `SIZE` square, for copying out.
     pub fn texture(&self) -> &wgpu::Texture {
         &self.texture
     }
 
-    /// Whether the picture still has frames to add.
+    /// Whether the picture still has frames to add, or its material a shader
+    /// or an image on its way.
     pub fn accumulating(&self) -> bool {
-        self.viewport.accumulating()
+        self.viewport.accumulating() || self.viewport.dressing()
     }
 
     /// Draws `of` into the picture, if it is not already there. Returns
@@ -350,11 +367,7 @@ impl MaterialPreview {
                 None => return false,
             },
         };
-        let revisions = compiled
-            .images
-            .iter()
-            .map(|id| doc.image(*id).map_or(0, |i| i.revision()))
-            .collect();
+        let pictures = crate::materials::pictures_for(doc, &compiled);
         let studio = crate::scenelights::material_preview_in(self.camera.rotation, self.room);
         let display = kreate_render::display::Display {
             view,
@@ -363,7 +376,7 @@ impl MaterialPreview {
         let now = Drawn {
             of,
             compiled,
-            revisions,
+            pictures,
             display,
             shape: self.shape,
             room: self.room,
@@ -371,32 +384,34 @@ impl MaterialPreview {
             pitch_bits: self.pitch.to_bits(),
         };
         let changed = self.drawn.as_ref() != Some(&now);
-        if !changed && !self.viewport.accumulating() {
+        if !changed && !self.accumulating() {
             return false;
         }
         if changed {
             let same_code = self.drawn.as_ref().is_some_and(|d| {
-                d.compiled.wgsl == now.compiled.wgsl && d.revisions == now.revisions
+                d.compiled.wgsl == now.compiled.wgsl && d.pictures == now.pictures
             });
             let c = &now.compiled;
             if same_code {
-                self.viewport
-                    .set_material_constants(queue, 0, &c.constants, &c.image_slots);
+                self.viewport.set_material_constants(queue, 0, &c.constants);
             } else {
-                let pixels = crate::materials::pixels_for(doc, c);
-                let images: Vec<_> = pixels.iter().map(|i| i.source()).collect();
+                let plain = crate::materials::stand_in(c, &now.pictures);
                 self.viewport.set_materials(
                     device,
                     queue,
                     &[MaterialSource {
                         wgsl: &c.wgsl,
                         constants: &c.constants,
-                        image_slots: &c.image_slots,
-                        images: &images,
+                        pictures: &now.pictures,
+                        meanwhile: Some(Plain {
+                            wgsl: &plain.wgsl,
+                            constants: &plain.constants,
+                        }),
                     }],
                 );
             }
             self.viewport.set_transmissive(&[c.transmission()]);
+            self.viewport.set_cut_outs(&[c.may_cut()]);
             self.viewport.set_display(queue, now.display);
             if self.room_uploaded != Some(self.room) {
                 self.viewport.set_environment(

@@ -123,6 +123,7 @@ fn render_sequence(
         .map(|(mesh, _)| {
             GpuMesh::upload(
                 &gpu.device,
+                &gpu.queue,
                 &viewport.layouts,
                 &RenderMeshCpu::extract(mesh).with_clusters(),
                 Vec4::new(0.45, 0.45, 0.47, 1.0),
@@ -479,6 +480,7 @@ fn counted_run(
             .map(|(mesh, _)| {
                 GpuMesh::upload(
                     &gpu.device,
+                    &gpu.queue,
                     &viewport.layouts,
                     &RenderMeshCpu::extract(mesh).with_clusters(),
                     Vec4::new(0.45, 0.45, 0.47, 1.0),

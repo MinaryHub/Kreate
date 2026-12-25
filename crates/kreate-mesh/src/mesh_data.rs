@@ -408,6 +408,18 @@ impl MeshData {
             && Arc::ptr_eq(&self.edges, &other.edges)
     }
 
+    /// What [`MeshData::same_topology`] compares, as a key: two live meshes have
+    /// the same one exactly when it says yes. For finding a mesh's like among
+    /// many without comparing it with each of them.
+    pub fn topology_key(&self) -> (u32, usize, usize, usize) {
+        (
+            self.num_verts,
+            Arc::as_ptr(&self.face_offsets) as *const () as usize,
+            Arc::as_ptr(&self.corner_verts) as *const () as usize,
+            Arc::as_ptr(&self.edges) as *const () as usize,
+        )
+    }
+
     /// Re-attaches `prev`'s `Arc` allocations wherever connectivity or attribute
     /// arrays are bitwise equal, so a deserialized collaboration patch preserves
     /// `same_topology` and `only_positions_differ` pointer fast paths.
@@ -544,33 +556,28 @@ impl MeshData {
             + self.attributes.memory_bytes()
     }
 
-    /// Heap bytes owned exclusively by this `MeshData` (`Arc::strong_count == 1`
-    /// on each topology or attribute array).
-    pub fn uniquely_held_bytes(&self) -> usize {
-        let mut total = 0usize;
-        if Arc::strong_count(&self.face_offsets) == 1 {
+    /// Heap bytes of the arrays `other` does not share: what this mesh keeps
+    /// alive beside it, for the undo budget. All of them where there is no
+    /// other.
+    pub fn bytes_beside(&self, other: Option<&MeshData>) -> usize {
+        let Some(other) = other else {
+            return self.memory_bytes();
+        };
+        let mut total = 0;
+        if !Arc::ptr_eq(&self.face_offsets, &other.face_offsets) {
             total += self.face_offsets.len() * 4;
         }
-        if Arc::strong_count(&self.corner_verts) == 1 {
+        if !Arc::ptr_eq(&self.corner_verts, &other.corner_verts) {
             total += self.corner_verts.len() * 4;
         }
-        if Arc::strong_count(&self.edges) == 1 {
+        if !Arc::ptr_eq(&self.edges, &other.edges) {
             total += self.edges.len() * 8;
         }
         for layer in self.attributes.iter() {
-            total += layer.data.uniquely_held_bytes();
-        }
-        total
-    }
-
-    /// Total heap bytes of topology and attribute buffers in this mesh,
-    /// regardless of `Arc` refcount (used when the caller deduplicates retired
-    /// meshes across an entire undo stack).
-    pub fn total_heap_bytes(&self) -> usize {
-        let mut total =
-            self.face_offsets.len() * 4 + self.corner_verts.len() * 4 + self.edges.len() * 8;
-        for layer in self.attributes.iter() {
-            total += layer.data.len() * layer.data.ty().size();
+            let theirs = other.attributes.get(&layer.name);
+            if !theirs.is_some_and(|theirs| layer.data.ptr_eq(&theirs.data)) {
+                total += layer.data.memory_bytes();
+            }
         }
         total
     }

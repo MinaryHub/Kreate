@@ -336,9 +336,14 @@ pub fn bake_with(
                 );
                 (turn * ((lo + hi) * 0.5), (hi - lo) * 0.5)
             };
+            let surface = || Body::mesh(Collider::new(&mesh, w, 0.0, r.friction, r.bounciness));
+            let passive = r.kind == BodyKind::Passive;
             let mut body = match (r.shape, r.kind) {
-                (CollisionShape::Mesh, BodyKind::Passive) => {
-                    Body::mesh(Collider::new(&mesh, w, 0.0, r.friction, r.bounciness))
+                (CollisionShape::Mesh, BodyKind::Passive) => surface(),
+                (CollisionShape::ConvexHull | CollisionShape::Box, _)
+                    if passive && super::rigid::flat(&points).is_some() =>
+                {
+                    Body::slab(&points, turn, settings.gravity).unwrap_or_else(surface)
                 }
                 (CollisionShape::Box, _) => {
                     let (centre, half) = box_of();
@@ -350,7 +355,7 @@ pub fn bake_with(
                 }
                 _ => Body::hull(&points, turn, mass),
             };
-            if r.kind == BodyKind::Passive {
+            if passive {
                 body = body.fixed();
             }
             body.friction = r.friction;
@@ -829,6 +834,62 @@ mod tests {
             3.0,
             "and back"
         );
+    }
+
+    /// What everybody makes first: a plane for a floor, passive, its shape as
+    /// it comes. A plane has no inside for a corner to be in, and everything
+    /// fell through it.
+    #[test]
+    fn a_plane_is_a_floor_whatever_its_collision_shape() {
+        use kreate_mesh::primitives::{cube, plane};
+        let shapes = [
+            CollisionShape::ConvexHull,
+            CollisionShape::Box,
+            CollisionShape::Mesh,
+        ];
+        // How big the cube is and from how high it falls: a crate, and a die
+        // that goes through its own size many times over in a frame.
+        for (size, from) in [(0.5, 2.0), (0.02, 3.0)] {
+            for shape in shapes {
+                for tilt in [0.0, 0.2] {
+                    let mut doc = Document::new();
+                    short(&mut doc, 72);
+                    // Wide enough for a die to roll out on.
+                    let floor = add(&mut doc, "Floor", plane(40.0), DVec3::ZERO);
+                    let below = DVec3::new(1.0, 1.0, -0.4);
+                    let below = add(&mut doc, "Below", cube(0.1), below);
+                    let cube = add(&mut doc, "Cube", cube(size), DVec3::new(0.0, 0.0, from));
+                    let o = doc.object_mut(floor).unwrap();
+                    o.transform.rotation = DQuat::from_rotation_x(tilt);
+                    o.physics.rigid = Some(RigidBody {
+                        kind: BodyKind::Passive,
+                        shape,
+                        ..RigidBody::default()
+                    });
+                    for (id, gravity) in [(cube, 1.0), (below, 0.0)] {
+                        doc.object_mut(id).unwrap().physics.rigid = Some(RigidBody {
+                            gravity,
+                            ..RigidBody::default()
+                        });
+                    }
+                    let (cache, _) = bake(&doc);
+                    doc.physics_cache = Arc::new(cache);
+                    doc.animate(72.0);
+                    let told = format!("{size} m on a {shape:?} floor at {tilt}");
+                    // How far over the floor its middle is.
+                    let up = DQuat::from_rotation_x(tilt) * DVec3::Z;
+                    let over = doc.world_transform(cube).translation.dot(up);
+                    let half = f64::from(size) * 0.5;
+                    // On a face or, on the slope, still rolling over an edge.
+                    let most = half * if tilt > 0.0 { 1.8 } else { 1.02 };
+                    assert!(over > half * 0.9 && over < most, "{told}: {over}");
+                    // And what is under the floor is let be.
+                    let moved = doc.world_transform(below).translation;
+                    let moved = moved.distance(DVec3::new(1.0, 1.0, -0.4));
+                    assert!(moved < 1e-6, "{told}: what is below moved {moved}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -212,6 +212,9 @@ pub enum Command {
     ChatDetach {
         index: usize,
     },
+    /// From the chat panel: what waits for the answer to end goes back in
+    /// the box.
+    ChatTakeBack,
     /// From the Claude panel: stop the answer in progress.
     ChatStop,
     /// From the Claude panel: forget the conversation and start another.

@@ -116,28 +116,6 @@ impl AttrData {
         self.len() == 0
     }
 
-    /// Heap bytes owned exclusively by this handle (`Arc::strong_count == 1`).
-    ///
-    /// Used by undo memory accounting so an attribute array still shared with
-    /// the live document (or another snapshot) is not charged as an independent
-    /// copy, while an array replaced on a later edit is charged in full.
-    pub fn uniquely_held_bytes(&self) -> usize {
-        let exclusive = match self {
-            AttrData::F32(v) => Arc::strong_count(v) == 1,
-            AttrData::F32x2(v) => Arc::strong_count(v) == 1,
-            AttrData::F32x3(v) => Arc::strong_count(v) == 1,
-            AttrData::F32x4(v) => Arc::strong_count(v) == 1,
-            AttrData::I32(v) => Arc::strong_count(v) == 1,
-            AttrData::Bool(v) => Arc::strong_count(v) == 1,
-            AttrData::U8x4(v) => Arc::strong_count(v) == 1,
-        };
-        if exclusive {
-            self.len() * self.ty().size()
-        } else {
-            0
-        }
-    }
-
     /// Builds a new array by blending several source values per output element.
     ///
     /// `offsets` is a CSR index: output element `i` blends the sources named by

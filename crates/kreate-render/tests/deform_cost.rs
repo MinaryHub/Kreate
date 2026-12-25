@@ -86,8 +86,13 @@ fn a_previewed_drag_frame_does_not_extract_a_render_mesh() {
     let verts = cpu.positions.len();
     let viewport =
         kreate_render::Viewport::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64);
-    let mut gpu_mesh =
-        kreate_render::GpuMesh::upload(&g.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let mut gpu_mesh = kreate_render::GpuMesh::upload(
+        &g.device,
+        &g.queue,
+        &viewport.layouts,
+        &cpu,
+        glam::Vec4::ONE,
+    );
     let deformer = Deformer::new(&g.device);
 
     let mut encoder = g
@@ -186,8 +191,13 @@ fn beginning_a_drag_costs_about_one_extraction() {
     });
 
     let cpu = RenderMeshCpu::extract(&mesh);
-    let gpu_mesh =
-        kreate_render::GpuMesh::upload(&g.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let gpu_mesh = kreate_render::GpuMesh::upload(
+        &g.device,
+        &g.queue,
+        &viewport.layouts,
+        &cpu,
+        glam::Vec4::ONE,
+    );
     let weights = vec![1.0f32; cpu.positions.len()];
     let beginning = median_time(5, || {
         let mut encoder = g

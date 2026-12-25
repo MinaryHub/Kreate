@@ -988,18 +988,7 @@ impl Operator for SetNodeImage {
     ) -> Result<OpResult, OpError> {
         let image = match params.uid.trim() {
             "" => None,
-            text => {
-                let Ok(raw) = text.parse::<u64>() else {
-                    return Ok(OpResult::Cancelled);
-                };
-                match doc
-                    .document()
-                    .image_by_uid(kreate_scene::Uid::from_raw(raw))
-                {
-                    Some(image) => Some(image),
-                    None => return Ok(OpResult::Cancelled),
-                }
-            }
+            image => Some(super::image_asked(doc.document(), image)?),
         };
         let Some(graph) = graph_in(doc, params.slot) else {
             return Ok(OpResult::Cancelled);

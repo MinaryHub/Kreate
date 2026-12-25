@@ -515,7 +515,7 @@ impl Operator for Reattach {
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct LineParams {
     /// The points in order, as x, y pairs.
-    #[param(hidden)]
+    #[param(hidden, unit = "length")]
     pub points: Vec<f64>,
     /// For each point, the existing point it lands on, plus one; zero, or
     /// nothing, for a new one.
@@ -833,7 +833,7 @@ impl Operator for Arc {
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct SplineParams {
     /// The points it passes through, in order, as x, y pairs.
-    #[param(hidden)]
+    #[param(hidden, unit = "length")]
     pub points: Vec<f64>,
     /// For each point, the existing point it lands on, plus one.
     #[param(hidden)]
@@ -1736,6 +1736,7 @@ pub struct ConstrainParams {
     pub points: Vec<u32>,
     /// Its dimension, for a distance or an angle (radians); zero takes it as
     /// it is drawn.
+    #[param(unit = "measure")]
     pub value: f64,
 }
 

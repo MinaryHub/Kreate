@@ -389,6 +389,47 @@ fn an_image_survives_a_round_trip_with_its_holes() {
     assert!(after.tile(1, 1).is_none(), "a hole was filled in");
 }
 
+/// Read where they lie in the archive, which nothing but the document's own
+/// reader sums on the way: the same document as one read through the zip.
+#[test]
+fn a_document_in_memory_reads_as_one_in_a_file_does() {
+    let mut doc = sample();
+    doc.add_image(patchy_image());
+    let bytes = container::write(&doc, &Manifest::default(), &[]).expect("writes");
+    let mapped = container::read_slice(&bytes).expect("reads in place");
+    let read = container::read(Cursor::new(&bytes)).expect("reads");
+    assert!(mapped.damaged.is_empty() && read.damaged.is_empty());
+    let again = |loaded: &container::Loaded| {
+        container::write(&loaded.document, &loaded.manifest, &loaded.unknown).expect("writes")
+    };
+    assert_eq!(again(&mapped), again(&read));
+    assert_eq!(again(&mapped), bytes);
+}
+
+/// A byte turned over by a disk, or on the way here, costs that byte and not
+/// the document, which opens and says what of it is damaged.
+#[test]
+fn a_damaged_part_is_opened_and_named() {
+    let mut doc = sample();
+    let mut image = patchy_image();
+    let marked = [0x5c, 0xa3, 0x17, 0xe9, 0x44, 0xb2, 0x0d, 0x71];
+    image.tile_mut(0, 0).expect("a tile").bytes_mut()[400..408].copy_from_slice(&marked);
+    doc.add_image(image);
+    let mut bytes = container::write(&doc, &Manifest::default(), &[]).expect("writes");
+    let at = bytes
+        .windows(marked.len())
+        .position(|w| w == marked)
+        .expect("the pixels are stored as they are");
+    bytes[at] ^= 0x40;
+    let loaded = container::read_slice(&bytes).expect("opens");
+    assert_eq!(loaded.damaged, ["images/000000.ktile"]);
+    assert_eq!(loaded.document.meshes().count(), doc.meshes().count());
+    let (_, image) = loaded.document.images().next().expect("the image");
+    let tile = image.tile(0, 0).expect("a tile").bytes();
+    assert_eq!(tile[400], marked[0] ^ 0x40);
+    assert_eq!(tile[401..408], marked[1..]);
+}
+
 #[test]
 fn a_worlds_background_finds_its_image_again() {
     // The whole reason the layout is worth having, and the thing

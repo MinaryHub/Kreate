@@ -32,7 +32,8 @@ const FLAG_SPECULAR: u32 = 4u;
 const FLAG_GEOMETRY: u32 = 8u;
 const FLAG_PROFILE: u32 = 16u;
 
-struct Light {
+/// A light as the buffer keeps it. Read one with `light_at`.
+struct LightRecord {
     /// xyz: eye-relative position in metres. w: source radius in metres.
     position: vec4<f32>,
     /// xyz: unit direction the light points. w: angular radius in radians.
@@ -49,13 +50,42 @@ struct Light {
     profile: array<vec4<f32>, 8>,
 }
 
-/// A profile's value at `cosine` from its axis: see `lights::profile_at`.
+/// A light in hand: its record but for the profile, which is two thirds of it
+/// and which few lights have. Carried along and indexed by an angle, it went
+/// to each thread's own memory for every light looked at — the slowest there
+/// is, and most of what lighting a point cost. So it stays in the buffer, and
+/// a light knows where.
+struct Light {
+    position: vec4<f32>,
+    direction: vec4<f32>,
+    amount: vec4<f32>,
+    cone: vec2<f32>,
+    falloff: u32,
+    flags: u32,
+    /// Which of the scene's lights this is.
+    index: u32,
+}
+
+/// Light `i` of the scene.
+fn light_at(i: u32) -> Light {
+    var light: Light;
+    light.position = lights[i].position;
+    light.direction = lights[i].direction;
+    light.amount = lights[i].amount;
+    light.cone = lights[i].cone;
+    light.falloff = lights[i].falloff;
+    light.flags = lights[i].flags;
+    light.index = i;
+    return light;
+}
+
+/// A light's profile at `cosine` from its axis: see `lights::profile_at`.
 fn profile_at(light: Light, cosine: f32) -> f32 {
     let x = acos(clamp(cosine, -1.0, 1.0)) / 3.14159265 * 31.0;
     let i = min(u32(floor(x)), 30u);
     let t = x - f32(i);
-    let a = light.profile[i / 4u][i % 4u];
-    let b = light.profile[(i + 1u) / 4u][(i + 1u) % 4u];
+    let a = lights[light.index].profile[i / 4u][i % 4u];
+    let b = lights[light.index].profile[(i + 1u) / 4u][(i + 1u) % 4u];
     return a * (1.0 - t) + b * t;
 }
 
@@ -146,7 +176,7 @@ fn casts_shadow(light: Light) -> bool {
 /// Group 2 is shading data by convention: binding 0 is the BRDF's DFG table and
 /// binding 1 is this. Groups 0 and 1 are left to the pass for its camera and
 /// its per-object data.
-@group(2) @binding(1) var<storage, read> lights: array<Light>;
+@group(2) @binding(1) var<storage, read> lights: array<LightRecord>;
 
 // --- the probe pass --------------------------------------------------------
 //
@@ -177,6 +207,6 @@ fn probe_illuminance(@builtin(global_invocation_id) id: vec3<u32>) {
     if i >= probe.count {
         return;
     }
-    let lux = illuminance_at(lights[probe.light], points[i].xyz);
+    let lux = illuminance_at(light_at(probe.light), points[i].xyz);
     answers[i] = vec4<f32>(lux, 0.0);
 }

@@ -37,6 +37,8 @@ pub enum GpuError {
     NoAdapter(String),
     #[error("could not create a device: {0}")]
     Device(String),
+    #[error("the window cannot be drawn on: {0}")]
+    Surface(#[from] wgpu::CreateSurfaceError),
 }
 
 /// A human-readable description of one adapter, for the preferences UI.
@@ -97,6 +99,24 @@ pub struct GpuOptions {
     pub adapter_name: Option<String>,
 }
 
+impl GpuOptions {
+    /// The same with the preferred backend and no other, where there are
+    /// others to leave out.
+    ///
+    /// Not when an adapter is asked for by name, which another backend may
+    /// have, nor when `WGPU_BACKEND` says what to use: an instance goes by it
+    /// whatever the options are.
+    pub fn preferred_alone(&self) -> Option<Self> {
+        let alone = wgpu::Backends::from(self.preferred_backend?);
+        let others = self.backends != alone && self.backends.contains(alone);
+        let left_to_us = self.adapter_name.is_none() && std::env::var_os("WGPU_BACKEND").is_none();
+        (others && left_to_us).then(|| Self {
+            backends: alone,
+            ..self.clone()
+        })
+    }
+}
+
 impl Default for GpuOptions {
     fn default() -> Self {
         Self {
@@ -151,6 +171,12 @@ pub fn adapter_score(
     class + backend_bonus
 }
 
+/// Whether there is hardware behind an adapter, rather than the processor
+/// doing a graphics card's work.
+fn is_a_card(adapter: &Adapter) -> bool {
+    adapter.get_info().device_type != wgpu::DeviceType::Cpu
+}
+
 /// The floor Kreate needs from a device.
 ///
 /// Stated explicitly so an unsupported machine fails with a clear message rather
@@ -167,7 +193,9 @@ pub fn minimum_limits() -> wgpu::Limits {
     }
 }
 
-/// An initialised device.
+/// An initialised device. A clone is another hold on the same one: what a
+/// render on a thread of its own draws with beside the window.
+#[derive(Clone)]
 pub struct Gpu {
     pub instance: Instance,
     pub adapter: Adapter,
@@ -188,6 +216,44 @@ impl Gpu {
         // Honour WGPU_BACKEND and friends, so a support case can be told to set
         // one environment variable rather than rebuild.
         Instance::new(desc.with_env())
+    }
+
+    /// Brings a device up, and the surface `surface` makes of its instance to
+    /// draw on: a window's, or none for pictures alone.
+    ///
+    /// The preferred backend is tried alone first. An instance loads the
+    /// drivers of every backend it is made for, and Vulkan's take a second
+    /// over it on a PC where DX12 is what gets picked in the end. The others
+    /// are looked at where the preferred one has no graphics card to offer:
+    /// a card that Vulkan has a driver for has one for DX12 too, so none is
+    /// overlooked.
+    pub async fn start<'w>(
+        opts: &GpuOptions,
+        surface: impl Fn(&Instance) -> Result<Option<Surface<'w>>, wgpu::CreateSurfaceError>,
+    ) -> Result<(Self, Option<Surface<'w>>), GpuError> {
+        if let Some(alone) = opts.preferred_alone() {
+            let instance = Self::create_instance(&alone);
+            let found = match surface(&instance) {
+                Ok(surface) => Self::pick_adapter(&instance, &alone, surface.as_ref())
+                    .await
+                    .map(|adapter| (adapter, surface)),
+                Err(e) => Err(e.into()),
+            };
+            match found {
+                Ok((adapter, surface)) if is_a_card(&adapter) => {
+                    match Self::on(instance, adapter).await {
+                        Ok(gpu) => return Ok((gpu, surface)),
+                        Err(e) => tracing::warn!("looking for another graphics device: {e}"),
+                    }
+                }
+                Ok(_) => tracing::info!("no graphics card on the preferred backend"),
+                Err(e) => tracing::warn!("looking for another graphics device: {e}"),
+            }
+        }
+        let instance = Self::create_instance(opts);
+        let surface = surface(&instance)?;
+        let gpu = Self::new(instance, opts, surface.as_ref()).await?;
+        Ok((gpu, surface))
     }
 
     /// Every adapter the instance can see, for the preferences picker.
@@ -214,6 +280,11 @@ impl Gpu {
         compatible_surface: Option<&Surface<'_>>,
     ) -> Result<Self, GpuError> {
         let adapter = Self::pick_adapter(&instance, opts, compatible_surface).await?;
+        Self::on(instance, adapter).await
+    }
+
+    /// Initialises a device on `adapter`, one of `instance`'s.
+    async fn on(instance: Instance, adapter: Adapter) -> Result<Self, GpuError> {
         let info = AdapterSummary::from_info(&adapter.get_info());
         tracing::info!(adapter = %info.describe(), driver = %info.driver, "selected GPU");
 
@@ -247,6 +318,22 @@ impl Gpu {
         } else {
             wgpu::Features::empty()
         };
+        // And its clock, for how much a view can be given to trace: see
+        // `Viewport::path_trace_seconds`.
+        let clock = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        // Textures by number, for the path tracer to read the materials'
+        // pictures where they are. Not of Metal, where it has not been tried:
+        // the tracer makes itself copies there, as on any device without.
+        let numbered = match adapter.get_info().backend {
+            wgpu::Backend::Dx12 | wgpu::Backend::Vulkan
+                if adapter
+                    .features()
+                    .contains(crate::pathtrace::PICTURES_BY_NUMBER) =>
+            {
+                crate::pathtrace::PICTURES_BY_NUMBER
+            }
+            _ => wgpu::Features::empty(),
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("kreate device"),
@@ -261,7 +348,7 @@ impl Gpu {
                 // They are marked experimental in `wgpu`, so the token is
                 // given only with them, and `KREATE_RAY_QUERY=0` keeps them
                 // off altogether.
-                required_features: ray_queries,
+                required_features: ray_queries | clock | numbered,
                 experimental_features: if ray_queries.is_empty() {
                     wgpu::ExperimentalFeatures::disabled()
                 } else {
@@ -428,10 +515,12 @@ pub fn create_depth_texture(device: &Device, width: u32, height: u32) -> wgpu::T
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            // Copyable: a render reads the depth out as its Z pass.
+            // Copyable: a render reads the depth out as its Z pass, and the
+            // lit pass's is what its contact shadows march through.
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         })
         .create_view(&wgpu::TextureViewDescriptor::default())
@@ -445,6 +534,19 @@ pub fn depth_write_state() -> wgpu::DepthStencilState {
         depth_compare: Some(DEPTH_COMPARE),
         stencil: wgpu::StencilState::default(),
         bias: wgpu::DepthBiasState::default(),
+    }
+}
+
+/// The state for a pass whose depth may be there already, drawn by a pass
+/// before it: what is as near as that is drawn too.
+///
+/// Of two things in the same place the last one drawn stays, where
+/// [`depth_write_state`] keeps the first; who draws with this goes through
+/// them from the last to the first, so that the same one is seen.
+pub fn depth_primed_state() -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+        ..depth_write_state()
     }
 }
 
@@ -597,6 +699,37 @@ mod tests {
                 "Vulkan must stay available; it is often faster on NVIDIA and has better tooling"
             );
         }
+    }
+
+    /// The preferred backend goes first by itself, unless somebody asked for
+    /// something in particular.
+    #[test]
+    fn the_preferred_backend_is_tried_alone_unless_told_what_to_use() {
+        if std::env::var_os("WGPU_BACKEND").is_some() {
+            assert!(GpuOptions::default().preferred_alone().is_none());
+            return;
+        }
+        let both = GpuOptions {
+            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
+            preferred_backend: Some(wgpu::Backend::Dx12),
+            ..Default::default()
+        };
+        let alone = both.preferred_alone().expect("there is one to leave out");
+        assert_eq!(alone.backends, wgpu::Backends::DX12);
+        assert_eq!(alone.power_preference, both.power_preference);
+        // Nothing left to leave out, and none preferred.
+        assert!(alone.preferred_alone().is_none());
+        let none = GpuOptions {
+            preferred_backend: None,
+            ..both.clone()
+        };
+        assert!(none.preferred_alone().is_none());
+        // An adapter by name may be another backend's.
+        let named = GpuOptions {
+            adapter_name: Some("Test GPU".into()),
+            ..both
+        };
+        assert!(named.preferred_alone().is_none());
     }
 
     #[test]

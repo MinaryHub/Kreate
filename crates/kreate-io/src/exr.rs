@@ -142,6 +142,7 @@ pub fn write_zip16(
 ) -> Vec<u8> {
     use flate2::write::ZlibEncoder;
     use flate2::Compression;
+    use rayon::prelude::*;
     use std::io::Write as _;
 
     const BLOCK_LINES: usize = 16;
@@ -204,13 +205,13 @@ pub fn write_zip16(
         * width as usize;
     let num_blocks = (height as usize).div_ceil(BLOCK_LINES);
 
-    // Pre-compress each 16-scanline block so we know exact chunk offsets.
-    let mut blocks: Vec<(i32, Vec<u8>)> = Vec::with_capacity(num_blocks);
-    let mut raw = Vec::with_capacity(line_bytes * BLOCK_LINES);
-    for block_idx in 0..num_blocks {
+    // Pre-compress each 16-scanline block so we know exact chunk offsets. None
+    // needs another, so every core takes its share: a render with its passes
+    // is a hundred bytes a pixel, seconds of one core's work.
+    let block = |block_idx: usize| -> (i32, Vec<u8>) {
         let y0 = block_idx * BLOCK_LINES;
         let y1 = (y0 + BLOCK_LINES).min(height as usize);
-        raw.clear();
+        let mut raw = Vec::with_capacity(line_bytes * BLOCK_LINES);
         for y in y0..y1 {
             for c in &order {
                 let row = &c.values[y * width as usize..(y + 1) * width as usize];
@@ -236,10 +237,11 @@ pub fn write_zip16(
         // raw, store the raw bytes uncompressed (reader checks `packed < raw`).
         let payload = match compressed {
             Some(c) if c.len() < raw.len() => c,
-            _ => raw.clone(),
+            _ => raw,
         };
-        blocks.push((y0 as i32, payload));
-    }
+        (y0 as i32, payload)
+    };
+    let blocks: Vec<(i32, Vec<u8>)> = (0..num_blocks).into_par_iter().map(block).collect();
 
     let table_at = out.len();
     let mut offset = (table_at + 8 * num_blocks) as u64;

@@ -205,6 +205,11 @@ impl Attachment {
     pub fn is_image(&self) -> bool {
         matches!(self.kind, Kind::Image { .. })
     }
+
+    /// Its bytes, as JSON can carry them.
+    pub fn base64(&self) -> String {
+        base64::encode(&self.data)
+    }
 }
 
 /// The picture format the bytes are, by their first bytes.
@@ -238,47 +243,84 @@ fn size(bytes: usize) -> String {
     }
 }
 
-/// The message's words with the text files read into it, each fenced and
-/// named, after what the user typed.
-pub fn prompt_with_text(text: &str, attachments: &[Attachment]) -> String {
-    let mut out = text.to_string();
-    for a in attachments.iter().filter(|a| a.kind == Kind::Text) {
-        let body = String::from_utf8_lossy(&a.data);
-        out.push_str(&format!(
-            "\n\n<file name=\"{}\">\n{}\n</file>",
-            a.name, body
-        ));
-    }
-    out
+/// What the person says to an assistant: the words, and what goes with them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Said {
+    pub words: String,
+    pub files: Vec<Attachment>,
 }
 
-/// One user turn as Claude Code's `--input-format stream-json` reads it: the
-/// pictures and PDFs first, as the model reads best, then the words.
-pub fn claude_user_message(text: &str, attachments: &[Attachment]) -> serde_json::Value {
-    let mut content = Vec::new();
-    for a in attachments {
-        let data = base64::encode(&a.data);
-        match &a.kind {
-            Kind::Image { media_type, .. } => content.push(serde_json::json!({
-                "type": "image",
-                "source": { "type": "base64", "media_type": media_type, "data": data },
-            })),
-            Kind::Pdf => content.push(serde_json::json!({
-                "type": "document",
-                "source": { "type": "base64", "media_type": "application/pdf", "data": data },
-                "title": a.name,
-            })),
-            Kind::Text => {}
+impl Said {
+    pub fn new(words: impl Into<String>, files: &[Attachment]) -> Self {
+        Self {
+            words: words.into(),
+            files: files.to_vec(),
         }
     }
-    content.push(serde_json::json!({
-        "type": "text",
-        "text": prompt_with_text(text, attachments),
-    }));
-    serde_json::json!({
-        "type": "user",
-        "message": { "role": "user", "content": content },
-    })
+
+    /// This, and then `more`, as one.
+    pub fn and(mut self, more: Said) -> Self {
+        self.words = format!("{}\n\n{}", self.words, more.words);
+        self.files.extend(more.files);
+        self
+    }
+
+    pub fn has_pictures(&self) -> bool {
+        self.files.iter().any(Attachment::is_image)
+    }
+
+    pub fn has_pdfs(&self) -> bool {
+        self.files.iter().any(|a| a.kind == Kind::Pdf)
+    }
+
+    /// The words with the text files read into them, each fenced and named,
+    /// after what was typed.
+    pub fn text(&self) -> String {
+        let mut out = self.words.clone();
+        for a in self.files.iter().filter(|a| a.kind == Kind::Text) {
+            let body = String::from_utf8_lossy(&a.data);
+            out.push_str(&format!(
+                "\n\n<file name=\"{}\">\n{}\n</file>",
+                a.name, body
+            ));
+        }
+        out
+    }
+
+    /// As Claude takes it: the pictures and PDFs first, as the model reads
+    /// best, then the words.
+    pub fn for_claude(&self) -> Vec<serde_json::Value> {
+        let mut content = Vec::new();
+        for a in &self.files {
+            match &a.kind {
+                Kind::Image { media_type, .. } => content.push(serde_json::json!({
+                    "type": "image",
+                    "source": { "type": "base64", "media_type": media_type, "data": a.base64() },
+                })),
+                Kind::Pdf => content.push(serde_json::json!({
+                    "type": "document",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "application/pdf",
+                        "data": a.base64(),
+                    },
+                    "title": a.name,
+                })),
+                Kind::Text => {}
+            }
+        }
+        content.push(serde_json::json!({ "type": "text", "text": self.text() }));
+        content
+    }
+
+    /// One user turn as Claude Code's `--input-format stream-json` reads it.
+    pub fn for_claude_code(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "user",
+            "message": { "role": "user", "content": self.for_claude() },
+            "parent_tool_use_id": null,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -342,7 +384,7 @@ mod tests {
     fn text_files_are_read_into_the_words_and_pictures_go_first() {
         let pic = Attachment::from_bytes("p.png".into(), png(4, 4)).unwrap();
         let note = Attachment::from_bytes("n.txt".into(), b"hello".to_vec()).unwrap();
-        let message = claude_user_message("make this", &[note, pic]);
+        let message = Said::new("make this", &[note, pic]).for_claude_code();
         let content = message["message"]["content"].as_array().unwrap();
         assert_eq!(content.len(), 2, "the text file is not a block of its own");
         assert_eq!(content[0]["type"], "image");

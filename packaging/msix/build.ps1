@@ -95,9 +95,13 @@ try {
         else { Write-Warning "$dll not in the SDK: the package compiles shaders with FXC" }
     }
     # Open Image Denoise, when `KREATE_OIDN` names its `bin` folder: the
-    # program loads it to denoise finished renders and does without it.
+    # program loads it to denoise renders and does without it. For the
+    # processor and the graphics cards of all three makers, as the release
+    # workflow has it.
     if ($env:KREATE_OIDN -and (Test-Path $env:KREATE_OIDN)) {
-        foreach ($dll in 'OpenImageDenoise.dll', 'OpenImageDenoise_core.dll', 'OpenImageDenoise_device_cpu.dll', 'tbb12.dll') {
+        foreach ($dll in 'OpenImageDenoise.dll', 'OpenImageDenoise_core.dll', 'OpenImageDenoise_device_cpu.dll', 'tbb12.dll',
+            'OpenImageDenoise_device_cuda.dll', 'OpenImageDenoise_device_hip.dll', 'OpenImageDenoise_device_sycl.dll',
+            'sycl9.dll', 'ur_loader.dll', 'ur_win_proxy_loader.dll', 'ur_adapter_level_zero.dll', 'ur_adapter_level_zero_v2.dll') {
             $from = Join-Path $env:KREATE_OIDN $dll
             if (Test-Path $from) { Copy-Item $from $layout }
             else { Write-Warning "$dll not in $env:KREATE_OIDN" }

@@ -344,6 +344,7 @@ const APP_ACTIONS: &[&str] = &[
     "file.export_selected",
     "view.toggle_statistics",
     "view.toggle_dimensions",
+    "view.toggle_motion_path",
     "view.toggle_cursor",
     // Design tools, the application's until they hand an operator its points.
     "view.measure",
@@ -351,6 +352,8 @@ const APP_ACTIONS: &[&str] = &[
     "object.align_faces",
     "app.extrude",
     "app.mesh_check",
+    "app.parameters_import",
+    "app.parameters_export",
     "app.mesh_check_select",
     "file.export_drawing",
     "view.toggle_ao",

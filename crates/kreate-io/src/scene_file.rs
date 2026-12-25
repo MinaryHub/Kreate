@@ -336,6 +336,33 @@ pub(crate) fn plain_path(path: &str) -> String {
     }
 }
 
+/// Whether a path has a step up in it.
+pub(crate) fn climbs(path: &str) -> bool {
+    path.split(['/', '\\']).any(|p| is_dots(p) && p != ".")
+}
+
+/// A name as an address writes it, `%20` for a space, as the file has it.
+pub(crate) fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        // By its bytes: after a `%` that is only one there may be any letter.
+        let digit = |at: usize| b.get(at).and_then(|c| char::from(*c).to_digit(16));
+        match (b[i], digit(i + 1), digit(i + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `.`, `..`, and what Windows may take for them once it has trimmed a name.
 fn is_dots(part: &str) -> bool {
     part.starts_with('.') && part.chars().all(|c| c == '.' || c == ' ')
@@ -448,6 +475,16 @@ pub fn take(path: &Path) -> Result<Arc<Document>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_percent_is_only_read_before_a_number() {
+        assert_eq!(percent_decode("a%20b%2Ec"), "a b.c");
+        assert_eq!(percent_decode("%EB%82%98%EB%AC%B4.png"), "나무.png");
+        // A sign that somebody meant, before letters of more than one byte.
+        assert_eq!(percent_decode("50%나무.png"), "50%나무.png");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%+1%2"), "%+1%2");
+    }
 
     fn a_cube_file(dir: &Path) -> PathBuf {
         std::fs::create_dir_all(dir).expect("made");

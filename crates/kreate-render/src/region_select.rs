@@ -523,20 +523,14 @@ impl RegionSelect {
     /// Collects a completed readback, without blocking.
     pub fn poll(&mut self, device: &wgpu::Device) {
         let _ = device.poll(wgpu::PollType::Poll);
-        match self.state.load(Ordering::Acquire) {
-            READY => {
-                let elements = decode(&self.readback.get_mapped_range(..));
-                self.readback.unmap();
-                self.state.store(IDLE, Ordering::Release);
-                self.resolved = Some(elements);
-            }
-            FAILED => {
-                // A failed map leaves nothing to report. Dropping the answer is
-                // recoverable — the next frame of the drag asks again — and a
-                // panic inside frame construction is not.
-                self.state.store(IDLE, Ordering::Release);
-            }
-            _ => {}
+        // A failed map leaves nothing to report, and a buffer that wgpu takes
+        // for mapped: asked for once more, it panics. The device is gone then,
+        // and there is nothing to ask again for.
+        if self.state.load(Ordering::Acquire) == READY {
+            let elements = decode(&self.readback.get_mapped_range(..));
+            self.readback.unmap();
+            self.state.store(IDLE, Ordering::Release);
+            self.resolved = Some(elements);
         }
     }
 

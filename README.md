@@ -32,9 +32,10 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
   management, tool-call traces, `@Selection` context, and one-click turn undo),
   or drive Kreate externally through `kreate-mcp`. Every AI edit runs through
   the same undoable operator pipeline as manual tools.
-- **Files & Assets** — glTF, OBJ, STL, FBX (rigged and animated), 3MF, PLY, OFF
-  and STEP in; glTF, OBJ, STL, STEP, URDF, PDF and DXF out; versioned `.kreate`
-  project files; local folders and Poly Haven assets.
+- **Files & Assets** — glTF, FBX and USD (rigged and animated), OBJ, COLLADA,
+  STL, 3MF, PLY, OFF, STEP, URDF and DXF in; glTF, FBX, USD, USDZ, OBJ, STL,
+  3MF, STEP, URDF, PDF and DXF out; versioned `.kreate` project files; local
+  folders and Poly Haven assets.
 - **Shared Editing** — real-time collaborative scene editing through a built-in
   relay or standalone `kreate-relay`.
 
@@ -53,6 +54,21 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
 | ![Classical clay bust sculpting with symmetry](screenshots/05-sculpt.png) | ![Parametric sketch and Extrude feature edit](screenshots/06-sketch-cad.png) |
 | **3D Print Bed & Engineering Drawing (GD&T)** | **Pose Mode, Rigging & Dope Sheet** |
 | ![3D Print Bed check and Drawing Sheet GD&T dialog](screenshots/07-drawing-print.png) | ![Humanoid Pose Mode and Dope Sheet](screenshots/08-humanoid.png) |
+
+## Without a window
+
+Kreate also renders, runs scripts and converts from a command line, for a
+queue of jobs or a computer nobody sits at:
+
+```sh
+kreate scene.kreate --render picture.png --size 1920x1080 --samples 128
+kreate scene.kreate --render shot.mp4 --frames 1-120
+kreate scene.kreate --script changes.txt --save result.glb
+kreate --help                      # every option
+```
+
+A render goes through the scene's camera and needs a graphics card, as the
+window does. `kreatec` converts and checks files without one.
 
 ## Layout
 

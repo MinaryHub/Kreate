@@ -8,7 +8,7 @@
 
 @group(0) @binding(20) var pt_scene: acceleration_structure;
 
-fn pt_trace(origin: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool, skip: vec2<u32>) -> PtHit {
+fn pt_trace(origin: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool, meets: u32, skip: vec2<u32>) -> PtHit {
     // The trees' walk lets a ray that leaves a triangle meet another a hair
     // behind its start; here the least distance is zero.
     let near = select(1e-4, 0.0, skip.x != PT_NONE);
@@ -16,11 +16,11 @@ fn pt_trace(origin: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool, skip: vec2
         return PtHit(-1.0, 0u, 0.0, 0.0, 0u);
     }
     // An opaque triangle is met without a word here, the one to skip with the
-    // rest: a glowing panel aimed at then stood in its own light.
+    // rest: a glowing thing aimed at then stood in its own light.
     let flags = select(RAY_FLAG_NONE, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any)
         | select(RAY_FLAG_NONE, RAY_FLAG_FORCE_NO_OPAQUE, skip.x != PT_NONE);
     var query: ray_query;
-    rayQueryInitialize(&query, pt_scene, RayDesc(flags, 0xffu, near, limit, origin, dir));
+    rayQueryInitialize(&query, pt_scene, RayDesc(flags, meets, near, limit, origin, dir));
     while (rayQueryProceed(&query)) {
         let c = rayQueryGetCandidateIntersection(&query);
         if (c.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
@@ -31,7 +31,7 @@ fn pt_trace(origin: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool, skip: vec2
         if (inst == skip.x && index == skip.y) {
             continue;
         }
-        if (pt_admit(index, c.barycentrics.x, c.barycentrics.y, any)) {
+        if (pt_admit(inst, index, c.barycentrics.x, c.barycentrics.y, dir, any)) {
             rayQueryConfirmIntersection(&query);
         }
     }

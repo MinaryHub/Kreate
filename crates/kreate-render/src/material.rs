@@ -19,47 +19,34 @@
 //! per material, and it is why a colour slider does not stutter: dragging it
 //! writes sixteen bytes.
 //!
-//! # Textures: an array, with a rectangle per image
+//! # A picture is a binding of its own
 //!
 //! Bindless is not in wgpu's core (v1 §4.7), so a material's images cannot be
-//! indexed by a number the shader computes. The choices are a binding per image
-//! — which would make the bind group layout, and therefore the pipeline, depend
-//! on how many images a material happens to use — or one array binding with a
-//! layer per image. The array wins for exactly that reason.
+//! indexed by a number the shader computes. They need not be: which image a
+//! node samples is known when its code is written. So each is a binding, in
+//! the order the compiler lists them, and the layout is by how many there are
+//! ([`layout`]) — no more pipelines for it, since the count is the code's.
 //!
-//! # Two atlases: colours in sRGB, numbers as they are
+//! What is bound is the one texture the device has of a picture
+//! ([`crate::pictures`]), at its own size and in its own format: sRGB for a
+//! colour, plain numbers for a roughness or a normal map, which an sRGB
+//! texture would bend by a curve it was never encoded with — a roughness of
+//! 0.5 would shade as 0.21.
 //!
-//! The colour atlas is `Rgba8UnormSrgb` and what is uploaded is the file's own
-//! bytes. The alternative — decode on the way in and upload linear eight-bit —
-//! loses the darks: sRGB spends twenty code values where linear spends two,
-//! and that difference is the whole reason the encoding exists.
+//! # A shader takes seconds, a frame does not wait
 //!
-//! A roughness or a normal map is not a colour, and through that atlas it
-//! would come back bent by a curve it was never encoded with — a roughness of
-//! 0.5 would shade as 0.21. So it goes in the second atlas, plain `Rgba8Unorm`,
-//! and which one is the image's [`TextureKind`], decided by the document and
-//! never guessed here.
-//!
-//! # Every level of detail, made once
-//!
-//! Each layer carries its whole mip chain, built on the CPU at upload. Without
-//! one, a brick wall a few metres away is a field of shimmering noise: every
-//! pixel covers dozens of texels and the sampler reads one of them. The
-//! colour chain is averaged *in light*, not in code values — the mean of black
-//! and white is 0.5 of the light and 188 of the bytes, and averaging the bytes
-//! darkens every high-contrast texture as it recedes.
-//!
-//! An image smaller than its layer is padded by repeating its last row and
-//! column, not with black. Coarse levels average across the image's edge, and
-//! a black margin would creep inward as a dark rim one level at a time.
-//!
-//! An array's layers are all one size, and a material's images are not. So each
-//! image carries a rectangle in the constants and the generated code scales its
-//! UV by it. Today the packer is trivial: **one image per layer, at the size of
-//! the largest**, so a 64-pixel mask beside a 4K albedo occupies a 4K layer.
-//! That is wasteful and it is not a lie — nothing is resampled and nothing is
-//! dropped. A real packer puts several images on one layer and changes nothing
-//! about the shader, because the rectangle is already how an image is found.
+//! A device's compiler needs a second or more for the rendered pass with a new
+//! kind of material in it, and a picture on its way from a document needs
+//! some milliseconds. Both are seen to beside the window's work
+//! ([`crate::aside`]); until they are there a view draws the material by
+//! something simpler and its pictures by their mean colours. See
+//! [`crate::Viewport::set_materials`].
+
+use std::sync::{Arc, Mutex, Weak};
+
+use crate::aside::{lock, run_for, Lane, Made, Slot};
+use crate::pictures::Held;
+pub use crate::pictures::{Picture, TextureKind};
 
 /// The bind group a material's own data arrives in.
 ///
@@ -68,259 +55,122 @@
 /// contract test that composes a compiled material against this library.
 pub const MATERIAL_GROUP: u32 = 3;
 
-/// What a compiled material brings with it, as plain data.
-///
-/// The compiler's `Compiled` without the parts that belong to a document — its
-/// image identities stay on the application's side of the seam, and what
-/// reaches here is the pixels they resolve to.
-#[derive(Clone, Copy, Debug)]
-pub struct MaterialData<'a> {
-    /// One `vec4` per slot, in the order the generated code indexes them.
-    pub constants: &'a [[f32; 4]],
-    /// Which slot each image's rectangle goes in, parallel to the images.
-    pub image_slots: &'a [usize],
-}
-
-/// One image, as the atlas holds it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Placed {
-    pub layer: u32,
-    /// Where the image sits in its layer, in unit coordinates: `xy` is the
-    /// offset and `zw` the size.
-    pub rect: [f32; 4],
-}
-
-/// Which atlas an image belongs in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextureKind {
-    /// sRGB-encoded colours: decoded by the sampler, averaged in light.
-    Color,
-    /// Numbers — roughness, metallic, normals — read back exactly as stored.
-    Data,
-}
-
-/// An image on its way to the device.
-///
-/// Pixels and a size, because `kreate-render` does not see an
-/// [`Image`](kreate_scene::image::Image) any more than it sees a `Document`.
-/// The application flattens the tiles, the same way it does for an environment.
-pub struct SourceImage<'a> {
-    pub width: u32,
-    pub height: u32,
-    /// Which atlas it goes in. Must agree with the compiled code's choice of
-    /// array for this image, which is the same declaration read on the
-    /// application's side of the seam.
-    pub kind: TextureKind,
-    /// The image's own bytes, four to a pixel.
-    ///
-    /// For a [`TextureKind::Color`], sRGB-encoded and **not decoded**, and that
-    /// is the point: the atlas is an sRGB format, so the sampler applies the
-    /// transfer function on every tap and does it in the filter's precision.
-    /// Handing over linear eight-bit instead would crush the darks — sRGB's
-    /// twenty darkest code values land inside the first two of a linear byte,
-    /// which is the banding the encoding exists to prevent.
-    ///
-    /// For a [`TextureKind::Data`], the numbers as stored.
-    pub pixels: &'a [u8],
-}
-
-/// The bind group layout every material shares.
-///
-/// One layout, because the pipeline depends on it and a pipeline per material
-/// would undo the whole point of keeping the constants out of the text.
-pub fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+/// The bind group layout of every material with so many pictures.
+pub fn layout(device: &wgpu::Device, pictures: usize) -> wgpu::BindGroupLayout {
+    let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty,
+        count: None,
+    };
+    let mut entries = vec![
+        entry(
+            0,
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+        ),
+        entry(
+            1,
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        ),
+    ];
+    entries.extend((0..pictures as u32).map(|k| {
+        entry(
+            2 + k,
+            wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+        )
+    }));
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("material"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
+        entries: &entries,
     })
 }
 
-/// A material's data on the device.
+/// How every material reads its pictures.
+pub fn sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("material"),
+        // Repeat, which is what a texture on a surface means when the UVs run
+        // past one.
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        // A floor seen at a glancing angle is minified far more along one
+        // axis than the other, and a plain trilinear tap picks the level
+        // for the worse axis — the floor goes to mush a few metres out.
+        // Sixteen is what every desktop part supports; wgpu clamps it
+        // where it is not.
+        anisotropy_clamp: 16,
+        ..Default::default()
+    })
+}
+
+/// A material's data on the device: its numbers, and the pictures it reads.
 pub struct Material {
     constants: wgpu::Buffer,
-    /// The two atlases. Always present, even for a material with no images — a
-    /// bind group cannot have a hole, so "no textures" is one white texel.
-    #[allow(dead_code)]
-    atlases: [wgpu::Texture; 2],
+    pictures: Vec<Arc<Held>>,
     bind: wgpu::BindGroup,
-    placed: Vec<Placed>,
+    /// How many of the pictures are in the bind group as themselves, the
+    /// others being no more than a colour yet.
+    arrived: usize,
 }
 
 impl Material {
-    /// Uploads a compiled material.
+    /// Puts a compiled material's numbers and pictures on the device, and
+    /// returns when they are there.
     ///
-    /// `images` is parallel to [`Compiled::images`]: the compiler decided the
-    /// layer order and this fills it — each atlas in the order its own kind
-    /// appears in the list. A caller handing them in another order would give
-    /// the material somebody else's textures, which is why the contract is
-    /// stated rather than implied.
+    /// `pictures` is parallel to `kreate_shader::Compiled::images`: a caller
+    /// handing them in another order would give the material somebody else's
+    /// textures, which is why the contract is stated rather than implied.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
-        data: MaterialData<'_>,
-        images: &[SourceImage<'_>],
+        constants: &[[f32; 4]],
+        pictures: &[Arc<Picture>],
     ) -> Self {
-        Self::new_with_max_texture(device, queue, layout, data, images, 4096)
+        let held = pictures
+            .iter()
+            .map(|p| crate::pictures::hold(device, queue, p, u32::MAX, false))
+            .collect();
+        Self::of(device, &sampler(device), constants, held)
     }
 
-    /// Uploads a compiled material, linear-light downscaling any image whose
-    /// width or height exceeds `max_texture_size` to fit the active GPU tier.
-    pub fn new_with_max_texture(
+    pub(crate) fn of(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        layout: &wgpu::BindGroupLayout,
-        data: MaterialData<'_>,
-        images: &[SourceImage<'_>],
-        max_texture_size: u32,
+        sampler: &wgpu::Sampler,
+        constants: &[[f32; 4]],
+        pictures: Vec<Arc<Held>>,
     ) -> Self {
-        let cap = max_texture_size.max(64);
-        let scaled_storage: Vec<(u32, u32, TextureKind, Vec<u8>)> = images
-            .iter()
-            .map(|img| {
-                let (w, h, px) =
-                    downscale_to_max_dim(img.width, img.height, img.pixels, img.kind, cap);
-                (w, h, img.kind, px)
-            })
-            .collect();
-        let scaled: Vec<SourceImage<'_>> = scaled_storage
-            .iter()
-            .map(|(w, h, kind, px)| SourceImage {
-                width: *w,
-                height: *h,
-                kind: *kind,
-                pixels: px,
-            })
-            .collect();
-        let (colours, colour_placed) = pack(device, queue, &scaled, TextureKind::Color);
-        let (numbers, data_placed) = pack(device, queue, &scaled, TextureKind::Data);
-        // Back into the order of `images`, which is the order the compiler
-        // reserved rectangle slots in.
-        let (mut colour_placed, mut data_placed) =
-            (colour_placed.into_iter(), data_placed.into_iter());
-        let placed: Vec<Placed> = scaled
-            .iter()
-            .filter_map(|image| match image.kind {
-                TextureKind::Color => colour_placed.next(),
-                TextureKind::Data => data_placed.next(),
-            })
-            .collect();
-        let view_of = |atlas: &wgpu::Texture| {
-            atlas.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("material atlas"),
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                ..Default::default()
-            })
-        };
-        let colour_view = view_of(&colours);
-        let data_view = view_of(&numbers);
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("material"),
-            // Repeat, which is what a texture on a surface means when the UVs
-            // run past one. The rectangle makes that a lie at a layer's edge —
-            // a repeat would wrap into whatever is packed beside it — and the
-            // generated code takes the fraction before applying the rectangle,
-            // so the wrap happens in the image's own space.
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            // A floor seen at a glancing angle is minified far more along one
-            // axis than the other, and a plain trilinear tap picks the level
-            // for the worse axis — the floor goes to mush a few metres out.
-            // Sixteen is what every desktop part supports; wgpu clamps it
-            // where it is not.
-            anisotropy_clamp: 16,
-            ..Default::default()
-        });
-
-        // The rectangles go in beside the compiler's constants, in the slots it
-        // left for them. See `Compiled::constants`.
-        let mut values = data.constants.to_vec();
-        for (slot, rect) in data.image_slots.iter().zip(&placed) {
-            if let Some(v) = values.get_mut(*slot) {
-                *v = rect.rect;
-            }
-        }
-        // A uniform cannot be empty, and a material with no constants at all is
-        // not a thing the compiler emits — but the buffer's size is its own
-        // rule and the two should not have to agree by luck.
-        if values.is_empty() {
-            values.push([0.0; 4]);
-        }
         let constants = wgpu::util::DeviceExt::create_buffer_init(
             device,
             &wgpu::util::BufferInitDescriptor {
                 label: Some("material constants"),
-                contents: bytemuck::cast_slice(&values),
+                // A uniform cannot be empty, and a material with no constants
+                // at all is not a thing the compiler emits — but the buffer's
+                // size is its own rule and the two should not have to agree by
+                // luck.
+                contents: match constants {
+                    [] => bytemuck::bytes_of(&[0.0f32; 4]),
+                    some => bytemuck::cast_slice(some),
+                },
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             },
         );
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("material"),
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: constants.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&colour_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&data_view),
-                },
-            ],
-        });
+        let (bind, arrived) = bind(device, sampler, &constants, &pictures);
         Self {
             constants,
-            atlases: [colours, numbers],
+            pictures,
             bind,
-            placed,
+            arrived,
         }
     }
 
@@ -328,373 +178,192 @@ impl Material {
         &self.bind
     }
 
-    /// Where each image landed.
-    pub fn placed(&self) -> &[Placed] {
-        &self.placed
-    }
-
     /// Rewrites the numbers without touching the code or the textures.
     ///
     /// What a colour slider costs: one buffer write. The whole reason the
     /// compiler keeps constants out of the text.
-    pub fn set_constants(&self, queue: &wgpu::Queue, data: MaterialData<'_>) {
-        let mut values = data.constants.to_vec();
-        for (slot, rect) in data.image_slots.iter().zip(&self.placed) {
-            if let Some(v) = values.get_mut(*slot) {
-                *v = rect.rect;
-            }
+    pub fn set_constants(&self, queue: &wgpu::Queue, constants: &[[f32; 4]]) {
+        if !constants.is_empty() {
+            queue.write_buffer(&self.constants, 0, bytemuck::cast_slice(constants));
         }
-        if values.is_empty() {
-            values.push([0.0; 4]);
+    }
+
+    /// Whether it reads these very pictures, no larger than `limit`.
+    pub(crate) fn reads(&self, pictures: &[Arc<Held>]) -> bool {
+        self.pictures.len() == pictures.len()
+            && self
+                .pictures
+                .iter()
+                .zip(pictures)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+    }
+
+    /// How many numbers it has room for.
+    pub(crate) fn slots(&self) -> usize {
+        self.constants.size() as usize / 16
+    }
+
+    /// Returns when all of its pictures are there.
+    pub(crate) fn wait(&self) {
+        self.pictures.iter().for_each(|p| p.wait());
+    }
+
+    /// Whether a picture of it is still on its way.
+    pub(crate) fn waits(&self) -> bool {
+        self.pictures.iter().any(|p| p.on_its_way())
+    }
+
+    /// Takes up the pictures that have come since. Whether there were any.
+    pub(crate) fn take_up(&mut self, device: &wgpu::Device, sampler: &wgpu::Sampler) -> bool {
+        if self.arrived == self.pictures.len() || count_there(&self.pictures) == self.arrived {
+            return false;
         }
-        queue.write_buffer(&self.constants, 0, bytemuck::cast_slice(&values));
+        (self.bind, self.arrived) = bind(device, sampler, &self.constants, &self.pictures);
+        true
     }
 }
 
-/// Builds one atlas from the images of one kind.
-///
-/// One image per layer at the size of the largest, which is the trivial packer
-/// the module docs describe. The rectangles it returns are what a real packer
-/// would return too, so replacing it changes nothing above this line.
-fn pack(
+fn count_there(pictures: &[Arc<Held>]) -> usize {
+    pictures.iter().filter(|p| !p.on_its_way()).count()
+}
+
+/// The bind group, and how many of the pictures were there for it.
+fn bind(
     device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    images: &[SourceImage<'_>],
-    kind: TextureKind,
-) -> (wgpu::Texture, Vec<Placed>) {
-    let images: Vec<&SourceImage<'_>> = images.iter().filter(|i| i.kind == kind).collect();
-    let width = images.iter().map(|i| i.width).max().unwrap_or(1).max(1);
-    let height = images.iter().map(|i| i.height).max().unwrap_or(1).max(1);
-    let layers = images.len().max(1) as u32;
-    let levels = mip_levels(width, height);
-    let atlas = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(match kind {
-            TextureKind::Color => "material colour atlas",
-            TextureKind::Data => "material data atlas",
-        }),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: layers,
+    sampler: &wgpu::Sampler,
+    constants: &wgpu::Buffer,
+    pictures: &[Arc<Held>],
+) -> (wgpu::BindGroup, usize) {
+    // Counted first: one that comes between is then taken up again, rather
+    // than counted and not in it.
+    let arrived = count_there(pictures);
+    let views: Vec<wgpu::TextureView> = pictures.iter().map(|p| p.view()).collect();
+    let mut entries = vec![
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: constants.as_entire_binding(),
         },
-        mip_level_count: levels,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: match kind {
-            TextureKind::Color => wgpu::TextureFormat::Rgba8UnormSrgb,
-            TextureKind::Data => wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::Sampler(sampler),
         },
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
+    ];
+    entries.extend(
+        views
+            .iter()
+            .enumerate()
+            .map(|(k, view)| wgpu::BindGroupEntry {
+                binding: 2 + k as u32,
+                resource: wgpu::BindingResource::TextureView(view),
+            }),
+    );
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("material"),
+        layout: &layout(device, pictures.len()),
+        entries: &entries,
     });
-
-    // No images is one white layer, not an uninitialised one: a material whose
-    // code does not sample this atlas never reads it, but a zeroed texel is
-    // transparent black and white is the value every fallback here chooses.
-    let white = [255u8; 4];
-    let empty = SourceImage {
-        width: 1,
-        height: 1,
-        kind,
-        pixels: &white,
-    };
-    let stand_in = images.is_empty();
-    let fill: Vec<&SourceImage<'_>> = if stand_in { vec![&empty] } else { images };
-
-    let mut placed = Vec::with_capacity(fill.len());
-    for (layer, image) in fill.iter().enumerate() {
-        let w = image.width.min(width).max(1);
-        let h = image.height.min(height).max(1);
-        let chain = mip_chain(&padded(image, w, h, width, height), width, height, kind);
-        for (level, (bytes, lw, lh)) in chain.iter().enumerate() {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &atlas,
-                    mip_level: level as u32,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer as u32,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(lw * 4),
-                    rows_per_image: Some(*lh),
-                },
-                wgpu::Extent3d {
-                    width: *lw,
-                    height: *lh,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-        placed.push(Placed {
-            layer: layer as u32,
-            rect: [0.0, 0.0, w as f32 / width as f32, h as f32 / height as f32],
-        });
-    }
-    if stand_in {
-        // The white stand-in is not one of the caller's images and has no
-        // rectangle slot to fill.
-        placed.clear();
-    }
-    (atlas, placed)
+    (group, arrived)
 }
 
-/// How many levels a full chain has, down to one texel.
-pub fn mip_levels(width: u32, height: u32) -> u32 {
-    32 - width.max(height).max(1).leading_zeros()
-}
-
-/// One image in a `width` x `height` layer, as bytes.
+/// The rendered pass with one kind of material's code in it, on a device.
 ///
-/// The image sits at the origin and the rest of the layer repeats its last row
-/// and column. See the module docs on why not black. Short pixels are padded
-/// rather than refused: a half-loaded image is a real state (§3.6's sparse
-/// residency) and half a texture beats a dialog — the same judgement the
-/// environment's upload makes.
-fn padded(image: &SourceImage<'_>, w: u32, h: u32, width: u32, height: u32) -> Vec<u8> {
-    let texel = |x: u32, y: u32| -> [u8; 4] {
-        let at = ((y.min(h - 1) * image.width + x.min(w - 1)) * 4) as usize;
-        match image.pixels.get(at..at + 4) {
-            Some(p) => [p[0], p[1], p[2], p[3]],
-            None => [0; 4],
-        }
-    };
-    let mut out = Vec::with_capacity((width * height * 4) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            out.extend_from_slice(&texel(x, y));
-        }
-    }
-    out
+/// Known by that text rather than by a material's identity, because the text
+/// is what a pipeline *is* — two materials of the same shape share one, the
+/// same material recompiled after a colour change does not make a second, and
+/// a second view of the scene makes none.
+pub(crate) struct Program {
+    device: wgpu::Device,
+    pub wgsl: String,
+    there: Slot<wgpu::RenderPipeline>,
 }
 
-/// The whole chain for one layer, level zero first, each with its size.
-///
-/// A two-by-two box, with the last row or column reused when a side is odd.
-/// Colours are averaged in light and re-encoded; data is averaged as it is.
-/// Alpha is never a colour and is always averaged as stored.
-pub fn mip_chain(
-    level0: &[u8],
-    width: u32,
-    height: u32,
-    kind: TextureKind,
-) -> Vec<(Vec<u8>, u32, u32)> {
-    let decode: Vec<f32> = (0..256)
-        .map(|b| match kind {
-            TextureKind::Color => kreate_math::srgb_to_linear(b as f32 / 255.0),
-            TextureKind::Data => b as f32 / 255.0,
-        })
-        .collect();
-    let encode = |v: f32| -> u8 {
-        let v = v.clamp(0.0, 1.0);
-        let e = match kind {
-            TextureKind::Color => kreate_math::linear_to_srgb(v),
-            TextureKind::Data => v,
-        };
-        (e * 255.0).round() as u8
-    };
+/// Every one anyone still holds, on any device.
+static PROGRAMS: Mutex<Vec<Weak<Program>>> = Mutex::new(Vec::new());
+/// A build is one thread's work from end to end, and a scene has a handful of
+/// kinds of material.
+static LANE: Lane = Lane::new("material shader", 4);
 
-    let mut chain = vec![(level0.to_vec(), width, height)];
-    while let Some((prev, pw, ph)) = chain.last() {
-        if *pw == 1 && *ph == 1 {
-            break;
-        }
-        let (pw, ph) = (*pw, *ph);
-        let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
-        let mut next = Vec::with_capacity((nw * nh * 4) as usize);
-        for y in 0..nh {
-            for x in 0..nw {
-                let xs = [(2 * x).min(pw - 1), (2 * x + 1).min(pw - 1)];
-                let ys = [(2 * y).min(ph - 1), (2 * y + 1).min(ph - 1)];
-                let mut sum = [0.0f32; 4];
-                for sy in ys {
-                    for sx in xs {
-                        let at = ((sy * pw + sx) * 4) as usize;
-                        for c in 0..3 {
-                            sum[c] += decode[prev[at + c] as usize];
-                        }
-                        sum[3] += prev[at + 3] as f32 / 255.0;
-                    }
-                }
-                for channel in &sum[..3] {
-                    next.push(encode(channel / 4.0));
-                }
-                next.push(((sum[3] / 4.0).clamp(0.0, 1.0) * 255.0).round() as u8);
-            }
-        }
-        chain.push((next, nw, nh));
-    }
-    chain
-}
-
-/// Pipelines, kept by the code that produced them.
-///
-/// Keyed on the generated text rather than on a material's identity, because
-/// the text is what a pipeline *is* — two materials of the same shape share
-/// one, and the same material recompiled after a colour change does not make a
-/// second.
-pub struct PipelineCache {
-    by_source: ahash::AHashMap<String, wgpu::RenderPipeline>,
-}
-
-impl Default for PipelineCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PipelineCache {
-    pub fn new() -> Self {
-        Self {
-            by_source: ahash::AHashMap::new(),
-        }
-    }
-
-    /// The pipeline for this code, built by `make` if it is new.
-    pub fn get(
-        &mut self,
+impl Program {
+    /// The one for `wgsl` on this device: there already, or being made by
+    /// `make` on another thread.
+    pub fn of(
+        device: &wgpu::Device,
         wgsl: &str,
-        make: impl FnOnce(&str) -> wgpu::RenderPipeline,
-    ) -> &wgpu::RenderPipeline {
-        self.by_source
-            .entry(wgsl.to_string())
-            .or_insert_with(|| make(wgsl))
+        make: impl FnOnce(&wgpu::Device, &str) -> wgpu::RenderPipeline + Send + 'static,
+    ) -> Arc<Self> {
+        let mut all = lock(&PROGRAMS);
+        all.retain(|p| p.strong_count() > 0);
+        let found = all
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|p| p.wgsl == wgsl && p.device == *device && !p.dropped());
+        if let Some(found) = found {
+            return found;
+        }
+        let made = Arc::new(Program {
+            device: device.clone(),
+            wgsl: wgsl.to_string(),
+            there: Slot::new(),
+        });
+        all.push(Arc::downgrade(&made));
+        drop(all);
+        let its = made.clone();
+        LANE.put(move || {
+            run_for(&its.there, || {
+                if Arc::strong_count(&its) == 1 {
+                    return Err(NOT_WANTED.into());
+                }
+                build(&its, make)
+            });
+        });
+        made
     }
 
-    /// The pipeline for this code, if it has been built.
-    ///
-    /// For a draw loop, which cannot build one: it holds the pass and the
-    /// device's encoder, and making a pipeline in the middle of a frame is the
-    /// hitch a cache exists to avoid.
-    pub fn peek(&self, wgsl: &str) -> Option<&wgpu::RenderPipeline> {
-        self.by_source.get(wgsl)
+    /// Given up because nobody wanted it: whoever asks now does.
+    fn dropped(&self) -> bool {
+        matches!(self.there.now(), Made::Failed(why) if why == NOT_WANTED)
     }
 
-    /// How many distinct pipelines exist.
-    ///
-    /// For the test that says a hundred materials of one shape are one
-    /// pipeline, which is the claim the whole arrangement rests on.
-    pub fn len(&self) -> usize {
-        self.by_source.len()
+    /// It, if it is there.
+    pub fn ready(&self) -> Option<wgpu::RenderPipeline> {
+        self.there.ready()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.by_source.is_empty()
+    /// Whether it is neither there nor given up.
+    pub fn building(&self) -> bool {
+        self.there.making()
+    }
+
+    /// Returns once it is there, or with why it never will be.
+    pub fn wait(&self) -> Result<(), String> {
+        match self.there.wait() {
+            Made::Failed(why) => Err(why),
+            _ => Ok(()),
+        }
     }
 }
 
-/// Linear-light downscales an RGBA8 image by halving until `width.max(height) <= max_dim`.
-/// Returns the original bytes unchanged when already within `max_dim`.
-pub fn downscale_to_max_dim(
-    width: u32,
-    height: u32,
-    pixels: &[u8],
-    kind: TextureKind,
-    max_dim: u32,
-) -> (u32, u32, Vec<u8>) {
-    let cap = max_dim.max(1);
-    if width <= cap && height <= cap {
-        return (width, height, pixels.to_vec());
-    }
-    let chain = mip_chain(pixels, width, height, kind);
-    for (data, w, h) in chain {
-        if w <= cap && h <= cap {
-            return (w, h, data);
-        }
-    }
-    (width, height, pixels.to_vec())
-}
+const NOT_WANTED: &str = "it was no longer wanted";
 
-#[cfg(test)]
-mod mip_tests {
-    use super::*;
-
-    #[test]
-    fn a_full_chain_ends_at_one_texel() {
-        assert_eq!(mip_levels(1, 1), 1);
-        assert_eq!(mip_levels(256, 256), 9);
-        // The longer side decides, and a side that is not a power of two
-        // still gets a level for every halving it survives.
-        assert_eq!(mip_levels(300, 20), 9);
-        let chain = mip_chain(&vec![0u8; 300 * 20 * 4], 300, 20, TextureKind::Data);
-        assert_eq!(chain.len(), 9);
-        assert_eq!((chain[8].1, chain[8].2), (1, 1));
-        for (bytes, w, h) in &chain {
-            assert_eq!(
-                bytes.len(),
-                (w * h * 4) as usize,
-                "a level is the wrong size"
-            );
-        }
+fn build(
+    program: &Program,
+    make: impl FnOnce(&wgpu::Device, &str) -> wgpu::RenderPipeline,
+) -> Result<wgpu::RenderPipeline, String> {
+    let started = std::time::Instant::now();
+    let device = &program.device;
+    // Only this thread's errors: see `wgpu::ErrorScopeGuard`.
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = make(device, &program.wgsl);
+    let error = pollster::block_on(invalid.pop()).or(pollster::block_on(internal.pop()));
+    if let Some(e) = error {
+        tracing::error!("a material's shader could not be built: {e}");
+        return Err(e.to_string());
     }
-
-    #[test]
-    fn a_colour_chain_averages_light_not_bytes() {
-        // Black and white checks. Their mean is half the light, which sRGB
-        // writes as 188 — averaging the bytes would give 128, which is 22% of
-        // the light, and every checked, striped or speckled texture would go
-        // dark as it recedes.
-        let mut level0 = Vec::new();
-        for i in 0..4 {
-            let v = if i % 3 == 0 { 255 } else { 0 };
-            level0.extend_from_slice(&[v, v, v, 255]);
-        }
-        let colour = mip_chain(&level0, 2, 2, TextureKind::Color);
-        assert_eq!(colour[1].0[0], 188, "the colour chain averaged the bytes");
-        // And data is exactly the arithmetic mean: a roughness of 0 and 1 is
-        // a roughness of a half.
-        let data = mip_chain(&level0, 2, 2, TextureKind::Data);
-        assert_eq!(data[1].0[0], 128);
-        // Alpha is not a colour in either.
-        assert_eq!(colour[1].0[3], 255);
-    }
-
-    #[test]
-    fn a_small_image_is_padded_with_its_own_edge() {
-        // A 2x1 image in a 4x2 layer: every padding texel is a copy of the
-        // nearest edge texel, never black.
-        let pixels = [10, 20, 30, 255, 40, 50, 60, 255];
-        let image = SourceImage {
-            width: 2,
-            height: 1,
-            kind: TextureKind::Color,
-            pixels: &pixels,
-        };
-        let layer = padded(&image, 2, 1, 4, 2);
-        let at = |x: usize, y: usize| &layer[(y * 4 + x) * 4..(y * 4 + x) * 4 + 4];
-        assert_eq!(at(0, 0), &[10, 20, 30, 255]);
-        assert_eq!(
-            at(3, 0),
-            &[40, 50, 60, 255],
-            "the right margin is not the edge"
-        );
-        assert_eq!(
-            at(0, 1),
-            &[10, 20, 30, 255],
-            "the bottom margin is not the edge"
-        );
-        assert_eq!(at(3, 1), &[40, 50, 60, 255]);
-    }
-
-    #[test]
-    fn phase5_downscale_preserves_linear_light_and_caps_dimensions() {
-        let mut px = Vec::with_capacity(4 * 4 * 4);
-        for y in 0..4 {
-            for x in 0..4 {
-                let v = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
-                px.extend_from_slice(&[v, v, v, 255]);
-            }
-        }
-        let (w, h, out) = downscale_to_max_dim(4, 4, &px, TextureKind::Color, 2);
-        assert_eq!((w, h), (2, 2));
-        assert_eq!(out[0], 188, "sRGB downscale must average in linear light");
-        let (dw, dh, dout) = downscale_to_max_dim(4, 4, &px, TextureKind::Data, 2);
-        assert_eq!((dw, dh), (2, 2));
-        assert_eq!(dout[0], 128, "data downscale must average numerically");
-    }
+    tracing::debug!(
+        "a material's shader ({} KB of its own) built in {:.2} s",
+        program.wgsl.len() / 1024,
+        started.elapsed().as_secs_f32()
+    );
+    Ok(pipeline)
 }

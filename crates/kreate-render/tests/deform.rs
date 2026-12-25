@@ -103,7 +103,7 @@ macro_rules! gpu_or_skip {
     };
 }
 
-fn read_back(gpu: &Gpu, buffer: &wgpu::Buffer, size: u64) -> Vec<u8> {
+fn read_back(gpu: &Gpu, array: &kreate_render::mesh_store::Part, size: u64) -> Vec<u8> {
     let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("deform readback"),
         size,
@@ -113,7 +113,7 @@ fn read_back(gpu: &Gpu, buffer: &wgpu::Buffer, size: u64) -> Vec<u8> {
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, size);
+    encoder.copy_buffer_to_buffer(array.buffer(), array.offset(), &staging, 0, size);
     gpu.queue.submit([encoder.finish()]);
 
     staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
@@ -146,8 +146,13 @@ fn on_gpu(gpu: &Gpu, mesh: &kreate_mesh::MeshData, weights: &[f32], drags: &[Dra
     // that come back are the ones a real draw would bind.
     let viewport =
         kreate_render::Viewport::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64);
-    let gpu_mesh =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let gpu_mesh = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &cpu,
+        glam::Vec4::ONE,
+    );
     let deformer = Deformer::new(&gpu.device);
 
     let mut encoder = gpu
@@ -752,8 +757,13 @@ fn shrinking_the_proportional_radius_mid_drag_releases_what_it_let_go() {
     let cpu = RenderMeshCpu::extract(&mesh);
     let viewport =
         kreate_render::Viewport::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64);
-    let gpu_mesh =
-        kreate_render::GpuMesh::upload(&g.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let gpu_mesh = kreate_render::GpuMesh::upload(
+        &g.device,
+        &g.queue,
+        &viewport.layouts,
+        &cpu,
+        glam::Vec4::ONE,
+    );
     let deformer = Deformer::new(&g.device);
     let mut encoder = g
         .device
@@ -810,8 +820,13 @@ fn a_falloff_of_the_wrong_length_is_refused() {
     let cpu = RenderMeshCpu::extract(&mesh);
     let viewport =
         kreate_render::Viewport::new(&g.device, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64);
-    let gpu_mesh =
-        kreate_render::GpuMesh::upload(&g.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let gpu_mesh = kreate_render::GpuMesh::upload(
+        &g.device,
+        &g.queue,
+        &viewport.layouts,
+        &cpu,
+        glam::Vec4::ONE,
+    );
     let deformer = Deformer::new(&g.device);
     let mut encoder = g
         .device
@@ -1054,4 +1069,67 @@ fn a_crease_sharp_enough_to_split_is_the_known_limit() {
         rest.positions.len(),
         after.positions.len()
     );
+}
+
+/// Meshes lie in a few shared buffers, and what one leaves behind goes to the
+/// next — but not while something is still dragging it. A drag's last frame
+/// may come after its mesh was let go, and it would be written into whatever
+/// has the place by then.
+#[test]
+fn a_drag_keeps_the_place_of_a_mesh_that_is_let_go() {
+    let gpu = gpu_or_skip!(gpu());
+    let viewport =
+        kreate_render::Viewport::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64);
+    let cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(1.0));
+    let upload = || {
+        kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &gpu.queue,
+            &viewport.layouts,
+            &cpu,
+            glam::Vec4::ONE,
+        )
+    };
+    let lies = |mesh: &kreate_render::GpuMesh| {
+        let at = mesh.positions();
+        (at.buffer().clone(), at.offset())
+    };
+    let first = upload();
+    let there = lies(&first);
+    drop(first);
+    let second = upload();
+    assert!(lies(&second) == there, "a place that is free is used again");
+
+    let deformer = Deformer::new(&gpu.device);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let deform = Deform::begin(
+        &gpu.device,
+        &mut encoder,
+        &deformer,
+        &second,
+        &cpu,
+        &vec![1.0; cpu.positions.len()],
+    )
+    .expect("a mesh with vertices and one weight each");
+    gpu.queue.submit([encoder.finish()]);
+    drop(second);
+    let third = upload();
+    assert!(lies(&third) != there, "a place that is being written to");
+
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    let away = Gesture::moved(glam::Vec3::X, place(identity(), glam::DVec3::ZERO));
+    deform.set(&gpu.queue, &away);
+    deform.dispatch(&mut encoder, &deformer);
+    gpu.queue.submit([encoder.finish()]);
+    let size = (cpu.positions.len() * 12) as u64;
+    let came = to_positions(&read_back(&gpu, third.positions(), size));
+    let want: Vec<_> = cpu
+        .positions
+        .iter()
+        .map(|p| glam::Vec3::from_array(p.0))
+        .collect();
+    assert_eq!(came, want, "the drag wrote into another mesh");
+
+    drop(deform);
+    assert!(lies(&upload()) == there, "free again once the drag is over");
 }

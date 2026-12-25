@@ -85,6 +85,7 @@ fn render(
             let cpu = RenderMeshCpu::extract(mesh).with_clusters();
             GpuMesh::upload(
                 &gpu.device,
+                &gpu.queue,
                 &viewport.layouts,
                 &cpu,
                 Vec4::new(0.45, 0.45, 0.47, 1.0),

@@ -18,6 +18,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<MeasureRemove>();
     registry.register::<ParameterSet>();
     registry.register::<ParameterRemove>();
+    registry.register::<ParametersImport>();
     registry.register::<Bind>();
     registry.register::<Unbind>();
     registry.register::<SolveAssembly>();
@@ -33,8 +34,8 @@ pub struct ParameterSetParams {
     /// with a letter.
     pub name: String,
     /// What it is: a number, or an expression of other parameters —
-    /// `40`, `width / 2`, `2 * pi`. Lengths in the scene's unit, angles in
-    /// degrees.
+    /// `40`, `width / 2`, `3mm + 2 * wall`. A plain number is a length in the
+    /// scene's unit, or an angle in degrees.
     pub expression: String,
 }
 
@@ -82,6 +83,139 @@ impl Operator for ParameterSet {
         let problems = trial.evaluate_parameters();
         if let Some((_, why)) = problems.iter().find(|(n, _)| n == name) {
             return Err(OpError::Failed(format!("{name} = {expression}: {why}")));
+        }
+        d.design = trial;
+        d.apply_parameters();
+        Ok(OpResult::Finished)
+    }
+}
+
+/// The parameters as a table a spreadsheet opens: name, expression, and
+/// what it comes to in `unit`s — the last to read, not read back.
+pub fn parameters_table(doc: &Document) -> String {
+    let quoted = |cell: &str| {
+        if cell.contains([',', '"', '\n']) {
+            format!("\"{}\"", cell.replace('"', "\"\""))
+        } else {
+            cell.to_string()
+        }
+    };
+    let mut out = format!(
+        "name,expression,value ({})\r\n",
+        doc.design.parameters_in().symbol()
+    );
+    for p in &doc.design.parameters {
+        out.push_str(&format!(
+            "{},{},{}\r\n",
+            quoted(&p.name),
+            quoted(&p.expression),
+            p.value
+        ));
+    }
+    out
+}
+
+/// A table's names and expressions, with the row each is on: its first two
+/// columns, whatever a spreadsheet parts them with. A first row that says
+/// `name` is a heading, and empty rows are passed over.
+fn read_table(table: &str) -> Result<Vec<(usize, String, String)>, OpError> {
+    let table = table.trim_start_matches('\u{feff}');
+    let first = table.lines().next().unwrap_or("");
+    let by = [';', '\t']
+        .into_iter()
+        .find(|c| first.contains(*c))
+        .unwrap_or(',');
+    let mut rows = Vec::new();
+    for (i, line) in table.lines().enumerate() {
+        let mut cells = vec![String::new()];
+        let mut quoted = false;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            let cell = cells.last_mut().expect("never empty");
+            match c {
+                '"' if quoted && chars.peek() == Some(&'"') => {
+                    chars.next();
+                    cell.push('"');
+                }
+                '"' => quoted = !quoted,
+                c if c == by && !quoted => cells.push(String::new()),
+                c => cell.push(c),
+            }
+        }
+        let cell = |n: usize| cells.get(n).map_or("", |c| c.trim()).to_string();
+        let (name, expression) = (cell(0), cell(1));
+        if (i == 0 && name.eq_ignore_ascii_case("name")) || cells.iter().all(|c| c.trim() == "") {
+            continue;
+        }
+        if !kreate_scene::design::valid_parameter_name(&name) {
+            return Err(OpError::Failed(format!(
+                "row {}: {name:?} cannot name a parameter: letters, digits and underscores, starting with a letter",
+                i + 1
+            )));
+        }
+        if expression.is_empty() {
+            return Err(OpError::Failed(format!(
+                "row {}: {name} has no value",
+                i + 1
+            )));
+        }
+        rows.push((i + 1, name, expression));
+    }
+    Ok(rows)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct ParametersImportParams {
+    /// The table: a name and an expression a row, as `parameters_table`
+    /// writes it.
+    #[param(hidden)]
+    pub table: String,
+}
+
+/// Makes and changes parameters by a table, all in one step: a part's sizes
+/// from a spreadsheet. Ones the table does not name stay as they are; one
+/// bad row and nothing is changed.
+pub struct ParametersImport;
+
+impl Operator for ParametersImport {
+    type Params = ParametersImportParams;
+    fn id() -> &'static str {
+        "design.parameters_import"
+    }
+    fn label() -> &'static str {
+        "Import Parameters"
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let rows = read_table(&params.table)?;
+        if rows.is_empty() {
+            return Err(OpError::Failed(
+                "the table has no parameters: a name and a value on each row".into(),
+            ));
+        }
+        let d = doc.document_mut();
+        let mut trial = d.design.clone();
+        for (_, name, expression) in &rows {
+            match trial.parameters.iter_mut().find(|p| p.name == *name) {
+                Some(p) => p.expression.clone_from(expression),
+                None => trial.parameters.push(kreate_scene::design::Parameter {
+                    name: name.clone(),
+                    expression: expression.clone(),
+                    value: 0.0,
+                }),
+            }
+        }
+        // All together, so a row may read one further down.
+        let problems = trial.evaluate_parameters();
+        for (row, name, expression) in &rows {
+            if let Some((_, why)) = problems.iter().find(|(n, _)| n == name) {
+                return Err(OpError::Failed(format!(
+                    "row {row}: {name} = {expression}: {why}"
+                )));
+            }
         }
         d.design = trial;
         d.apply_parameters();
@@ -142,6 +276,7 @@ impl Operator for ParameterRemove {
             .collect();
         let mut keep = kept.into_iter();
         without.bindings.retain(|_| keep.next().unwrap_or(false));
+        without.settle_parameter_unit();
         let d = doc.document_mut();
         d.design = without;
         d.apply_parameters();
@@ -315,6 +450,7 @@ impl Operator for Unbind {
         let d = doc.document_mut();
         let before = d.design.bindings.len();
         d.design.bindings.retain(|b| b.target != target);
+        d.design.settle_parameter_unit();
         Ok(if d.design.bindings.len() < before {
             OpResult::Finished
         } else {
@@ -325,7 +461,7 @@ impl Operator for Unbind {
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct MateParams {
-    /// The part that moves, by its uid.
+    /// The part that moves, by its name or its uid.
     pub uid: String,
     /// A point on its face and the face's outward normal, in the world.
     #[param(unit = "length")]
@@ -338,7 +474,7 @@ pub struct MateParams {
     /// A gap left between the faces.
     #[param(unit = "length")]
     pub offset: f64,
-    /// The part it goes against, by its uid. Given, the moving part is
+    /// The part it goes against, by its name or its uid. Given, the moving part is
     /// attached to it — parented, where it now sits — so the two stay
     /// together when that part moves: the mate holds, as an assembly's does.
     pub target: String,
@@ -365,13 +501,11 @@ impl Operator for Mate {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let Ok(raw) = params.uid.trim().parse::<u64>() else {
+        if params.uid.trim().is_empty() {
             return Err(OpError::Failed("no part named".into()));
-        };
+        }
         let d = doc.document();
-        let Some(id) = d.object_by_uid(kreate_scene::Uid::from_raw(raw)) else {
-            return Err(OpError::Failed("no such part".into()));
-        };
+        let id = super::object_asked(d, &params.uid)?;
         let (from, to) = (DVec3::from_array(params.from), DVec3::from_array(params.to));
         let nf = DVec3::from_array(params.from_normal).normalize_or_zero();
         let nt = DVec3::from_array(params.to_normal).normalize_or_zero();
@@ -394,13 +528,11 @@ impl Operator for Mate {
                 "the parts cannot be put together that way".into(),
             ));
         }
-        let target = params
-            .target
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .and_then(|raw| d.object_by_uid(kreate_scene::Uid::from_raw(raw)))
-            .filter(|t| *t != id);
+        let target = match params.target.trim() {
+            "" => None,
+            target => Some(super::object_asked(d, target)?),
+        };
+        let target = target.filter(|t| *t != id);
         // The mate itself, to keep: each face in its own part's space,
         // where it stays the face it is whatever is moved after.
         let kept = target.and_then(|target| {
@@ -467,7 +599,7 @@ impl Operator for Mate {
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct MateSetParams {
-    /// The mated part, by its uid; empty for the active object.
+    /// The mated part, by its name or its uid; empty for the active object.
     pub uid: String,
     /// The gap between the two faces.
     #[param(unit = "length", soft_min = -0.1, soft_max = 0.1)]
@@ -482,9 +614,9 @@ pub struct MateSetParams {
 
 /// The part's mate, for the operator's parameters to start from.
 fn mated(doc: &Document, uid: &str) -> Option<kreate_scene::document::ObjectId> {
-    let id = match uid.trim().parse::<u64>() {
-        Ok(raw) => doc.object_by_uid(kreate_scene::Uid::from_raw(raw))?,
-        Err(_) => doc.selection.active?,
+    let id = match uid.trim() {
+        "" => doc.selection.active?,
+        uid => super::object_asked(doc, uid).ok()?,
     };
     doc.object(id)?.mate.map(|_| id)
 }
@@ -519,6 +651,7 @@ impl Operator for MateSet {
         true
     }
     /// What the mate is now: a line that gives only the gap keeps the turn.
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -676,6 +809,7 @@ impl Operator for SectionSet {
     fn poll(_ctx: &Context, _doc: &Document) -> bool {
         true
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -743,6 +877,7 @@ impl Operator for DensitySet {
 pub struct MeasureAddParams {
     /// Two points for a distance, three for the angle at the middle one:
     /// x, y, z each, in the world.
+    #[param(unit = "length")]
     pub points: Vec<f64>,
 }
 
@@ -835,7 +970,8 @@ pub fn units_params(doc: &Document) -> UnitsSetParams {
 }
 
 /// Sets the unit lengths are shown and typed in. Nothing in the model
-/// changes: lengths are metres underneath whatever this says.
+/// changes: lengths are metres underneath whatever this says, and a design's
+/// parameters go on in the unit they were written in.
 pub struct UnitsSet;
 
 impl Operator for UnitsSet {
@@ -856,9 +992,19 @@ impl Operator for UnitsSet {
     ) -> Result<OpResult, OpError> {
         let unit = LengthUnit::from_index(params.length);
         if doc.document().design.length_unit == unit {
+            crate::report::say(format!("lengths are shown in {} already", unit.tag()));
             return Ok(OpResult::Cancelled);
         }
-        doc.document_mut().design.length_unit = unit;
+        let design = &mut doc.document_mut().design;
+        design.show_lengths_in(unit);
+        if let Some(own) = design.parameter_unit {
+            crate::report::say(format!(
+                "a plain number in the design's parameters is still in {}; one may say its unit, \
+                 as 12{} does",
+                own.tag(),
+                unit.symbol()
+            ));
+        }
         Ok(OpResult::Finished)
     }
 }
@@ -909,7 +1055,7 @@ impl Operator for SolveAssembly {
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct ToggleGroundParams {
-    /// Specific object uid to toggle; empty toggles the selected/active part(s).
+    /// The part to toggle, by its name or its uid; empty for the selected ones.
     pub uid: String,
 }
 
@@ -934,13 +1080,9 @@ impl Operator for ToggleGround {
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
         let d = doc.document();
-        let targets: Vec<kreate_scene::Uid> = if let Ok(raw) = params.uid.trim().parse::<u64>() {
-            let u = kreate_scene::Uid::from_raw(raw);
-            if d.object_by_uid(u).is_some() {
-                vec![u]
-            } else {
-                Vec::new()
-            }
+        let targets: Vec<kreate_scene::Uid> = if !params.uid.trim().is_empty() {
+            let named = super::object_asked(d, &params.uid)?;
+            d.object_uid(named).into_iter().collect()
         } else if !d.selection.objects.is_empty() {
             d.selection
                 .objects
@@ -1054,6 +1196,57 @@ mod tests {
     use super::*;
     use crate::history::History;
     use crate::{OperatorRegistry, PropertyMap, PropertyValue};
+
+    #[test]
+    fn a_table_of_parameters_goes_out_and_comes_back() {
+        let mut registry = OperatorRegistry::new();
+        crate::register_builtin(&mut registry);
+        let mut doc = Document::new();
+        let mut history = History::new();
+        let mut import = |doc: &mut Document, table: &str| {
+            let mut p = PropertyMap::new();
+            p.set("table", PropertyValue::Text(table.into()));
+            let ctx = Context::default();
+            history.dispatch(&registry, doc, &ctx, "design.parameters_import", &p)
+        };
+        let values = |doc: &Document| -> Vec<(String, f64)> {
+            doc.design
+                .parameters
+                .iter()
+                .map(|p| (p.name.clone(), p.value))
+                .collect()
+        };
+        // A row reads one after it; a heading, a mark and empty rows pass.
+        import(
+            &mut doc,
+            "\u{feff}Name,Expression\r\nhalf,width / 2\r\n\r\nwidth,40\r\n",
+        )
+        .unwrap();
+        let want = vec![("half".to_string(), 20.0), ("width".to_string(), 40.0)];
+        assert_eq!(values(&doc), want);
+        // What is written reads back the same.
+        let table = parameters_table(&doc);
+        assert!(table.contains("half,width / 2,20\r\n"), "{table}");
+        import(&mut doc, &table).unwrap();
+        assert_eq!(values(&doc), want);
+        // A spreadsheet that parts with semicolons, quotes and all; what it
+        // does not name is kept.
+        import(&mut doc, "width;\"50\";50\nbig;\"max(width; 3)\";").unwrap_err();
+        assert_eq!(values(&doc), want, "one bad row and nothing changes");
+        import(&mut doc, "width;\"50\";50").unwrap();
+        assert_eq!(values(&doc)[0].1, 25.0);
+        for bad in ["", "name,expression", "2x,4", "w", "a,b\nb,a"] {
+            assert!(import(&mut doc, bad).is_err(), "{bad:?}");
+        }
+        // One made to read itself through another is refused as well.
+        let mut p = PropertyMap::new();
+        p.set("name", PropertyValue::Text("width".into()));
+        p.set("expression", PropertyValue::Text("half + 1".into()));
+        let ctx = Context::default();
+        let round = history.dispatch(&registry, &mut doc, &ctx, "design.parameter_set", &p);
+        assert!(round.is_err());
+        assert_eq!(values(&doc)[0].1, 25.0);
+    }
 
     /// `width = 40` holds a sketch's side and an extrude's height; change
     /// it and both follow, through the file as well.
@@ -1201,6 +1394,29 @@ mod tests {
         assert_eq!(back.design.parameters.len(), 2);
         assert_eq!(back.design.bindings.len(), 2);
         assert!((back.design.parameters[1].value - 10.0).abs() < 1e-9);
+
+        // Read in inches from now on: the part is as large as it was, here and
+        // in the file, and a unit can be written.
+        let inches = [("length", PropertyValue::Enum(3))];
+        run(&mut doc, "scene.units_set", &inches).unwrap();
+        doc.apply_parameters();
+        assert!((width(&doc) - 0.04).abs() < 1e-6, "{}", width(&doc));
+        assert!((height(&doc) - 0.01).abs() < 1e-9, "{}", height(&doc));
+        let bytes = kreate_io::container::write(&doc, &Default::default(), &[]).unwrap();
+        let back = kreate_io::container::read(std::io::Cursor::new(bytes))
+            .unwrap()
+            .document;
+        assert_eq!(back.design.parameters, doc.design.parameters);
+        assert_eq!(back.design.parameters_in().symbol(), "mm");
+        assert_eq!(back.design.length_unit.symbol(), "in");
+        let two = [("name", t("width")), ("expression", t("2in"))];
+        run(&mut doc, "design.parameter_set", &two).unwrap();
+        assert!((width(&doc) - 0.0508).abs() < 1e-6, "{}", width(&doc));
+        history.borrow_mut().undo(&mut doc);
+        let back = [("length", PropertyValue::Enum(2))];
+        run(&mut doc, "scene.units_set", &back).unwrap();
+        assert_eq!(doc.design.parameter_unit, None);
+        assert!((width(&doc) - 0.04).abs() < 1e-6, "{}", width(&doc));
 
         // Let go: a number typed sets it and it no longer follows.
         run(

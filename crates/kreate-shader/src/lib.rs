@@ -33,37 +33,42 @@
 //! ```text
 //! struct Surface        from kreate-render's brdf.wgsl
 //! @group(3) @binding(0) var<uniform> material: MaterialConstants
-//! @group(3) @binding(1) var material_textures: texture_2d_array<f32>   colours
-//! @group(3) @binding(2) var material_sampler: sampler
-//! @group(3) @binding(3) var material_data: texture_2d_array<f32>       numbers
+//! @group(3) @binding(1) var material_sampler: sampler
+//! @group(3) @binding(2) var material_image_0: texture_2d<f32>
+//! @group(3) @binding(3) var material_image_1: texture_2d<f32>          and so on
 //! ```
 //!
-//! A texture *array* rather than one binding per image, because bindless is not
-//! in wgpu's core (v1 §4.7) and a binding per image would make the layout —
-//! and therefore the pipeline — depend on how many images a material happens to
-//! use.
+//! A binding per image, in the order [`Compiled::images`] lists them. That
+//! makes the layout depend on how many images a material has — and so does its
+//! code, which a pipeline is built for anyway, so it costs no pipeline more.
+//! What it buys is that an image is a texture of its own: one on the device
+//! for however many materials read it, at its own size, where an array of
+//! layers has to be made for each set of images and is as large as the largest
+//! of them throughout.
 //!
-//! **Two arrays, because an image is either a colour or a number.** The colour
-//! array is an sRGB format so the sampler decodes each tap before it filters,
-//! which is the only order that is right; a roughness or normal map through
-//! that array would come back bent by a curve it was never encoded with. The
-//! data array is plain `Unorm`. Which one an image goes in is its declared
-//! [`ColorSpace`], asked of the caller — see [`compile_with`] — and an image's
-//! layer is its position among the images [`Compiled::images`] lists *of the
-//! same space*.
+//! **An image is either a colour or a number**, and which is its declared
+//! [`ColorSpace`], asked of the caller — see [`compile_with`]. A colour's
+//! texture is an sRGB format, so the sampler decodes each tap before it
+//! filters, which is the only order that is right; a roughness or a normal map
+//! through one would come back bent by a curve it was never encoded with, and
+//! is plain `Unorm`. The code is the same for both.
 //!
 //! # What the emitted function is
 //!
 //! ```text
 //! fn material_sample(uv, uv_dx, uv_dy, geometry) -> MaterialSample
 //! struct MaterialSample { surface: Surface, normal: vec3<f32> }
-//! struct MaterialGeometry { position, normal, position_dx, position_dy }
+//! struct MaterialGeometry { position, normal, position_dx, position_dy, facing, level }
 //! ```
 //!
 //! `geometry` is the point being shaded *in its object's space*, and how that
 //! point moves across a pixel: what a procedural texture is read at. Object
 //! space so that a texture moves with its object and does not swim when the
-//! camera does, which an eye-relative position would make it do.
+//! camera does, which an eye-relative position would make it do. How far it
+//! moves says how much of a pattern there is to see, and what is finer than
+//! that is not worked out (`kr_fbm`). `facing` is the cosine the surface is
+//! seen at, and `level` leaves its bumps out: the tracer's, for light that
+//! has been spread too wide to tell.
 //!
 //! The UV's screen derivatives are *arguments*. A fragment pass has them from
 //! `dpdx`, and a compute pass — §2.5's path tracer — has none and must supply
@@ -87,6 +92,19 @@ use std::fmt::Write as _;
 /// The bind group a material's own data arrives in.
 pub const MATERIAL_GROUP: u32 = 3;
 
+/// The layers a material may have over the standard surface: what a renderer
+/// can leave out of a shader made for materials that have none of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Layers {
+    pub coat: bool,
+    pub sheen: bool,
+    pub anisotropy: bool,
+    pub iridescence: bool,
+    pub subsurface: bool,
+    /// Edges rounded where the normal is worked out: the bevel node.
+    pub bevel: bool,
+}
+
 /// What a compiled material needs alongside its code.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Compiled {
@@ -101,6 +119,9 @@ pub struct Compiled {
     pub wired_transmission: Option<f32>,
     /// Whether the index of refraction comes by a wire, over its constant.
     pub wired_ior: bool,
+    /// Which layers come by a wire, whatever their constants say. See
+    /// [`Compiled::layers`].
+    pub wired_layers: Layers,
     /// The function `material_sample(uv, uv_dx, uv_dy, geometry) -> MaterialSample`
     /// and its struct, and nothing else: no entry point, no library. A pass
     /// appends this to the shading library and calls it.
@@ -114,19 +135,15 @@ pub struct Compiled {
     pub constants: Vec<[f32; 4]>,
     /// The images the graph samples, in the order the graph reaches them.
     pub images: Vec<ImageId>,
-    /// Parallel to `images`: which array each one is in.
-    ///
-    /// An image's layer is its position among the images of its own space, so
-    /// a renderer that packs each array in this list's order puts every image
-    /// where the code looks for it.
+    /// Parallel to `images`: whether each is a colour or numbers.
     pub image_spaces: Vec<ColorSpace>,
-    /// Which constant slot each image's rectangle goes in, parallel to
-    /// `images`.
+    /// The constant slot of each image, parallel to `images`.
     ///
-    /// The compiler reserves the slot and the *renderer* fills it, because
-    /// where an image lands in an atlas is not something a graph knows. Stated
-    /// as a list rather than left to be derived, so that a packer changing its
-    /// mind about layers cannot silently write into a colour.
+    /// What the path tracer finds the image by among the whole scene's
+    /// ([`for_tracer`]), and whoever hands it the constants writes it: which
+    /// one that is is not something a graph knows. The rasterised code has a
+    /// binding for each image and reads none of them. Stated as a list rather
+    /// than left to be derived, so that nobody writes into a colour.
     pub image_slots: Vec<usize>,
     /// What the graph asked for and did not get.
     pub notes: Vec<Note>,
@@ -196,6 +213,7 @@ pub fn compile_with(
         emitted: vec![None; graph.nodes.len()],
         procedural: false,
         functions: String::new(),
+        look: true,
     };
     out.emit(output)?;
 
@@ -228,20 +246,19 @@ pub fn compile_with(
     );
     let _ = writeln!(
         wgsl,
-        "@group({MATERIAL_GROUP}) @binding(1) var material_textures: texture_2d_array<f32>;"
+        "@group({MATERIAL_GROUP}) @binding(1) var material_sampler: sampler;"
     );
-    let _ = writeln!(
-        wgsl,
-        "@group({MATERIAL_GROUP}) @binding(2) var material_sampler: sampler;"
-    );
-    let _ = writeln!(
-        wgsl,
-        "@group({MATERIAL_GROUP}) @binding(3) var material_data: texture_2d_array<f32>;"
-    );
+    for k in 0..out.images.len() {
+        let _ = writeln!(
+            wgsl,
+            "@group({MATERIAL_GROUP}) @binding({}) var material_image_{k}: texture_2d<f32>;",
+            2 + k
+        );
+    }
     let _ = writeln!(wgsl);
     let _ = writeln!(
         wgsl,
-        "struct MaterialGeometry {{ position: vec3<f32>, normal: vec3<f32>, position_dx: vec3<f32>, position_dy: vec3<f32>, facing: f32 }}"
+        "struct MaterialGeometry {{ position: vec3<f32>, normal: vec3<f32>, position_dx: vec3<f32>, position_dy: vec3<f32>, facing: f32, level: bool }}"
     );
     // Where a coordinate lands in an image, which is stored top row first
     // while V runs up — Blender's and OBJ's way, and Kreate's. Without the
@@ -350,6 +367,17 @@ pub fn compile_with(
     let gradient = out.gradient_expr(output, 3)?;
     let _ = writeln!(wgsl, "    out.gradient = {gradient};");
     let bevel_radius = out.bevel_expr(output, 3)?;
+    let wired = |expr: &str, slot: usize, part: &str| {
+        expr != format!("material.values[{}].{part}", surface_slot + slot)
+    };
+    let wired_layers = Layers {
+        coat: wired(&coat, 3, "y"),
+        sheen: wired(&sheen_color, 4, "rgb"),
+        anisotropy: wired(&anisotropy, 4, "w"),
+        iridescence: wired(&iridescence, 8, "z"),
+        subsurface: wired(&subsurface, 5, "y"),
+        bevel: bevel_radius != "0.0",
+    };
     let _ = writeln!(wgsl, "    out.bevel_radius = max({bevel_radius}, 0.0);");
     // In the roughness's slot, beside it: emitted light, in nits — tinted by
     // whatever is wired to the Emission socket, so a texture can say where a
@@ -418,6 +446,7 @@ pub fn compile_with(
         transmission_slot: surface_slot + 2,
         wired_transmission,
         wired_ior,
+        wired_layers,
         wgsl,
         constants: out.constants,
         images: out.images,
@@ -446,6 +475,9 @@ struct Emitter<'a> {
     procedural: bool,
     /// Functions the body calls: a bump's height, which it reads three times.
     functions: String,
+    /// Whether what is written is looked at, as a colour is, and not a bump's
+    /// height, of which only the slope is asked. See `kr_fbm`.
+    look: bool,
 }
 
 impl Emitter<'_> {
@@ -508,31 +540,16 @@ impl Emitter<'_> {
                 match image {
                     Some(id) => {
                         let space = (self.space_of)(id);
-                        let layer = self.image_spaces.iter().filter(|s| **s == space).count();
-                        let array = match space {
-                            ColorSpace::Srgb => "material_textures",
-                            ColorSpace::Raw => "material_data",
-                        };
+                        let tap = format!(
+                            "textureSampleGrad(material_image_{}, material_sampler",
+                            self.images.len()
+                        );
                         self.images.push(id);
                         self.image_spaces.push(space);
                         self.image_slots.push(slot);
-                        // The rectangle moves the UV into the image's corner of
-                        // its layer. `fract` first, so that a surface whose UVs
-                        // run past one repeats *its own image* rather than
-                        // walking into whatever is packed beside it.
-                        //
-                        // An image smaller than its layer still picks up a
-                        // little of the padding at its edge, where a linear tap
-                        // straddles the boundary. A gutter is what a packer
-                        // adds and this is where it would go; with one image to
-                        // a layer it shows only on the right and bottom of the
-                        // smaller images in a material.
-                        let _ =
-                            writeln!(self.body, "    let n{node}_rect = material.values[{slot}];");
-                        // The gradients are the UV's, scaled into the rectangle
-                        // the same way the coordinate is — and taken from the
-                        // *unwrapped* UV, which is the point of passing them:
-                        // see the module docs on the seam `fract` would draw.
+                        // The gradients are taken from the *unwrapped* UV,
+                        // which is the point of passing them: see the module
+                        // docs on the seam `fract` would draw.
                         let custom_coord = if self.graph.incoming(node, 0).is_some() {
                             Some(self.input_expr(node, 0, "vec3<f32>(uv, 0.0)")?)
                         } else {
@@ -543,12 +560,12 @@ impl Emitter<'_> {
                                 if let Some(coord) = custom_coord {
                                     let _ = writeln!(
                                         self.body,
-                                        "    let n{node}_uv = ({coord}).xy;\n    let n{node}_rgba = textureSampleGrad({array}, material_sampler, n{node}_rect.xy + kr_texel(n{node}_uv) * n{node}_rect.zw, {layer}, kr_down(uv_dx) * n{node}_rect.zw, kr_down(uv_dy) * n{node}_rect.zw);"
+                                        "    let n{node}_uv = ({coord}).xy;\n    let n{node}_rgba = {tap}, kr_texel(n{node}_uv), kr_down(uv_dx), kr_down(uv_dy));"
                                     );
                                 } else {
                                     let _ = writeln!(
                                         self.body,
-                                        "    let n{node}_rgba = textureSampleGrad({array}, material_sampler, n{node}_rect.xy + kr_texel(uv) * n{node}_rect.zw, {layer}, kr_down(uv_dx) * n{node}_rect.zw, kr_down(uv_dy) * n{node}_rect.zw);"
+                                        "    let n{node}_rgba = {tap}, kr_texel(uv), kr_down(uv_dx), kr_down(uv_dy));"
                                     );
                                 }
                             }
@@ -568,7 +585,7 @@ impl Emitter<'_> {
                                 for (axis, plane) in [("x", "yz"), ("y", "xz"), ("z", "xy")] {
                                     let _ = writeln!(
                                         self.body,
-                                        "    let n{node}_{axis} = textureSampleGrad({array}, material_sampler, n{node}_rect.xy + kr_texel(n{node}_p.{plane}) * n{node}_rect.zw, {layer}, kr_down(n{node}_dx.{plane}) * n{node}_rect.zw, kr_down(n{node}_dy.{plane}) * n{node}_rect.zw);"
+                                        "    let n{node}_{axis} = {tap}, kr_texel(n{node}_p.{plane}), kr_down(n{node}_dx.{plane}), kr_down(n{node}_dy.{plane}));"
                                     );
                                     taps.push(format!("n{node}_{axis} * n{node}_w.{axis}"));
                                 }
@@ -676,21 +693,26 @@ impl Emitter<'_> {
                             &mut self.emitted,
                             vec![None; self.graph.nodes.len()],
                         );
+                        let look = std::mem::replace(&mut self.look, false);
                         self.emit(from)?;
                         let height = self.input_expr(node, 2, "0.0")?;
                         let inner = std::mem::replace(&mut self.body, body);
                         self.emitted = emitted;
-                        let _ = writeln!(
-                            self.functions,
-                            "fn kr_height_{node}(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>, geometry: MaterialGeometry) -> f32 {{\n{inner}    return {height};\n}}\n"
-                        );
+                        self.look = look;
                         // Read here and one pixel across and down, the way a
                         // fragment's derivatives would — but by evaluating, so
                         // the same code runs where there are no derivatives.
+                        // In turns, from one place: a compiler writes a
+                        // function out wherever it is called from, and three
+                        // of everything a height is made of took it seconds.
+                        let _ = writeln!(
+                            self.functions,
+                            "fn kr_height_{node}(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>, geometry: MaterialGeometry) -> f32 {{\n{inner}    return {height};\n}}\n\nfn kr_height_{node}_near(uv: vec2<f32>, uv_dx: vec2<f32>, uv_dy: vec2<f32>, geometry: MaterialGeometry) -> vec3<f32> {{\n    var three = vec3<f32>(0.0);\n    if geometry.level {{\n        return three;\n    }}\n    for (var i = 0; i < 3; i++) {{\n        let one = vec3<f32>(vec3<i32>(i) == vec3<i32>(0, 1, 2));\n        var there = geometry;\n        there.position += geometry.position_dx * one.y + geometry.position_dy * one.z;\n        three += one * kr_height_{node}(uv + uv_dx * one.y + uv_dy * one.z, uv_dx, uv_dy, there);\n    }}\n    return three;\n}}\n"
+                        );
                         // Then Mikkelsen's surface gradient, in object space.
                         let _ = writeln!(
                             self.body,
-                            "    var n{node}_gx = geometry;\n    n{node}_gx.position = geometry.position + geometry.position_dx;\n    var n{node}_gy = geometry;\n    n{node}_gy.position = geometry.position + geometry.position_dy;\n    let n{node}_h = kr_height_{node}(uv, uv_dx, uv_dy, geometry);\n    let n{node}_dhx = (kr_height_{node}(uv + uv_dx, uv_dx, uv_dy, n{node}_gx) - n{node}_h) * {distance};\n    let n{node}_dhy = (kr_height_{node}(uv + uv_dy, uv_dx, uv_dy, n{node}_gy) - n{node}_h) * {distance};\n    let n{node}_r1 = cross(geometry.position_dy, geometry.normal);\n    let n{node}_r2 = cross(geometry.normal, geometry.position_dx);\n    let n{node}_det = dot(geometry.position_dx, n{node}_r1);\n    let n{node}_g = select(vec3<f32>(0.0), (n{node}_dhx * n{node}_r1 + n{node}_dhy * n{node}_r2) * (sign(n{node}_det) / max(abs(n{node}_det), 1e-30)), abs(n{node}_det) > 1e-30) * clamp({strength}, 0.0, 1.0);"
+                            "    let n{node}_h = kr_height_{node}_near(uv, uv_dx, uv_dy, geometry);\n    let n{node}_dhx = (n{node}_h.y - n{node}_h.x) * {distance};\n    let n{node}_dhy = (n{node}_h.z - n{node}_h.x) * {distance};\n    let n{node}_r1 = cross(geometry.position_dy, geometry.normal);\n    let n{node}_r2 = cross(geometry.normal, geometry.position_dx);\n    let n{node}_det = dot(geometry.position_dx, n{node}_r1);\n    let n{node}_g = select(vec3<f32>(0.0), (n{node}_dhx * n{node}_r1 + n{node}_dhy * n{node}_r2) * (sign(n{node}_det) / max(abs(n{node}_det), 1e-30)), abs(n{node}_det) > 1e-30) * clamp({strength}, 0.0, 1.0);"
                         );
                     }
                     None => {
@@ -733,25 +755,15 @@ impl Emitter<'_> {
                 self.procedural = true;
                 self.constants.push([scale, detail, roughness, distortion]);
                 let [s, d, r, w] = self.numbers(node, slot)?;
-                let p = format!("n{node}_p");
                 let at = self.input_expr(node, 4, "geometry.position")?;
-                let _ = writeln!(self.body, "    let {p} = {at} * {s};");
-                let _ = writeln!(
-                    self.body,
-                    "    let n{node}_q = kr_distort({p}, {w}, {d}, {r});"
-                );
-                let _ = writeln!(
-                    self.body,
-                    "    let n{node}_f = kr_fbm(n{node}_q, {d}, {r});"
-                );
+                let wide = self.wide(node, 4, &s);
                 // Two more octave stacks for the colour, so only when the
                 // colour is wired — reading the shape, as everything here does.
-                if self.feeds(node, 1) {
-                    let _ = writeln!(
-                        self.body,
-                        "    let n{node}_c = vec3<f32>(n{node}_f, kr_fbm(n{node}_q + vec3<f32>(17.3, 5.1, 9.7), {d}, {r}), kr_fbm(n{node}_q + vec3<f32>(3.9, 23.2, 13.4), {d}, {r}));"
-                    );
-                }
+                let count = if self.feeds(node, 1) { 3 } else { 1 };
+                let _ = writeln!(
+                    self.body,
+                    "    let n{node}_c = kr_clouds({at} * {s}, {d}, {r}, {w}, {count}, {wide});\n    let n{node}_f = n{node}_c.x;"
+                );
             }
             NodeKind::Voronoi { scale, randomness } => {
                 self.procedural = true;
@@ -759,9 +771,10 @@ impl Emitter<'_> {
                 let s = self.input_expr(node, 0, &format!("material.values[{slot}].x"))?;
                 let j = self.input_expr(node, 1, &format!("material.values[{slot}].y"))?;
                 let at = self.input_expr(node, 2, "geometry.position")?;
+                let wide = self.wide(node, 2, &s);
                 let _ = writeln!(
                     self.body,
-                    "    let n{node}_v = kr_voronoi({at} * {s}, clamp({j}, 0.0, 1.0));"
+                    "    let n{node}_v = kr_voronoi({at} * {s}, clamp({j}, 0.0, 1.0), {wide});"
                 );
                 let _ = writeln!(self.body, "    let n{node}_f = n{node}_v.x;");
                 let _ = writeln!(self.body, "    let n{node}_c = n{node}_v.yzw;");
@@ -800,9 +813,10 @@ impl Emitter<'_> {
                     WaveKind::Rings => "true",
                 };
                 let at = self.input_expr(node, 4, "geometry.position")?;
+                let wide = self.wide(node, 4, &s);
                 let _ = writeln!(
                     self.body,
-                    "    let n{node}_f = kr_wave({at} * {s}, {rings}, {w}, {d}, {ds});"
+                    "    let n{node}_f = kr_wave({at} * {s}, {rings}, {w}, {d}, {ds}, {wide});"
                 );
                 let _ = writeln!(self.body, "    let n{node}_c = vec3<f32>(n{node}_f);");
             }
@@ -866,10 +880,16 @@ impl Emitter<'_> {
                 let v = self.input_expr(node, 0, "geometry.position")?;
                 let _ = writeln!(
                     self.body,
-                    "    let n{node} = kr_rotate({v} * material.values[{}].xyz, radians(material.values[{}].xyz)) + material.values[{slot}].xyz;",
-                    slot + 2,
-                    slot + 1
+                    "    let n{node}_r = radians(material.values[{}].xyz);\n    let n{node}_s = material.values[{}].xyz;\n    let n{node} = kr_rotate({v} * n{node}_s, n{node}_r) + material.values[{slot}].xyz;",
+                    slot + 1,
+                    slot + 2
                 );
+                if let Some((dx, dy)) = self.reach(node, 0) {
+                    let _ = writeln!(
+                        self.body,
+                        "    let n{node}_dx = kr_rotate({dx} * n{node}_s, n{node}_r);\n    let n{node}_dy = kr_rotate({dy} * n{node}_s, n{node}_r);"
+                    );
+                }
             }
             NodeKind::Fresnel { ior } => {
                 self.procedural = true;
@@ -1035,6 +1055,56 @@ impl Emitter<'_> {
             };
         }
         Ok(out)
+    }
+
+    /// How the coordinate an input reads moves from a pixel to the next one
+    /// across, and to the next one down. `None` when it is what other nodes
+    /// made of a coordinate: nobody can say, short of working it out there.
+    fn reach(&self, node: usize, socket: usize) -> Option<(String, String)> {
+        let point = || ("geometry.position_dx".into(), "geometry.position_dy".into());
+        let mut at = (node, socket);
+        // No further than there are nodes: a file can say a loop.
+        for _ in 0..=self.graph.nodes.len() {
+            let Some(link) = self.graph.incoming(at.0, at.1) else {
+                return Some(point());
+            };
+            let from = self.graph.nodes.get(link.from_node)?;
+            if from.muted || matches!(from.kind, NodeKind::Reroute { .. }) {
+                // Passed on, as `input_expr` does.
+                let kind = *from.kind.outputs().get(link.from_socket)?;
+                match from.kind.inputs().iter().position(|&s| s == kind) {
+                    Some(socket) => at = (link.from_node, socket),
+                    None => return Some(point()),
+                }
+                continue;
+            }
+            return match (&from.kind, link.from_socket) {
+                (NodeKind::TexCoord, 0) => Some(point()),
+                (NodeKind::TexCoord, 1) => Some((
+                    "vec3<f32>(uv_dx, 0.0)".into(),
+                    "vec3<f32>(uv_dy, 0.0)".into(),
+                )),
+                (NodeKind::Mapping { .. }, _) => {
+                    let node = link.from_node;
+                    self.reach(node, 0)
+                        .map(|_| (format!("n{node}_dx"), format!("n{node}_dy")))
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// The last two arguments of a pattern read at the coordinate of an input
+    /// times `scale`: how many of its cells one look takes in — none, where
+    /// that cannot be told, and then all of it is worked out — and whether it
+    /// is looked at or only its slope is wanted.
+    fn wide(&self, node: usize, socket: usize, scale: &str) -> String {
+        let wide = match self.reach(node, socket) {
+            Some((dx, dy)) => format!("kr_wide({dx}, {dy}) * abs({scale})"),
+            None => "0.0".into(),
+        };
+        format!("{wide}, {}", self.look)
     }
 
     /// Whether anything reads an output.
@@ -1215,28 +1285,42 @@ impl Emitter<'_> {
 /// [`for_tracer`] strips them from each material.
 pub fn tracer_declarations() -> String {
     format!(
-        "struct MaterialGeometry {{ position: vec3<f32>, normal: vec3<f32>, position_dx: vec3<f32>, position_dy: vec3<f32>, facing: f32 }}\nstruct MaterialSample {{ surface: Surface, normal: vec3<f32>, gradient: vec3<f32>, emission: vec3<f32>, transmission: f32, ior: f32, alpha: f32, clip: f32, occlusion: f32, bevel_radius: f32, shadow_catcher: f32, dispersion: f32, dispersion_abbe: f32 }}\n{TEXEL}{PROCEDURAL}"
+        "struct MaterialGeometry {{ position: vec3<f32>, normal: vec3<f32>, position_dx: vec3<f32>, position_dy: vec3<f32>, facing: f32, level: bool }}\nstruct MaterialSample {{ surface: Surface, normal: vec3<f32>, gradient: vec3<f32>, emission: vec3<f32>, transmission: f32, ior: f32, alpha: f32, clip: f32, occlusion: f32, bevel_radius: f32, shadow_catcher: f32, dispersion: f32, dispersion_abbe: f32 }}\n{TEXEL}{PROCEDURAL}"
     )
 }
 
+/// What the path tracer calls a compiled material's function: the same name
+/// for the same code, whichever material and whichever run it came from.
+pub fn tracer_name(compiled: &Compiled) -> String {
+    // FNV-1a, which does not change from one build to the next as the
+    // standard library's hash may.
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in compiled.wgsl.bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
 /// A compiled material rewritten to run inside the path tracer, as
-/// `material_sample_{index}`.
+/// `material_sample_{name}` with [`tracer_name`]'s name.
 ///
 /// **The same code, not a second interpretation of the graph.** What the
 /// viewport runs is what this returns, with its names moved: the tracer has
 /// one buffer of every material's constants rather than a uniform each, and
-/// one array of images per space rather than an atlas each. So each
-/// `material.values[slot]` reads `values + slot` of that buffer, and each
-/// image's layer is moved up by where this material's images start in its
-/// space's array. The tracer gives each image a whole layer, so the
-/// rectangles it writes into the constants are the unit square.
-pub fn for_tracer(
-    compiled: &Compiled,
-    index: usize,
-    values: u32,
-    colour_layer: u32,
-    data_layer: u32,
-) -> String {
+/// one list of the scene's images rather than bindings each. So each
+/// `material.values[slot]` reads that buffer `slot` past `pt_values_at` —
+/// which the tracer sets to where this material's own begin before it calls —
+/// and each sample of an image asks `pt_image` for the one that its own slot
+/// ([`Compiled::image_slots`]) names.
+///
+/// **Neither a material's numbers nor which images it has are in the code**,
+/// so twenty paints that differ in their colour, or in their pictures, are one
+/// function with twenty sets of numbers. A scene's shader is then as long as
+/// it has kinds of material, not as it has materials: it is built sooner, a
+/// new paint needs none built at all, and rays that land on different paints
+/// still run the same code.
+pub fn for_tracer(compiled: &Compiled) -> String {
+    let name = tracer_name(compiled);
     let code = compiled.wgsl.replace(PROCEDURAL, "").replace(TEXEL, "");
     let mut out = String::new();
     for line in code.lines() {
@@ -1255,23 +1339,24 @@ pub fn for_tracer(
     let out = out
         .replace(
             "fn material_sample(",
-            &format!("fn material_sample_{index}("),
+            &format!("fn material_sample_{name}("),
         )
-        .replace("kr_height_", &format!("kr_height_{index}_"));
+        .replace("kr_height_", &format!("kr_height_{name}_"));
     let out = renumber(&out, "material.values[", "]", |n| {
-        format!("pt_material_values[{}u]", values + n)
+        format!("pt_material_values[pt_values_at + {n}u]")
     });
-    let out = out
-        .replace(
-            "textureSampleGrad(material_textures, material_sampler, ",
-            "textureSampleGrad(pt_colour_images, pt_image_sampler, ",
-        )
-        .replace(
-            "textureSampleGrad(material_data, material_sampler, ",
-            "textureSampleGrad(pt_data_images, pt_image_sampler, ",
-        );
-    let out = relayer(&out, "pt_colour_images", colour_layer);
-    relayer(&out, "pt_data_images", data_layer)
+    // Whoever hands the tracer the constants says in an image's slot which of
+    // the scene's it is.
+    compiled
+        .image_slots
+        .iter()
+        .enumerate()
+        .fold(out, |out, (k, slot)| {
+            out.replace(
+                &format!("textureSampleGrad(material_image_{k}, material_sampler, "),
+                &format!("pt_image(pt_material_values[pt_values_at + {slot}u], "),
+            )
+        })
 }
 
 /// Replaces each `{open}N{close}` with `with(N)`; anything else after
@@ -1300,30 +1385,6 @@ fn renumber(text: &str, open: &str, close: &str, with: impl Fn(u32) -> String) -
     out
 }
 
-/// Moves the layer of every sample from `array` up by `base`: the second
-/// argument after the sampler, which is a number the compiler wrote.
-fn relayer(text: &str, array: &str, base: u32) -> String {
-    let open = format!("textureSampleGrad({array}, pt_image_sampler, ");
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(&open) {
-        out.push_str(&rest[..at + open.len()]);
-        rest = &rest[at + open.len()..];
-        // The coordinate, then the layer.
-        let Some(comma) = rest.find(',') else { break };
-        out.push_str(&rest[..comma + 1]);
-        rest = &rest[comma + 1..];
-        let Some(end) = rest.find(',') else { break };
-        match rest[..end].trim().parse::<u32>() {
-            Ok(layer) => out.push_str(&format!(" {}", base + layer)),
-            Err(_) => out.push_str(&rest[..end]),
-        }
-        rest = &rest[end..];
-    }
-    out.push_str(rest);
-    out
-}
-
 /// The image coordinate of a texture coordinate, and of a step in one: wrapped,
 /// and turned so that V runs up the picture.
 const TEXEL: &str = "fn kr_texel(uv: vec2<f32>) -> vec2<f32> { return vec2<f32>(fract(uv.x), 1.0 - fract(uv.y)); }\nfn kr_down(d: vec2<f32>) -> vec2<f32> { return vec2<f32>(d.x, -d.y); }\n";
@@ -1339,8 +1400,9 @@ const TEXEL: &str = "fn kr_texel(uv: vec2<f32>) -> vec2<f32> { return vec2<f32>(
 /// `kr_` on every name, because this lands in the same module as the shading
 /// library and a pass's own functions.
 const PROCEDURAL: &str = r#"
-fn kr_pcg3d(seed: vec3<u32>) -> vec3<u32> {
-    var v = seed * 1664525u + vec3<u32>(1013904223u);
+// PCG3D, all but its first step: see `kr_seed`.
+fn kr_stir(seed: vec3<u32>) -> vec3<u32> {
+    var v = seed;
     v.x += v.y * v.z;
     v.y += v.z * v.x;
     v.z += v.x * v.y;
@@ -1351,84 +1413,162 @@ fn kr_pcg3d(seed: vec3<u32>) -> vec3<u32> {
     return v;
 }
 
+// Its first step, for a lattice point. Being a multiplication and a sum, it is
+// taken once for a whole neighbourhood: the next point along has 1664525 more.
+fn kr_seed(c: vec3<f32>) -> vec3<u32> {
+    return bitcast<vec3<u32>>(vec3<i32>(c)) * 1664525u + vec3<u32>(1013904223u);
+}
+
 // Three numbers in [0, 1) for a lattice point.
 fn kr_cell(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(kr_pcg3d(bitcast<vec3<u32>>(vec3<i32>(c)))) * (1.0 / 4294967296.0);
+    return vec3<f32>(kr_stir(kr_seed(c))) * (1.0 / 4294967296.0);
 }
 
-fn kr_corner(i: vec3<f32>, f: vec3<f32>, o: vec3<f32>) -> f32 {
-    return dot(kr_cell(i + o) * 2.0 - vec3<f32>(1.0), f - o);
+// How far one look at a pattern reaches: what a pixel covers of it.
+fn kr_wide(dx: vec3<f32>, dy: vec3<f32>) -> f32 {
+    return sqrt(max(dot(dx, dx), dot(dy, dy)));
 }
 
-// Gradient noise, roughly -1 to 1.
+// How much is made of a pattern when one look takes in `wide` of its cells.
+// Of a bump's height, whose slope is all that is asked (`look` false), all up
+// to one cell and nothing from two: the slope from one to the next but one is
+// no surface's. Of a colour, all up to four and nothing from eight: averaged
+// over a pixel, grains a quarter as wide still show a little.
+fn kr_shown(wide: f32, look: bool) -> f32 {
+    return clamp(2.0 - wide * select(1.0, 0.25, look), 0.0, 1.0);
+}
+
+fn kr_corner(seed: vec3<u32>, f: vec3<f32>, o: vec3<u32>) -> f32 {
+    let slope = vec3<f32>(kr_stir(seed + o * 1664525u)) * (2.0 / 4294967296.0) - vec3<f32>(1.0);
+    return dot(slope, f - vec3<f32>(o));
+}
+
+// Gradient noise, roughly -1 to 1. Its eight corners in four turns: a compiler
+// writes a function out wherever it is called, and every octave of every
+// texture calls this one.
 fn kr_noise(p: vec3<f32>) -> f32 {
     let i = floor(p);
     let f = p - i;
     let u = f * f * f * (f * (f * 6.0 - vec3<f32>(15.0)) + vec3<f32>(10.0));
-    let x00 = mix(kr_corner(i, f, vec3<f32>(0.0, 0.0, 0.0)), kr_corner(i, f, vec3<f32>(1.0, 0.0, 0.0)), u.x);
-    let x10 = mix(kr_corner(i, f, vec3<f32>(0.0, 1.0, 0.0)), kr_corner(i, f, vec3<f32>(1.0, 1.0, 0.0)), u.x);
-    let x01 = mix(kr_corner(i, f, vec3<f32>(0.0, 0.0, 1.0)), kr_corner(i, f, vec3<f32>(1.0, 0.0, 1.0)), u.x);
-    let x11 = mix(kr_corner(i, f, vec3<f32>(0.0, 1.0, 1.0)), kr_corner(i, f, vec3<f32>(1.0, 1.0, 1.0)), u.x);
-    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+    let seed = kr_seed(i);
+    var sum = 0.0;
+    for (var c = 0u; c < 4u; c++) {
+        let o = vec3<u32>(0u, c & 1u, c >> 1u);
+        let near = mix(vec2<f32>(1.0) - u.yz, u.yz, vec2<f32>(o.yz));
+        let along = mix(kr_corner(seed, f, o), kr_corner(seed, f, o + vec3<u32>(1u, 0u, 0u)), u.x);
+        sum += near.x * near.y * along;
+    }
+    return sum;
 }
 
 // Octaves of noise, zero to one. A fractional detail fades the last octave in,
 // so dragging the number does not jump.
-fn kr_fbm(p: vec3<f32>, detail: f32, roughness: f32) -> f32 {
+//
+// `wide` is how many of the pattern's cells one look takes in. An octave much
+// finer than that is not worked out (`kr_shown`): it is something else at
+// every look, and all that comes of it is how far it spreads the number. So
+// one random number, of that spread, stands for it and all the finer ones, and
+// a colour ramp gives as much of each colour as it would have, from however
+// far. For a slope nothing stands for them.
+fn kr_fbm(p: vec3<f32>, detail: f32, roughness: f32, wide: f32, look: bool) -> f32 {
     let octaves = clamp(detail, 0.0, 15.0);
     let whole = i32(floor(octaves));
-    let gain = clamp(roughness, 0.0, 1.0);
+    let part = octaves - f32(whole);
+    // Short of one, where the sum of a series divides by nothing.
+    let gain = clamp(roughness, 0.0, 0.9999);
     var sum = 0.0;
     var norm = 0.0;
     var amplitude = 1.0;
     var frequency = 1.0;
-    for (var o = 0; o <= whole; o++) {
-        sum += amplitude * kr_noise(p * frequency);
+    var value = 0.0;
+    // What is left out: its variance, and the first octave it is left out of.
+    var missing = 0.0;
+    var finer = 0.0;
+    for (var o = 0; o <= whole + i32(part > 0.0); o++) {
+        let shown = kr_shown(wide * frequency, look);
+        if shown < 1.0 && finer == 0.0 {
+            finer = frequency;
+        }
+        if shown <= 0.0 {
+            // This octave and all that are left, summed as the series they are.
+            let end = pow(gain, octaves + 1.0);
+            norm = (1.0 - end) / (1.0 - gain);
+            missing += max(amplitude * amplitude - end * end, 0.0) / (1.0 - gain * gain);
+            value = sum / norm;
+            break;
+        }
+        let there = select(part, 1.0, o <= whole);
+        sum += amplitude * shown * kr_noise(p * frequency);
+        missing += amplitude * amplitude * there * there * (1.0 - shown * shown);
         norm += amplitude;
         amplitude *= gain;
         frequency *= 2.0;
+        value = mix(value, sum / norm, there);
     }
-    var value = sum / norm;
-    let part = octaves - f32(whole);
-    if part > 0.0 {
-        let more = (sum + amplitude * kr_noise(p * frequency)) / (norm + amplitude);
-        value = mix(value, more, part);
+    if look && missing > 0.0 {
+        // Three hashed numbers together spread by one, and an octave by 0.191.
+        // Another cell's, as this one's are the slopes of the noise itself.
+        let any = dot(kr_cell(floor(p * finer) + vec3<f32>(113.0, 57.0, 71.0)), vec3<f32>(2.0)) - 3.0;
+        value += any * 0.191 * sqrt(missing) / norm;
     }
     return clamp(value * 0.5 + 0.5, 0.0, 1.0);
 }
 
-// The position pushed by noise of its own: Blender's distortion.
-fn kr_distort(p: vec3<f32>, amount: f32, detail: f32, roughness: f32) -> vec3<f32> {
-    if amount == 0.0 {
-        return p;
+// The noise texture: one number, or three for a colour (`count`), read where
+// the point is pushed to by noise of its own when it is distorted, as
+// Blender's is. All of it in turns, from the one place in the code.
+fn kr_clouds(p: vec3<f32>, detail: f32, roughness: f32, distortion: f32, count: i32, wide: f32, look: bool) -> vec3<f32> {
+    var at = p;
+    var push = vec3<f32>(0.0);
+    var read = vec3<f32>(0.0);
+    for (var i = select(0, -3, distortion != 0.0); i < count; i++) {
+        // The three below zero are the push, along one axis after another.
+        let one = vec3<f32>(vec3<i32>(select(i, i + 3, i < 0)) == vec3<i32>(0, 1, 2));
+        let aside = select(one.y * vec3<f32>(17.3, 5.1, 9.7) + one.z * vec3<f32>(3.9, 23.2, 13.4), one * 13.5, i < 0);
+        let f = kr_fbm(at + aside, detail, roughness, wide, look);
+        if i < 0 {
+            push += one * f;
+        } else {
+            read += one * f;
+        }
+        if i == -1 {
+            at = p + (push * 2.0 - vec3<f32>(1.0)) * distortion;
+        }
     }
-    let d = vec3<f32>(
-        kr_fbm(p + vec3<f32>(13.5, 0.0, 0.0), detail, roughness),
-        kr_fbm(p + vec3<f32>(0.0, 13.5, 0.0), detail, roughness),
-        kr_fbm(p + vec3<f32>(0.0, 0.0, 13.5), detail, roughness),
-    );
-    return p + (d * 2.0 - vec3<f32>(1.0)) * amount;
+    return read;
 }
 
 // The distance to the nearest scattered point, and that point's cell's colour.
-fn kr_voronoi(p: vec3<f32>, randomness: f32) -> vec4<f32> {
+// `wide` and `look` are as `kr_fbm` has them: where one look takes in many
+// cells, the eight about the point are asked and not all that could have it.
+fn kr_voronoi(p: vec3<f32>, randomness: f32, wide: f32, look: bool) -> vec4<f32> {
+    let shown = kr_shown(wide, look);
+    if shown <= 0.0 && !look {
+        return vec4<f32>(0.5);
+    }
     let i = floor(p);
-    var best = 1e9;
-    var cell = i;
-    for (var z = -1; z <= 1; z++) {
-        for (var y = -1; y <= 1; y++) {
-            for (var x = -1; x <= 1; x++) {
-                let c = i + vec3<f32>(f32(x), f32(y), f32(z));
-                let point = c + kr_cell(c) * randomness;
-                let d = distance(p, point);
+    let f = p - i;
+    let seed = kr_seed(i);
+    let first = select(vec3<i32>(-1), -vec3<i32>(f < vec3<f32>(0.5)), shown <= 0.0);
+    let last = first + select(2, 1, shown <= 0.0);
+    var best = 1e18;
+    var cell = vec3<i32>(0);
+    for (var z = first.z; z <= last.z; z++) {
+        for (var y = first.y; y <= last.y; y++) {
+            for (var x = first.x; x <= last.x; x++) {
+                let o = vec3<i32>(x, y, z);
+                let point = vec3<f32>(kr_stir(seed + bitcast<vec3<u32>>(o) * 1664525u)) * (1.0 / 4294967296.0);
+                let away = vec3<f32>(o) + point * randomness - f;
+                let d = dot(away, away);
                 if d < best {
                     best = d;
-                    cell = c;
+                    cell = o;
                 }
             }
         }
     }
-    return vec4<f32>(best, kr_cell(cell + vec3<f32>(71.0, 37.0, 11.0)));
+    let colour = kr_cell(i + vec3<f32>(cell) + vec3<f32>(71.0, 37.0, 11.0));
+    return mix(vec4<f32>(0.5), vec4<f32>(sqrt(best), colour), select(shown, 1.0, look));
 }
 
 // One where the cube the point is in is even, zero where odd. Nudged off the
@@ -1471,16 +1611,18 @@ fn kr_facing(c: f32, blend: f32) -> f32 {
     return 1.0 - f;
 }
 
-// Blender's sine profile, along the diagonal or out from the origin.
-fn kr_wave(p: vec3<f32>, rings: bool, distortion: f32, detail: f32, detail_scale: f32) -> f32 {
+// Blender's sine profile, along the diagonal or out from the origin: some
+// three waves to a cell. `wide` and `look` are as `kr_fbm` has them.
+fn kr_wave(p: vec3<f32>, rings: bool, distortion: f32, detail: f32, detail_scale: f32, wide: f32, look: bool) -> f32 {
     var n = (p.x + p.y + p.z) * 10.0;
     if rings {
         n = length(p) * 20.0;
     }
     if distortion != 0.0 {
-        n += distortion * (kr_fbm(p * detail_scale, detail, 0.5) * 2.0 - 1.0);
+        n += distortion * (kr_fbm(p * detail_scale, detail, 0.5, wide * abs(detail_scale), look) * 2.0 - 1.0);
     }
-    return 0.5 + 0.5 * sin(n - 1.5707963);
+    let shown = select(kr_shown(wide * 3.0, false), 1.0, look);
+    return 0.5 + 0.5 * shown * sin(n - 1.5707963);
 }
 "#;
 
@@ -1750,7 +1892,7 @@ mod tests {
         for kind in WaveKind::ALL {
             let compiled = compile(&procedural(kind, 5.0)).expect("compiles");
             validates(&compiled);
-            assert_eq!(compiled.wgsl.matches("fn kr_fbm").count(), 1);
+            assert_eq!(compiled.wgsl.matches("fn kr_fbm(").count(), 1);
             assert!(compiled.wgsl.contains("geometry.position"));
         }
         // Each unwired, too: the fallbacks are expressions of their own.
@@ -1818,10 +1960,9 @@ mod tests {
         // One image, sampled down each axis.
         assert_eq!(compiled.images.len(), 1);
         assert_eq!(compiled.wgsl.matches("textureSampleGrad").count(), 3);
-        // The rectangle's slot is still the one the renderer fills, and the
-        // blend and scale sit after it.
-        let rect = compiled.image_slots[0];
-        assert_eq!(compiled.constants[rect + 1][..2], [0.3, 2.0]);
+        // The blend and scale sit after the image's own slot.
+        let slot = compiled.image_slots[0];
+        assert_eq!(compiled.constants[slot + 1][..2], [0.3, 2.0]);
     }
 
     #[test]
@@ -1855,15 +1996,85 @@ mod tests {
         }
         let compiled = compile(&g).expect("compiles");
         validates(&compiled);
-        assert_eq!(
-            compiled.wgsl.matches(&format!("kr_height_{bump}(")).count(),
-            4
-        );
+        // In turns, from one place in the code.
+        let height = format!("kr_height_{bump}(");
+        assert_eq!(compiled.wgsl.matches(&height).count(), 2);
+        assert!(compiled.wgsl.contains("i < 3"));
         assert!(compiled
             .wgsl
             .contains(&format!("out.gradient = (n{second}_g + n{bump}_g);")));
         // The normal map's tilt goes through both bumps to the surface.
         assert!(compiled.wgsl.contains(&format!("let n{bump} = n{map};")));
+    }
+
+    #[test]
+    fn a_pattern_is_told_how_much_of_it_a_look_takes_in() {
+        // Read at the point, at the UV, through a Mapping (which stretches the
+        // look as it does the point), and at what other nodes made of a
+        // point, which nobody can say of; as a colour and as a bump's height.
+        let mut g = flat();
+        let add = |g: &mut ShaderGraph, tag| {
+            g.add_node(Node::new("n", NodeKind::new_of(tag).expect("a kind")))
+                .expect("added")
+        };
+        let link = |g: &mut ShaderGraph, from_node, from_socket, to_node, to_socket| {
+            g.link(Link {
+                from_node,
+                from_socket,
+                to_node,
+                to_socket,
+            })
+            .unwrap_or_else(|e| panic!("{from_node}->{to_node}: {e:?}"));
+        };
+        let noise = add(&mut g, "noise");
+        let bump = add(&mut g, "bump");
+        link(&mut g, noise, 0, 0, 2);
+        link(&mut g, noise, 0, bump, 2);
+        link(&mut g, bump, 0, 0, 3);
+        let told = |g: &ShaderGraph| -> Vec<String> {
+            let c = compile(g).expect("compiles");
+            validates(&c);
+            c.wgsl
+                .lines()
+                .filter(|l| l.contains(&format!("let n{noise}_c = kr_clouds(")))
+                .map(|l| {
+                    let from = l.find(", 1, ").expect("one number") + 5;
+                    l[from..].trim_end_matches(");").to_string()
+                })
+                .collect()
+        };
+        let scale = "* abs(material.values[";
+        let at_point = told(&g);
+        assert_eq!(at_point.len(), 2, "the height's, then the surface's");
+        for (said, look) in at_point.iter().zip(["false", "true"]) {
+            assert!(
+                said.starts_with("kr_wide(geometry.position_dx, geometry.position_dy) * abs("),
+                "{said}"
+            );
+            assert!(said.contains(scale) && said.ends_with(look), "{said}");
+        }
+        let coordinates = add(&mut g, "tex_coord");
+        link(&mut g, coordinates, 1, noise, 4);
+        for said in told(&g) {
+            assert!(
+                said.starts_with("kr_wide(vec3<f32>(uv_dx, 0.0), vec3<f32>(uv_dy, 0.0)) * abs("),
+                "{said}"
+            );
+        }
+        let mapping = add(&mut g, "mapping");
+        let dot = add(&mut g, "reroute");
+        link(&mut g, coordinates, 0, mapping, 0);
+        link(&mut g, mapping, 0, dot, 0);
+        link(&mut g, dot, 0, noise, 4);
+        for said in told(&g) {
+            let wide = format!("kr_wide(n{mapping}_dx, n{mapping}_dy) * abs(");
+            assert!(said.starts_with(&wide), "{said}");
+        }
+        let made = add(&mut g, "combine_xyz");
+        link(&mut g, made, 0, mapping, 0);
+        for (said, look) in told(&g).iter().zip(["false", "true"]) {
+            assert_eq!(said, &format!("0.0, {look}"), "all of it, then");
+        }
     }
 
     #[test]
@@ -1927,7 +2138,7 @@ mod tests {
     fn materials_rewritten_for_the_tracer_live_in_one_module() {
         // Two materials of every kind of node, side by side in one module
         // against the tracer's bindings: no declaration twice, no name the
-        // viewport's bindings own, and each image moved to its layer.
+        // viewport's bindings own, and each image the one its slot names.
         let mut bumped = procedural(WaveKind::Rings, 3.0);
         let bump = bumped
             .add_node(Node::new("b", NodeKind::new_of("bump").expect("a kind")))
@@ -1948,21 +2159,24 @@ mod tests {
         let (mapped, ids) = crate::map_tests::mapped();
         let first = compile(&bumped).expect("compiles");
         let second = compile_with(&mapped, crate::map_tests::spaces(ids)).expect("compiles");
-        let a = for_tracer(&first, 0, 0, 0, 0);
-        let b = for_tracer(&second, 1, first.constants.len() as u32, 5, 7);
+        let a = for_tracer(&first);
+        let b = for_tracer(&second);
         assert!(!a.contains("material.values") && !b.contains("material.values"));
-        assert!(!b.contains("material_textures") && !b.contains("material_data"));
-        assert!(b.contains("pt_colour_images, pt_image_sampler"));
-        assert!(b.contains("pt_data_images, pt_image_sampler"));
-        // The data images are the second material's first two of their kind:
-        // layers seven and eight.
-        assert!(b.contains(", 7, ") && b.contains(", 8, "), "{b}");
+        assert!(!b.contains("material_image_") && !b.contains("textureSample"));
+        assert_eq!(second.image_slots.len(), 3);
+        for slot in &second.image_slots {
+            let own = format!("pt_image(pt_material_values[pt_values_at + {slot}u], ");
+            assert_eq!(b.matches(&own).count(), 1, "{b}");
+        }
         let source = format!(
             "struct Surface {{ base_color: vec3<f32>, metallic: f32, roughness: f32, specular: f32, ior: f32, coat: f32, coat_roughness: f32, sheen_color: vec3<f32>, sheen_roughness: f32, anisotropy: f32, anisotropy_rotation: f32, tangent: vec3<f32>, subsurface: f32, subsurface_color: vec3<f32>, subsurface_radius: f32, attenuation_color: vec3<f32>, attenuation_distance: f32, diffuse_roughness: f32, coat_ior: f32, coat_tint: vec3<f32>, iridescence: f32, iridescence_ior: f32, iridescence_thickness: f32, diffuse_weight: f32 }} fn surface_default() -> Surface {{ var s: Surface; s.ior = 1.5; s.specular = 1.0; s.coat_ior = 1.5; s.coat_tint = vec3<f32>(1.0); s.iridescence_ior = 1.3; s.iridescence_thickness = 400.0; s.diffuse_weight = 1.0; return s; }}
 @group(0) @binding(0) var<storage, read> pt_material_values: array<vec4<f32>>;
-@group(0) @binding(1) var pt_colour_images: texture_2d_array<f32>;
-@group(0) @binding(2) var pt_data_images: texture_2d_array<f32>;
-@group(0) @binding(3) var pt_image_sampler: sampler;
+@group(0) @binding(1) var pt_pictures: binding_array<texture_2d<f32>>;
+@group(0) @binding(2) var pt_image_sampler: sampler;
+var<private> pt_values_at: u32;
+fn pt_image(at: vec4<f32>, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {{
+    return textureSampleGrad(pt_pictures[u32(at.x)], pt_image_sampler, uv, dx, dy);
+}}
 {}
 {a}
 {b}",
@@ -1976,6 +2190,83 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+    }
+
+    /// A layer is there when its number is above nothing or comes by a wire,
+    /// and each is told apart from the rest.
+    #[test]
+    fn a_material_says_which_layers_it_may_have() {
+        use kreate_scene::shader::{Link, Node};
+        let with = |set: &dyn Fn(&mut kreate_scene::Material)| {
+            let mut m = kreate_scene::Material::default();
+            set(&mut m);
+            compile(&ShaderGraph::for_material(&m)).unwrap().layers()
+        };
+        assert_eq!(with(&|_| {}), Layers::default(), "a plain paint has none");
+        let coat = with(&|m| m.layers.coat = 0.5);
+        assert_eq!(
+            coat,
+            Layers {
+                coat: true,
+                ..Default::default()
+            }
+        );
+        let sheen = with(&|m| m.layers.sheen_color = kreate_math::SceneRgb::new(0.0, 0.2, 0.0));
+        assert_eq!(
+            sheen,
+            Layers {
+                sheen: true,
+                ..Default::default()
+            }
+        );
+        assert!(with(&|m| m.layers.anisotropy = 0.4).anisotropy);
+        assert!(with(&|m| m.layers.iridescence = 0.4).iridescence);
+        assert!(with(&|m| m.layers.subsurface = 0.4).subsurface);
+        // The same socket with its number at nothing and a wire into it.
+        let mut graph = flat();
+        let from_node = graph
+            .add_node(Node::new("n", NodeKind::new_of("noise").unwrap()))
+            .unwrap();
+        graph
+            .link(Link {
+                from_node,
+                from_socket: 0,
+                to_node: 0,
+                to_socket: 7,
+            })
+            .unwrap();
+        assert_eq!(compile(&graph).unwrap().layers(), coat);
+        // A bevel is in the normal's wire and nowhere else.
+        let mut graph = flat();
+        let from_node = graph
+            .add_node(Node::new("b", NodeKind::new_of("bevel").unwrap()))
+            .unwrap();
+        graph
+            .link(Link {
+                from_node,
+                from_socket: 0,
+                to_node: 0,
+                to_socket: 3,
+            })
+            .unwrap();
+        assert!(compile(&graph).unwrap().layers().bevel);
+    }
+
+    #[test]
+    fn materials_that_differ_in_their_numbers_are_one_function() {
+        // Two paints of the same kind: the same name and the same code, their
+        // colours in the constants. A third with a texture is its own.
+        let paint = |scale: f32| compile(&procedural(WaveKind::Rings, scale)).expect("compiles");
+        let (red, blue) = (paint(3.0), paint(7.5));
+        assert_ne!(red.constants, blue.constants, "different numbers");
+        assert_eq!(tracer_name(&red), tracer_name(&blue));
+        assert_eq!(for_tracer(&red), for_tracer(&blue));
+        let (mapped, ids) = crate::map_tests::mapped();
+        let other = compile_with(&mapped, crate::map_tests::spaces(ids)).expect("compiles");
+        assert_ne!(tracer_name(&red), tracer_name(&other));
+        assert!(
+            for_tracer(&other).contains(&format!("fn material_sample_{}(", tracer_name(&other)))
+        );
     }
 
     #[test]
@@ -2569,10 +2860,9 @@ mod map_tests {
     }
 
     #[test]
-    fn each_image_is_sampled_from_the_array_its_space_says() {
-        // Colour from the sRGB array and the two data maps from the plain one,
-        // each numbered from zero within its own array — the layer rule the
-        // renderer's packer follows.
+    fn each_image_has_a_binding_of_its_own() {
+        // In the order the images are listed, whichever space each is in: the
+        // rule the renderer binds them by.
         let (graph, ids) = mapped();
         let compiled = compile_with(&graph, spaces(ids)).expect("compiles");
         parses(&compiled);
@@ -2585,36 +2875,16 @@ mod map_tests {
                 .map(|id| spaces(ids)(*id))
                 .collect::<Vec<_>>()
         );
-        assert_eq!(
-            compiled
-                .wgsl
-                .matches("textureSampleGrad(material_textures")
-                .count(),
-            1
-        );
-        assert_eq!(
-            compiled
-                .wgsl
-                .matches("textureSampleGrad(material_data")
-                .count(),
-            2
-        );
-        assert!(compiled
-            .wgsl
-            .contains("material_textures, material_sampler, n"));
-        // Two data images: layers 0 and 1 of the data array, not 1 and 2.
-        let data_layers: Vec<&str> = compiled
-            .wgsl
-            .lines()
-            .filter(|l| l.contains("textureSampleGrad(material_data"))
-            .map(|l| {
-                l.split(".zw, ")
-                    .nth(1)
-                    .and_then(|r| r.split(',').next())
-                    .unwrap_or("")
-            })
-            .collect();
-        assert_eq!(data_layers, vec!["0", "1"], "{}", compiled.wgsl);
+        for k in 0..3 {
+            let binding = format!("@binding({}) var material_image_{k}: ", 2 + k);
+            assert_eq!(compiled.wgsl.matches(&binding).count(), 1);
+            let tap = format!("textureSampleGrad(material_image_{k}, material_sampler, ");
+            assert_eq!(compiled.wgsl.matches(&tap).count(), 1, "{}", compiled.wgsl);
+        }
+        assert!(!compiled.wgsl.contains("material_image_3"));
+        // And one with no image declares none.
+        let plain = ShaderGraph::standard("Plain", SceneRgb::new(0.5, 0.5, 0.5), 0.0, 0.5);
+        assert!(!compile(&plain).unwrap().wgsl.contains("texture_2d"));
     }
 
     #[test]
@@ -2952,8 +3222,62 @@ impl Compiled {
             .map_or(0.0, |c| c[0].clamp(0.0, 1.0))
     }
 
+    /// Whether parts of what wears it may be left out, by the alpha there.
+    pub fn may_cut(&self) -> bool {
+        self.constants
+            .get(self.transmission_slot)
+            .is_none_or(|c| c[3] > 0.0)
+    }
+
+    /// The surface's colour as its own numbers have it, where a wire says too:
+    /// the numbers beside the wire.
+    pub fn base_color(&self) -> [f32; 3] {
+        let [r, g, b, _] = self.first();
+        [r, g, b]
+    }
+
+    /// How much of a metal it is, in the same way.
+    pub fn metallic(&self) -> f32 {
+        self.first()[3].clamp(0.0, 1.0)
+    }
+
+    /// The first of the surface's constants: see `compile_with`.
+    fn first(&self) -> [f32; 4] {
+        let first = self.constants.get(self.transmission_slot - 2);
+        first.copied().unwrap_or([0.8, 0.8, 0.8, 0.0])
+    }
+
+    /// How rough the surface is, as its own number has it: where a wire says,
+    /// the number beside the wire.
+    pub fn roughness(&self) -> f32 {
+        self.constants
+            .get(self.transmission_slot - 1)
+            .map_or(0.5, |c| c[0].clamp(0.0, 1.0))
+    }
+
     /// Whether light passes through: drawn after the solids, over them.
     pub fn transmissive(&self) -> bool {
         self.transmission() > 0.0
+    }
+
+    /// Which layers the material may have, as its numbers stand: those above
+    /// nothing, and those a wire brings, which can be anything.
+    pub fn layers(&self) -> Layers {
+        // The surface's slots begin two before the glass's: see `compile_with`.
+        let first = self.transmission_slot - 2;
+        let some = |slot: usize, part: usize| {
+            self.constants
+                .get(first + slot)
+                .is_some_and(|c| c[part] > 0.0)
+        };
+        let wired = self.wired_layers;
+        Layers {
+            coat: wired.coat || some(3, 1),
+            sheen: wired.sheen || (0..3).any(|k| some(4, k)),
+            anisotropy: wired.anisotropy || some(4, 3),
+            iridescence: wired.iridescence || some(8, 2),
+            subsurface: wired.subsurface || some(5, 1),
+            bevel: wired.bevel,
+        }
     }
 }

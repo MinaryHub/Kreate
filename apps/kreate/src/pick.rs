@@ -56,6 +56,10 @@ impl Entry {
 #[derive(Default)]
 pub struct PickCache {
     entries: Vec<Entry>,
+    /// Where each mesh's tree is, by the mesh's address. A ray asks for the
+    /// tree of every object in the scene, and one is cast for every move of
+    /// the pointer while snapping.
+    at: ahash::AHashMap<usize, usize>,
 }
 
 /// Where a ray met the scene.
@@ -100,10 +104,35 @@ impl PickCache {
         // that replaced it: `entry` refits it rather than building anew.
         let live: ahash::AHashSet<usize> =
             scene.iter().map(|(_, m)| Arc::as_ptr(m) as usize).collect();
-        self.entries.retain(|e| {
-            live.contains(&(Arc::as_ptr(&e.mesh) as usize))
-                || (e.replaceable() && scene.iter().any(|(_, m)| m.same_topology(&e.mesh)))
-        });
+        let gone = |e: &Entry| !live.contains(&(Arc::as_ptr(&e.mesh) as usize));
+        if !self.entries.iter().any(gone) {
+            return;
+        }
+        let shapes: ahash::AHashSet<_> = scene.iter().map(|(_, m)| m.topology_key()).collect();
+        self.entries
+            .retain(|e| !gone(e) || (e.replaceable() && shapes.contains(&e.mesh.topology_key())));
+        self.at = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (Arc::as_ptr(&e.mesh) as usize, i))
+            .collect();
+    }
+
+    /// Puts `mesh` where the tree at `i` is found by.
+    fn hand_over(&mut self, i: usize, mesh: &Arc<MeshData>) {
+        let e = &mut self.entries[i];
+        e.bvh.refit(mesh.positions(), &e.triangles);
+        self.at.remove(&(Arc::as_ptr(&e.mesh) as usize));
+        e.mesh = mesh.clone();
+        self.at.insert(Arc::as_ptr(mesh) as usize, i);
+    }
+
+    fn add(&mut self, entry: Entry) -> &Entry {
+        self.at
+            .insert(Arc::as_ptr(&entry.mesh) as usize, self.entries.len());
+        self.entries.push(entry);
+        self.entries.last().expect("just pushed")
     }
 
     /// The tree for a mesh, building it if it is not already held.
@@ -112,7 +141,7 @@ impl PickCache {
     /// mesh is simply one the cache has never seen. The stale entry is left for
     /// [`PickCache::retain_live`] to collect.
     fn entry(&mut self, mesh: &Arc<MeshData>) -> &Entry {
-        if let Some(i) = self.entries.iter().position(|e| Arc::ptr_eq(&e.mesh, mesh)) {
+        if let Some(&i) = self.at.get(&(Arc::as_ptr(mesh) as usize)) {
             return &self.entries[i];
         }
         // The same connectivity with its vertices moved — a sculpt stroke, a
@@ -125,9 +154,7 @@ impl PickCache {
             .iter()
             .position(|e| e.replaceable() && e.mesh.same_topology(mesh))
         {
-            let e = &mut self.entries[i];
-            e.bvh.refit(mesh.positions(), &e.triangles);
-            e.mesh = mesh.clone();
+            self.hand_over(i, mesh);
             return &self.entries[i];
         }
         // The same, but the mesh it was built for is still held — the undo
@@ -139,8 +166,7 @@ impl PickCache {
             let mut e = self.entries[i].clone();
             e.bvh.refit(mesh.positions(), &e.triangles);
             e.mesh = mesh.clone();
-            self.entries.push(e);
-            return self.entries.last().expect("just pushed");
+            return self.add(e);
         }
 
         let tri = mesh.triangulate();
@@ -150,13 +176,12 @@ impl PickCache {
         let (triangles, _) = tri.indices.as_chunks::<3>();
         let triangles = triangles.to_vec();
         let bvh = Bvh::build(mesh.positions(), &triangles);
-        self.entries.push(Entry {
+        self.add(Entry {
             mesh: mesh.clone(),
             triangles,
             tri_to_face: tri.tri_to_face,
             bvh,
-        });
-        self.entries.last().expect("just pushed")
+        })
     }
 
     /// The nearest surface a world-space ray meets.

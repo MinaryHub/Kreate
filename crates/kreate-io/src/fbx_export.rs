@@ -4,19 +4,23 @@
 //! - **Meshes** (`Geometry`): n-gons preserved natively in `PolygonVertexIndex`,
 //!   per-corner normals (respecting `CUSTOM_NORMAL` and `SHADE_SMOOTH`), UVs
 //!   (`LayerElementUV`), and per-polygon material indices (`LayerElementMaterial`).
-//! - **Materials & Textures**: Phong/PBR material parameters with embedded PNG
-//!   diffuse textures (`Video` + `Texture` connected to `DiffuseColor`).
+//! - **Materials & Textures**: Phong/PBR material parameters, and their pictures
+//!   as embedded PNGs (`Video` + `Texture`), each connected to the property that
+//!   Blender has it at: `DiffuseColor`, `NormalMap`, `EmissiveColor`,
+//!   `Shininess` for the roughness and `ReflectionFactor` for the metal, and
+//!   `TransparentColor` for a colour cut to the shape of its opacity.
 //! - **Hierarchy**: full parent-child `Model` tree (`Mesh`, `LimbNode`, `Camera`,
 //!   `Light`, `Null`) with XYZ Euler rotations matching FBX `RotationOrder = 0`.
 //! - **Skinning**: `Deformer` (`Skin` + `Cluster`) with vertex weights and bind
-//!   matrices (`Transform`, `TransformLink`).
+//!   matrices (`Transform`, `TransformLink`), and the `BindPose` they make.
 //! - **Animation**: `AnimationStack` / `AnimationLayer` / `AnimationCurveNode` /
 //!   `AnimationCurve` tracks in FBX ticks (`46_186_158_000` ticks/sec).
 
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 
 use flate2::{write::ZlibEncoder, Compression};
-use glam::{DMat4, DQuat, DVec3, EulerRot, Quat, Vec3};
+use glam::{DMat4, DQuat, EulerRot, Vec3};
 use kreate_mesh::{attribute::names, MeshData};
 
 use crate::ir::{ExportNode, ExportScene, ImportImage, ImportLightKind, ImportNodeData, LossyNote};
@@ -37,6 +41,19 @@ const FBX_FOOTER_MAGIC: [u8; 16] = [
 const FBX_FOOTER_ID: [u8; 16] = [
     0xfa, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66, 0xb1, 0x76, 0xfb, 0x83, 0x1c, 0xf7, 0x26, 0x7e,
 ];
+
+/// When the file was made, and the id that goes with it.
+///
+/// Autodesk's reader holds these two and [`FBX_FOOTER_ID`] to one another by
+/// a sum it has told nobody. This time and these numbers are known to agree:
+/// Blender and Assimp write them in every file, and so does this.
+const FBX_CREATED: &str = "1970-01-01 10:00:00:000";
+const FBX_FILE_ID: [u8; 16] = [
+    0x28, 0xb3, 0x2a, 0xeb, 0xb6, 0x24, 0xcc, 0xc2, 0xbf, 0xc8, 0xb0, 0x2a, 0xa9, 0x2b, 0xfc, 0xf1,
+];
+
+/// Who writes it.
+const CREATOR: &str = concat!("Kreate ", env!("CARGO_PKG_VERSION"));
 
 /// FBX clock ticks per second.
 const TICKS: f64 = 46_186_158_000.0;
@@ -241,6 +258,65 @@ fn p70(name: &str, ty1: &str, ty2: &str, flags: &str, mut vals: Vec<Prop>) -> Re
     Rec::with_props("P", props)
 }
 
+/// An `AnimationCurve` through `values` at `times`, straight from each key to
+/// the next.
+///
+/// The last three records say how it goes between them, one word here for all
+/// of its keys. They look like something to leave out, and a reader that goes
+/// by them - ufbx, which Blender and Godot open an FBX with - then opens
+/// nothing of the file at all.
+fn curve(id: i64, times: Vec<i64>, values: Vec<f32>) -> Rec {
+    // Straight lines, and tangents that look after themselves should anyone
+    // round them: what Blender writes.
+    const STRAIGHT: i32 = 1 << 2 | 1 << 8 | 1 << 13 | 1 << 14;
+    // No slopes of its own, and for the weights of the two tangents a third
+    // each, as two numbers of ten-thousandths in the place of one.
+    let tangents = vec![0.0, 0.0, f32::from_bits(0x0d05_0d05), 0.0];
+    let keys = times.len() as i32;
+    let first = values.first().copied().unwrap_or(0.0);
+    let mut curve = Rec::with_props(
+        "AnimationCurve",
+        vec![
+            Prop::I64(id),
+            Prop::Str(fbx_name("", "AnimCurve")),
+            Prop::Str(String::new()),
+        ],
+    );
+    for (name, value) in [
+        ("Default", Prop::F64(first as f64)),
+        ("KeyVer", Prop::I32(4008)),
+        ("KeyTime", Prop::I64Arr(times)),
+        ("KeyValueFloat", Prop::F32Arr(values)),
+        ("KeyAttrFlags", Prop::I32Arr(vec![STRAIGHT])),
+        ("KeyAttrDataFloat", Prop::F32Arr(tangents)),
+        ("KeyAttrRefCount", Prop::I32Arr(vec![keys])),
+    ] {
+        curve.push(Rec::with_props(name, vec![value]));
+    }
+    curve
+}
+
+/// A connection from one object to another.
+fn joined(child: i64, parent: i64) -> Rec {
+    Rec::with_props(
+        "C",
+        vec![Prop::Str("OO".into()), Prop::I64(child), Prop::I64(parent)],
+    )
+}
+
+/// A connection from one object to a property of another.
+fn joined_at(child: i64, parent: i64, property: &str) -> Rec {
+    Rec::with_props(
+        "C",
+        vec![
+            Prop::Str("OP".into()),
+            Prop::I64(child),
+            Prop::I64(parent),
+            Prop::Str(property.into()),
+        ],
+    )
+}
+
 fn fbx_name(name: &str, class: &str) -> String {
     format!("{name}\x00\x01{class}")
 }
@@ -276,19 +352,21 @@ fn time_mode(fps: f64) -> (i32, f64) {
     }
 }
 
-fn encode_png(img: &ImportImage) -> Option<Vec<u8>> {
-    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
-    if img.width == 0
-        || img.height == 0
-        || img.pixels.len() != (img.width * img.height * 4) as usize
-    {
-        return None;
+/// What a picture's file is called where a program writes it out beside the
+/// scene: a name that every system takes, and no other picture has.
+fn picture_file(name: &str, taken: &mut HashSet<String>) -> String {
+    let plain = |c: char| match c.is_control() || r#"\/:*?"<>|"#.contains(c) {
+        true => '_',
+        false => c,
+    };
+    let base: String = name.chars().map(plain).collect();
+    let mut made = format!("{base}.png");
+    let mut n = 1;
+    while !taken.insert(made.to_lowercase()) {
+        n += 1;
+        made = format!("{base}_{n}.png");
     }
-    let mut buf = Vec::new();
-    let enc = PngEncoder::new(&mut buf);
-    enc.write_image(&img.pixels, img.width, img.height, ExtendedColorType::Rgba8)
-        .ok()?;
-    Some(buf)
+    made
 }
 
 /// Computes per-corner normals for a mesh, honouring `CUSTOM_NORMAL` when
@@ -407,12 +485,35 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
     let mut counts = ObjectCounts::default();
 
     // --- 1. Embedded Textures & Materials ----------------------------------
+    // The scene's pictures, and after them the roughness and the metal of
+    // each that packs the two.
+    let (amounts, greys) =
+        crate::image_import::rough_and_metal(scene.materials.iter(), &scene.images);
+    let images: Vec<&ImportImage> = scene.images.iter().chain(&greys).collect();
+    let maps = scene.materials.iter().zip(&amounts);
+    let maps: Vec<[(&str, Option<usize>); 7]> = maps
+        .map(|(m, [rough, metal])| {
+            let cut_out = m.base_color_texture.filter(|_| m.alpha_clip.is_some());
+            [
+                ("DiffuseColor", m.base_color_texture),
+                ("TransparentColor", cut_out),
+                ("NormalMap", m.normal_texture),
+                ("EmissiveColor", m.emissive_texture),
+                ("Shininess", rough.1),
+                ("ShininessExponent", rough.1),
+                ("ReflectionFactor", metal.1),
+            ]
+        })
+        .collect();
+    let used = maps.iter().flatten().filter_map(|(_, image)| *image);
+    let mut pngs = crate::image_import::pngs_of(&images, used);
     // Material index -> FBX Material ID.
     let mut mat_ids: Vec<i64> = Vec::with_capacity(scene.materials.len());
-    // Image index -> (Video ID, Texture ID) created lazily on demand.
-    let mut image_tex_ids: Vec<Option<i64>> = vec![None; scene.images.len()];
+    // Image index -> Texture ID, once a material has had it.
+    let mut image_tex_ids: Vec<Option<i64>> = vec![None; images.len()];
+    let mut files: HashSet<String> = HashSet::new();
 
-    for mat in &scene.materials {
+    for ((mat, [rough, metal]), maps) in scene.materials.iter().zip(&amounts).zip(&maps) {
         let mat_id = alloc_id();
         mat_ids.push(mat_id);
         counts.material += 1;
@@ -420,7 +521,7 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
         let opacity = mat.base_color[3].clamp(0.0, 1.0) as f64;
         // Exact inverse of `fbx::parse_fbx` roughness formula:
         // roughness = 1 - sqrt(shininess) / 10  =>  shininess = ((1 - roughness) * 10)^2
-        let shininess = ((1.0 - mat.roughness.clamp(0.0, 1.0) as f64) * 10.0).powi(2);
+        let shininess = ((1.0 - rough.0.clamp(0.0, 1.0) as f64) * 10.0).powi(2);
 
         let mut props = Rec::block("Properties70");
         props.push(p70(
@@ -486,8 +587,22 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
             "Number",
             "",
             "A",
-            vec![Prop::F64(mat.metallic.clamp(0.0, 1.0) as f64)],
+            vec![Prop::F64(metal.0.clamp(0.0, 1.0) as f64)],
         ));
+        if mat.normal_texture.is_some() {
+            props.push(p70(
+                "BumpFactor",
+                "double",
+                "Number",
+                "",
+                vec![Prop::F64(mat.normal_scale as f64)],
+            ));
+        }
+        if mat.occlusion_texture.is_some() {
+            notes.push(LossyNote::Unsupported {
+                what: format!("{}: FBX has nowhere for an occlusion picture", mat.name),
+            });
+        }
 
         let mut mrec = Rec::with_props(
             "Material",
@@ -506,86 +621,82 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
         mrec.push(props);
         objects.push(mrec);
 
-        if let Some(img_idx) = mat.base_color_texture {
-            if let Some(img) = scene.images.get(img_idx) {
-                let tex_id = if let Some(existing) = image_tex_ids[img_idx] {
-                    Some(existing)
-                } else if let Some(png) = encode_png(img) {
-                    let vid_id = alloc_id();
-                    let tid = alloc_id();
-                    counts.video += 1;
-                    counts.texture += 1;
-                    let filename = format!("{}.png", img.name);
+        for (property, image) in maps {
+            let Some(i) = image.filter(|i| *i < images.len()) else {
+                continue;
+            };
+            if let Some(png) = pngs[i].take() {
+                let vid_id = alloc_id();
+                let tid = alloc_id();
+                counts.video += 1;
+                counts.texture += 1;
+                let name = &images[i].name;
+                let filename = picture_file(name, &mut files);
 
-                    let mut vrec = Rec::with_props(
-                        "Video",
-                        vec![
-                            Prop::I64(vid_id),
-                            Prop::Str(fbx_name(&img.name, "Video")),
-                            Prop::Str("Clip".into()),
-                        ],
-                    );
-                    vrec.push(Rec::with_props("Type", vec![Prop::Str("Clip".into())]));
-                    vrec.push(Rec::with_props("UseMipMap", vec![Prop::I32(0)]));
-                    vrec.push(Rec::with_props(
-                        "Filename",
-                        vec![Prop::Str(filename.clone())],
-                    ));
-                    vrec.push(Rec::with_props(
-                        "RelativeFilename",
-                        vec![Prop::Str(filename.clone())],
-                    ));
-                    vrec.push(Rec::with_props("Content", vec![Prop::Raw(png)]));
-                    objects.push(vrec);
+                let mut vrec = Rec::with_props(
+                    "Video",
+                    vec![
+                        Prop::I64(vid_id),
+                        Prop::Str(fbx_name(name, "Video")),
+                        Prop::Str("Clip".into()),
+                    ],
+                );
+                vrec.push(Rec::with_props("Type", vec![Prop::Str("Clip".into())]));
+                vrec.push(Rec::with_props("UseMipMap", vec![Prop::I32(0)]));
+                vrec.push(Rec::with_props(
+                    "Filename",
+                    vec![Prop::Str(filename.clone())],
+                ));
+                vrec.push(Rec::with_props(
+                    "RelativeFilename",
+                    vec![Prop::Str(filename.clone())],
+                ));
+                vrec.push(Rec::with_props("Content", vec![Prop::Raw(png)]));
+                objects.push(vrec);
 
-                    let mut trec = Rec::with_props(
-                        "Texture",
-                        vec![
-                            Prop::I64(tid),
-                            Prop::Str(fbx_name(&img.name, "Texture")),
-                            Prop::Str(String::new()),
-                        ],
-                    );
-                    trec.push(Rec::with_props(
-                        "Type",
-                        vec![Prop::Str("TextureVideoClip".into())],
-                    ));
-                    trec.push(Rec::with_props("Version", vec![Prop::I32(202)]));
-                    trec.push(Rec::with_props(
-                        "TextureName",
-                        vec![Prop::Str(fbx_name(&img.name, "Texture"))],
-                    ));
-                    trec.push(Rec::with_props(
-                        "FileName",
-                        vec![Prop::Str(filename.clone())],
-                    ));
-                    trec.push(Rec::with_props(
-                        "RelativeFilename",
-                        vec![Prop::Str(filename)],
-                    ));
-                    objects.push(trec);
+                let mut trec = Rec::with_props(
+                    "Texture",
+                    vec![
+                        Prop::I64(tid),
+                        Prop::Str(fbx_name(name, "Texture")),
+                        Prop::Str(String::new()),
+                    ],
+                );
+                trec.push(Rec::with_props(
+                    "Type",
+                    vec![Prop::Str("TextureVideoClip".into())],
+                ));
+                trec.push(Rec::with_props("Version", vec![Prop::I32(202)]));
+                trec.push(Rec::with_props(
+                    "TextureName",
+                    vec![Prop::Str(fbx_name(name, "Texture"))],
+                ));
+                trec.push(Rec::with_props(
+                    "FileName",
+                    vec![Prop::Str(filename.clone())],
+                ));
+                trec.push(Rec::with_props(
+                    "RelativeFilename",
+                    vec![Prop::Str(filename)],
+                ));
+                objects.push(trec);
 
-                    connections.push(Rec::with_props(
-                        "C",
-                        vec![Prop::Str("OO".into()), Prop::I64(vid_id), Prop::I64(tid)],
-                    ));
-                    image_tex_ids[img_idx] = Some(tid);
-                    Some(tid)
-                } else {
-                    None
-                };
-
-                if let Some(tid) = tex_id {
-                    connections.push(Rec::with_props(
-                        "C",
-                        vec![
-                            Prop::Str("OP".into()),
-                            Prop::I64(tid),
-                            Prop::I64(mat_id),
-                            Prop::Str("DiffuseColor".into()),
-                        ],
-                    ));
-                }
+                connections.push(Rec::with_props(
+                    "C",
+                    vec![Prop::Str("OO".into()), Prop::I64(vid_id), Prop::I64(tid)],
+                ));
+                image_tex_ids[i] = Some(tid);
+            }
+            if let Some(tid) = image_tex_ids[i] {
+                connections.push(Rec::with_props(
+                    "C",
+                    vec![
+                        Prop::Str("OP".into()),
+                        Prop::I64(tid),
+                        Prop::I64(mat_id),
+                        Prop::Str((*property).into()),
+                    ],
+                ));
             }
         }
     }
@@ -1017,6 +1128,8 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
     // --- 4. Skinning Deformers (Skin + Cluster) ----------------------------
     let world = world_matrices(nodes);
     let mut skinned_geoms = Vec::new();
+    // Where the skinned meshes and their bones were when they were bound.
+    let mut bound: BTreeMap<usize, DMat4> = BTreeMap::new();
     for (node_idx, node) in nodes.iter().enumerate() {
         let (ImportNodeData::Mesh(mesh_idx), Some(skin_idx)) = (node.data, node.skin) else {
             continue;
@@ -1052,6 +1165,13 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
         ));
 
         let mesh_world = world[node_idx];
+        bound.insert(node_idx, mesh_world);
+        // What the bones hang from: the armature.
+        let mut rig = skin.joints.first().copied();
+        while let Some(joint) = rig.filter(|j| is_joint.get(*j) == Some(&true)) {
+            rig = nodes[joint].parent;
+        }
+        let rig_world = rig.and_then(|r| world.get(r)).copied().unwrap_or_default();
         for (j_pos, (&joint_node, joint_name)) in
             skin.joints.iter().zip(&skin.joint_names).enumerate()
         {
@@ -1080,6 +1200,7 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
                 .map(|a| DMat4::from(*a))
                 .unwrap_or_else(|| world[joint_node].inverse() * mesh_world);
             let link_world = mesh_world * inv_bind.inverse();
+            bound.entry(joint_node).or_insert(link_world);
 
             let mut crec = Rec::with_props(
                 "Deformer",
@@ -1098,13 +1219,22 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
                 crec.push(Rec::with_props("Indexes", vec![Prop::I32Arr(indexes)]));
                 crec.push(Rec::with_props("Weights", vec![Prop::F64Arr(weights)]));
             }
+            // The mesh as the bone has it, and not as the world does, whatever
+            // the SDK's `GetTransformMatrix` says of it: read as the world's,
+            // Blender twisted every character by its own bones.
             crec.push(Rec::with_props(
                 "Transform",
-                vec![Prop::F64Arr(mesh_world.to_cols_array().to_vec())],
+                vec![Prop::F64Arr(inv_bind.to_cols_array().to_vec())],
             ));
             crec.push(Rec::with_props(
                 "TransformLink",
                 vec![Prop::F64Arr(link_world.to_cols_array().to_vec())],
+            ));
+            // Blender's older importer asks where the armature was, too: a
+            // character that had been moved or scaled came in without it.
+            crec.push(Rec::with_props(
+                "TransformAssociateModel",
+                vec![Prop::F64Arr(rig_world.to_cols_array().to_vec())],
             ));
             objects.push(crec);
 
@@ -1127,9 +1257,155 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
         }
     }
 
+    // The same in one place, with all that the bones and the meshes hang from:
+    // what Maya and 3ds Max go back to as the bind pose.
+    for mut above in bound.keys().copied().collect::<Vec<_>>() {
+        while let Some(parent) = nodes[above].parent.filter(|p| !bound.contains_key(p)) {
+            let Some(at) = world.get(parent) else { break };
+            bound.insert(parent, *at);
+            above = parent;
+        }
+    }
+    if !bound.is_empty() {
+        counts.pose += 1;
+        let mut pose = Rec::with_props(
+            "Pose",
+            vec![
+                Prop::I64(alloc_id()),
+                Prop::Str(fbx_name("BindPose", "Pose")),
+                Prop::Str("BindPose".into()),
+            ],
+        );
+        pose.push(Rec::with_props("Type", vec![Prop::Str("BindPose".into())]));
+        pose.push(Rec::with_props("Version", vec![Prop::I32(100)]));
+        let count = bound.len() as i32;
+        pose.push(Rec::with_props("NbPoseNodes", vec![Prop::I32(count)]));
+        for (node, at) in &bound {
+            let mut one = Rec::new("PoseNode");
+            one.push(Rec::with_props("Node", vec![Prop::I64(model_ids[*node])]));
+            let at = at.to_cols_array().to_vec();
+            one.push(Rec::with_props("Matrix", vec![Prop::F64Arr(at)]));
+            pose.push(one);
+        }
+        objects.push(pose);
+    }
+
+    // --- 4b. Shape keys (BlendShape + BlendShapeChannel + Shape) -----------
+    // Per node: its mesh's channels, in the order its weights are.
+    let mut shape_channels: Vec<Vec<i64>> = vec![Vec::new(); nodes.len()];
+    for (mesh_idx, targets) in scene.morph_targets.iter().enumerate() {
+        let (Some((gid, _)), Some((mesh_name, mesh))) =
+            (geom_ids.get(mesh_idx), scene.meshes.get(mesh_idx))
+        else {
+            continue;
+        };
+        if targets.is_empty() {
+            continue;
+        }
+        let wearers: Vec<usize> = (0..nodes.len())
+            .filter(|i| matches!(nodes[*i].data, ImportNodeData::Mesh(m) if m == mesh_idx))
+            .collect();
+        // The weights are the mesh's here, not each object's: what the first
+        // one has them at is what they all get.
+        let weights = wearers
+            .first()
+            .map(|i| nodes[*i].morph_weights.clone())
+            .unwrap_or_default();
+        if wearers.iter().any(|i| nodes[*i].morph_weights != weights) {
+            notes.push(LossyNote::Unsupported {
+                what: format!(
+                    "FBX keeps shape keys' values with the mesh: every object sharing \"{mesh_name}\" gets the first one's"
+                ),
+            });
+        }
+        let blend_id = alloc_id();
+        counts.deformer += 1;
+        let mut blend = Rec::with_props(
+            "Deformer",
+            vec![
+                Prop::I64(blend_id),
+                Prop::Str(fbx_name(mesh_name, "Deformer")),
+                Prop::Str("BlendShape".into()),
+            ],
+        );
+        blend.push(Rec::with_props("Version", vec![Prop::I32(100)]));
+        objects.push(blend);
+        connections.push(joined(blend_id, *gid));
+
+        let mut channels = Vec::with_capacity(targets.len());
+        for (n, target) in targets.iter().enumerate() {
+            let percent = weights.get(n).copied().unwrap_or(0.0) as f64 * 100.0;
+            let (channel_id, shape_id) = (alloc_id(), alloc_id());
+            counts.deformer += 1;
+            counts.geometry += 1;
+            let mut props = Rec::block("Properties70");
+            props.push(p70(
+                "DeformPercent",
+                "Number",
+                "",
+                "A",
+                vec![Prop::F64(percent)],
+            ));
+            let mut channel = Rec::with_props(
+                "Deformer",
+                vec![
+                    Prop::I64(channel_id),
+                    Prop::Str(fbx_name(target, "SubDeformer")),
+                    Prop::Str("BlendShapeChannel".into()),
+                ],
+            );
+            channel.push(Rec::with_props("Version", vec![Prop::I32(100)]));
+            channel.push(Rec::with_props("DeformPercent", vec![Prop::F64(percent)]));
+            channel.push(Rec::with_props(
+                "FullWeights",
+                vec![Prop::F64Arr(vec![100.0])],
+            ));
+            channel.push(props);
+            objects.push(channel);
+            connections.push(joined(channel_id, blend_id));
+
+            // Only the points the shape moves.
+            let layer = mesh
+                .attributes()
+                .get_f32x3(&kreate_scene::shape::layer(target));
+            let mut indexes = Vec::new();
+            let mut offsets = Vec::new();
+            for (i, o) in layer.into_iter().flatten().enumerate() {
+                if o.length_squared() > 1e-14 {
+                    indexes.push(i as i32);
+                    offsets.extend(o.to_array().map(f64::from));
+                }
+            }
+            // A shape of no points is refused by some readers, Blender's
+            // among them.
+            if indexes.is_empty() {
+                indexes.push(0);
+                offsets.extend([0.0; 3]);
+            }
+            let mut shape = Rec::with_props(
+                "Geometry",
+                vec![
+                    Prop::I64(shape_id),
+                    Prop::Str(fbx_name(target, "Geometry")),
+                    Prop::Str("Shape".into()),
+                ],
+            );
+            shape.push(Rec::with_props("Version", vec![Prop::I32(100)]));
+            shape.push(Rec::with_props("Indexes", vec![Prop::I32Arr(indexes)]));
+            shape.push(Rec::with_props("Vertices", vec![Prop::F64Arr(offsets)]));
+            objects.push(shape);
+            connections.push(joined(shape_id, channel_id));
+            channels.push(channel_id);
+        }
+        // The keys too come from the first wearer.
+        if let Some(first) = wearers.first() {
+            shape_channels[*first] = channels;
+        }
+    }
+
     // --- 5. Animations (AnimationStack / Layer / CurveNode / Curve) --------
     for anim in &scene.animations {
-        if anim.tracks.is_empty() {
+        if anim.tracks.is_empty() && anim.weights.is_empty() {
             continue;
         }
         let stack_id = alloc_id();
@@ -1141,6 +1417,7 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
             .tracks
             .iter()
             .filter_map(|tr| tr.times.last().copied())
+            .chain(anim.weights.iter().filter_map(|w| w.times.last().copied()))
             .fold(0.0f32, f32::max);
         let stop_ticks = (max_t as f64 * TICKS).round() as i64;
 
@@ -1186,8 +1463,7 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
             let Some(&mid) = model_ids.get(track.node) else {
                 continue;
             };
-            // The curves say no interpolation of their own, so they are read
-            // as straight lines.
+            // Every curve goes in straight lines, so a held key is two.
             let keys = track.held();
             if keys.is_empty() {
                 continue;
@@ -1255,22 +1531,7 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
                         let cid = alloc_id();
                         counts.anim_curve += 1;
                         let vals: Vec<f32> = series.iter().map(|v| v[axis]).collect();
-                        let mut c = Rec::with_props(
-                            "AnimationCurve",
-                            vec![
-                                Prop::I64(cid),
-                                Prop::Str(fbx_name("", "AnimCurve")),
-                                Prop::Str(String::new()),
-                            ],
-                        );
-                        c.push(Rec::with_props("Default", vec![Prop::F64(0.0)]));
-                        c.push(Rec::with_props("KeyVer", vec![Prop::I32(4008)]));
-                        c.push(Rec::with_props(
-                            "KeyTime",
-                            vec![Prop::I64Arr(key_times.clone())],
-                        ));
-                        c.push(Rec::with_props("KeyValueFloat", vec![Prop::F32Arr(vals)]));
-                        objects.push(c);
+                        objects.push(curve(cid, key_times.clone(), vals));
                         connections.push(Rec::with_props(
                             "C",
                             vec![
@@ -1331,22 +1592,97 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
                 emit_vec3_channel("S", "Lcl Scaling", [d], series);
             }
         }
-    }
 
-    if !scene.morph_targets.iter().all(Vec::is_empty) {
-        notes.push(LossyNote::Unsupported {
-            what: "FBX export does not yet write shape keys (blend shapes)".into(),
-        });
+        for track in &anim.weights {
+            let Some(channels) = shape_channels.get(track.node) else {
+                continue;
+            };
+            let key_times: Vec<i64> = track
+                .times
+                .iter()
+                .map(|t| (*t as f64 * TICKS).round() as i64)
+                .collect();
+            for (n, channel_id) in channels.iter().enumerate() {
+                let percents: Vec<f32> = track
+                    .values
+                    .iter()
+                    .take(key_times.len())
+                    .map(|at| at.get(n).copied().unwrap_or(0.0) * 100.0)
+                    .collect();
+                let Some(first) = percents.first().copied() else {
+                    continue;
+                };
+                let (node_id, curve_id) = (alloc_id(), alloc_id());
+                counts.anim_curve_node += 1;
+                counts.anim_curve += 1;
+                let mut props = Rec::block("Properties70");
+                props.push(p70(
+                    "d|DeformPercent",
+                    "Number",
+                    "",
+                    "A",
+                    vec![Prop::F64(first as f64)],
+                ));
+                let mut node = Rec::with_props(
+                    "AnimationCurveNode",
+                    vec![
+                        Prop::I64(node_id),
+                        Prop::Str(fbx_name("DeformPercent", "AnimCurveNode")),
+                        Prop::Str(String::new()),
+                    ],
+                );
+                node.push(props);
+                objects.push(node);
+                connections.push(joined(node_id, layer_id));
+                connections.push(joined_at(node_id, *channel_id, "DeformPercent"));
+                let times = key_times[..percents.len()].to_vec();
+                objects.push(curve(curve_id, times, percents));
+                connections.push(joined_at(curve_id, node_id, "d|DeformPercent"));
+            }
+        }
     }
 
     // --- Assemble top-level FBX document -----------------------------------
+    let text = |name, value: &str| Rec::with_props(name, vec![Prop::Str(value.into())]);
+    let number = |name, value: i32| Rec::with_props(name, vec![Prop::I32(value)]);
     let mut header = Rec::new("FBXHeaderExtension");
-    header.push(Rec::with_props("FBXHeaderVersion", vec![Prop::I32(1003)]));
-    header.push(Rec::with_props(
-        "FBXVersion",
-        vec![Prop::I32(FBX_VERSION as i32)],
-    ));
-    header.push(Rec::with_props("Creator", vec![Prop::Str("Kreate".into())]));
+    header.push(number("FBXHeaderVersion", 1003));
+    header.push(number("FBXVersion", FBX_VERSION as i32));
+    header.push(number("EncryptionType", 0));
+    // [`FBX_CREATED`] once more.
+    let mut created = Rec::new("CreationTimeStamp");
+    created.push(number("Version", 1000));
+    for (part, value) in [
+        ("Year", 1970),
+        ("Month", 1),
+        ("Day", 1),
+        ("Hour", 10),
+        ("Minute", 0),
+        ("Second", 0),
+        ("Millisecond", 0),
+    ] {
+        created.push(number(part, value));
+    }
+    header.push(created);
+    header.push(text("Creator", CREATOR));
+    let mut info = Rec::with_props(
+        "SceneInfo",
+        vec![
+            Prop::Str(fbx_name("GlobalInfo", "SceneInfo")),
+            Prop::Str("UserData".into()),
+        ],
+    );
+    info.push(text("Type", "UserData"));
+    info.push(number("Version", 100));
+    let mut meta = Rec::new("MetaData");
+    meta.push(number("Version", 100));
+    for part in [
+        "Title", "Subject", "Author", "Keywords", "Revision", "Comment",
+    ] {
+        meta.push(text(part, ""));
+    }
+    info.push(meta);
+    header.push(info);
 
     let mut gs_props = Rec::block("Properties70");
     gs_props.push(p70("UpAxis", "int", "Integer", "", vec![Prop::I32(2)]));
@@ -1426,6 +1762,9 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
 
     let bytes = encode_fbx(&[
         header,
+        Rec::with_props("FileId", vec![Prop::Raw(FBX_FILE_ID.to_vec())]),
+        text("CreationTime", FBX_CREATED),
+        text("Creator", CREATOR),
         global_settings,
         documents,
         references,
@@ -1433,9 +1772,6 @@ pub fn write_fbx(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
         objects,
         connections,
     ]);
-    // Keep unused import check quiet on Quat if needed; Quat is used in tests.
-    let _ = Quat::IDENTITY;
-    let _ = DVec3::ZERO;
     (bytes, notes)
 }
 
@@ -1448,6 +1784,7 @@ struct ObjectCounts {
     video: i32,
     node_attribute: i32,
     deformer: i32,
+    pose: i32,
     anim_stack: i32,
     anim_layer: i32,
     anim_curve_node: i32,
@@ -1466,6 +1803,7 @@ impl ObjectCounts {
             + self.video
             + self.node_attribute
             + self.deformer
+            + self.pose
             + self.anim_stack
             + self.anim_layer
             + self.anim_curve_node
@@ -1481,6 +1819,7 @@ impl ObjectCounts {
             ("Video", self.video),
             ("NodeAttribute", self.node_attribute),
             ("Deformer", self.deformer),
+            ("Pose", self.pose),
             ("AnimationStack", self.anim_stack),
             ("AnimationLayer", self.anim_layer),
             ("AnimationCurveNode", self.anim_curve_node),
@@ -1505,6 +1844,7 @@ mod tests {
         ExportAnimation, ExportSkin, ExportTrack, ImportCamera, ImportLight, ImportMaterial,
         ImportScene,
     };
+    use glam::DVec3;
     use kreate_math::{DAffine3, DTransform};
     use kreate_mesh::{
         attribute::{AttrData, Domain},
@@ -1612,6 +1952,150 @@ mod tests {
         assert!((root_node.transform.translation - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-4);
     }
 
+    /// A picture of two texels.
+    fn picture(name: &str, a: [u8; 4], b: [u8; 4]) -> ImportImage {
+        ImportImage {
+            name: name.into(),
+            width: 2,
+            height: 1,
+            pixels: [a, b].concat(),
+        }
+    }
+
+    #[test]
+    fn every_picture_of_a_material_goes_out_and_comes_back() {
+        let cube = primitives::cube(1.0);
+        let mut scene = ExportScene::new(vec![("Cube".into(), &cube)]);
+        scene.images = vec![
+            picture("wood", [200, 100, 50, 255], [90, 80, 70, 0]),
+            picture("wood", [128, 128, 255, 255], [200, 128, 200, 255]),
+            // Rough in its green, no metal anywhere in its blue.
+            picture("a/b", [0, 200, 0, 255], [0, 100, 0, 255]),
+            picture("lit", [255, 0, 0, 255], [0, 255, 0, 255]),
+        ];
+        scene.materials.push(ImportMaterial {
+            name: "Leaf".into(),
+            base_color: [0.5, 1.0, 1.0, 1.0],
+            roughness: 0.5,
+            metallic: 1.0,
+            emissive: Vec3::new(1.0, 0.5, 0.0),
+            emissive_strength: 3.0,
+            base_color_texture: Some(0),
+            normal_texture: Some(1),
+            normal_scale: 0.4,
+            metallic_roughness_texture: Some(2),
+            emissive_texture: Some(3),
+            alpha_clip: Some(0.5),
+            ..Default::default()
+        });
+        let (bytes, notes) = write_fbx(&scene);
+        assert!(notes.is_empty(), "{notes:?}");
+
+        // What another program finds: each at its property, and each in a
+        // file of its own name, which a folder can have.
+        let tree = crate::fbx::parse_tree(&bytes).unwrap();
+        let top = |name: &str| tree.iter().find(|n| n.name == name).unwrap();
+        let text = |v: Option<&crate::fbx::Value>| match v? {
+            crate::fbx::Value::Text(s) => Some(s.clone()),
+            _ => None,
+        };
+        let links = &top("Connections").children;
+        let mut at: Vec<String> = links.iter().filter_map(|c| text(c.values.get(3))).collect();
+        at.sort();
+        let expected = [
+            "DiffuseColor",
+            "EmissiveColor",
+            "NormalMap",
+            "Shininess",
+            "ShininessExponent",
+            "TransparentColor",
+        ];
+        assert_eq!(at, expected);
+        let videos = top("Objects").children.iter().filter(|o| o.name == "Video");
+        let files: Vec<String> = videos
+            .filter_map(|v| {
+                text(
+                    v.children
+                        .iter()
+                        .find(|c| c.name == "Filename")?
+                        .values
+                        .first(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            files,
+            ["wood.png", "wood_2.png", "lit.png", "a_b roughness.png"]
+        );
+
+        let back = parse_fbx(&bytes, &|_| None).unwrap();
+        let m = &back.materials[0];
+        let pixels = |i: Option<usize>| back.images[i.expect("its picture")].pixels.clone();
+        assert_eq!(pixels(m.base_color_texture), scene.images[0].pixels);
+        assert_eq!(pixels(m.normal_texture), scene.images[1].pixels);
+        assert_eq!(pixels(m.emissive_texture), scene.images[3].pixels);
+        assert!((m.normal_scale - 0.4).abs() < 1e-6);
+        assert_eq!(m.base_color, [0.5, 1.0, 1.0, 1.0]);
+        assert_eq!(m.alpha_clip, Some(0.5), "still cut to its shape");
+        assert!((m.emissive * m.emissive_strength - Vec3::new(3.0, 1.5, 0.0)).length() < 1e-5);
+        // Half of the roughness the picture had, now all in the picture; and
+        // no metal, as a number.
+        let both = pixels(m.metallic_roughness_texture);
+        assert_eq!([both[1], both[5]], [100, 50]);
+        assert_eq!((m.roughness, m.metallic), (1.0, 0.0));
+    }
+
+    #[test]
+    fn shape_keys_come_back_with_their_values_and_keys() {
+        let mut cube = primitives::cube(2.0);
+        let nv = cube.num_verts() as usize;
+        let moved = |which: usize, by: Vec3| -> Vec<Vec3> {
+            (0..nv)
+                .map(|i| if i == which { by } else { Vec3::ZERO })
+                .collect()
+        };
+        for (name, offsets) in [
+            ("Smile", moved(2, Vec3::new(0.1, 0.2, 0.3))),
+            ("Nothing", vec![Vec3::ZERO; nv]),
+        ] {
+            cube.attributes_mut().insert(
+                &kreate_scene::shape::layer(name),
+                Domain::Point,
+                AttrData::F32x3(Arc::new(offsets)),
+            );
+        }
+        let mut scene = ExportScene::new(vec![("Face".into(), &cube)]);
+        scene.morph_targets = vec![vec!["Smile".into(), "Nothing".into()]];
+        let mut node = ExportNode::new("Head");
+        node.data = ImportNodeData::Mesh(0);
+        node.morph_weights = vec![0.25, 0.0];
+        scene.nodes = vec![node];
+        scene.animations.push(ExportAnimation {
+            name: "Talk".into(),
+            tracks: Vec::new(),
+            weights: vec![crate::ir::ExportWeights {
+                node: 0,
+                times: vec![0.0, 0.5, 2.0],
+                values: vec![vec![0.0, 0.0], vec![1.0, 0.0], vec![0.5, 0.0]],
+            }],
+        });
+        let (bytes, notes) = write_fbx(&scene);
+        assert!(notes.is_empty(), "{notes:?}");
+        let back = parse_fbx(&bytes, &|_| None).unwrap();
+        assert_eq!(back.meshes.len(), 1, "a shape is not a mesh");
+        let targets = &back.vertex_morphs[0];
+        let names: Vec<&str> = targets.iter().map(|t| t.0.as_str()).collect();
+        assert_eq!(names, ["Smile", "Nothing"]);
+        assert!((targets[0].1[2] - Vec3::new(0.1, 0.2, 0.3)).length() < 1e-6);
+        assert_eq!(targets[0].1[1], Vec3::ZERO);
+        let head = back.nodes.iter().position(|n| n.name == "Head").unwrap();
+        assert_eq!(back.node_weights[head], vec![0.25, 0.0]);
+        let keyed = &back.morph_channels[0];
+        assert_eq!((keyed.animation.as_str(), keyed.node), ("Talk", head));
+        assert_eq!(keyed.times, vec![0.0, 0.5, 2.0]);
+        assert_eq!(keyed.values, vec![0.0, 0.0, 1.0, 0.0, 0.5, 0.0]);
+    }
+
     #[test]
     fn fbx_export_roundtrips_skinning_and_animation() {
         let mut cube = primitives::cube(2.0);
@@ -1669,6 +2153,70 @@ mod tests {
         assert!(!imported.animations[0].channels.is_empty());
     }
 
+    /// What a cluster says of its mesh is where the bone has it. Written as
+    /// where the world has it, Kreate read its own file well - it asks the
+    /// models - and Blender set each vertex off by the bone's own place.
+    #[test]
+    fn a_skin_says_where_each_bone_has_its_mesh() {
+        let mut cube = primitives::cube(2.0);
+        let all = vec![1.0; cube.num_verts() as usize];
+        cube.attributes_mut()
+            .insert("weight:Hand", Domain::Point, AttrData::F32(Arc::new(all)));
+        let mut scene = ExportScene::new(vec![("Glove".into(), &cube)]);
+        let mut rig = ExportNode::new("Rig");
+        rig.transform.translation = DVec3::new(5.0, 0.0, 0.0);
+        let mut hand = ExportNode::new("Hand");
+        hand.parent = Some(0);
+        // Posed since it was bound, two metres up.
+        hand.transform.translation = DVec3::new(0.0, 0.0, 9.0);
+        let mut glove = ExportNode::new("Glove");
+        glove.parent = Some(0);
+        glove.data = ImportNodeData::Mesh(0);
+        glove.skin = Some(0);
+        scene.nodes = vec![rig, hand, glove];
+        let undone = DAffine3::from_rotation_translation(
+            DQuat::from_rotation_x(0.5),
+            DVec3::new(0.0, 0.0, -2.0),
+        );
+        scene.skins.push(ExportSkin {
+            name: "Armature".into(),
+            joints: vec![1],
+            joint_names: vec!["Hand".into()],
+            inverse_bind: vec![undone],
+        });
+        let (bytes, _) = write_fbx(&scene);
+        let tree = crate::fbx::parse_tree(&bytes).expect("a readable file");
+        let objects = tree.iter().find(|n| n.name == "Objects").unwrap();
+        let named = |id: &str| {
+            let mut all = objects.children.iter();
+            all.find(|o| o.value(2).and_then(|v| v.as_str()) == Some(id))
+                .unwrap_or_else(|| panic!("no {id}"))
+        };
+        let read = |node: &crate::fbx::Node, name: &str| {
+            let floats = node.child(name).unwrap().value(0).unwrap().floats();
+            DMat4::from_cols_slice(&floats)
+        };
+        let (cluster, mesh) = (named("Cluster"), DVec3::new(5.0, 0.0, 0.0));
+        let (of_bone, link) = (read(cluster, "Transform"), read(cluster, "TransformLink"));
+        assert!(of_bone.abs_diff_eq(DMat4::from(undone), 1e-9), "{of_bone}");
+        let rig = read(cluster, "TransformAssociateModel");
+        assert!(rig.abs_diff_eq(DMat4::from_translation(mesh), 1e-9));
+        // The two of them are the mesh's own place.
+        let place = DMat4::from_translation(mesh);
+        assert!((link * of_bone).abs_diff_eq(place, 1e-9), "{link}");
+        // And the bind pose has the bone there, the mesh, and the rig.
+        let pose = named("BindPose");
+        let at: Vec<DMat4> = pose
+            .children
+            .iter()
+            .filter(|c| c.name == "PoseNode")
+            .map(|n| read(n, "Matrix"))
+            .collect();
+        assert_eq!(at.len(), 3);
+        assert!(at[0].abs_diff_eq(place, 1e-9) && at[2].abs_diff_eq(place, 1e-9));
+        assert!(at[1].abs_diff_eq(link, 1e-9), "{at:?}");
+    }
+
     fn empties(track: ExportTrack, fps: Option<f64>) -> ImportScene {
         let mut scene = ExportScene::new(Vec::new());
         scene.nodes = vec![ExportNode::new("Door")];
@@ -1679,6 +2227,67 @@ mod tests {
             weights: Vec::new(),
         });
         parse_fbx(&write_fbx(&scene).0, &|_| None).expect("reads back")
+    }
+
+    /// What Blender and Assimp write before anything of the scene.
+    #[test]
+    fn the_file_says_what_it_is() {
+        let (bytes, _) = write_fbx(&ExportScene::new(Vec::new()));
+        let tree = crate::fbx::parse_tree(&bytes).expect("a readable file");
+        let names: Vec<&str> = tree.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(
+            names[..5],
+            [
+                "FBXHeaderExtension",
+                "FileId",
+                "CreationTime",
+                "Creator",
+                "GlobalSettings"
+            ]
+        );
+        assert!(tree[0].child("SceneInfo").is_some());
+        let made = tree[2].value(0).and_then(|v| v.as_str());
+        assert_eq!(made, Some("1970-01-01 10:00:00:000"));
+        // And after it all, the id that goes with that time.
+        assert!(bytes.windows(16).any(|w| w == FBX_FOOTER_ID));
+        assert!(bytes.windows(16).any(|w| w == FBX_FILE_ID));
+    }
+
+    /// Left out, the last three were missed by nobody but the readers that
+    /// go by them, and those opened nothing of the file.
+    #[test]
+    fn a_curve_says_how_it_goes_from_key_to_key() {
+        let mut scene = ExportScene::new(Vec::new());
+        scene.nodes.push(ExportNode::new("Lift"));
+        let at = |z| DTransform::from_translation(DVec3::new(0.0, 0.0, z));
+        scene.animations.push(ExportAnimation {
+            name: "Up".into(),
+            tracks: vec![ExportTrack {
+                node: 0,
+                times: vec![0.0, 1.0, 2.0],
+                transforms: vec![at(1.0), at(2.0), at(5.0)],
+                step: false,
+                translation: true,
+                rotation: false,
+                scale: false,
+            }],
+            weights: Vec::new(),
+        });
+        let (bytes, _) = write_fbx(&scene);
+        let tree = crate::fbx::parse_tree(&bytes).expect("a readable file");
+        let objects = tree.iter().find(|n| n.name == "Objects").unwrap();
+        let all = objects.children.iter();
+        let curves: Vec<_> = all.filter(|o| o.name == "AnimationCurve").collect();
+        assert_eq!(curves.len(), 3);
+        for curve in curves {
+            let list = |name: &str| curve.child(name).unwrap().value(0).unwrap().floats();
+            assert_eq!(list("KeyTime").len(), 3);
+            assert_eq!(list("KeyValueFloat").len(), 3);
+            // One word on how they go, for all three.
+            assert_eq!(list("KeyAttrRefCount"), [3.0]);
+            assert_eq!(list("KeyAttrFlags").len(), 1);
+            assert_eq!(list("KeyAttrDataFloat").len(), 4);
+        }
     }
 
     #[test]

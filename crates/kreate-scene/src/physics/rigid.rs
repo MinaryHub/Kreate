@@ -217,6 +217,54 @@ impl Body {
         )
     }
 
+    /// The convex shape round points that lie in a plane, given depth on the
+    /// side gravity pulls to: a floor that is a plane. A body is held up by
+    /// being inside of another, and a plane has no inside. `None` when they do
+    /// not lie in a plane, or when it stands upright and either side of it is
+    /// the front.
+    pub fn slab(points: &[DVec3], rot: DQuat, gravity: DVec3) -> Option<Self> {
+        let normal = flat(points)?;
+        let along = normal.dot(gravity.normalize_or_zero());
+        if along.abs() < 0.2 {
+            return None;
+        }
+        let first = points[0];
+        let reach = points.iter().map(|p| p.distance(first));
+        let depth = (reach.fold(0.0, f64::max) * 0.1).clamp(0.1, 0.3);
+        let below = normal * (depth * along.signum());
+        // Its own axes along the plane, or the planes round it would not be.
+        let square = [DVec3::X, DVec3::Y, DVec3::Z].map(|a| (rot * a).dot(normal).abs());
+        let rot = match square.iter().any(|d| *d > 1.0 - 1e-6) {
+            true => rot,
+            false => DQuat::from_rotation_arc(DVec3::Z, normal),
+        };
+        let all: Vec<DVec3> = points.iter().flat_map(|p| [*p, *p + below]).collect();
+        // A rectangle's is a box, which knows its edges.
+        let inv = rot.inverse();
+        let local: Vec<DVec3> = all.iter().map(|p| inv * *p).collect();
+        let (lo, hi) = local.iter().fold(
+            (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)),
+            |(lo, hi), p| (lo.min(*p), hi.max(*p)),
+        );
+        let near = (hi - lo).length() * 1e-5;
+        let cornered = [0, 1, 2, 3, 4, 5, 6, 7].iter().all(|i| {
+            let side = |axis: usize| {
+                if i & (1 << axis) == 0 {
+                    lo[axis]
+                } else {
+                    hi[axis]
+                }
+            };
+            let corner = DVec3::new(side(0), side(1), side(2));
+            local.iter().any(|p| p.distance(corner) <= near)
+        });
+        let body = match cornered {
+            true => Self::cuboid(rot * ((lo + hi) * 0.5), rot, (hi - lo) * 0.5, 0.0),
+            false => Self::hull(&all, rot, 0.0),
+        };
+        Some(body.fixed())
+    }
+
     /// A passive body of triangles.
     pub fn mesh(collider: Collider) -> Self {
         let b = collider.bounds();
@@ -281,6 +329,16 @@ impl Body {
         self.inv_mass > 0.0
     }
 
+    /// Half of how thick it is, where it is thinnest; of a sheet, a part of
+    /// how wide it is.
+    fn thickness(&self) -> f64 {
+        match &self.shape {
+            Shape::Sphere { radius } => *radius,
+            Shape::Hull { half, .. } => half.min_element().max(self.reach * 0.1),
+            Shape::Mesh(_) => f64::MAX,
+        }
+    }
+
     /// Wakes a sleeping dynamic body so it participates in the next step.
     pub fn wake(&mut self) {
         self.sleeping = false;
@@ -317,6 +375,20 @@ impl Body {
         self.vel += impulse * self.inv_mass;
         self.spin += self.inv_inertia_world(r.cross(impulse));
     }
+}
+
+/// Which way points that lie in a plane look, if they do.
+pub(super) fn flat(points: &[DVec3]) -> Option<DVec3> {
+    let first = *points.first()?;
+    let furthest = |of: &dyn Fn(DVec3) -> DVec3| {
+        let each = points.iter().map(|p| of(*p));
+        each.max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
+    };
+    let across = furthest(&|p| p - first)?;
+    let normal = furthest(&|p| (p - first).cross(across))?.normalize_or_zero();
+    let thick = across.length() * 1e-3;
+    let lies = |p: &DVec3| (*p - first).dot(normal).abs() <= thick;
+    (normal != DVec3::ZERO && points.iter().all(lies)).then_some(normal)
 }
 
 /// Where two bodies touch: `normal` points from `b` to `a`.
@@ -878,9 +950,17 @@ impl RigidWorld {
         joint_slider_offset(ba, bb, j)
     }
 
-    /// One frame of `dt` seconds, in `substeps` steps.
+    /// One frame of `dt` seconds, in `substeps` steps: in more of them when
+    /// something small goes so fast that it would be through a floor between
+    /// one step and the next.
     pub fn advance(&mut self, dt: f64, substeps: u32) {
-        let n = substeps.max(1);
+        const FINER_AT_MOST: u32 = 10;
+        let pull = self.gravity.length() * dt;
+        let awake = self.bodies.iter().filter(|b| b.is_dynamic() && !b.sleeping);
+        let goes = awake.map(|b| (b.vel.length() + pull * b.gravity.abs()) * dt / b.thickness());
+        let needed = goes.fold(0.0, f64::max).ceil();
+        let most = substeps.max(1).saturating_mul(FINER_AT_MOST);
+        let n = substeps.max(1).max(needed.min(f64::from(most)) as u32);
         for _ in 0..n {
             self.step(dt / n as f64);
         }
@@ -1081,7 +1161,11 @@ impl RigidWorld {
                 // Coming in fast enough to bounce; slower is resting, and a
                 // resting contact that bounced would never settle.
                 let rebound = if vn < -0.5 { -bounce * vn } else { 0.0 };
-                let push_out = (0.2 / dt * (c.depth - 0.002).max(0.0)).min(2.0);
+                // Two millimetres of a crate are let sink in, which keeps it
+                // from trembling; of a die or a coin as much less as it is
+                // smaller.
+                let sunk = (a.thickness().min(b.thickness()) * 0.04).min(0.002);
+                let push_out = (0.2 / dt * (c.depth - sunk).max(0.0)).min(2.0);
                 Prepared {
                     c,
                     ra,

@@ -19,7 +19,7 @@
 
 use kreate_math::{SceneRgb, Srgb};
 
-use crate::document::Material;
+use crate::document::{Material, MaterialMap};
 use crate::shader::{Link, Node, NodeKind, RampMode, ShaderGraph, WaveKind, RAMP_STOPS};
 
 /// Which shelf of the library a material is on.
@@ -168,7 +168,12 @@ impl Builder {
             .expect("only a surface is refused")
     }
 
+    /// An input of the surface that a picture of the material feeds already
+    /// is the picture's: what is chosen for one part is more than the pattern.
     fn wire(&mut self, from: usize, from_socket: usize, to: usize, to_socket: usize) {
+        if to == 0 && self.0.incoming(0, to_socket).is_some() {
+            return;
+        }
         self.0
             .link(Link {
                 from_node: from,
@@ -459,8 +464,73 @@ fn finish_graph(material: &Material, finish: Finish) -> Option<ShaderGraph> {
             g.bump(frost, 0, 0.8, 0.00005);
         }
     }
+    g.0.drop_idle();
     g.0.arrange();
     Some(g.0)
+}
+
+/// The finish of a material that is as the library makes it: its nodes are the
+/// pattern this stuff has in the material's own colour, roughness and pictures,
+/// and nobody has changed them. `None` for any other.
+fn own_finish(material: &Material) -> Option<Finish> {
+    let finish = find(material.physical.as_deref()?)?.finish;
+    let made = finish_graph(material, finish)?;
+    let graph = material.graph.as_ref()?;
+    graph.draws_as(&made).then_some(finish)
+}
+
+/// Whether its nodes are the library's, and go with its numbers.
+pub fn has_own_finish(material: &Material) -> bool {
+    own_finish(material).is_some()
+}
+
+/// Whether a material still is what the library makes: this stuff, as nobody
+/// has changed it.
+pub fn is_as_made(material: &Material) -> bool {
+    let Some(entry) = material.physical.as_deref().and_then(find) else {
+        return false;
+    };
+    let made = entry.material(&material.name);
+    let told = |m: &Material| {
+        (
+            (m.base_color, m.metallic, m.roughness, m.alpha),
+            (m.transmission, m.ior, m.thin, m.alpha_clip),
+            (m.emission_strength, m.layers, m.density),
+            MaterialMap::ALL.map(|map| m.map(map)),
+        )
+    };
+    let drawn = match (&material.graph, &made.graph) {
+        (Some(nodes), Some(made)) => nodes.draws_as(made),
+        (nodes, made) => nodes.is_none() && made.is_none(),
+    };
+    drawn && told(material) == told(&made)
+}
+
+/// The colour, the metal and the roughness a material has where nobody chose
+/// them: those of the stuff it was made as, or what a new one starts with.
+pub fn own_numbers(material: &Material) -> (kreate_math::SceneRgb, f32, f32) {
+    match material.physical.as_deref().and_then(find) {
+        Some(entry) => (
+            Srgb::from_hex(entry.color).as_reflectance(),
+            entry.metallic,
+            entry.roughness,
+        ),
+        None => {
+            let new = Material::default();
+            (new.base_color, new.metallic, new.roughness)
+        }
+    }
+}
+
+/// Changes a material's numbers and pictures. One that is as the library makes
+/// it has its pattern made again of them: oak in a darker colour is still oak,
+/// and its grain darker with it.
+pub fn change(material: &mut Material, by: impl FnOnce(&mut Material)) {
+    let finish = own_finish(material);
+    by(material);
+    if let Some(finish) = finish {
+        material.graph = finish_graph(material, finish);
+    }
 }
 
 const fn solid(

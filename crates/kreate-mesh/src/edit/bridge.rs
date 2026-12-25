@@ -13,13 +13,13 @@
 //! total squared distance over all `2n` candidates, which is the answer a user
 //! means every time and is cheap at the sizes bridges are actually used on.
 //!
-//! # What v1 requires
+//! # Rings of different lengths
 //!
-//! Two rings of **equal length**. Bridging rings of different lengths needs
-//! either resampling (which moves vertices the user did not ask to move) or a
-//! triangle-fan match (which needs a rule for where the fans go). Both are real
-//! decisions rather than details, and neither is needed to close the gap between
-//! two extrusions — which is what bridge is for.
+//! A square onto a circle: no vertex is moved or added, so the longer ring's
+//! extra edges have to end in triangles. Each edge is met by what lies at the
+//! same share of the way round the other ring, which spreads the triangles
+//! evenly — a square's four corners each take a quarter of the circle — and
+//! an edge of one ring beside an edge of the other makes a quad.
 
 use kreate_math::Vec3;
 
@@ -32,8 +32,6 @@ use crate::Domain;
 pub enum BridgeError {
     /// Fewer or more than two borders were found in the selection.
     NotTwoLoops { found: usize },
-    /// The two borders have different vertex counts.
-    LengthMismatch { a: usize, b: usize },
     /// A border was too short to bridge.
     TooShort { len: usize },
     /// The mesh refused a face the bridge tried to build.
@@ -46,10 +44,6 @@ impl std::fmt::Display for BridgeError {
             BridgeError::NotTwoLoops { found } => {
                 write!(f, "bridge needs exactly two borders, found {found}")
             }
-            BridgeError::LengthMismatch { a, b } => write!(
-                f,
-                "the borders have {a} and {b} vertices; bridging unequal loops is not supported yet"
-            ),
             BridgeError::TooShort { len } => write!(f, "a border of {len} cannot be bridged"),
             BridgeError::Mesh(e) => write!(f, "{e}"),
         }
@@ -175,7 +169,116 @@ fn best_alignment(a: &[Vec3], b: &[Vec3]) -> (usize, bool) {
     best
 }
 
-/// Joins two vertex rings with a band of quads.
+/// How far round a ring each of its points is, `0..1`, from the first.
+fn shares(ring: &[Vec3]) -> Vec<f32> {
+    let n = ring.len();
+    let mut run = 0.0;
+    let mut at = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        at.push(run);
+        run += (ring[(i + 1) % n] - ring[i]).length();
+    }
+    at.push(run);
+    if run > 0.0 {
+        at.iter_mut().for_each(|a| *a /= run);
+    } else {
+        // Every point in one place: by count instead.
+        at = (0..=n).map(|i| i as f32 / n as f32).collect();
+    }
+    at
+}
+
+/// The point a share of the way round.
+fn point_at(ring: &[Vec3], shares: &[f32], share: f32) -> Vec3 {
+    let n = ring.len();
+    let i = shares.partition_point(|s| *s <= share).clamp(1, n) - 1;
+    let wide = (shares[i + 1] - shares[i]).max(1e-12);
+    ring[i].lerp(ring[(i + 1) % n], ((share - shares[i]) / wide).min(1.0))
+}
+
+/// The band between two rings of different lengths, as faces of `(ring,
+/// index)`: see the module's notes. `b` comes back turned and, if need be,
+/// reversed to start beside `a`'s first.
+fn band(a: &[Vec3], b: &[Vec3]) -> (Vec<usize>, Vec<Vec<(bool, usize)>>) {
+    let (n, m) = (a.len(), b.len());
+    let of_a = shares(a);
+    // Enough of a long ring to line it up by.
+    let step = n.div_ceil(64);
+    let mut best: Option<(f32, Vec<usize>)> = None;
+    for reversed in [false, true] {
+        for start in 0..m {
+            let order: Vec<usize> = (0..m)
+                .map(|i| match reversed {
+                    true => (start + m - i) % m,
+                    false => (start + i) % m,
+                })
+                .collect();
+            let turned: Vec<Vec3> = order.iter().map(|i| b[*i]).collect();
+            let of_b = shares(&turned);
+            let cost: f32 = (0..n)
+                .step_by(step)
+                .map(|i| (a[i] - point_at(&turned, &of_b, of_a[i])).length_squared())
+                .sum();
+            if best.as_ref().is_none_or(|(c, _)| cost < *c) {
+                best = Some((cost, order));
+            }
+        }
+    }
+    let order = best.map(|(_, order)| order).unwrap_or_default();
+    let turned: Vec<Vec3> = order.iter().map(|i| b[*i]).collect();
+    let of_b = shares(&turned);
+
+    // Both rings' edges in one line, by where their middles are.
+    let middle = |s: &[f32], i: usize| (s[i] + s[i + 1]) * 0.5;
+    let mut line = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        let from_a = j >= m || (i < n && middle(&of_a, i) <= middle(&of_b, j));
+        line.push(from_a);
+        if from_a {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    let mut faces = Vec::with_capacity(n.max(m));
+    let (mut i, mut j, mut k) = (0, 0, 0);
+    let a_at = |i: usize| (true, i % n);
+    let b_at = |j: usize| (false, j % m);
+    while k < line.len() {
+        if k + 1 < line.len() && line[k] != line[k + 1] {
+            faces.push(vec![a_at(i), a_at(i + 1), b_at(j + 1), b_at(j)]);
+            (i, j, k) = (i + 1, j + 1, k + 2);
+        } else if line[k] {
+            faces.push(vec![a_at(i), a_at(i + 1), b_at(j)]);
+            (i, k) = (i + 1, k + 1);
+        } else {
+            faces.push(vec![a_at(i), b_at(j + 1), b_at(j)]);
+            (j, k) = (j + 1, k + 1);
+        }
+    }
+    (order, faces)
+}
+
+/// Whether a face already there walks one of `ring`'s edges the way the ring
+/// does, so that a band built along it would face the other way.
+fn against_neighbours(mesh: &BMesh, ring: &[VertId]) -> bool {
+    let n = ring.len();
+    (0..n)
+        .find_map(|i| {
+            let edge = mesh.edge_between(ring[i], ring[(i + 1) % n])?;
+            let face = *mesh.edge_faces(edge).first()?;
+            Some(
+                mesh.face_loops(face)
+                    .into_iter()
+                    .any(|l| mesh.loop_edge(l) == Some(edge) && mesh.loop_vert(l) == Some(ring[i])),
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Joins two vertex rings with a band of quads, and of triangles where one
+/// has more vertices than the other.
 pub fn bridge_loops(
     mesh: &mut BMesh,
     first: &[VertId],
@@ -184,19 +287,43 @@ pub fn bridge_loops(
     if first.len() < 3 {
         return Err(BridgeError::TooShort { len: first.len() });
     }
-    if first.len() != second.len() {
-        return Err(BridgeError::LengthMismatch {
-            a: first.len(),
-            b: second.len(),
-        });
+    if second.len() < 3 {
+        return Err(BridgeError::TooShort { len: second.len() });
     }
     let n = first.len();
     let pa: Vec<Vec3> = first.iter().filter_map(|v| mesh.position(*v)).collect();
     let pb: Vec<Vec3> = second.iter().filter_map(|v| mesh.position(*v)).collect();
-    if pa.len() != n || pb.len() != n {
+    if pa.len() != n || pb.len() != second.len() {
         return Err(BridgeError::TooShort {
             len: pa.len().min(pb.len()),
         });
+    }
+    let flip = against_neighbours(mesh, first);
+    let mut out = Bridge::default();
+    let mut add = |mesh: &mut BMesh, mut ring: Vec<VertId>| -> Result<(), BridgeError> {
+        if flip {
+            ring.reverse();
+        }
+        out.faces.push(mesh.add_face(&ring)?);
+        Ok(())
+    };
+    if pa.len() != pb.len() {
+        let (order, faces) = band(&pa, &pb);
+        for face in faces {
+            let ring: Vec<VertId> = face
+                .into_iter()
+                .map(|(on_first, i)| match on_first {
+                    true => first[i],
+                    false => second[order[i]],
+                })
+                .collect();
+            // Rings that touch at a point: a corner of nothing is left out.
+            if (0..ring.len()).any(|i| ring[..i].contains(&ring[i])) {
+                continue;
+            }
+            add(mesh, ring)?;
+        }
+        return Ok(finish(mesh, out));
     }
     let (rotation, reversed) = best_alignment(&pa, &pb);
 
@@ -209,7 +336,6 @@ pub fn bridge_loops(
         second[j]
     };
 
-    let mut out = Bridge::default();
     for i in 0..n {
         let k = (i + 1) % n;
         let (a, b) = (first[i], first[k]);
@@ -221,15 +347,22 @@ pub fn bridge_loops(
         if a == b || c == d || a == d || b == c {
             continue;
         }
-        out.faces.push(mesh.add_face(&[a, b, d, c])?);
+        add(mesh, vec![a, b, d, c])?;
     }
+    Ok(finish(mesh, out))
+}
 
+/// Gives the band what the faces beside it carry, and selects it.
+fn finish(mesh: &mut BMesh, out: Bridge) -> Bridge {
+    for f in &out.faces {
+        mesh.carry_from_neighbours(*f, &out.faces);
+    }
     mesh.select_none();
     for f in &out.faces {
         mesh.set_face_selected(*f, true);
     }
     mesh.flush_selection(SelectMode::Face);
-    Ok(out)
+    out
 }
 
 /// Bridges the two borders found among the selected edges.
@@ -427,23 +560,99 @@ mod tests {
         assert_eq!(m.to_mesh_data().validate(), Vec::new());
     }
 
+    /// A loose ring of `n` round a circle, from an angle on.
+    fn circle(m: &mut BMesh, n: usize, radius: f32, z: f32, from: f32) -> Vec<VertId> {
+        let verts: Vec<VertId> = (0..n)
+            .map(|i| {
+                let t = from + i as f32 / n as f32 * std::f32::consts::TAU;
+                m.add_vert(Vec3::new(t.cos() * radius, t.sin() * radius, z))
+            })
+            .collect();
+        for i in 0..n {
+            m.add_edge(verts[i], verts[(i + 1) % n]).unwrap();
+        }
+        verts
+    }
+
     #[test]
-    fn unequal_loops_are_refused_with_the_reason() {
-        // Refused rather than resampled: resampling moves vertices the user did
-        // not ask to move, and a fan match needs a rule for where the fans go.
-        // Both are decisions, not details.
-        let mut m = BMesh::new();
-        let a: Vec<VertId> = (0..4)
-            .map(|i| m.add_vert(Vec3::new(i as f32, 0.0, 0.0)))
+    fn a_square_is_bridged_to_a_circle() {
+        for (from, backwards) in [(0.0f32, false), (0.9, true), (4.0, false)] {
+            let mut m = BMesh::new();
+            let square = circle(&mut m, 4, 1.4, 0.0, 0.6);
+            let mut round = circle(&mut m, 16, 1.0, 1.0, from);
+            if backwards {
+                round.reverse();
+            }
+            let out = bridge_loops(&mut m, &square, &round).unwrap();
+            m.assert_valid();
+            // Every edge of both rings once, and no hole between them.
+            let quads = out
+                .faces
+                .iter()
+                .filter(|f| m.face(**f).unwrap().len() == 4)
+                .count();
+            assert_eq!((out.faces.len(), quads), (16, 4));
+            let rims = m.edge_ids().filter(|e| m.edge_face_count(*e) == 1).count();
+            assert_eq!(rims, 20);
+            // Spread evenly: no corner of the square takes much more than its
+            // quarter, and nothing crosses the middle.
+            for v in &square {
+                let edges = m.vert_edges(*v).len();
+                assert!((5..=8).contains(&edges), "{edges}");
+            }
+            for e in m.edge_ids() {
+                let [a, b] = m.edge_verts(e).unwrap();
+                let long = (m.position(a).unwrap() - m.position(b).unwrap()).length();
+                assert!(long < 2.0, "an edge {long} long crosses the middle");
+            }
+        }
+    }
+
+    #[test]
+    fn a_band_faces_the_way_the_shells_it_joins_do() {
+        // Two boxes with the facing sides taken off, one of them finer.
+        let mut m = BMesh::from_mesh_data(&primitives::cylinder(1.0, 1.0, 8));
+        let other = primitives::cylinder(1.0, 1.0, 12);
+        let faces: Vec<Vec<Vec3>> = other
+            .faces()
+            .map(|f| {
+                f.iter()
+                    .map(|v| other.positions()[*v as usize] + Vec3::Z * 3.0)
+                    .collect()
+            })
             .collect();
-        let b: Vec<VertId> = (0..6)
-            .map(|i| m.add_vert(Vec3::new(i as f32, 0.0, 1.0)))
+        let mut made = std::collections::HashMap::new();
+        for ring in faces {
+            let ring: Vec<VertId> = ring
+                .iter()
+                .map(|p| {
+                    *made
+                        .entry(p.to_array().map(f32::to_bits))
+                        .or_insert_with(|| m.add_vert(*p))
+                })
+                .collect();
+            m.add_face(&ring).unwrap();
+        }
+        let facing: Vec<FaceId> = m
+            .face_ids()
+            .filter(|f| {
+                let z = m.position(m.face_verts(*f)[0]).unwrap().z;
+                m.face(*f).unwrap().len() > 4 && z > 0.0 && z < 3.0
+            })
             .collect();
-        assert_eq!(
-            bridge_loops(&mut m, &a, &b),
-            Err(BridgeError::LengthMismatch { a: 4, b: 6 })
-        );
-        assert_eq!(m.num_faces(), 0, "nothing half-built was left behind");
+        assert_eq!(facing.len(), 2);
+        for f in facing {
+            m.remove_face(f);
+        }
+        let [a, b] = &open_borders(&m).unwrap()[..] else {
+            panic!("two borders");
+        };
+        bridge_loops(&mut m, a, b).unwrap();
+        m.assert_valid();
+        let mass = crate::measure::mass_properties(&m.to_mesh_data(), |p| p);
+        assert!(mass.closed);
+        // Three of the cylinder's metres and one more, facing out all over.
+        assert!(mass.volume > 10.0 && mass.volume < 12.6, "{}", mass.volume);
     }
 
     #[test]

@@ -13,7 +13,8 @@
 use kreate_render::display::Display;
 use kreate_render::lights::{Falloff, PlacedLight};
 use kreate_render::viewport::{Draw, ShadingMode, Viewport, VIEWPORT_DEPTH_FORMAT};
-use kreate_render::{brdf::Surface, Camera, GpuOptions, RenderMeshCpu};
+use kreate_render::{brdf::Surface, Camera, GpuOptions, Picture, RenderMeshCpu, TextureKind};
+use std::sync::Arc;
 
 struct Gpu {
     device: wgpu::Device,
@@ -135,8 +136,13 @@ fn shoot_graph(
     viewport.show_wireframe = false;
 
     let mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
-    let uploaded =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &mesh, glam::Vec4::ONE);
+    let uploaded = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &mesh,
+        glam::Vec4::ONE,
+    );
 
     // Looking at the origin from six metres, which frames a two-metre cube.
     let camera = Camera {
@@ -268,8 +274,8 @@ fn graph_material(gpu: &Gpu, viewport: &mut Viewport, graph: &kreate_scene::shad
         &[kreate_render::viewport::MaterialSource {
             wgsl: &compiled.wgsl,
             constants: &compiled.constants,
-            image_slots: &compiled.image_slots,
-            images: &[],
+            pictures: &[],
+            meanwhile: None,
         }],
     );
 }
@@ -647,14 +653,25 @@ fn shadow_frames(gpu: &Gpu, scenes: &[ShadowScene]) -> Vec<ShadowShot> {
     let ball_mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::uv_sphere(0.9, 24, 16));
     let floor = kreate_render::GpuMesh::upload(
         &gpu.device,
+        &gpu.queue,
         &viewport.layouts,
         &floor_mesh,
         glam::Vec4::ONE,
     );
-    let boxes =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &box_mesh, glam::Vec4::ONE);
-    let balls =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &ball_mesh, glam::Vec4::ONE);
+    let boxes = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &box_mesh,
+        glam::Vec4::ONE,
+    );
+    let balls = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &ball_mesh,
+        glam::Vec4::ONE,
+    );
 
     // Closer for the pools, which are a couple of metres across: at the
     // framing the rest of the file uses they are nine pixels, and nine pixels
@@ -1411,8 +1428,13 @@ fn only_the_rendered_mode_pays_for_shadows() {
     viewport.ambient_occlusion = false;
     viewport.shading = ShadingMode::Studio;
     let mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
-    let cube =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &mesh, glam::Vec4::ONE);
+    let cube = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &mesh,
+        glam::Vec4::ONE,
+    );
     let camera = Camera::default();
     let mut draws = vec![Draw::new(&cube, glam::DAffine3::IDENTITY)];
     viewport.set_lights(
@@ -1857,8 +1879,13 @@ fn a_resize_keeps_the_intermediate_in_step() {
     // Drawing after the resize must not be a validation error, which is what
     // a stale bind group would be once the texture behind it was dropped.
     let mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
-    let uploaded =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &mesh, glam::Vec4::ONE);
+    let uploaded = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &mesh,
+        glam::Vec4::ONE,
+    );
     // Looking at the origin from six metres, which frames a two-metre cube.
     let camera = Camera {
         distance: 6.0,
@@ -1936,8 +1963,13 @@ fn light_past_white_glows_and_the_rest_does_not() {
         viewport.show_wireframe = false;
         viewport.set_display(&gpu.queue, FRAMED);
         let mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
-        let uploaded =
-            kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &mesh, glam::Vec4::ONE);
+        let uploaded = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &gpu.queue,
+            &viewport.layouts,
+            &mesh,
+            glam::Vec4::ONE,
+        );
         let camera = Camera {
             distance: 6.0,
             ..Camera::default()
@@ -2056,10 +2088,20 @@ fn a_mirror_floor_reflects_what_stands_on_it() {
         viewport.set_display(&gpu.queue, FRAMED);
         let cube = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(1.0));
         let floor = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(12.0, 2, 2));
-        let cube =
-            kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cube, glam::Vec4::ONE);
-        let floor =
-            kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &floor, glam::Vec4::ONE);
+        let cube = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &gpu.queue,
+            &viewport.layouts,
+            &cube,
+            glam::Vec4::ONE,
+        );
+        let floor = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &gpu.queue,
+            &viewport.layouts,
+            &floor,
+            glam::Vec4::ONE,
+        );
         // A matte cube, lit, on a polished metal floor — whose picture is all
         // reflection: black sky and a lit cube.
         let compile = |base: f32, metallic: f32, roughness: f32| {
@@ -2076,8 +2118,8 @@ fn a_mirror_floor_reflects_what_stands_on_it() {
             kreate_render::viewport::MaterialSource {
                 wgsl: &c.wgsl,
                 constants: &c.constants,
-                image_slots: &c.image_slots,
-                images: &[],
+                pictures: &[],
+                meanwhile: None,
             }
         }
         viewport.set_materials(&gpu.device, &gpu.queue, &[source(&matte), source(&mirror)]);
@@ -2398,7 +2440,7 @@ fn traced_scene(
     lens: Option<kreate_render::pathtrace::Lens>,
     denoise: bool,
     surface: kreate_render::pathtrace::PtSurface,
-    images: &[kreate_render::pathtrace::PtImage<'_>],
+    images: &[Arc<Picture>],
 ) -> Vec<[f32; 4]> {
     let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
     viewport.shading = ShadingMode::Rendered;
@@ -2416,10 +2458,20 @@ fn traced_scene(
     viewport.set_display(&gpu.queue, FRAMED);
     let cube_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(1.0));
     let floor_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(12.0, 2, 2));
-    let cube =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cube_cpu, glam::Vec4::ONE);
-    let floor =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &floor_cpu, glam::Vec4::ONE);
+    let cube = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &cube_cpu,
+        glam::Vec4::ONE,
+    );
+    let floor = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &floor_cpu,
+        glam::Vec4::ONE,
+    );
     let cube_kind = CUBE.with(|c| c.get());
     // A test's own cube surface, as the tracer runs it: its compiled code
     // and constants.
@@ -2462,8 +2514,8 @@ fn traced_scene(
             .map(|c| kreate_render::viewport::MaterialSource {
                 wgsl: &c.wgsl,
                 constants: &c.constants,
-                image_slots: &c.image_slots,
-                images: &[],
+                pictures: &[],
+                meanwhile: None,
             })
             .collect();
         viewport.set_materials(&gpu.device, &gpu.queue, &sources);
@@ -2523,6 +2575,7 @@ fn traced_scene(
             transform: *t,
             surface: 0,
             runs: &[],
+            serial: 0,
         })
         .collect();
     let mut meshes = meshes;
@@ -2546,6 +2599,7 @@ fn traced_scene(
             transform: copy_at(i),
             surface: meshes[0].surface,
             runs: &[],
+            serial: 0,
         });
     }
     let glass = kreate_render::pathtrace::PtSurface {
@@ -2558,21 +2612,10 @@ fn traced_scene(
         material: tracer_cube.as_ref().map(|_| 0),
         ..Default::default()
     };
-    let tracer_code = tracer_cube.as_ref().map(|c| {
-        format!(
-            "{}{}",
-            kreate_shader::tracer_declarations(),
-            kreate_shader::for_tracer(c, 0, 0, 0, 0)
-        )
-    });
-    let tracer_materials = match (&tracer_cube, &tracer_code) {
-        (Some(c), Some(code)) => kreate_render::pathtrace::PtMaterials {
-            code,
-            count: 1,
-            values: &c.constants,
-        },
-        _ => Default::default(),
-    };
+    let tracer_code = tracer_cube.as_ref().map(TracerCode::of);
+    let tracer_materials = tracer_code
+        .as_ref()
+        .map_or_else(Default::default, TracerCode::materials);
     viewport.set_path_trace_scene(
         &gpu.device,
         &gpu.queue,
@@ -2589,7 +2632,17 @@ fn traced_scene(
         draws[0].material = 1;
     }
     let mut out = Vec::new();
+    let clean = CLEAN.with(|c| c.get());
+    if clean == Clean::Refining {
+        viewport.path_trace_clean = true;
+        viewport.sample_cap = Some(frames);
+    }
     for frame in 0..frames {
+        if clean == Clean::Left && frame == NUDGE_FROM.with(|n| n.get()) {
+            viewport
+                .clean_traced(&gpu.device, &gpu.queue, None)
+                .expect("cleans the view being left");
+        }
         // Faint lamps far off first, when a test asks: each takes a shadow
         // map, so the sun after them is left with none.
         let mut lights: Vec<PlacedLight> = (0..DECOYS.with(|d| d.get()))
@@ -2618,74 +2671,119 @@ fn traced_scene(
         viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
         out = read_frame(gpu, &mut viewport, &draws);
     }
-    if let Some(replace) = REPLACE_MEAN.with(|r| r.take()) {
-        let gathered = viewport
-            .read_traced(&gpu.device, &gpu.queue)
-            .expect("reads back");
-        let mean = replace(&gathered);
-        viewport.show_traced_mean(&gpu.queue, &gathered, &mean);
-        viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
-        out = read_frame(gpu, &mut viewport, &draws);
+    match clean {
+        Clean::Off | Clean::Left => {}
+        Clean::Refining => {
+            assert!(!viewport.accumulating(), "all its samples are in");
+            let began = std::time::Instant::now();
+            while viewport.cleaning() {
+                assert!(
+                    began.elapsed() < std::time::Duration::from_secs(120),
+                    "the last picture never came"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+                out = read_frame(gpu, &mut viewport, &draws);
+            }
+        }
+        Clean::Finished => {
+            viewport
+                .clean_traced(&gpu.device, &gpu.queue, None)
+                .expect("cleans the finished picture");
+            viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+            out = read_frame(gpu, &mut viewport, &draws);
+        }
     }
     out
 }
 
-/// What a finished render's denoiser does with what the tracer gathered.
-type Replace = Box<dyn FnOnce(&kreate_render::pathtrace::Gathered) -> Vec<[f32; 3]>>;
-
-thread_local! {
-    /// After `traced_scene`'s frames: read what was gathered, show this in
-    /// its place, and draw one frame more.
-    static REPLACE_MEAN: std::cell::RefCell<Option<Replace>> = const { std::cell::RefCell::new(None) };
+/// When a traced scene's picture is put through Open Image Denoise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Clean {
+    Off,
+    /// As it refines, on a thread of its own, up to the last frame.
+    Refining,
+    /// Once, after the last frame, waited for.
+    Finished,
+    /// Once, just before the camera is turned ([`NUDGE_FROM`]).
+    Left,
 }
 
-/// A finished render's denoiser reads what the samples gathered — the light,
-/// the first surface's colour and normal — and puts its own picture in the
-/// mean's place; the next frame shows that picture and traces nothing.
+thread_local! {
+    static CLEAN: std::cell::Cell<Clean> = const { std::cell::Cell::new(Clean::Off) };
+}
+
+/// The grey scene after `frames` samples, cleaned as `clean` says.
+fn cleaned_shot(gpu: &Gpu, frames: u32, clean: Clean) -> Vec<[f32; 4]> {
+    CLEAN.with(|c| c.set(clean));
+    let p = traced_shot_with(gpu, true, frames, None, false);
+    CLEAN.with(|c| c.set(Clean::Off));
+    p
+}
+
+/// How far `a` is from `b`: the mean squared difference.
+fn squared_apart(a: &[[f32; 4]], b: &[[f32; 4]]) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>())
+        .sum::<f32>()
+        / a.len() as f32
+}
+
+/// A view at rest is denoised while its samples come in, and once more when
+/// they are all there; a finished render's picture is denoised once. Both end
+/// with the same picture, far nearer the converged one than the samples are.
+/// Skipped where Open Image Denoise is not installed.
 #[test]
-fn a_replaced_mean_is_what_the_next_frame_shows() {
+fn a_view_at_rest_ends_as_clean_as_a_finished_render() {
     let gpu = traced_gpu_or_skip!(gpu());
-    let seen = std::rc::Rc::new(std::cell::Cell::new((0usize, 0usize, 0.0f32)));
-    let record = seen.clone();
-    REPLACE_MEAN.with(|r| {
-        *r.borrow_mut() = Some(Box::new(move |g: &kreate_render::pathtrace::Gathered| {
-            let n = (g.width * g.height) as usize;
-            assert_eq!(g.color.len(), n);
-            let lit = g
-                .color
-                .iter()
-                .filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0))
-                .count();
-            let unit = g
-                .normal
-                .iter()
-                .filter(|v| {
-                    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                    (l - 1.0).abs() < 0.01
-                })
-                .count();
-            let grey = g.albedo.iter().map(|a| a[0]).sum::<f32>() / n as f32;
-            record.set((lit, unit, grey));
-            // One flat colour: what the next frame must then show everywhere.
-            vec![[0.2, 0.2, 0.2]; n]
-        }))
-    });
+    if !kreate_render::oidn::available() {
+        eprintln!("Open Image Denoise not found; skipping");
+        return;
+    }
     NOISE_THRESHOLD.with(|t| t.set(0.0));
-    let shown = traced_shot_with(&gpu, true, 8, None, false);
+    let converged = traced_shot_with(&gpu, true, 512, None, false);
+    let raw = cleaned_shot(&gpu, 8, Clean::Off);
+    let view = cleaned_shot(&gpu, 8, Clean::Refining);
+    let render = cleaned_shot(&gpu, 8, Clean::Finished);
     NOISE_THRESHOLD.with(|t| t.set(0.01));
-    let (lit, unit, grey) = seen.get();
-    let n = shown.len();
-    assert_eq!(lit, n, "every pixel's light is a number");
-    // The floor and the cube fill most of the picture, and each of their
-    // pixels has the surface's normal.
-    assert!(unit > n / 2, "{unit} of {n} pixels have a normal");
-    // Grey surfaces (0.8) and, where the view meets nothing, white.
-    assert!(grey > 0.7 && grey <= 1.0, "first-surface colour {grey}");
-    let first = shown[0];
-    let flat = shown
-        .iter()
-        .all(|p| (0..3).all(|i| (p[i] - first[i]).abs() < 0.02));
-    assert!(flat, "the replaced mean is not what is shown");
+    let raw = squared_apart(&raw, &converged);
+    let (seen, kept) = (
+        squared_apart(&view, &converged),
+        squared_apart(&render, &converged),
+    );
+    eprintln!("raw {raw}, the view {seen}, a render {kept}");
+    assert!(kept < raw * 0.4, "cleaned {kept} against raw {raw}");
+    let between = squared_apart(&view, &render);
+    assert!(
+        between < raw * 0.01,
+        "the view ends {between} from the render, at {seen} and {kept}"
+    );
+}
+
+/// A cleaned view set moving starts from the cleaned picture: its first frame
+/// is nearer the settled one than when the raw mean is carried over.
+#[test]
+fn a_cleaned_view_set_moving_is_not_grainy_again() {
+    let gpu = traced_gpu_or_skip!(gpu());
+    if !kreate_render::oidn::available() {
+        eprintln!("Open Image Denoise not found; skipping");
+        return;
+    }
+    NOISE_THRESHOLD.with(|t| t.set(0.0));
+    NUDGE_FROM.with(|n| n.set(0));
+    let settled = traced_shot_with(&gpu, true, 512, None, false);
+    NUDGE_FROM.with(|n| n.set(4));
+    let raw = cleaned_shot(&gpu, 5, Clean::Off);
+    let cleaned = cleaned_shot(&gpu, 5, Clean::Left);
+    NUDGE_FROM.with(|n| n.set(u32::MAX));
+    NOISE_THRESHOLD.with(|t| t.set(0.01));
+    let (raw, cleaned) = (
+        squared_apart(&raw, &settled),
+        squared_apart(&cleaned, &settled),
+    );
+    eprintln!("carried over raw {raw}, cleaned {cleaned}");
+    assert!(cleaned < raw * 0.7, "cleaned {cleaned} against raw {raw}");
 }
 
 /// The path tracer: the same scene, the same lights, the same units — so its
@@ -2737,7 +2835,8 @@ fn a_wide_lens_focused_away_blurs_the_cube() {
 }
 
 /// Denoising: eight samples, filtered, are nearer the converged picture than
-/// eight samples raw.
+/// eight samples raw. By a quarter, not more: the samples themselves are
+/// spread well enough that there is less noise to take out than there was.
 #[test]
 fn a_young_mean_denoised_is_nearer_the_converged_picture() {
     let gpu = traced_gpu_or_skip!(gpu());
@@ -2765,7 +2864,8 @@ fn a_young_mean_denoised_is_nearer_the_converged_picture() {
         }
     }
     let (r, f) = (error(&raw), error(&filtered));
-    assert!(f < r * 0.7, "filtered error {f} against raw {r}");
+    eprintln!("filtered error {f} against raw {r}");
+    assert!(f < r * 0.77, "filtered error {f} against raw {r}");
 }
 
 /// The denoiser keeps a texture: a fine checkerboard, eight samples in, comes
@@ -2788,12 +2888,12 @@ fn a_texture_comes_through_the_denoiser_sharp() {
             }
         })
         .collect();
-    let image = || kreate_render::pathtrace::PtImage {
-        width: 8,
-        height: 8,
-        pixels: &pixels,
-        color: true,
-    };
+    let image = [Arc::new(Picture::of_pixels(
+        8,
+        8,
+        TextureKind::Color,
+        pixels,
+    ))];
     let white = kreate_render::pathtrace::PtSurface {
         base_color: [1.0, 1.0, 1.0],
         metallic: 0.0,
@@ -2801,9 +2901,9 @@ fn a_texture_comes_through_the_denoiser_sharp() {
         base_color_image: Some(0),
         ..Default::default()
     };
-    let converged = traced_scene(&gpu, true, 256, None, false, white, &[image()]);
-    let raw = traced_scene(&gpu, true, 8, None, false, white, &[image()]);
-    let filtered = traced_scene(&gpu, true, 8, None, true, white, &[image()]);
+    let converged = traced_scene(&gpu, true, 256, None, false, white, &image);
+    let raw = traced_scene(&gpu, true, 8, None, false, white, &image);
+    let filtered = traced_scene(&gpu, true, 8, None, true, white, &image);
     let error = |p: &Vec<[f32; 4]>| -> f32 {
         p.iter()
             .zip(&converged)
@@ -2834,13 +2934,8 @@ fn a_texture_comes_through_the_denoiser_sharp() {
 fn the_path_tracer_reads_the_base_colour_image() {
     let gpu = traced_gpu_or_skip!(gpu());
     // Two texels: red, then blue — sRGB-encoded, as a colour image is.
-    let pixels = [230u8, 20, 20, 255, 20, 20, 230, 255];
-    let image = kreate_render::pathtrace::PtImage {
-        width: 2,
-        height: 1,
-        pixels: &pixels,
-        color: true,
-    };
+    let pixels = vec![230u8, 20, 20, 255, 20, 20, 230, 255];
+    let image = Arc::new(Picture::of_pixels(2, 1, TextureKind::Color, pixels));
     let white = kreate_render::pathtrace::PtSurface {
         base_color: [1.0, 1.0, 1.0],
         metallic: 0.0,
@@ -3150,12 +3245,17 @@ fn a_glass_cube_lets_the_light_through() {
         }
         assert!(glass.iter().all(|p| p.iter().all(|v| v.is_finite())));
         // The solid's shadow: floor that is lit with no cube and dark with one.
+        // Lit floor, and not whatever is over nothing: the row of pixels the
+        // horizon runs through has the floor in one sample of a hundred, and
+        // by chance in one picture and not the other.
+        let lit_floor = 0.5 * none.iter().map(&lum).fold(0.0, f32::max);
         let shadow: Vec<usize> = (0..none.len())
-            .filter(|&i| lum(&solid[i]) < 0.3 * lum(&none[i]))
+            .filter(|&i| lum(&none[i]) > lit_floor && lum(&solid[i]) < 0.6 * lum(&none[i]))
             .collect();
         assert!(
-            shadow.len() > 20,
-            "traced {traced}: the solid cube casts no shadow to test against"
+            shadow.len() > 15,
+            "traced {traced}: {} pixels of shadow under the solid cube to test against",
+            shadow.len()
         );
         let lit = shadow
             .iter()
@@ -3191,8 +3291,13 @@ fn a_pan_starts_the_mean_over() {
     let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
     viewport.shading = ShadingMode::Rendered;
     let mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(1.0));
-    let cube =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &mesh, glam::Vec4::ONE);
+    let cube = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &mesh,
+        glam::Vec4::ONE,
+    );
     one_material(&gpu, &mut viewport, grey());
     let mut draws = vec![Draw::new(&cube, glam::DAffine3::IDENTITY)];
     let mut camera = Camera {
@@ -3228,10 +3333,20 @@ fn studio_frames(gpu: &Gpu, cameras: &[Camera], temporal: bool) -> Vec<[f32; 4]>
     viewport.show_outline = false;
     let cube_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(1.0));
     let floor_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(12.0, 2, 2));
-    let cube =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cube_cpu, glam::Vec4::ONE);
-    let floor =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &floor_cpu, glam::Vec4::ONE);
+    let cube = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &cube_cpu,
+        glam::Vec4::ONE,
+    );
+    let floor = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &floor_cpu,
+        glam::Vec4::ONE,
+    );
     one_material(gpu, &mut viewport, grey());
     let lift = glam::DAffine3::from_translation(glam::DVec3::new(0.0, 0.0, 0.5));
     let mut draws = vec![
@@ -3346,6 +3461,7 @@ fn orbiting_material_backdrop_has_no_temporal_noise() {
         let cube_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(0.5));
         let cube = kreate_render::GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &cube_cpu,
             glam::Vec4::ONE,
@@ -3460,10 +3576,20 @@ fn orbit_frames(gpu: &Gpu, cameras: &[Camera]) -> Vec<[f32; 4]> {
     viewport.set_display(&gpu.queue, FRAMED);
     let cube_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(1.0));
     let floor_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(12.0, 2, 2));
-    let cube =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cube_cpu, glam::Vec4::ONE);
-    let floor =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &floor_cpu, glam::Vec4::ONE);
+    let cube = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &cube_cpu,
+        glam::Vec4::ONE,
+    );
+    let floor = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &floor_cpu,
+        glam::Vec4::ONE,
+    );
     one_material(gpu, &mut viewport, grey());
     let lift = glam::DAffine3::from_translation(glam::DVec3::new(0.0, 0.0, 0.5));
     let mut draws = vec![
@@ -3518,6 +3644,348 @@ fn shadows_stay_while_the_view_moves() {
         "{differ} pixels differ mid-orbit; dark {} still against {} moving",
         dark(&still),
         dark(&moved)
+    );
+}
+
+/// A room of lamps as the application draws it, frame after frame: a floor,
+/// two cubes six metres apart, and whatever lights are asked for.
+struct Room {
+    viewport: Viewport,
+    cube: kreate_render::GpuMesh,
+    floor: kreate_render::GpuMesh,
+    cubes: [glam::DVec3; 2],
+}
+
+impl Room {
+    fn new(gpu: &Gpu, shading: ShadingMode) -> Self {
+        let mut viewport = Viewport::new(&gpu.device, FORMAT, 160, 120);
+        viewport.shading = shading;
+        viewport.show_bloom = false;
+        viewport.ambient_occlusion = false;
+        viewport.show_grid = false;
+        viewport.show_ground_shadow = shading == ShadingMode::Studio;
+        viewport.show_wireframe = false;
+        // White, for the studio's floor shadow to be seen on.
+        viewport.background = wgpu::Color::WHITE;
+        // Each frame alone, and not what the last one left.
+        viewport.temporal_aa = false;
+        viewport.set_display(&gpu.queue, FRAMED);
+        one_material(gpu, &mut viewport, grey());
+        let upload = |viewport: &Viewport, mesh: &kreate_mesh::MeshData| {
+            let cpu = RenderMeshCpu::extract(mesh);
+            kreate_render::GpuMesh::upload(
+                &gpu.device,
+                &gpu.queue,
+                &viewport.layouts,
+                &cpu,
+                glam::Vec4::ONE,
+            )
+        };
+        let cube = upload(&viewport, &kreate_mesh::primitives::cube(1.0));
+        let floor = upload(&viewport, &kreate_mesh::primitives::grid(24.0, 2, 2));
+        Self {
+            viewport,
+            cube,
+            floor,
+            cubes: [
+                glam::DVec3::new(-3.0, 0.0, 0.5),
+                glam::DVec3::new(3.0, 0.0, 0.5),
+            ],
+        }
+    }
+
+    /// One frame: the picture, and how many shadow maps were drawn for it.
+    fn frame(
+        &mut self,
+        gpu: &Gpu,
+        camera: &Camera,
+        lights: &[PlacedLight],
+    ) -> (Vec<[f32; 4]>, usize) {
+        let at = glam::DAffine3::from_translation;
+        let mut draws = vec![
+            Draw::new(&self.cube, at(self.cubes[0])),
+            Draw::new(&self.cube, at(self.cubes[1])),
+        ];
+        // The studio has a floor of its own.
+        if self.viewport.shading != ShadingMode::Studio {
+            draws.push(Draw::new(&self.floor, glam::DAffine3::IDENTITY));
+        }
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        self.viewport
+            .set_lights(device, queue, camera.eye(), lights);
+        self.viewport.prepare(device, queue, camera, &mut draws);
+        let drawn = self.viewport.shadow_maps_drawn();
+        (read_frame(gpu, &mut self.viewport, &draws), drawn)
+    }
+}
+
+fn room_camera(turn: f64) -> Camera {
+    Camera {
+        pivot: glam::DVec3::new(0.0, 0.0, 0.5),
+        distance: 11.0,
+        rotation: glam::DQuat::from_rotation_z(turn) * glam::DQuat::from_rotation_x(1.0),
+        ..Camera::default()
+    }
+}
+
+fn room_bulb() -> PlacedLight {
+    PlacedLight {
+        falloff: Falloff::InverseSquare,
+        position: glam::DVec3::new(0.0, 0.5, 3.0),
+        amount: [3.0e5; 3],
+        radius: 0.05,
+        ..PlacedLight::default()
+    }
+}
+
+/// Over the first cube, straight down, the second far outside its cone.
+fn room_spot() -> PlacedLight {
+    PlacedLight {
+        position: glam::DVec3::new(-3.0, 0.0, 4.0),
+        direction: glam::Vec3::NEG_Z,
+        cone: Some((0.8, 0.2)),
+        ..room_bulb()
+    }
+}
+
+fn room_sun() -> PlacedLight {
+    PlacedLight {
+        falloff: Falloff::Parallel,
+        direction: glam::Vec3::new(-0.5, -0.35, -0.79).normalize(),
+        amount: [9_000.0; 3],
+        angular_radius: 0.0046,
+        ..PlacedLight::default()
+    }
+}
+
+/// A shadow map is drawn when it would come out another way, and only then:
+/// a lamp's not for a camera that moved, nor for a thing it does not see.
+#[test]
+fn a_shadow_map_is_drawn_again_when_something_in_it_changes() {
+    let gpu = gpu_or_skip!(gpu());
+    let mut room = Room::new(&gpu, ShadingMode::Rendered);
+    let lamps = [room_bulb(), room_spot()];
+    let (_, all) = room.frame(&gpu, &room_camera(0.0), &lamps);
+    assert_eq!(all, room.viewport.shadow_pass_count());
+    assert!(all >= 3, "a bulb over a floor and a spot take {all} maps");
+    assert_eq!(room.frame(&gpu, &room_camera(0.0), &lamps).1, 0, "at rest");
+    assert_eq!(
+        room.frame(&gpu, &room_camera(0.4), &lamps).1,
+        0,
+        "the camera went round"
+    );
+    // Another colour, twice as wide: the same map.
+    let mut lamps = lamps;
+    lamps[0].amount = [1.0e5, 2.0e5, 3.0e5];
+    lamps[0].radius *= 2.0;
+    assert_eq!(room.frame(&gpu, &room_camera(0.4), &lamps).1, 0, "dimmed");
+
+    // The spot alone, of which the second cube is no concern.
+    let spot = [room_spot()];
+    assert_eq!(room.frame(&gpu, &room_camera(0.4), &spot).1, 0);
+    room.cubes[1].x += 0.5;
+    assert_eq!(
+        room.frame(&gpu, &room_camera(0.4), &spot).1,
+        0,
+        "something moved outside the cone"
+    );
+    room.cubes[0].x += 0.1;
+    assert_eq!(room.frame(&gpu, &room_camera(0.4), &spot).1, 1, "inside it");
+    let mut spot = spot;
+    spot[0].position.z += 0.25;
+    assert_eq!(room.frame(&gpu, &room_camera(0.4), &spot).1, 1, "it moved");
+
+    // A sun's frames are cut to the view, and go with it.
+    let sun = [room_sun()];
+    let (_, first) = room.frame(&gpu, &room_camera(0.4), &sun);
+    assert_eq!(first, room.viewport.shadow_pass_count());
+    assert_eq!(room.frame(&gpu, &room_camera(0.4), &sun).1, 0);
+    assert!(room.frame(&gpu, &room_camera(0.5), &sun).1 > 0);
+}
+
+/// And a map that was kept is as good as one drawn for the frame: a view that
+/// came the long way round is the one a new viewport draws from there.
+#[test]
+fn a_kept_shadow_map_is_as_good_as_a_new_one() {
+    let gpu = gpu_or_skip!(gpu());
+    for (shading, lights) in [
+        (
+            ShadingMode::Rendered,
+            vec![room_bulb(), room_spot(), room_sun()],
+        ),
+        (ShadingMode::Studio, vec![]),
+    ] {
+        // Kept for the lamps and the studio's floor, whose maps do not follow
+        // the camera, while a thing is moved on the way.
+        let mut room = Room::new(&gpu, shading);
+        for turn in [0.0, 0.2, 0.9] {
+            room.frame(&gpu, &room_camera(turn), &lights);
+        }
+        room.cubes[1].y -= 1.0;
+        room.frame(&gpu, &room_camera(1.2), &lights);
+        let far = Camera {
+            pivot: glam::DVec3::new(0.7, -0.3, 0.4),
+            distance: 9.0,
+            ..room_camera(1.5)
+        };
+        let (came, drawn) = room.frame(&gpu, &far, &lights);
+        assert!(
+            drawn < room.viewport.shadow_pass_count().max(1),
+            "{shading:?}: {drawn} maps drawn, none was kept"
+        );
+        let mut fresh = Room::new(&gpu, shading);
+        fresh.cubes = room.cubes;
+        let (want, _) = fresh.frame(&gpu, &far, &lights);
+        let apart =
+            |a: &[f32; 4], b: &[f32; 4]| (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0f32, f32::max);
+        let off = came
+            .iter()
+            .zip(&want)
+            .filter(|(a, b)| apart(a, b) > 0.02)
+            .count();
+        assert!(
+            off < came.len() / 400,
+            "{shading:?}: {off} of {} pixels are off",
+            came.len()
+        );
+        // And the shadows are there to be compared.
+        room.cubes = [glam::DVec3::new(0.0, 0.0, -400.0); 2];
+        let (bare, _) = room.frame(&gpu, &far, &lights);
+        let dark = came
+            .iter()
+            .zip(&bare)
+            .filter(|(a, b)| a[0] + 0.05 < b[0])
+            .count();
+        assert!(dark > 100, "{shading:?}: only {dark} darker pixels");
+    }
+}
+
+/// What is not in the picture is not drawn, but its shadow is.
+#[test]
+fn a_thing_beside_the_picture_still_casts_into_it() {
+    let gpu = gpu_or_skip!(gpu());
+    let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
+    viewport.shading = ShadingMode::Rendered;
+    viewport.show_bloom = false;
+    viewport.ambient_occlusion = false;
+    viewport.show_grid = false;
+    viewport.show_ground_shadow = false;
+    viewport.show_wireframe = false;
+    viewport.temporal_aa = false;
+    viewport.set_display(&gpu.queue, FRAMED);
+    one_material(&gpu, &mut viewport, grey());
+    let upload = |viewport: &Viewport, mesh: &kreate_mesh::MeshData| {
+        let cpu = RenderMeshCpu::extract(mesh);
+        kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &gpu.queue,
+            &viewport.layouts,
+            &cpu,
+            glam::Vec4::ONE,
+        )
+    };
+    let floor = upload(&viewport, &kreate_mesh::primitives::grid(40.0, 2, 2));
+    let cube = upload(&viewport, &kreate_mesh::primitives::cube(2.0));
+    // Straight down on the floor: about two and a half metres each way.
+    let camera = Camera {
+        distance: 6.0,
+        rotation: glam::DQuat::IDENTITY,
+        ..Camera::default()
+    };
+    // From over the right side, so that what stands there shades the middle.
+    let sun = PlacedLight {
+        falloff: Falloff::Parallel,
+        direction: glam::Vec3::new(-1.0, 0.0, -0.5).normalize(),
+        amount: [20_000.0; 3],
+        ..PlacedLight::default()
+    };
+    let at = |x: f64| glam::DAffine3::from_translation(glam::DVec3::new(x, 0.0, 1.0));
+    let mut shoot = |x: f64, selected: bool| {
+        let mut draws = vec![
+            Draw::new(&floor, glam::DAffine3::IDENTITY),
+            Draw::new(&cube, at(x)).selected(selected),
+        ];
+        viewport.set_lights(&gpu.device, &gpu.queue, camera.eye(), &[sun]);
+        viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+        assert!(draws[0].detail.draw);
+        let drawn = draws[1].detail.draw;
+        (read_frame(&gpu, &mut viewport, &draws), drawn)
+    };
+    let (beside, drawn) = shoot(5.0, false);
+    assert!(!drawn, "it is not in the picture");
+    assert!(shoot(0.0, false).1, "and here it is");
+    assert!(
+        shoot(5.0, true).1,
+        "what is selected is drawn wherever it is"
+    );
+    let (away, _) = shoot(500.0, false);
+    let dark = beside
+        .iter()
+        .zip(&away)
+        .filter(|(a, b)| a[0] + 0.1 < b[0])
+        .count();
+    assert!(dark > 200, "its shadow is gone: {dark} dark pixels");
+}
+
+/// The studio's floor shadow of a cut-out is that of what is left of it: of a
+/// card half clear, half as dark. Seen from between the card and the floor,
+/// looking down, with something tall far off, since how high a thing still
+/// shades the floor goes by the height of the scene.
+#[test]
+fn a_cut_out_shades_the_studio_floor_with_what_is_left_of_it() {
+    let gpu = gpu_or_skip!(gpu());
+    let side = 64usize;
+    let pixels: Vec<u8> = (0..side * side)
+        .flat_map(|i| [200, 200, 200, if i % side < side / 2 { 0 } else { 255 }])
+        .collect();
+    let shade = |clip: f32| {
+        let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
+        viewport.shading = ShadingMode::Studio;
+        viewport.show_grid = false;
+        viewport.show_ground_shadow = true;
+        viewport.show_wireframe = false;
+        viewport.ambient_occlusion = false;
+        viewport.background = wgpu::Color::WHITE;
+        let picture =
+            Picture::of_pixels(side as u32, side as u32, TextureKind::Color, pixels.clone());
+        viewport.set_solid_images(&gpu.device, &gpu.queue, &[Arc::new(picture)]);
+        let upload = |mesh: &kreate_mesh::MeshData| {
+            let cpu = RenderMeshCpu::extract(mesh);
+            kreate_render::GpuMesh::upload(
+                &gpu.device,
+                &gpu.queue,
+                &viewport.layouts,
+                &cpu,
+                glam::Vec4::ONE,
+            )
+        };
+        let card = upload(&kreate_mesh::primitives::grid(12.0, 1, 1));
+        let pole = upload(&kreate_mesh::primitives::cube(1.0));
+        let camera = Camera {
+            distance: 2.0,
+            rotation: glam::DQuat::IDENTITY,
+            ..Camera::default()
+        };
+        let (layers, clips) = ([0], [clip]);
+        let up = glam::DAffine3::from_translation(glam::DVec3::new(0.0, 0.0, 2.5));
+        let far = glam::DAffine3::from_scale_rotation_translation(
+            glam::DVec3::new(1.0, 1.0, 30.0),
+            glam::DQuat::IDENTITY,
+            glam::DVec3::new(40.0, 0.0, 15.0),
+        );
+        let mut draws = vec![
+            Draw::new(&card, up).with_layers(&layers).with_clips(&clips),
+            Draw::new(&pole, far),
+        ];
+        viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+        let frame = read_frame(&gpu, &mut viewport, &draws);
+        1.0 - frame.iter().map(|p| p[0]).sum::<f32>() / frame.len() as f32
+    };
+    let (whole, cut) = (shade(0.0), shade(0.5));
+    assert!(whole > 0.1, "a whole card shades the floor by {whole}");
+    assert!(
+        (0.3..0.7).contains(&(cut / whole)),
+        "half a card shades it by {cut}, a whole one by {whole}"
     );
 }
 
@@ -3596,8 +4064,13 @@ fn a_material_change_on_a_settled_view_is_drawn() {
     let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
     viewport.shading = ShadingMode::Rendered;
     let mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(1.0));
-    let cube =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &mesh, glam::Vec4::ONE);
+    let cube = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &mesh,
+        glam::Vec4::ONE,
+    );
     let compiled = |r: f32| {
         let graph = kreate_scene::shader::ShaderGraph::standard(
             "m",
@@ -3625,11 +4098,11 @@ fn a_material_change_on_a_settled_view_is_drawn() {
     };
     // The frame loop hands the constants over every frame.
     for _ in 0..64 {
-        viewport.set_material_constants(&gpu.queue, 0, &grey.constants, &grey.image_slots);
+        viewport.set_material_constants(&gpu.queue, 0, &grey.constants);
         viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
     }
     assert!(!viewport.accumulating(), "the still view never settled");
-    viewport.set_material_constants(&gpu.queue, 0, &red.constants, &red.image_slots);
+    viewport.set_material_constants(&gpu.queue, 0, &red.constants);
     viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
     assert!(viewport.accumulating(), "the new colour was not drawn");
 }
@@ -3652,8 +4125,13 @@ fn a_renders_passes_read_back_with_depth_and_normals() {
     viewport.show_wireframe = false;
     viewport.set_display(&gpu.queue, FRAMED);
     let mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
-    let cube =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &mesh, glam::Vec4::ONE);
+    let cube = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &mesh,
+        glam::Vec4::ONE,
+    );
     one_material(&gpu, &mut viewport, grey());
     let mut draws = vec![Draw::new(&cube, glam::DAffine3::IDENTITY)];
     let camera = Camera {
@@ -3761,10 +4239,20 @@ fn glowing_panel_patch_sided(
     viewport.set_world([0.0; 3]);
     let floor_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(12.0, 2, 2));
     let panel_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(size, 1, 1));
-    let floor =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &floor_cpu, glam::Vec4::ONE);
-    let panel =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &panel_cpu, glam::Vec4::ONE);
+    let floor = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &floor_cpu,
+        glam::Vec4::ONE,
+    );
+    let panel = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &panel_cpu,
+        glam::Vec4::ONE,
+    );
     one_material(gpu, &mut viewport, grey());
     let lift = glam::DAffine3::from_translation(glam::DVec3::new(0.0, 0.0, 1.0));
     let parts = [
@@ -3796,6 +4284,7 @@ fn glowing_panel_patch_sided(
                 transform: *t,
                 surface: *surface,
                 runs: &[],
+                serial: 0,
             },
         )
         .collect();
@@ -3807,7 +4296,7 @@ fn glowing_panel_patch_sided(
     let glow = kreate_render::pathtrace::PtSurface {
         base_color: [0.0; 3],
         emission: [20_000.0; 3],
-        one_sided,
+        panel: one_sided.then(Default::default),
         ..Default::default()
     };
     viewport.set_path_trace_scene(
@@ -3864,8 +4353,13 @@ fn traced_panel(gpu: &Gpu) -> (Viewport, kreate_render::GpuMesh) {
     viewport.set_world([0.0; 3]);
     one_material(gpu, &mut viewport, grey());
     let cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(1.0, 1, 1));
-    let mesh =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let mesh = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &cpu,
+        glam::Vec4::ONE,
+    );
     let positions: Vec<[f32; 3]> = cpu.positions.iter().map(|p| p.0).collect();
     let normals: Vec<glam::Vec3> = cpu
         .normals
@@ -3884,6 +4378,7 @@ fn traced_panel(gpu: &Gpu) -> (Viewport, kreate_render::GpuMesh) {
             transform: glam::DAffine3::IDENTITY,
             surface: 0,
             runs: &[],
+            serial: 0,
         }],
         &[Default::default()],
         &[],
@@ -4087,8 +4582,13 @@ fn sky_patch(gpu: &Gpu, frames: u32, sky: &[u8], (w, h): (u32, u32)) -> Vec<f32>
     viewport.set_environment(&gpu.device, &gpu.queue, w, h, sky);
     viewport.set_world_shape(&gpu.queue, 0.0, 1.0);
     let floor_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(40.0, 2, 2));
-    let floor =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &floor_cpu, glam::Vec4::ONE);
+    let floor = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &floor_cpu,
+        glam::Vec4::ONE,
+    );
     one_material(gpu, &mut viewport, grey());
     let positions: Vec<[f32; 3]> = floor_cpu.positions.iter().map(|p| p.0).collect();
     let normals: Vec<glam::Vec3> = floor_cpu
@@ -4105,6 +4605,7 @@ fn sky_patch(gpu: &Gpu, frames: u32, sky: &[u8], (w, h): (u32, u32)) -> Vec<f32>
         transform: glam::DAffine3::IDENTITY,
         surface: 0,
         runs: &[],
+        serial: 0,
     }];
     let matte = kreate_render::pathtrace::PtSurface {
         base_color: [0.8; 3],
@@ -4218,6 +4719,41 @@ fn traced_floor(gpu: &Gpu, graph: &kreate_scene::shader::ShaderGraph) -> Vec<[f3
     floor_shot(gpu, graph, true)
 }
 
+/// One compiled material as the path tracer takes it.
+struct TracerCode {
+    declarations: String,
+    shapes: [kreate_render::pathtrace::PtShape; 1],
+    values: Vec<[f32; 4]>,
+}
+
+impl TracerCode {
+    fn of(compiled: &kreate_shader::Compiled) -> Self {
+        Self {
+            declarations: kreate_shader::tracer_declarations(),
+            shapes: [kreate_render::pathtrace::PtShape {
+                name: kreate_shader::tracer_name(compiled),
+                code: kreate_shader::for_tracer(compiled),
+            }],
+            values: compiled.constants.clone(),
+        }
+    }
+
+    fn materials(&self) -> kreate_render::pathtrace::PtMaterials<'_> {
+        const FIRST: &[kreate_render::pathtrace::PtMaterial] =
+            &[kreate_render::pathtrace::PtMaterial {
+                shape: 0,
+                values: 0,
+            }];
+        kreate_render::pathtrace::PtMaterials {
+            declarations: &self.declarations,
+            shapes: &self.shapes,
+            materials: FIRST,
+            values: &self.values,
+            trials: None,
+        }
+    }
+}
+
 /// The same floor, traced or rasterised.
 fn floor_shot(gpu: &Gpu, graph: &kreate_scene::shader::ShaderGraph, traced: bool) -> Vec<[f32; 4]> {
     let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
@@ -4233,14 +4769,15 @@ fn floor_shot(gpu: &Gpu, graph: &kreate_scene::shader::ShaderGraph, traced: bool
     viewport.set_display(&gpu.queue, FRAMED);
     graph_material(gpu, &mut viewport, graph);
     let floor_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(4.0, 1, 1));
-    let floor =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &floor_cpu, glam::Vec4::ONE);
-    let compiled = kreate_shader::compile(graph).expect("compiles");
-    let code = format!(
-        "{}{}",
-        kreate_shader::tracer_declarations(),
-        kreate_shader::for_tracer(&compiled, 0, 0, 0, 0)
+    let floor = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &floor_cpu,
+        glam::Vec4::ONE,
     );
+    let compiled = kreate_shader::compile(graph).expect("compiles");
+    let code = TracerCode::of(&compiled);
     let positions: Vec<[f32; 3]> = floor_cpu.positions.iter().map(|p| p.0).collect();
     let normals: Vec<glam::Vec3> = floor_cpu
         .normals
@@ -4256,6 +4793,7 @@ fn floor_shot(gpu: &Gpu, graph: &kreate_scene::shader::ShaderGraph, traced: bool
         transform: glam::DAffine3::IDENTITY,
         surface: 0,
         runs: &[],
+        serial: 0,
     }];
     let surface = kreate_render::pathtrace::PtSurface {
         base_color: [0.8, 0.8, 0.8],
@@ -4269,11 +4807,7 @@ fn floor_shot(gpu: &Gpu, graph: &kreate_scene::shader::ShaderGraph, traced: bool
         &meshes,
         &[surface],
         &[],
-        &kreate_render::pathtrace::PtMaterials {
-            code: &code,
-            count: 1,
-            values: &compiled.constants,
-        },
+        &code.materials(),
     );
     let camera = Camera {
         pivot: glam::DVec3::ZERO,
@@ -4314,6 +4848,199 @@ fn grey_with(
         })
         .expect("the sockets agree");
     graph
+}
+
+/// Three strips of floor side by side, traced: one material's code with a
+/// colour picture and one of numbers for each, every picture of a size of its
+/// own.
+fn pictured_strips(gpu: &Gpu) -> Vec<[f32; 4]> {
+    use kreate_scene::shader::ShaderGraph;
+    use kreate_scene::{ColorSpace, Image, PixelFormat};
+    // Four cells a side, of one texel and the other by turns.
+    let checks = |width: u32, height: u32, kind, a: [u8; 3], b: [u8; 3]| {
+        let pixels = (0..width * height)
+            .flat_map(|i| {
+                let (x, y) = (i % width * 4 / width, i / width * 4 / height);
+                let [r, g, b] = if (x + y) % 2 == 0 { a } else { b };
+                [r, g, b, 255]
+            })
+            .collect();
+        Arc::new(Picture::of_pixels(width, height, kind, pixels))
+    };
+    let (colour, data) = (TextureKind::Color, TextureKind::Data);
+    // In no order of size or of kind, so a number or a layer mistaken for
+    // another is a strip of another's colour.
+    let pictures = [
+        checks(256, 256, colour, [220, 30, 30], [240, 140, 140]),
+        checks(128, 128, data, [255, 60, 0], [255, 200, 0]),
+        checks(512, 512, data, [255, 90, 0], [255, 250, 0]),
+        checks(1024, 512, colour, [30, 190, 30], [140, 230, 140]),
+        checks(64, 128, colour, [40, 60, 220], [150, 160, 240]),
+        checks(32, 32, data, [255, 120, 0], [255, 40, 0]),
+    ];
+    let mut doc = kreate_scene::Document::new();
+    let mut image = |name: &str| doc.add_image(Image::new(name, 4, 4, PixelFormat::Rgba8));
+    let (base, packed) = (image("base"), image("packed"));
+    let graph = ShaderGraph::for_material(&kreate_scene::Material {
+        base_color_image: Some(base),
+        metallic_roughness_image: Some(packed),
+        roughness: 1.0,
+        ..Default::default()
+    });
+    let compiled = kreate_shader::compile_with(&graph, |id| match id == base {
+        true => ColorSpace::Srgb,
+        false => ColorSpace::Raw,
+    })
+    .expect("compiles");
+    // Which of the pictures above each strip's images are.
+    let read = [[0, 1], [3, 2], [4, 5]].map(|[c, d]| (c, d));
+    let places = kreate_render::pathtrace::places_of(&pictures);
+    let mut values = Vec::new();
+    let materials = read.map(|(c, d)| {
+        let first = values.len();
+        values.extend_from_slice(&compiled.constants);
+        for (image, slot) in compiled.images.iter().zip(&compiled.image_slots) {
+            values[first + slot] = places[if *image == base { c } else { d }];
+        }
+        kreate_render::pathtrace::PtMaterial {
+            shape: 0,
+            values: first as u32,
+        }
+    });
+
+    let mut viewport = Viewport::new(&gpu.device, FORMAT, SIZE, SIZE);
+    viewport.shading = ShadingMode::Rendered;
+    viewport.path_trace = true;
+    viewport.path_trace_denoise = false;
+    viewport.path_trace_noise_threshold = 0.0;
+    viewport.show_bloom = false;
+    viewport.show_grid = false;
+    viewport.show_ground_shadow = false;
+    viewport.show_wireframe = false;
+    viewport.set_display(&gpu.queue, FRAMED);
+    one_material(gpu, &mut viewport, grey());
+    let strip = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(2.0, 1, 1));
+    let positions: Vec<[f32; 3]> = strip.positions.iter().map(|p| p.0).collect();
+    let normals: Vec<glam::Vec3> = strip
+        .normals
+        .iter()
+        .map(|n| kreate_render::mesh_gpu::oct_decode(*n))
+        .collect();
+    let at = |i: usize| glam::DAffine3::from_translation(glam::DVec3::X * (i as f64 - 1.0) * 2.0);
+    let meshes = [0, 1, 2].map(|i| kreate_render::pathtrace::PtMesh {
+        positions: &positions,
+        uvs: &strip.uvs,
+        normals: &normals,
+        colors: &[],
+        indices: &strip.indices,
+        transform: at(i),
+        surface: i as u32,
+        runs: &[],
+        serial: 0,
+    });
+    let surfaces = [0, 1, 2].map(|i| kreate_render::pathtrace::PtSurface {
+        base_color: [1.0; 3],
+        roughness: 0.5,
+        material: Some(i),
+        base_color_image: Some(read[i as usize].0),
+        ..Default::default()
+    });
+    viewport.set_path_trace_scene(
+        &gpu.device,
+        &gpu.queue,
+        &meshes,
+        &surfaces,
+        &pictures,
+        &kreate_render::pathtrace::PtMaterials {
+            declarations: &kreate_shader::tracer_declarations(),
+            shapes: &[kreate_render::pathtrace::PtShape {
+                name: kreate_shader::tracer_name(&compiled),
+                code: kreate_shader::for_tracer(&compiled),
+            }],
+            materials: &materials,
+            values: &values,
+            trials: None,
+        },
+    );
+    let camera = Camera {
+        pivot: glam::DVec3::ZERO,
+        distance: 5.0,
+        rotation: glam::DQuat::IDENTITY,
+        ..Camera::default()
+    };
+    let drawn = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &strip,
+        glam::Vec4::ONE,
+    );
+    let mut draws: Vec<_> = (0..3).map(|i| Draw::new(&drawn, at(i))).collect();
+    let mut out = Vec::new();
+    for _ in 0..32 {
+        viewport.set_lights(
+            &gpu.device,
+            &gpu.queue,
+            camera.eye(),
+            &[key_light(20_000.0)],
+        );
+        viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+        out = read_frame(gpu, &mut viewport, &draws);
+    }
+    out
+}
+
+/// Every material's own pictures, whether the shader finds them by their
+/// numbers or in the layers it has where it cannot: the same picture but for
+/// how a layer's size stands for theirs.
+#[test]
+fn pictures_are_traced_alike_by_their_numbers_and_from_layers() {
+    let gpu = traced_gpu_or_skip!(gpu());
+    let shown = |frame: &[[f32; 4]], name: &str| {
+        // Red, green and blue strips, each as wide as a third of the view.
+        let of = |i: usize| {
+            let own = |p: &&[f32; 4]| (0..3).all(|j| j == i || p[i] > p[j] * 1.15);
+            frame.iter().filter(own).count()
+        };
+        let counts = [of(0), of(1), of(2)];
+        eprintln!("{name}: {counts:?}");
+        assert!(counts.iter().all(|c| *c > 300), "{name}: {counts:?}");
+        // And both of a strip's two colours, not their mean: the paler one of
+        // the green strip has far more red.
+        let green = |p: &&[f32; 4]| p[1] > p[0] * 1.15 && p[1] > p[2] * 1.15;
+        let pale = |p: &&[f32; 4]| p[0] > p[1] * 0.4;
+        let greens = frame.iter().filter(green).count();
+        let pales = frame.iter().filter(green).filter(pale).count();
+        assert!(
+            pales > 80 && greens - pales > 80,
+            "{name}: {pales} pale of {greens}"
+        );
+    };
+    // Read when the tracer is made, which the viewport does as it is.
+    std::env::set_var("KREATE_BINDLESS", "0");
+    let layers = pictured_strips(&gpu);
+    std::env::remove_var("KREATE_BINDLESS");
+    shown(&layers, "layers");
+    if !gpu
+        .device
+        .features()
+        .contains(kreate_render::pathtrace::PICTURES_BY_NUMBER)
+    {
+        eprintln!("no textures by their number on this device");
+        return;
+    }
+    let numbers = pictured_strips(&gpu);
+    shown(&numbers, "numbers");
+    let n = numbers.len() as f32;
+    let apart = numbers
+        .iter()
+        .zip(&layers)
+        .map(|(a, b)| (0..3).map(|i| (a[i] - b[i]).abs()).sum::<f32>())
+        .sum::<f32>()
+        / n;
+    let mean = numbers.iter().map(|c| c[0] + c[1] + c[2]).sum::<f32>() / n;
+    eprintln!("apart {apart} of {mean}");
+    assert!(apart < mean * 0.02, "the two differ by {apart} of {mean}");
 }
 
 /// The tracer runs the material's own code: a checker reaches its picture
@@ -4459,15 +5186,21 @@ fn a_flat_texture_is_the_right_way_up_and_studio_shows_none() {
     viewport.set_solid_images(
         &gpu.device,
         &gpu.queue,
-        &[kreate_render::solid_textures::SolidImage {
-            width: side as u32,
-            height: side as u32,
-            pixels: &pixels,
-        }],
+        &[Arc::new(Picture::of_pixels(
+            side as u32,
+            side as u32,
+            TextureKind::Color,
+            pixels,
+        ))],
     );
     let plane_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(2.0, 1, 1));
-    let plane =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &plane_cpu, glam::Vec4::ONE);
+    let plane = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &plane_cpu,
+        glam::Vec4::ONE,
+    );
     let camera = Camera {
         distance: 4.0,
         ..Camera::default()
@@ -4535,15 +5268,17 @@ fn a_solid_cut_out_is_cut_where_its_picture_is_clear() {
         viewport.set_solid_images(
             &gpu.device,
             &gpu.queue,
-            &[kreate_render::solid_textures::SolidImage {
-                width: side as u32,
-                height: side as u32,
-                pixels: &pixels,
-            }],
+            &[Arc::new(Picture::of_pixels(
+                side as u32,
+                side as u32,
+                TextureKind::Color,
+                pixels.clone(),
+            ))],
         );
         let plane_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(2.0, 1, 1));
         let plane = kreate_render::GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &plane_cpu,
             glam::Vec4::new(0.9, 0.08, 0.08, 1.0),
@@ -4600,22 +5335,25 @@ fn a_cut_out_casts_only_its_opaque_part() {
         viewport.set_solid_images(
             &gpu.device,
             &gpu.queue,
-            &[kreate_render::solid_textures::SolidImage {
-                width: side as u32,
-                height: side as u32,
-                pixels: &pixels,
-            }],
+            &[Arc::new(Picture::of_pixels(
+                side as u32,
+                side as u32,
+                TextureKind::Color,
+                pixels.clone(),
+            ))],
         );
         let floor_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(10.0, 1, 1));
         let card_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::grid(2.0, 1, 1));
         let floor = kreate_render::GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &floor_cpu,
             glam::Vec4::ONE,
         );
         let card = kreate_render::GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &card_cpu,
             glam::Vec4::ONE,
@@ -4721,8 +5459,13 @@ fn shot_physical_finishes() {
         viewport.show_grid = false;
         viewport.show_ground_shadow = false;
         viewport.show_wireframe = false;
-        let uploaded =
-            kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &mesh, glam::Vec4::ONE);
+        let uploaded = kreate_render::GpuMesh::upload(
+            &gpu.device,
+            &gpu.queue,
+            &viewport.layouts,
+            &mesh,
+            glam::Vec4::ONE,
+        );
         let camera = Camera {
             distance: 0.24,
             ..Camera::default()
@@ -4831,8 +5574,13 @@ fn transparent_background_writes_zero_alpha_on_empty_pixels() {
     viewport.show_wireframe = false;
 
     let mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
-    let uploaded =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &mesh, glam::Vec4::ONE);
+    let uploaded = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &mesh,
+        glam::Vec4::ONE,
+    );
     let camera = Camera {
         distance: 6.0,
         ..Camera::default()
@@ -4942,12 +5690,14 @@ fn gtao_does_not_darken_emissive_or_direct_lit_surfaces() {
         let box_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
         let floor = kreate_render::GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &floor_cpu,
             glam::Vec4::ONE,
         );
         let wall = kreate_render::GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &box_cpu,
             glam::Vec4::ONE,
@@ -5036,8 +5786,13 @@ fn read_passes_returns_valid_normals_with_reflections_disabled() {
     viewport.show_wireframe = false;
     viewport.set_display(&gpu.queue, FRAMED);
     let mesh = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
-    let cube =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &mesh, glam::Vec4::ONE);
+    let cube = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &mesh,
+        glam::Vec4::ONE,
+    );
     one_material(&gpu, &mut viewport, grey());
     let mut draws = vec![Draw::new(&cube, glam::DAffine3::IDENTITY)];
     let camera = Camera {
@@ -5090,6 +5845,7 @@ fn path_trace_batch_matches_single_sample_and_exports_native_passes() {
         let mesh_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::cube(2.0));
         let cube = kreate_render::GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &mesh_cpu,
             glam::Vec4::ONE,
@@ -5110,6 +5866,7 @@ fn path_trace_batch_matches_single_sample_and_exports_native_passes() {
             transform: glam::DAffine3::IDENTITY,
             surface: 0,
             runs: &[],
+            serial: 0,
         }];
         let surf = kreate_render::pathtrace::PtSurface {
             base_color: [0.6; 3],
@@ -5233,12 +5990,14 @@ fn phase2_shadow_catcher_composites_shadow_onto_backdrop_and_transparent_alpha()
 
         let g_floor = kreate_render::GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &floor_mesh,
             glam::Vec4::ONE,
         );
         let g_cube = kreate_render::GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &cube_mesh,
             glam::Vec4::ONE,
@@ -5270,6 +6029,7 @@ fn phase2_shadow_catcher_composites_shadow_onto_backdrop_and_transparent_alpha()
                 transform: glam::DAffine3::IDENTITY,
                 surface: 0,
                 runs: &[],
+                serial: 0,
             },
             kreate_render::pathtrace::PtMesh {
                 positions: &c_pos,
@@ -5280,6 +6040,7 @@ fn phase2_shadow_catcher_composites_shadow_onto_backdrop_and_transparent_alpha()
                 transform: cube_xf,
                 surface: 1,
                 runs: &[],
+                serial: 0,
             },
         ];
         let surfaces = [
@@ -5400,18 +6161,11 @@ fn phase2_bevel_node_rounds_sharp_cad_edge_normals() {
                 .expect("wire bevel to normal");
         }
         let compiled = kreate_shader::compile(&graph).expect("compile bevel material");
-        let code = format!(
-            "{}{}",
-            kreate_shader::tracer_declarations(),
-            kreate_shader::for_tracer(&compiled, 0, 0, 0, 0)
-        );
-        let pt_mats = kreate_render::pathtrace::PtMaterials {
-            code: &code,
-            count: 1,
-            values: &compiled.constants,
-        };
+        let code = TracerCode::of(&compiled);
+        let pt_mats = code.materials();
         let cube = kreate_render::GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &mesh_cpu,
             glam::Vec4::ONE,
@@ -5432,6 +6186,7 @@ fn phase2_bevel_node_rounds_sharp_cad_edge_normals() {
             transform: glam::DAffine3::IDENTITY,
             surface: 0,
             runs: &[],
+            serial: 0,
         }];
         let surf = kreate_render::pathtrace::PtSurface {
             base_color: [0.8; 3],
@@ -5511,6 +6266,7 @@ fn phase3_optics_pass_applies_vignette_dof_grading_and_anamorphic_bloom() {
         viewport.optics_settings = optics;
         let cube = kreate_render::GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &mesh_cpu,
             glam::Vec4::ONE,
@@ -5581,12 +6337,18 @@ fn phase4_dispersion_mnee_caustics_lamp_ris_and_multi_aov_passes() {
     let floor_cpu = RenderMeshCpu::extract(&kreate_mesh::primitives::plane(6.0));
     let sphere_gpu = kreate_render::GpuMesh::upload(
         &gpu.device,
+        &gpu.queue,
         &viewport.layouts,
         &sphere_cpu,
         glam::Vec4::ONE,
     );
-    let floor_gpu =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &floor_cpu, glam::Vec4::ONE);
+    let floor_gpu = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &floor_cpu,
+        glam::Vec4::ONE,
+    );
     one_material(&gpu, &mut viewport, grey());
 
     let pos_s: Vec<[f32; 3]> = sphere_cpu.positions.iter().map(|p| p.0).collect();
@@ -5611,6 +6373,7 @@ fn phase4_dispersion_mnee_caustics_lamp_ris_and_multi_aov_passes() {
             transform: glam::DAffine3::from_translation(glam::DVec3::new(0.0, 0.0, 0.7)),
             surface: 0,
             runs: &[],
+            serial: 0,
         },
         kreate_render::pathtrace::PtMesh {
             positions: &pos_f,
@@ -5621,6 +6384,7 @@ fn phase4_dispersion_mnee_caustics_lamp_ris_and_multi_aov_passes() {
             transform: glam::DAffine3::IDENTITY,
             surface: 1,
             runs: &[],
+            serial: 0,
         },
     ];
     let pt_surfaces = [

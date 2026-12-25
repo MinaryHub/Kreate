@@ -147,9 +147,8 @@ impl Document {
     /// objects in `other`'s order.
     ///
     /// Each datablock is re-added and so gets a fresh identity; parents inside
-    /// `other` are kept as parents inside the result. Names take the `.001`
-    /// suffix a duplicate takes, because that is what they are to this
-    /// document.
+    /// `other` are kept as parents inside the result. A name is kept too, and
+    /// takes a number only when an object here has it already.
     pub fn merge_from(&mut self, other: &Document) -> Vec<ObjectId> {
         let mut materials: HashMap<MaterialId, MaterialId> = HashMap::new();
         let mut images: HashMap<ImageId, ImageId> = HashMap::new();
@@ -163,7 +162,6 @@ impl Document {
                 continue;
             };
             let mut copy = object.clone();
-            copy.name = format!("{}.001", object.name);
             copy.data = match &object.data {
                 ObjectData::Mesh(mesh) => {
                     let Some(data) = other.mesh(*mesh) else {

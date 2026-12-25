@@ -167,27 +167,7 @@ fn shoot_mode(
     // would be a second `material_sample` for §3's fifth decision to have
     // ruled out.
     let materials = kreate::materials::Materials::compile(doc);
-    let pixels: Vec<Vec<kreate::materials::TextureImage>> = materials
-        .compiled
-        .iter()
-        .map(|c| kreate::materials::pixels_for(doc, c))
-        .collect();
-    let images: Vec<Vec<kreate_render::material::SourceImage<'_>>> = pixels
-        .iter()
-        .map(|set| set.iter().map(|i| i.source()).collect())
-        .collect();
-    let sources: Vec<kreate_render::viewport::MaterialSource<'_>> = materials
-        .compiled
-        .iter()
-        .zip(&images)
-        .map(|(c, images)| kreate_render::viewport::MaterialSource {
-            wgsl: &c.wgsl,
-            constants: &c.constants,
-            image_slots: &c.image_slots,
-            images,
-        })
-        .collect();
-    viewport.set_materials(&gpu.device, &gpu.queue, &sources);
+    materials.hand_to(&mut [&mut viewport], &gpu.device, &gpu.queue);
 
     // The environment, through the same two calls the frame loop makes. A
     // no-op for a flat world, which is most of the tests here — and present in
@@ -238,6 +218,7 @@ fn shoot_mode(
             (
                 kreate_render::GpuMesh::upload(
                     &gpu.device,
+                    &gpu.queue,
                     &viewport.layouts,
                     &cpu,
                     glam::Vec4::ONE,
@@ -315,26 +296,17 @@ fn shoot_mode(
                         transform: *transform,
                         surface: *surface,
                         runs,
+                        serial: 0,
                     }
                 },
             )
-            .collect();
-        let pt_images: Vec<_> = traced_materials
-            .images
-            .iter()
-            .map(|i| kreate_render::pathtrace::PtImage {
-                width: i.width,
-                height: i.height,
-                pixels: &i.pixels,
-                color: i.kind == kreate_render::material::TextureKind::Color,
-            })
             .collect();
         viewport.set_path_trace_scene(
             &gpu.device,
             &gpu.queue,
             &pt_meshes,
             &traced_materials.surfaces,
-            &pt_images,
+            &traced_materials.pictures,
             &traced_materials.materials(),
         );
         assert!(viewport.path_tracing(), "the tracer took no scene");
@@ -469,27 +441,7 @@ fn shoot_path(gpu: &Gpu, doc: &Document, cameras: &[Camera]) -> Vec<[f32; 4]> {
     // would be a second `material_sample` for §3's fifth decision to have
     // ruled out.
     let materials = kreate::materials::Materials::compile(doc);
-    let pixels: Vec<Vec<kreate::materials::TextureImage>> = materials
-        .compiled
-        .iter()
-        .map(|c| kreate::materials::pixels_for(doc, c))
-        .collect();
-    let images: Vec<Vec<kreate_render::material::SourceImage<'_>>> = pixels
-        .iter()
-        .map(|set| set.iter().map(|i| i.source()).collect())
-        .collect();
-    let sources: Vec<kreate_render::viewport::MaterialSource<'_>> = materials
-        .compiled
-        .iter()
-        .zip(&images)
-        .map(|(c, images)| kreate_render::viewport::MaterialSource {
-            wgsl: &c.wgsl,
-            constants: &c.constants,
-            image_slots: &c.image_slots,
-            images,
-        })
-        .collect();
-    viewport.set_materials(&gpu.device, &gpu.queue, &sources);
+    materials.hand_to(&mut [&mut viewport], &gpu.device, &gpu.queue);
 
     // The environment, through the same two calls the frame loop makes. A
     // no-op for a flat world, which is most of the tests here — and present in
@@ -540,6 +492,7 @@ fn shoot_path(gpu: &Gpu, doc: &Document, cameras: &[Camera]) -> Vec<[f32; 4]> {
             (
                 kreate_render::GpuMesh::upload(
                     &gpu.device,
+                    &gpu.queue,
                     &viewport.layouts,
                     &cpu,
                     glam::Vec4::ONE,
@@ -1093,10 +1046,10 @@ fn turning_the_sky_off_again_goes_back_to_a_colour() {
 #[test]
 fn a_world_image_that_is_not_in_the_document_is_refused() {
     // A uid naming an image that is not here comes from a script, or from a
-    // redo whose datablock has since gone. The honest answer is to refuse
-    // rather than to make a background that points at nothing — and nothing
-    // else asked, because the application only ever passes a uid it has just
-    // been handed.
+    // redo whose datablock has since gone. The honest answer is to refuse,
+    // and to say which, rather than to make a background that points at
+    // nothing. The second is what a hand-edited file or a mistyped script
+    // sends.
     let mut registry = OperatorRegistry::new();
     kreate_ops::register_builtin(&mut registry);
     let mut history = History::new();
@@ -1104,43 +1057,27 @@ fn a_world_image_that_is_not_in_the_document_is_refused() {
     let world = doc.add_world(kreate_scene::World::new("Sky"));
     doc.set_active_world(Some(world));
 
-    let mut params = PropertyMap::new();
-    params.set("uid", PropertyValue::Text("123456".into()));
-    let outcome = history.dispatch(
-        &registry,
-        &mut doc,
-        &Context { mode: Mode::Object },
-        "world.set_image",
-        &params,
-    );
-    // Cancelled, not an error and not a success: the operator ran and decided
-    // there was nothing to do, which is what an unresolvable reference is.
-    assert!(outcome.is_ok(), "{outcome:?}");
-    assert!(
-        matches!(
-            doc.world(world).expect("still there").background,
-            kreate_scene::Background::Flat(_)
-        ),
-        "the world points at an image that is not in the document"
-    );
-
-    // And a uid that is not a number at all, which is what a hand-edited file
-    // or a mistyped script sends.
-    let mut params = PropertyMap::new();
-    params.set("uid", PropertyValue::Text("not a number".into()));
-    assert!(history
-        .dispatch(
-            &registry,
-            &mut doc,
-            &Context { mode: Mode::Object },
-            "world.set_image",
-            &params,
-        )
-        .is_ok());
-    assert!(matches!(
-        doc.world(world).expect("still there").background,
-        kreate_scene::Background::Flat(_)
-    ));
+    for uid in ["123456", "not a number"] {
+        let mut params = PropertyMap::new();
+        params.set("uid", PropertyValue::Text(uid.into()));
+        let refused = history
+            .dispatch(
+                &registry,
+                &mut doc,
+                &Context { mode: Mode::Object },
+                "world.set_image",
+                &params,
+            )
+            .expect_err("an image that is not there");
+        assert!(refused.to_string().contains(uid), "{refused}");
+        assert!(
+            matches!(
+                doc.world(world).expect("still there").background,
+                kreate_scene::Background::Flat(_)
+            ),
+            "the world points at an image that is not in the document"
+        );
+    }
 }
 
 #[test]

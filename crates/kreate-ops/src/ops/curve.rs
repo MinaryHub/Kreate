@@ -5,7 +5,7 @@
 //! acts on; one that is not a curve object is said so.
 
 use kreate_math::DVec3;
-use kreate_scene::curve::{Curve, CurvePoint, Spline, SplineKind};
+use kreate_scene::curve::{Curve, CurvePoint, Front, Spline, SplineKind};
 use kreate_scene::document::{Object, ObjectData, ObjectId};
 use kreate_scene::{DocMut, Document};
 
@@ -58,6 +58,13 @@ pub struct AddCurveParams {
     pub size: f64,
     #[param(unit = "length")]
     pub location: [f64; 3],
+    /// A run through points of its own: x0, y0, z0, x1, … from `location`.
+    /// Smooth through them, straight between them for a path; a NURBS run is
+    /// only drawn towards them.
+    #[param(unit = "length")]
+    pub points: Vec<f64>,
+    /// With `points`: back to the first one from the last.
+    pub closed: bool,
 }
 
 impl Default for AddCurveParams {
@@ -66,8 +73,41 @@ impl Default for AddCurveParams {
             shape: 0,
             size: 1.0,
             location: [0.0; 3],
+            points: Vec::new(),
+            closed: false,
         }
     }
+}
+
+/// The curve through `points`, of the kind `shape` says.
+fn through(shape: u32, points: &[f64], closed: bool) -> Result<(&'static str, Curve), OpError> {
+    if points.len() < 6 || !points.len().is_multiple_of(3) {
+        return Err(OpError::Failed(
+            "points wants x, y, z triples: at least two points".into(),
+        ));
+    }
+    let points: Vec<DVec3> = points.chunks(3).map(DVec3::from_slice).collect();
+    if closed && points.len() < 3 {
+        return Err(OpError::Failed(
+            "a closed curve wants three points or more".into(),
+        ));
+    }
+    Ok(match shape {
+        0 => ("BezierCurve", Curve::bezier_through(&points, closed)),
+        1 => {
+            return Err(OpError::Failed(
+                "a circle has a size and no points: shape=\"bezier\", closed=True goes round \
+                 through points"
+                    .into(),
+            ))
+        }
+        2 => ("Path", Curve::poly(&points, closed)),
+        _ => {
+            let mut curve = Curve::poly(&points, closed);
+            curve.splines[0].kind = SplineKind::Nurbs;
+            ("NurbsCurve", curve)
+        }
+    })
 }
 
 /// Adds a curve object.
@@ -91,6 +131,7 @@ impl Operator for AddCurve {
             return Err(OpError::Failed("a curve needs a size".into()));
         }
         let (name, curve) = match params.shape {
+            shape if !params.points.is_empty() => through(shape, &params.points, params.closed)?,
             1 => ("Circle", Curve::circle(s)),
             2 => (
                 "Path",
@@ -212,6 +253,7 @@ impl Operator for Set {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         active_curve(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -370,6 +412,7 @@ impl Operator for PointSet {
     }
     /// The point as it is, its handles carried along when only the point is
     /// moved: left where they were they would bend the curve at it.
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -480,6 +523,7 @@ impl Operator for SplineSet {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         active_curve(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -600,6 +644,20 @@ pub struct FollowPathParams {
     pub follow: bool,
     /// Round again past the end.
     pub cyclic: bool,
+    /// Which of its own axes goes forward: -y for a model whose front the
+    /// front view shows, z for one that points up.
+    #[param(variants("y", "-y", "x", "-x", "z", "-z"))]
+    pub forward: u32,
+}
+
+fn front_of(forward: u32) -> Front {
+    let all = Front::ALL;
+    all.get(forward as usize).copied().unwrap_or_default()
+}
+
+fn forward_of(front: Front) -> u32 {
+    let at = Front::ALL.iter().position(|f| *f == front);
+    at.unwrap_or_default() as u32
 }
 
 impl Default for FollowPathParams {
@@ -612,6 +670,7 @@ impl Default for FollowPathParams {
             offset: d.offset,
             follow: d.follow,
             cyclic: d.cyclic,
+            forward: forward_of(d.front),
         }
     }
 }
@@ -629,6 +688,7 @@ pub fn follow_params(doc: &Document, path: &kreate_scene::curve::FollowPath) -> 
         offset: path.offset,
         follow: path.follow,
         cyclic: path.cyclic,
+        forward: forward_of(path.front),
     }
 }
 
@@ -643,6 +703,7 @@ fn path_from(
         offset: params.offset,
         follow: params.follow,
         cyclic: params.cyclic,
+        front: front_of(params.forward),
     }
 }
 
@@ -716,6 +777,7 @@ impl Operator for FollowPathSet {
             .and_then(|id| doc.object(id))
             .is_some_and(|o| o.path.is_some())
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1192,13 +1254,42 @@ mod tests {
             "a quarter round again: {:?}",
             at(&b.2)
         );
+        // Any of its axes goes forward, with its top still up where it was up.
+        let axes = [
+            DVec3::Y,
+            -DVec3::Y,
+            DVec3::X,
+            -DVec3::X,
+            DVec3::Z,
+            -DVec3::Z,
+        ];
+        for (forward, axis) in axes.into_iter().enumerate() {
+            run(
+                &mut b,
+                "object.follow_path_set",
+                &[
+                    ("cyclic", PropertyValue::Bool(true)),
+                    ("forward", PropertyValue::Enum(forward as u32)),
+                ],
+            )
+            .unwrap();
+            let turn = b.2.object(cube).unwrap().transform.rotation;
+            let ahead = turn * axis;
+            assert!((ahead - DVec3::X).length() < 1e-9, "{axis}: {ahead}");
+            if axis.z == 0.0 {
+                let up = turn * DVec3::Z;
+                assert!((up - DVec3::Z).length() < 1e-9, "{axis}: {up} is up");
+            }
+        }
         // In the file and back.
         let bytes = kreate_io::container::write(&b.2, &Default::default(), &[]).unwrap();
         let back = kreate_io::container::read(std::io::Cursor::new(bytes))
             .unwrap()
             .document;
         let (_, o) = back.objects().find(|(_, o)| o.name == "Cube").unwrap();
-        assert!(o.path.as_ref().is_some_and(|p| p.cyclic));
+        let path = o.path.as_ref().unwrap();
+        assert!(path.cyclic);
+        assert_eq!(path.front, Front::NegZ);
         // Cleared: stays where it is.
         run(&mut b, "object.follow_path_clear", &[]).unwrap();
         assert!(b.2.object(cube).unwrap().path.is_none());

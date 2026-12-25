@@ -59,6 +59,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use kreate_scene::image::{Image, PixelFormat, Tile, TILE};
+use rayon::prelude::*;
 use std::sync::Arc;
 
 /// File magic. Eight bytes so the header stays 16-byte aligned throughout.
@@ -192,12 +193,20 @@ fn tile_bytes(format: PixelFormat) -> usize {
     (TILE * TILE) as usize * format.bytes_per_pixel()
 }
 
-/// Serialises an image's resident tiles.
+/// Serialises an image's resident tiles. See [`write_to`].
+pub fn write(image: &Image) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_to(image, &mut out).expect("memory takes what it is given");
+    out
+}
+
+/// Writes an image's resident tiles to `out`, a tile at a time: a wall of 4K
+/// pictures is gigabytes, and none of them is copied to be written.
 ///
 /// Deterministic: tiles are written in row-major order, padding is zeroed, and
 /// nothing carries a timestamp — so two saves of an unchanged image produce the
 /// same bytes and version control stores one copy.
-pub fn write(image: &Image) -> Vec<u8> {
+pub fn write_to(image: &Image, out: &mut impl std::io::Write) -> std::io::Result<()> {
     let (across, down) = image.tile_counts();
     let stride = tile_bytes(image.format);
 
@@ -208,11 +217,11 @@ pub fn write(image: &Image) -> Vec<u8> {
         .filter(|(x, y)| image.tile(*x, *y).is_some())
         .collect();
 
-    let index_start = HEADER_SIZE;
-    let payload_start = pad_to(index_start + resident.len() * INDEX_SIZE);
+    let index_end = HEADER_SIZE + resident.len() * INDEX_SIZE;
+    let payload_start = pad_to(index_end);
+    let padding = [0u8; ALIGN];
 
-    let mut out = Vec::with_capacity(payload_start + resident.len() * pad_to(stride));
-    out.extend_from_slice(bytemuck::bytes_of(&Header {
+    out.write_all(bytemuck::bytes_of(&Header {
         magic: MAGIC,
         version_major: VERSION_MAJOR,
         version_minor: VERSION_MINOR,
@@ -223,32 +232,28 @@ pub fn write(image: &Image) -> Vec<u8> {
         tile_edge: TILE,
         tile_count: resident.len() as u32,
         _reserved: [0; 2],
-    }));
+    }))?;
 
     let mut offset = payload_start;
     for (x, y) in &resident {
-        out.extend_from_slice(bytemuck::bytes_of(&IndexEntry {
+        out.write_all(bytemuck::bytes_of(&IndexEntry {
             tile_x: *x,
             tile_y: *y,
             offset: offset as u64,
             length: stride as u64,
-        }));
+        }))?;
         offset = pad_to(offset + stride);
     }
 
-    while out.len() < payload_start {
-        out.push(0);
-    }
+    out.write_all(&padding[..payload_start - index_end])?;
     for (x, y) in &resident {
         let tile = image.tile(*x, *y).expect("listed because it is resident");
-        out.extend_from_slice(tile.bytes());
-        // Unreachable today — see the assertion beside `INDEX_SIZE` — and kept
-        // for the compressed tile that `IndexEntry::length` is there for.
-        while !out.len().is_multiple_of(ALIGN) {
-            out.push(0);
-        }
+        out.write_all(tile.bytes())?;
+        // Nothing today — see the assertion beside `INDEX_SIZE` — and kept for
+        // the compressed tile that `IndexEntry::length` is there for.
+        out.write_all(&padding[..pad_to(stride) - stride])?;
     }
-    out
+    Ok(())
 }
 
 /// Reads an image's geometry and resident tiles.
@@ -309,6 +314,7 @@ pub fn read(bytes: &[u8], name: &str) -> Result<Image, KtileError> {
     let stride = tile_bytes(format);
     let (across, down) = image.tile_counts();
 
+    let mut placed = Vec::with_capacity(claimed);
     for i in 0..claimed {
         let start = HEADER_SIZE + i * INDEX_SIZE;
         let entry: IndexEntry = bytemuck::pod_read_unaligned(&bytes[start..start + INDEX_SIZE]);
@@ -347,10 +353,16 @@ pub fn read(bytes: &[u8], name: &str) -> Result<Image, KtileError> {
                 down,
             });
         }
-        let mut tile = Tile::blank(format);
-        tile.bytes_mut()
-            .copy_from_slice(&bytes[offset..offset + length]);
-        image.set_tile(entry.tile_x, entry.tile_y, Some(Arc::new(tile)));
+        placed.push((entry.tile_x, entry.tile_y, &bytes[offset..offset + length]));
+    }
+    // A large image is tens of megabytes, more than one core copies in the
+    // time the others stand by.
+    let tiles: Vec<_> = placed
+        .into_par_iter()
+        .map(|(x, y, pixels)| (x, y, Tile::of(format, pixels).map(Arc::new)))
+        .collect();
+    for (x, y, tile) in tiles {
+        image.set_tile(x, y, tile);
     }
     Ok(image)
 }

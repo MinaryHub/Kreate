@@ -65,15 +65,20 @@ fn shoot(gpu: &Gpu, shading: ShadingMode, wireframe: bool) -> Vec<[u8; 4]> {
         &[kreate_render::viewport::MaterialSource {
             wgsl: &compiled.wgsl,
             constants: &compiled.constants,
-            image_slots: &compiled.image_slots,
-            images: &[],
+            pictures: &[],
+            meanwhile: None,
         }],
     );
 
     let mesh = kreate_mesh::primitives::cube(1.0);
     let cpu = RenderMeshCpu::extract(&mesh);
-    let uploaded =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let uploaded = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &cpu,
+        glam::Vec4::ONE,
+    );
     let camera = Camera {
         distance: 4.0,
         ..Camera::default()

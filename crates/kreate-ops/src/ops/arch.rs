@@ -16,13 +16,14 @@ use kreate_math::{DQuat, DVec3, SceneRgb};
 use kreate_mesh::{arch, MeshData};
 use kreate_reflect::{OpParams as _, PropertyMap};
 use kreate_scene::document::{Material, MaterialId};
-use kreate_scene::{DocMut, Document};
+use kreate_scene::{DocMut, Document, ObjectId};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
 use crate::OpParams;
 
 pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<AddWall>();
+    registry.register::<super::walls::AddRoom>();
     registry.register::<AddDoor>();
     registry.register::<AddWindow>();
     registry.register::<AddStairs>();
@@ -35,8 +36,9 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
 
 /// The operators that make an architectural element, which `object.arch_set`
 /// can make again.
-pub const ELEMENTS: [&str; 8] = [
+pub const ELEMENTS: [&str; 9] = [
     "object.add_wall",
+    "object.add_room",
     "object.add_door",
     "object.add_window",
     "object.add_stairs",
@@ -47,17 +49,17 @@ pub const ELEMENTS: [&str; 8] = [
 ];
 
 /// A material slot an element comes with: its name, and how a new one looks.
-type Slot = (&'static str, fn(&mut Material));
+pub(super) type Slot = (&'static str, fn(&mut Material));
 
 /// What an element's parameters make: its name, its mesh, its slots.
-struct Built {
-    name: &'static str,
-    mesh: MeshData,
-    slots: Vec<Slot>,
+pub(super) struct Built {
+    pub(super) name: &'static str,
+    pub(super) mesh: MeshData,
+    pub(super) slots: Vec<Slot>,
 }
 
 /// A material by name: the document's, or a new one looking like `look`.
-fn material(doc: &mut Document, name: &str, look: fn(&mut Material)) -> MaterialId {
+pub(super) fn material(doc: &mut Document, name: &str, look: fn(&mut Material)) -> MaterialId {
     if let Some((id, _)) = doc.materials().find(|(_, m)| m.name == name) {
         return id;
     }
@@ -69,7 +71,7 @@ fn material(doc: &mut Document, name: &str, look: fn(&mut Material)) -> Material
     doc.add_material(m)
 }
 
-fn painted(m: &mut Material) {
+pub(super) fn painted(m: &mut Material) {
     m.base_color = SceneRgb::new(0.8, 0.79, 0.76);
     m.roughness = 0.6;
 }
@@ -110,10 +112,10 @@ fn tiles(m: &mut Material) {
 
 /// The line that makes the element again: its parameters, less where it
 /// stands, which is the object's own.
-fn generator_line(op_id: &str, map: &PropertyMap) -> String {
+pub(super) fn generator_line(op_id: &str, map: &PropertyMap) -> String {
     let mut kept = PropertyMap::new();
     for (name, value) in map.iter() {
-        if name != "location" && name != "rotation" {
+        if !matches!(name, "location" | "rotation" | "in_wall") {
             kept.set(name, value.clone());
         }
     }
@@ -122,7 +124,7 @@ fn generator_line(op_id: &str, map: &PropertyMap) -> String {
 
 /// Puts `built` in as a new object at `location`, turned by `rotation`,
 /// keeping the line that made it; it is selected.
-fn place(
+pub(super) fn place(
     doc: &mut DocMut<'_>,
     built: Built,
     generator: String,
@@ -156,7 +158,7 @@ fn place(
 }
 
 /// Sizes must be positive and finite, or there is nothing to build.
-fn sizes(values: &[(&str, f64)]) -> Result<(), OpError> {
+pub(super) fn sizes(values: &[(&str, f64)]) -> Result<(), OpError> {
     for (name, v) in values {
         if !(*v > 0.0 && v.is_finite()) {
             return Err(OpError::Failed(format!("the {name} must be above zero")));
@@ -165,7 +167,7 @@ fn sizes(values: &[(&str, f64)]) -> Result<(), OpError> {
     Ok(())
 }
 
-fn made(name: &'static str, mesh: MeshData, slots: Vec<Slot>) -> Result<Built, OpError> {
+pub(super) fn made(name: &'static str, mesh: MeshData, slots: Vec<Slot>) -> Result<Built, OpError> {
     if mesh.num_faces() == 0 {
         return Err(OpError::Failed(format!(
             "these sizes make no {}",
@@ -207,8 +209,12 @@ macro_rules! element {
                 _ctx: &Context,
             ) -> Result<OpResult, OpError> {
                 let built = Self::build(params)?;
-                let line = generator_line($id, &params.to_map());
-                place(doc, built, line, params.location, params.rotation)
+                let map = params.to_map();
+                let line = generator_line($id, &map);
+                let before = doc.document().selection.active;
+                place(doc, built, line, params.location, params.rotation)?;
+                super::walls::set_in_if_asked(doc.document_mut(), &map, before)?;
+                Ok(OpResult::Finished)
             }
         }
     };
@@ -286,6 +292,9 @@ pub struct AddDoorParams {
     /// Which side the handles are on, seen from the front.
     #[param(variants("right", "left"))]
     pub handle_side: u32,
+    /// In the selected wall or room, which opens for it, at the place nearest
+    /// its location; with none selected it stands by itself.
+    pub in_wall: bool,
     /// Where it stands: the middle of its foot.
     #[param(unit = "length")]
     pub location: [f64; 3],
@@ -306,6 +315,7 @@ impl Default for AddDoorParams {
             panels: 2,
             handle_height: 1.0,
             handle_side: 0,
+            in_wall: false,
             location: [0.0; 3],
             rotation: [0.0; 3],
         }
@@ -313,8 +323,8 @@ impl Default for AddDoorParams {
 }
 
 element!(
-    /// A door in its frame: a panelled leaf with a lever each side. Cut the
-    /// wall's opening with a boolean, the opening's size `width` × `height`.
+    /// A door in its frame: a panelled leaf with a lever each side. In a
+    /// wall or a room (`in_wall`), the wall is opened for it.
     AddDoor,
     AddDoorParams,
     "object.add_door",
@@ -377,6 +387,9 @@ pub struct AddWindowParams {
     /// How far the sill stands out in front; zero for none.
     #[param(min = 0.0, soft_max = 0.3, unit = "length")]
     pub sill_depth: f64,
+    /// In the selected wall or room, which opens for it, at the place nearest
+    /// its location; with none selected it stands by itself.
+    pub in_wall: bool,
     /// Where it stands: the middle of its foot.
     #[param(unit = "length")]
     pub location: [f64; 3],
@@ -399,6 +412,7 @@ impl Default for AddWindowParams {
             bar_width: 0.036,
             glass_thickness: 0.008,
             sill_depth: 0.04,
+            in_wall: false,
             location: [0.0; 3],
             rotation: [0.0; 3],
         }
@@ -642,6 +656,10 @@ pub struct AddSlabParams {
     pub length: f64,
     #[param(min = 0.01, soft_max = 1.0, unit = "length")]
     pub thickness: f64,
+    /// Its corners as x, y, x, y… for one that is not a rectangle; its width
+    /// and length are then not read.
+    #[param(hidden, unit = "length")]
+    pub outline: Vec<f64>,
     /// Where it stands: the middle of its foot.
     #[param(unit = "length")]
     pub location: [f64; 3],
@@ -657,6 +675,7 @@ impl Default for AddSlabParams {
             width: 4.0,
             length: 4.0,
             thickness: 0.2,
+            outline: Vec::new(),
             location: [0.0; 3],
             rotation: [0.0; 3],
         }
@@ -675,7 +694,10 @@ element!(
             ("length", p.length),
             ("thickness", p.thickness),
         ])?;
-        let m = arch::slab(p.width as f32, p.length as f32, p.thickness as f32);
+        let m = match super::walls::outline_of(&p.outline) {
+            Some(outline) => arch::slab_of(&outline, p.thickness as f32),
+            None => arch::slab(p.width as f32, p.length as f32, p.thickness as f32),
+        };
         made("Floor Slab", m, vec![("Concrete", concrete)])
     }
 );
@@ -756,9 +778,10 @@ element!(
 );
 
 /// What `op_id`'s parameters make, for `object.arch_set`.
-fn build_line(op_id: &str, map: &PropertyMap) -> Result<Built, OpError> {
+pub(super) fn build_line(op_id: &str, map: &PropertyMap) -> Result<Built, OpError> {
     match op_id {
         "object.add_wall" => AddWall::build(&AddWallParams::from_map(map)),
+        "object.add_room" => super::walls::AddRoomParams::from_map(map).build(),
         "object.add_door" => AddDoor::build(&AddDoorParams::from_map(map)),
         "object.add_window" => AddWindow::build(&AddWindowParams::from_map(map)),
         "object.add_stairs" => AddStairs::build(&AddStairsParams::from_map(map)),
@@ -832,34 +855,48 @@ impl Operator for ArchSet {
             .active
             .filter(|id| d.object(*id).is_some_and(|o| o.generator.is_some()))
             .ok_or_else(|| OpError::Failed("select an architectural element".into()))?;
-        let mesh_id = d
-            .object(id)
-            .and_then(|o| o.mesh())
-            .ok_or_else(|| OpError::Failed("the element has no mesh".into()))?;
         let call = read_line(&params.call)?;
-        let built = build_line(call.op_id, &call.params)?;
-        let line = generator_line(call.op_id, &call.params);
-        let old_slots = d.mesh_slots(mesh_id).to_vec();
         let d = doc.document_mut();
-        // The materials it has keep their places, so a door repainted stays
-        // repainted; slots it did not have get the element's own.
-        let slots: Vec<Option<MaterialId>> = built
-            .slots
-            .iter()
-            .enumerate()
-            .map(|(i, (n, look))| {
-                old_slots
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .or_else(|| Some(material(d, n, *look)))
-            })
-            .collect();
-        *d.mesh_mut(mesh_id).expect("the element's mesh") = built.mesh;
-        d.set_mesh_slots(mesh_id, slots);
-        d.object_mut(id).expect("the element").generator = Some(line);
+        let kept = super::walls::keep_openings(d, id);
+        rebuild(d, id, &call)?;
+        if let Some(kept) = kept {
+            super::walls::follow_wall(d, id, kept)?;
+        }
         Ok(OpResult::Finished)
     }
+}
+
+/// Makes an element's mesh again from `call`, and keeps that as its line.
+pub(super) fn rebuild(
+    d: &mut Document,
+    id: ObjectId,
+    call: &crate::script::Call,
+) -> Result<(), OpError> {
+    let mesh_id = d
+        .object(id)
+        .and_then(|o| o.mesh())
+        .ok_or_else(|| OpError::Failed("the element has no mesh".into()))?;
+    let built = build_line(call.op_id, &call.params)?;
+    let line = generator_line(call.op_id, &call.params);
+    let old_slots = d.mesh_slots(mesh_id).to_vec();
+    // The materials it has keep their places, so a door repainted stays
+    // repainted; slots it did not have get the element's own.
+    let slots: Vec<Option<MaterialId>> = built
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(i, (n, look))| {
+            old_slots
+                .get(i)
+                .copied()
+                .flatten()
+                .or_else(|| Some(material(d, n, *look)))
+        })
+        .collect();
+    *d.mesh_mut(mesh_id).expect("the element's mesh") = built.mesh;
+    d.set_mesh_slots(mesh_id, slots);
+    d.object_mut(id).expect("the element").generator = Some(line);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -904,7 +941,8 @@ mod tests {
             let line = o.generator.as_deref().expect("its line kept");
             assert!(line.contains(id) && !line.contains("location"), "{line}");
         }
-        assert_eq!(doc.object_count(), 9);
+        // Each once and a second window, and the room's floor.
+        assert_eq!(doc.object_count(), 11);
         let glass: Vec<_> = doc.materials().filter(|(_, m)| m.name == "Glass").collect();
         assert_eq!(glass.len(), 1, "one glass for both windows");
         assert!(glass[0].1.thin, "a pane: seen through, not bent");

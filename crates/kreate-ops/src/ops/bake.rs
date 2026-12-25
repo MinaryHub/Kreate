@@ -7,7 +7,7 @@
 
 use kreate_mesh::bake::{bake_textures, BakeConfig, BakeImage, BakeKind, BakeMaterial, BakeSource};
 use kreate_ops_derive::OpParams;
-use kreate_scene::image::{ColorSpace, Image, PixelFormat, Source, Tile, TILE};
+use kreate_scene::image::ColorSpace;
 use kreate_scene::modifier::{EvalCtx, ModifierCache};
 use kreate_scene::{DocMut, Document, Material, MaterialMap, ObjectId};
 
@@ -146,6 +146,15 @@ impl Operator for BakeTextures {
             slot_colors: Vec<SlotData>,
         }
 
+        let kind = BakeKind::from_index(params.kind);
+        // What of a surface is asked for, by its inputs, and whose comes from
+        // nodes that are more than a picture and a number.
+        let inputs: &[usize] = match kind {
+            BakeKind::BaseColor => &[0],
+            BakeKind::MetallicRoughness => &[1, 2],
+            _ => &[],
+        };
+        let mut by_nodes: Vec<String> = Vec::new();
         let mut owned_sources = Vec::with_capacity(source_ids.len());
         for sid in source_ids {
             let Some(mesh) = cache.evaluated(doc.document(), sid, &eval_ctx) else {
@@ -162,6 +171,14 @@ impl Operator for BakeTextures {
             let mut slot_colors = Vec::with_capacity(slot_count);
             for slot in 0..slot_count {
                 if let Some(mat) = doc.document().material_at(sid, slot) {
+                    // As its nodes have it, where it has some.
+                    let kreate_scene::document::Flat {
+                        material: mat,
+                        beyond,
+                    } = mat.flat();
+                    if inputs.iter().any(|i| beyond.contains(i)) && !by_nodes.contains(&mat.name) {
+                        by_nodes.push(mat.name.clone());
+                    }
                     let bc_img = mat.base_color_image.and_then(|id| {
                         let img = doc.document().image(id)?;
                         Some((
@@ -223,7 +240,6 @@ impl Operator for BakeTextures {
             })
             .collect();
 
-        let kind = BakeKind::from_index(params.kind);
         let size = params.size.clamp(64, 4096);
         let config = BakeConfig {
             width: size,
@@ -253,7 +269,28 @@ impl Operator for BakeTextures {
             params.name.trim().to_string()
         };
 
-        let image = image_from_rgba8(&image_name, baked.width, baked.height, &baked.rgba8);
+        // Only a colour is along sRGB's curve: a direction or a roughness read
+        // as one leans the surface over and dulls it.
+        let space = match kind.is_srgb() {
+            true => ColorSpace::Srgb,
+            false => ColorSpace::Raw,
+        };
+        let (width, height) = (baked.width, baked.height);
+        let image = kreate_io::image_import::image_from_rgba8(
+            &image_name,
+            width,
+            height,
+            &baked.rgba8,
+            space,
+        )
+        .map_err(|e| OpError::Failed(e.to_string()))?;
+        if !by_nodes.is_empty() {
+            crate::report::say(format!(
+                "a bake reads plain colours, numbers and pictures, not patterns made by nodes: \
+                 {} went in with the plain ones",
+                by_nodes.join(", ")
+            ));
+        }
         let d = doc.document_mut();
         let img_id = d.add_image(image);
 
@@ -277,41 +314,13 @@ impl Operator for BakeTextures {
                             m
                         }
                     };
-                    if let Some(mat) = d.material_mut(mat_id) {
-                        *mat.map_mut(map_slot) = Some(img_id);
-                    }
+                    super::object::picture_on(d, mat_id, map_slot, Some(img_id), None, true);
                 }
             }
         }
 
         Ok(OpResult::Finished)
     }
-}
-
-/// Packs flat RGBA8 rows into a tiled `Image` datablock (`Source::Generated`).
-fn image_from_rgba8(name: &str, w: u32, h: u32, rgba: &[u8]) -> Image {
-    let mut image = Image::new(name, w, h, PixelFormat::Rgba8);
-    image.source = Source::Generated;
-    let tx_count = w.div_ceil(TILE);
-    let ty_count = h.div_ceil(TILE);
-    for ty in 0..ty_count {
-        for tx in 0..tx_count {
-            let mut tile = Tile::blank(PixelFormat::Rgba8);
-            let dst = tile.bytes_mut();
-            let x0 = tx * TILE;
-            let y0 = ty * TILE;
-            let copy_w = (w - x0).min(TILE) as usize;
-            let copy_h = (h - y0).min(TILE) as usize;
-            for row in 0..copy_h {
-                let src_off = (((y0 + row as u32) * w + x0) * 4) as usize;
-                let dst_off = row * (TILE as usize) * 4;
-                let len = copy_w * 4;
-                dst[dst_off..dst_off + len].copy_from_slice(&rgba[src_off..src_off + len]);
-            }
-            image.set_tile(tx, ty, Some(std::sync::Arc::new(tile)));
-        }
-    }
-    image
 }
 
 #[cfg(test)]
@@ -345,5 +354,73 @@ mod tests {
         let img = doc.image(img_id).expect("image stored");
         assert_eq!((img.width(), img.height()), (64, 64));
         assert_eq!(img.name, "Low_Normal");
+        assert_eq!(img.color_space, ColorSpace::Raw);
+    }
+
+    /// What a bake writes goes on the material as it was measured: a normal
+    /// map was read along sRGB's curve, which leant every flat surface over
+    /// by forty degrees, and the colour was tinted by the one below it.
+    #[test]
+    fn a_baked_map_shows_as_it_was_measured() {
+        use kreate_math::SceneRgb;
+        for nodes in [false, true] {
+            let mut doc = Document::new();
+            let high = doc.add_mesh_object("High", primitives::cube(1.0));
+            let low = doc.add_mesh_object("Low", primitives::cube(1.0));
+            let mut dress = |object: ObjectId, colour, roughness| {
+                let mut made = Material {
+                    base_color: colour,
+                    roughness,
+                    ..Material::default()
+                };
+                if nodes {
+                    made.graph = Some(kreate_scene::shader::ShaderGraph::for_material(&made));
+                }
+                let made = doc.add_material(made);
+                let mesh = doc.object(object).and_then(|o| o.mesh()).expect("a mesh");
+                doc.set_mesh_slots(mesh, vec![Some(made)]);
+                made
+            };
+            let (red, grey) = (SceneRgb::new(0.5, 0.0, 0.0), SceneRgb::new(0.2, 0.2, 0.2));
+            let _ = dress(high, red, 0.25);
+            let worn = dress(low, grey, 0.9);
+            doc.selection.clear();
+            doc.selection.add(high);
+            doc.selection.add(low);
+            doc.selection.active = Some(low);
+            for (kind, map) in [
+                (0, MaterialMap::Normal),
+                (2, MaterialMap::BaseColor),
+                (3, MaterialMap::MetallicRoughness),
+            ] {
+                let params = BakeTexturesParams {
+                    kind,
+                    size: 64,
+                    ..Default::default()
+                };
+                let mut edit = DocMut::new(&mut doc);
+                BakeTextures::execute(&params, &mut edit, &Context::default()).expect("bakes");
+                let m = doc.material(worn).expect("the material").flat();
+                assert_eq!(m.beyond, Vec::<usize>::new());
+                let image = doc.image(m.material.map(map).expect("it is on"));
+                let image = image.expect("the image");
+                assert_eq!(image.color_space, map.color_space(), "{map:?}");
+                // The middle of a face: flat, red, a quarter rough.
+                let pixels = kreate_io::image_import::rgba8_of(image, image.color_space);
+                let has = |wanted: [u8; 3]| {
+                    let near = |p: &&[u8]| (0..3).all(|c| p[c].abs_diff(wanted[c]) <= 1);
+                    pixels.chunks(4).filter(near).count() > 200
+                };
+                let wanted = match map {
+                    MaterialMap::Normal => [128, 128, 255],
+                    MaterialMap::BaseColor => [188, 0, 0],
+                    _ => [255, 64, 0],
+                };
+                assert!(has(wanted), "{map:?} has {wanted:?}, nodes: {nodes}");
+            }
+            let m = doc.material(worn).expect("the material").flat().material;
+            assert_eq!(m.base_color, SceneRgb::new(1.0, 1.0, 1.0));
+            assert_eq!((m.roughness, m.metallic), (1.0, 1.0));
+        }
     }
 }

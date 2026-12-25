@@ -1,12 +1,16 @@
-//! The chat panel's other end: an assistant's own command-line tool, run
-//! headless for each message — Claude Code, the Gemini CLI, or OpenAI's Codex
-//! CLI for ChatGPT.
+//! The chat panel's other end: the assistant, reached in one of three ways.
 //!
-//! Each thing the user says starts the tool with Kreate's own connector as its
-//! MCP server, and the turns after the first resume the same session, so the
-//! conversation carries on. The assistant reaches the document the way any
-//! connector client does — `kreate-mcp`, then the bridge, then the main thread
-//! — so everything it does is an operator and an undo step.
+//! - By its own command-line tool, run without a window: Claude Code, which is
+//!   kept running from one message to the next ([`code`]), and the Gemini CLI,
+//!   Antigravity's `agy` and OpenAI's Codex CLI for ChatGPT, each started for
+//!   one message and told to go on with the session.
+//! - Straight from its service, where an API key is at hand
+//!   ([`crate::ai_api`]).
+//! - A model on this computer, through Ollama ([`crate::ollama`]).
+//!
+//! Every one of them reaches the document the way any connector client does,
+//! by `kreate-mcp`, then the bridge, then the main thread, so everything it
+//! does is an operator and an undo step.
 //!
 //! Using the user's own tools means whatever account each tool is signed in
 //! to is the one that answers — unless an API key is kept in the panel's key
@@ -32,36 +36,51 @@
 //!
 //! # Threads
 //!
-//! The child's output is read on a thread of its own, turned into [`Event`]s
-//! and sent across a channel; the thread wakes the event loop for each one, and
-//! the main thread drains them with [`Chat::poll`].
+//! What an assistant says is read on a thread of its own, turned into
+//! [`Event`]s and sent across a channel; the thread wakes the event loop for
+//! each one, and the main thread drains them with [`Chat::poll`].
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::attach::{claude_user_message, prompt_with_text, Attachment, Kind as AttachKind};
+use crate::attach::{Attachment, Said};
+use crate::talk::Ear;
+
+mod code;
+
+use code::{Code, Settings};
 
 /// What the assistant is told about where it is, on top of the connector's
-/// own instructions.
-const SYSTEM_PROMPT: &str = "You are talking with the user in the chat panel inside Kreate, \
-a 3D modelling application, while they look at the same document. The kreate tools act on \
-that document; use them to look at and change it. Your file tools reach only your own memory \
-folder: keep there what is worth remembering about this user and their work. Answer in the language \
-the user writes in. The tools take and give lengths in metres and angles in radians; tell the \
-user lengths in the unit get_scene calls display_length (millimetres, as a rule). A body with \
-features is a parametric design: change it through its features (feature.set) and the design's \
-parameters, as get_scene lists them, rather than making its shape again. run_script answers with \
-what changed; use dry_run to try something and atomic for a batch that must not half-happen. \
-Each message ends with a [Kreate now: …] line saying the mode, the active and selected objects and \
-the file. An answer with user_changes_since_your_last_call says what the user did themselves: build \
-on it. An answer with pending_approval means the user approves each change: say what you proposed \
-and wait. Keep replies short: the panel is narrow. Say what you changed in a sentence \
-or two rather than repeating the script.";
+/// own instructions. One line of it: a tool that npm installed on Windows is a
+/// batch file, and takes no argument of several.
+const SYSTEM_PROMPT: &str = "You are in the chat panel inside Kreate, a 3D modelling application, \
+with the user looking at the same document; the kreate tools act on it. Answer in the language the \
+user writes in, and briefly: the panel is narrow. Say what you changed in a sentence or two rather \
+than repeating the script; in a long task say in a line now and then where you are. The tools take \
+and give lengths in metres and angles in radians; tell the user lengths in the unit get_scene calls \
+display_length. Each message ends with a [Kreate now: ...] line saying the mode, the active and \
+selected objects and the file. The user may say more while you work: take it in and go on. An \
+answer with user_changes_since_your_last_call says what the user did themselves: build on it. One \
+with pending_approval means the user approves each change: say what you proposed and wait. A body \
+with features is a parametric design: change it through its features (feature.set) and the \
+design's parameters rather than making its shape again.";
+
+/// And of its memory, where it has one.
+const MEMORY_PROMPT: &str =
+    "Your file tools reach only your own memory folder: keep there what is \
+worth remembering about this user and their work.";
+
+/// The variable that tells `kreate-mcp` which window it is the connector of.
+/// Without it it takes the one opened last.
+const BRIDGE_PID: &str = "KREATE_BRIDGE_PID";
+
+/// Wakes the event loop.
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Which assistant the panel talks to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -150,10 +169,21 @@ impl Provider {
         match self {
             // Claude Code's aliases, which follow the newest of each.
             Provider::Claude => &["fable", "opus", "sonnet", "haiku"],
-            // Antigravity's names are `agy models`'s, and change: its own
-            // default, or one typed.
+            // By its service, where a key is kept. Antigravity's names are
+            // `agy models`'s, and change: its own default, or one typed.
+            Provider::Gemini if crate::ai_api::api_key_for(self).is_some() => &[
+                "gemini-4-carbon",
+                "gemini-helium",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+            ],
             Provider::Gemini => &[],
-            Provider::ChatGpt => &["gpt-5", "gpt-5-codex"],
+            Provider::ChatGpt => &[
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-luna",
+            ],
             Provider::Exaone => &["k-exaone_v2.5"],
             Provider::Ollama => &[],
         }
@@ -173,7 +203,7 @@ impl Provider {
     /// The model picked for it last time; `None` is the tool's own default.
     pub fn saved_model(self) -> Option<String> {
         let text = std::fs::read_to_string(chat_models_path()?).ok()?;
-        saved_model_in(&text, self.key())
+        saved_model_in(&text, self.key()).filter(|m| !GONE.contains(&m.as_str()))
     }
 
     /// Remembers the model picked for it; `None` goes back to the tool's
@@ -198,7 +228,7 @@ impl Provider {
             // `claude --effort`.
             Provider::Claude => &["low", "medium", "high", "xhigh", "max"],
             // Codex's `model_reasoning_effort`.
-            Provider::ChatGpt => &["low", "medium", "high"],
+            Provider::ChatGpt => &["low", "medium", "high", "xhigh", "max"],
             // `agy --effort`; the Gemini CLI, kept for an API key, takes
             // none and is not given it.
             Provider::Gemini => &["low", "medium", "high", "xhigh", "max"],
@@ -266,6 +296,10 @@ impl Provider {
         Some(dir)
     }
 }
+
+/// Models Kreate used to offer that are not there any more, or not for long:
+/// one of them picked then is none picked.
+const GONE: [&str; 3] = ["gpt-5", "gpt-5-codex", "gpt-4.1"];
 
 fn chat_models_path() -> Option<PathBuf> {
     Some(crate::prefs::config_dir()?.join("chat-models.txt"))
@@ -376,6 +410,34 @@ fn claude_knows(tool: &Path, flag: &str) -> bool {
     answer
 }
 
+/// Whether this Claude Code can tell what it is thinking in words: its help
+/// does not name the option, so it is given a value there is not, which one
+/// that knows it says.
+fn claude_shows_thoughts(tool: &Path) -> bool {
+    use std::collections::HashMap;
+    static KNOWN: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
+    let known = || {
+        KNOWN
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    if let Some(answer) = known().as_ref().and_then(|k| k.get(tool).copied()) {
+        return answer;
+    }
+    let asked = quiet_command(tool)
+        .args(["--thinking-display", "nonsense", "--version"])
+        .stdin(Stdio::null())
+        .output();
+    let answer = asked.is_ok_and(|out| {
+        let said = String::from_utf8_lossy(&out.stderr);
+        !out.status.success() && said.contains("summarized")
+    });
+    known()
+        .get_or_insert_with(HashMap::new)
+        .insert(tool.to_path_buf(), answer);
+    answer
+}
+
 /// The memory kept when Claude ran in the settings folder itself, moved
 /// once to where it runs now, so what it knew it still knows.
 fn migrate_memory(folder: &Path) {
@@ -409,11 +471,12 @@ pub fn claude_has_session(session: &str) -> bool {
     let Some(folder) = Provider::Claude.folder() else {
         return false;
     };
-    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+    let home = || std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    let own = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    let Some(settings) = own.or_else(|| Some(Path::new(&home()?).join(".claude"))) else {
         return false;
     };
-    Path::new(&home)
-        .join(".claude")
+    settings
         .join("projects")
         .join(project_key(&folder))
         .join(format!("{session}.jsonl"))
@@ -440,6 +503,11 @@ pub enum Event {
     Text(String),
     /// More of what the assistant is saying, as it streams.
     TextPart(String),
+    /// More of what it is thinking, which it says to nobody.
+    Thinking(String),
+    /// It has begun to write a call of this tool. A long script takes it a
+    /// while, in which nothing else is heard of it.
+    Calling(String),
     /// A tool Claude called: its short name, and a line about its input.
     Tool { name: String, detail: String },
     /// A tool that failed, and why.
@@ -481,17 +549,27 @@ pub enum Account {
     Unavailable(String),
 }
 
-/// The conversation: the session to carry on, and the turn in progress.
+/// What became of a message that was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// It is being answered.
+    Begun,
+    /// It is taken into the answer being written.
+    Added,
+    /// It has to wait for that one to end, and is to be sent again then.
+    Later,
+}
+
+/// The conversation: the session to carry on, and the answer in progress.
 pub struct Chat {
     provider: Provider,
     session: Option<String>,
     turn: Option<Turn>,
-    wake: Arc<dyn Fn() + Send + Sync>,
+    wake: Wake,
     /// Account questions and sign-ins, which outlive any one turn.
     side: (Sender<Event>, Receiver<Event>),
     sign_in: Option<SignIn>,
-    /// Ollama's models, the one talked to, and the conversation, which here
-    /// is Kreate's to keep.
+    /// Ollama's models, and the one talked to.
     models: Vec<crate::ollama::Model>,
     model: Option<usize>,
     /// The model a CLI tool is asked for, `None` its own default.
@@ -499,16 +577,22 @@ pub struct Chat {
     /// How hard the assistant is told to think, one of
     /// [`Provider::efforts`]; `None` its own default.
     effort: Option<String>,
-    local: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// The conversation, where it is Kreate's to keep.
+    local: Arc<Mutex<Vec<Value>>>,
+    /// Claude Code, which stays from one message to the next.
+    code: Option<Code>,
     /// A message waiting on its YouTube links being read.
     preparing: Option<Preparing>,
+    /// What was said in the middle of an answer that was then stopped, and
+    /// never taken up: it goes along with the next message.
+    unheard: Option<Said>,
 }
 
 /// A message held while Kreate reads the videos it links to; sent with what
 /// was found when that arrives.
 struct Preparing {
     words: Receiver<String>,
-    attachments: Vec<Attachment>,
+    files: Vec<Attachment>,
 }
 
 /// A `claude auth login` in progress.
@@ -521,12 +605,31 @@ struct SignIn {
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
-struct Turn {
-    /// The assistant's program, or for Ollama the way to stop Kreate's own
-    /// loop.
-    child: Option<Child>,
-    stop: Option<Arc<crate::ollama::Stop>>,
-    events: Receiver<Event>,
+/// An answer being written, by which way it was asked for.
+enum Turn {
+    /// The assistant's own program, started for this one.
+    Tool {
+        child: Child,
+        tool: PathBuf,
+        events: Receiver<Event>,
+    },
+    /// Claude Code, in [`Chat::code`].
+    Code,
+    /// Kreate itself, with a service or a model on this computer.
+    Own {
+        ear: Arc<Ear>,
+        events: Receiver<Event>,
+    },
+}
+
+/// How an assistant is asked.
+enum Way {
+    /// Straight from its service, with this key.
+    Service(String),
+    /// By its own program.
+    Tool(PathBuf),
+    /// On this computer.
+    Local,
 }
 
 impl Chat {
@@ -544,7 +647,9 @@ impl Chat {
             cli_model: Provider::default().saved_model(),
             effort: Provider::default().saved_effort(),
             local: Arc::default(),
+            code: None,
             preparing: None,
+            unheard: None,
         }
     }
 
@@ -669,6 +774,7 @@ impl Chat {
     /// Carries on `session` — a conversation kept from before a restart —
     /// with the next message.
     pub fn resume(&mut self, session: String) {
+        self.code = None;
         self.session = Some(session);
     }
 
@@ -965,15 +1071,15 @@ impl Chat {
         if provider == Provider::Exaone {
             return Err("EXAONE uses an API key — forget it under API keys to disconnect.".into());
         }
-        self.reset();
-        self.cancel_sign_in();
-        let (tx, wake) = (self.side.0.clone(), Arc::clone(&self.wake));
         let tool = find_cli(provider);
         if provider == Provider::Gemini && tool.as_deref().is_some_and(is_agy) {
             return Err(
                 "Antigravity signs out in its own window: run `agy` and type /logout.".into(),
             );
         }
+        self.reset();
+        self.cancel_sign_in();
+        let (tx, wake) = (self.side.0.clone(), Arc::clone(&self.wake));
         std::thread::spawn(move || {
             let failed = match provider {
                 Provider::Gemini => gemini_home()
@@ -1007,163 +1113,268 @@ impl Chat {
         Ok(())
     }
 
-    /// Says `text` to the assistant, with `attachments`. An error if its
-    /// tool cannot be started, or cannot take what is attached.
-    ///
-    /// How each tool takes them: Claude Code reads the whole turn as JSON on
-    /// its input, pictures and PDFs as content blocks; Codex is handed the
-    /// pictures as files (`--image`) and cannot take a PDF; Gemini here takes
-    /// neither, its file reading being among the tools it runs without. Text
-    /// files are read into the words for every one of them.
-    pub fn send(&mut self, text: &str, attachments: &[Attachment]) -> Result<(), String> {
+    /// Somebody begins to type: what takes the assistant seconds is done
+    /// while they do, so that the answer begins at once. Nothing is asked of
+    /// it yet.
+    pub fn get_ready(&mut self) {
         if self.busy() {
-            return Err(format!("{} is still answering", self.provider.name()));
+            return;
         }
-        // YouTube links: read first, on a thread, and the message sent with
-        // what they lead to when that is done.
-        if !crate::youtube::video_ids(text).is_empty() {
-            let (tx, rx) = mpsc::channel();
-            let (side, wake) = (self.side.0.clone(), Arc::clone(&self.wake));
-            let text = text.to_string();
-            // Captions in the language the message is written in, first.
-            let korean = text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
-            let languages: &[&str] = if korean { &["ko", "en"] } else { &["en", "ko"] };
-            let _ = side.send(Event::Tool {
-                name: "YouTube".into(),
-                detail: String::new(),
-            });
-            std::thread::spawn(move || {
-                let (words, notes) = crate::youtube::enrich(&text, languages);
-                for note in notes {
-                    let _ = side.send(Event::Tool {
-                        name: "YouTube".into(),
-                        detail: note,
-                    });
+        match self.way() {
+            Ok(Way::Tool(tool)) if self.provider == Provider::Claude => {
+                if let Some(connector) = find_connector() {
+                    self.claude_code(tool, connector);
                 }
-                let _ = tx.send(words);
-                wake();
-            });
-            self.preparing = Some(Preparing {
-                words: rx,
-                attachments: attachments.to_vec(),
-            });
-            return Ok(());
-        }
-        self.start(text, attachments)
-    }
-
-    /// Starts the assistant's turn with `text`, as said.
-    fn start(&mut self, text: &str, attachments: &[Attachment]) -> Result<(), String> {
-        let provider = self.provider;
-        let has_pictures = attachments.iter().any(Attachment::is_image);
-        let has_pdfs = attachments.iter().any(|a| a.kind == AttachKind::Pdf);
-        match provider {
-            Provider::Gemini if has_pictures || has_pdfs => {
-                return Err(
-                    "Gemini here takes text files only. Pictures and PDFs: Claude, or ChatGPT for pictures."
-                        .into(),
-                )
             }
-            Provider::Exaone if has_pictures || has_pdfs => {
-                return Err(
-                    "EXAONE takes text files only. Pictures and PDFs: Claude, or ChatGPT for pictures."
-                        .into(),
-                )
-            }
-            Provider::ChatGpt if has_pdfs => {
-                return Err("ChatGPT here cannot take PDFs. Claude can.".into())
+            Ok(Way::Local) => {
+                if let Some(model) = self.model.and_then(|i| self.models.get(i)) {
+                    let name = model.name.clone();
+                    std::thread::spawn(move || crate::ollama::load(&name));
+                }
             }
             _ => {}
         }
-        let words = prompt_with_text(text, attachments);
-        if provider == Provider::Ollama {
-            return self.send_local(words, attachments);
+    }
+
+    /// Says `text` to the assistant, with `attachments`: at any time, also in
+    /// the middle of its answer. An error if it cannot be asked, or cannot
+    /// take what is attached.
+    pub fn send(&mut self, text: &str, attachments: &[Attachment]) -> Result<Sent, String> {
+        let said = Said::new(text, attachments);
+        self.takes(&said)?;
+        let videos = !crate::youtube::video_ids(text).is_empty();
+        if self.busy() {
+            // Links are looked into first, which has its time after this.
+            return Ok(if videos { Sent::Later } else { self.add(said) });
         }
-        // When an API key is configured (in Kreate's key store or environment),
-        // talk directly to Anthropic / OpenAI / Gemini / EXAONE over HTTPS +
-        // kreate-mcp with no external CLI binary required. Set
-        // `KREATE_USE_CLI=1` to force an external CLI for CLI-backed providers.
-        if let Some(api_key) = crate::ai_api::api_key_for(provider) {
-            if provider == Provider::Exaone
-                || std::env::var_os("KREATE_USE_CLI").is_none()
-                || find_cli(provider).is_none()
-            {
-                // The pictures and PDFs along with the words, each provider's way.
-                let said = match provider {
-                    Provider::Claude if has_pictures || has_pdfs => {
-                        claude_user_message(text, attachments)["message"]["content"].take()
-                    }
-                    Provider::ChatGpt => crate::ai_api::openai_content(words, attachments),
-                    _ => words.into(),
-                };
-                return self.send_direct_api(provider, api_key, said);
+        if videos {
+            self.prepare(said);
+        } else {
+            self.start(said)?;
+        }
+        Ok(Sent::Begun)
+    }
+
+    /// Reads what the YouTube links in a message lead to, on a thread; the
+    /// message goes with that when it is done.
+    fn prepare(&mut self, said: Said) {
+        let Said { words: text, files } = said;
+        let (tx, words) = mpsc::channel();
+        let (side, wake) = (self.side.0.clone(), Arc::clone(&self.wake));
+        // Captions in the language the message is written in, first.
+        let korean = text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+        let languages: &[&str] = if korean { &["ko", "en"] } else { &["en", "ko"] };
+        let _ = side.send(Event::Tool {
+            name: "YouTube".into(),
+            detail: String::new(),
+        });
+        std::thread::spawn(move || {
+            let (words, notes) = crate::youtube::enrich(&text, languages);
+            for note in notes {
+                let _ = side.send(Event::Tool {
+                    name: "YouTube".into(),
+                    detail: note,
+                });
             }
-        } else if provider == Provider::Exaone {
-            return Err(provider.not_installed());
+            let _ = tx.send(words);
+            wake();
+        });
+        self.preparing = Some(Preparing { words, files });
+    }
+
+    /// How the assistant is asked. Straight from its service wherever there is
+    /// a key, with no program of its own installed; `KREATE_USE_CLI=1` has the
+    /// program answer all the same, with the key handed on to it.
+    fn way(&self) -> Result<Way, String> {
+        let provider = self.provider;
+        if provider == Provider::Ollama {
+            return Ok(Way::Local);
         }
-        // Claude Code's turn, as JSON on its input, when it carries more than
-        // words.
-        let mut stdin_turn: Option<String> = None;
-        let tool = find_cli(provider).ok_or_else(|| provider.not_installed())?;
+        let program = || find_cli(provider).filter(|_| provider != Provider::Exaone);
+        if let Some(key) = crate::ai_api::api_key_for(provider) {
+            let program = program().filter(|_| std::env::var_os("KREATE_USE_CLI").is_some());
+            return Ok(program.map_or(Way::Service(key), Way::Tool));
+        }
+        let program = program().map(Way::Tool);
+        program.ok_or_else(|| provider.not_installed())
+    }
+
+    /// Whether the assistant can take what is attached. Text files are read
+    /// into the words for every one of them.
+    fn takes(&self, said: &Said) -> Result<(), String> {
+        let (pictures, pdfs) = (said.has_pictures(), said.has_pdfs());
+        if !pictures && !pdfs {
+            return Ok(());
+        }
+        let provider = self.provider;
+        let keyed = matches!(self.way(), Ok(Way::Service(_)));
+        let blind = || {
+            let model = self.model.and_then(|i| self.models.get(i));
+            model.filter(|m| !m.vision)
+        };
+        let why = match provider {
+            Provider::Gemini if !keyed => {
+                "Gemini signed in with Google takes text files only. With an API key it takes \
+                 pictures and PDFs; Claude does either way."
+            }
+            Provider::Exaone => {
+                "EXAONE takes text files only. Pictures and PDFs: Claude, or ChatGPT for pictures."
+            }
+            Provider::ChatGpt if pdfs && !(keyed && crate::ai_api::reads_pdfs(provider)) => {
+                "ChatGPT here cannot take PDFs. Claude can."
+            }
+            Provider::Ollama if pdfs => "Ollama here cannot take PDFs. Claude can.",
+            Provider::Ollama => match blind() {
+                Some(model) => {
+                    return Err(format!(
+                        "{} cannot see pictures. Pick a model that can (gemma3, qwen2.5vl, \
+                         llava), or Claude.",
+                        model.name
+                    ))
+                }
+                None => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        Err(why.into())
+    }
+
+    /// Says something in the middle of an answer.
+    fn add(&mut self, said: Said) -> Sent {
+        let added = match &self.turn {
+            Some(Turn::Own { ear, .. }) => ear.say(said).is_ok(),
+            Some(Turn::Code) => self.code.as_ref().is_some_and(|code| code.add(&said)),
+            // The others are told all they are told when they are started.
+            Some(Turn::Tool { .. }) | None => false,
+        };
+        if added {
+            Sent::Added
+        } else {
+            Sent::Later
+        }
+    }
+
+    /// Has the assistant answer `said`.
+    fn start(&mut self, said: Said) -> Result<(), String> {
         let connector = find_connector().ok_or(
             "kreate-mcp was not found next to Kreate. Build it with `cargo build -p kreate-mcp`.",
         )?;
-        let folder = provider.folder();
-        let agy = provider == Provider::Gemini && is_agy(&tool);
-        let skip_trust = provider == Provider::Gemini && !agy && gemini_knows_skip_trust(&tool);
+        let way = self.way()?;
+        let said = match self.unheard.clone() {
+            Some(before) => before.and(said),
+            None => said,
+        };
+        if !matches!(way, Way::Tool(_)) {
+            self.code = None;
+        }
+        self.turn = Some(match way {
+            Way::Service(key) => self.ask_service(key, said, connector),
+            Way::Local => self.ask_local(said, connector)?,
+            Way::Tool(tool) if self.provider == Provider::Claude => {
+                self.ask_claude_code(tool, &said, connector)?
+            }
+            Way::Tool(tool) => self.ask_tool(tool, &said, &connector)?,
+        });
+        self.unheard = None;
+        Ok(())
+    }
+
+    /// Runs `answer` on a thread of its own, where it tells what happens and
+    /// hears what else is said.
+    fn own(&self, answer: impl FnOnce(Arc<Ear>, &dyn Fn(Event)) + Send + 'static) -> Turn {
+        let (tx, events) = mpsc::channel();
+        let ear = Arc::<Ear>::default();
+        let (hears, wake) = (Arc::clone(&ear), Arc::clone(&self.wake));
+        std::thread::spawn(move || {
+            answer(hears, &|event| {
+                let _ = tx.send(event);
+                wake();
+            })
+        });
+        Turn::Own { ear, events }
+    }
+
+    /// Asks the assistant's service, by its API key.
+    fn ask_service(&self, key: String, said: Said, connector: PathBuf) -> Turn {
+        let asking = crate::ai_api::Asking {
+            provider: self.provider,
+            key,
+            model: crate::ai_api::default_model(self.provider, self.cli_model.as_deref()),
+            effort: self.effort.clone(),
+            system: SYSTEM_PROMPT.into(),
+            connector,
+        };
+        let talk = Arc::clone(&self.local);
+        self.own(move |ear, say| crate::ai_api::turn(asking, talk, said, ear, say))
+    }
+
+    /// Asks a model on this computer.
+    fn ask_local(&self, said: Said, connector: PathBuf) -> Result<Turn, String> {
+        let model = self.model.and_then(|i| self.models.get(i)).cloned();
+        let asking = crate::ollama::Asking {
+            model: model
+                .ok_or("Ollama has no model to answer with: fetch one with `ollama pull qwen3`.")?,
+            // A model that thinks is let think only when asked for the effort.
+            think: self.effort.as_deref() == Some("high"),
+            system: SYSTEM_PROMPT.into(),
+            connector,
+        };
+        let talk = Arc::clone(&self.local);
+        Ok(self.own(move |ear, say| crate::ollama::turn(asking, talk, said, ear, say)))
+    }
+
+    /// Claude Code as it is to be now: the one that is there, or another.
+    fn claude_code(&mut self, tool: PathBuf, connector: PathBuf) -> &Code {
+        let settings = Settings {
+            tool,
+            connector,
+            folder: Provider::Claude.folder(),
+            model: self.cli_model.clone(),
+            effort: self.effort.clone(),
+            keys: crate::ai_keys::environment(crate::ai_keys::Service::Anthropic),
+        };
+        let there = self.code.take().filter(|code| code.is(&settings));
+        let (session, wake) = (self.session.clone(), Arc::clone(&self.wake));
+        let code = there.unwrap_or_else(|| Code::start(settings, session, wake));
+        self.code.insert(code)
+    }
+
+    fn ask_claude_code(
+        &mut self,
+        tool: PathBuf,
+        said: &Said,
+        connector: PathBuf,
+    ) -> Result<Turn, String> {
+        // The one there may go at this very moment.
+        for _ in 0..3 {
+            if self.claude_code(tool.clone(), connector.clone()).ask(said) {
+                return Ok(Turn::Code);
+            }
+        }
+        Err("cannot start Claude Code".into())
+    }
+
+    /// Starts an assistant's own program for one answer.
+    ///
+    /// How each takes what is attached: Codex is handed the pictures as files
+    /// (`--image`) and cannot take a PDF; Gemini here takes neither, its file
+    /// reading being among the tools it runs without.
+    fn ask_tool(&self, tool: PathBuf, said: &Said, connector: &Path) -> Result<Turn, String> {
+        let provider = self.provider;
+        let words = said.text();
+        let folder = provider
+            .folder()
+            .ok_or_else(|| format!("no settings folder to run {} in", provider.name()))?;
+        // What goes in on its input rather than as an argument.
+        let mut told: Option<String> = None;
         let mut command = quiet_command(&tool);
         let parse: fn(&str) -> Vec<Event> = match provider {
-            // Sent by Kreate itself, above.
-            Provider::Ollama | Provider::Exaone => {
-                return Err(format!("{} is not a CLI program to start", provider.name()))
-            }
-            Provider::Claude => {
-                let config = serde_json::json!({
-                    "mcpServers": { "kreate": { "command": connector, "args": [] } }
-                });
-                command.arg("-p");
-                if has_pictures || has_pdfs {
-                    command.args(["--input-format", "stream-json"]);
-                    stdin_turn = Some(claude_user_message(text, attachments).to_string());
-                } else {
-                    // On its input, not as an argument: a command line has
-                    // a length — 32,767 characters on Windows — and a text
-                    // file attached, or a long video's words, went past it
-                    // and the tool would not start.
-                    stdin_turn = Some(words.clone());
-                }
-                command
-                    .args(["--output-format", "stream-json", "--verbose"])
-                    .arg("--mcp-config")
-                    .arg(config.to_string())
-                    .arg("--strict-mcp-config");
-                if claude_knows(&tool, "--include-partial-messages") {
-                    command.arg("--include-partial-messages");
-                }
-                // The document, and its own memory folder: no shell, no web,
-                // and no file anywhere else — anything not allowed here is
-                // refused, there being nobody to ask.
-                command.args(claude_tool_args(memory_rule(folder.as_deref(), &tool)));
-                command.arg("--append-system-prompt").arg(SYSTEM_PROMPT);
-                if let Some(model) = &self.cli_model {
-                    command.arg("--model").arg(model);
-                }
-                if let Some(effort) = self.effort.as_deref() {
-                    if claude_knows(&tool, "--effort") {
-                        command.arg("--effort").arg(effort);
-                    }
-                }
-                if let Some(session) = &self.session {
-                    command.args(["--resume", session]);
-                }
-                parse_line
+            Provider::Claude | Provider::Ollama | Provider::Exaone => {
+                return Err(format!("{} is not started for one answer", provider.name()))
             }
             // Antigravity, signed in with Google.
-            Provider::Gemini if agy => {
-                let dir = folder
-                    .as_ref()
-                    .ok_or("no settings folder to run Antigravity in")?;
-                write_agy_folder(dir, &connector)
+            Provider::Gemini if is_agy(&tool) => {
+                write_agy_folder(&folder, connector)
                     .map_err(|e| format!("cannot set up Antigravity's folder: {e}"))?;
                 command
                     .arg("-p")
@@ -1181,17 +1392,14 @@ impl Chat {
                 parse_agy_line
             }
             Provider::Gemini => {
-                let dir = folder
-                    .as_ref()
-                    .ok_or("no settings folder to run Gemini in")?;
-                write_gemini_folder(dir, &connector)
+                write_gemini_folder(&folder, connector)
                     .map_err(|e| format!("cannot set up Gemini's folder: {e}"))?;
                 command
                     .arg("-p")
                     .arg(as_argument(&words, &tool))
                     .args(["--output-format", "stream-json"])
                     .args(["--allowed-mcp-server-names", "kreate"]);
-                if skip_trust {
+                if gemini_knows_skip_trust(&tool) {
                     command.arg("--skip-trust");
                 }
                 if let Some(model) = &self.cli_model {
@@ -1213,21 +1421,14 @@ impl Chat {
                 parse_gemini_line
             }
             Provider::ChatGpt => {
-                let dir = folder
-                    .as_ref()
-                    .ok_or("no settings folder to run Codex in")?;
-                std::fs::write(dir.join("AGENTS.md"), SYSTEM_PROMPT)
+                std::fs::write(folder.join("AGENTS.md"), SYSTEM_PROMPT)
                     .map_err(|e| format!("cannot set up Codex's folder: {e}"))?;
                 command
                     .arg("exec")
                     .args(["--json", "--skip-git-repo-check", "--sandbox", "read-only"])
                     .arg("--cd")
-                    .arg(dir)
-                    .arg("-c")
-                    .arg(format!(
-                        "mcp_servers.kreate.command={}",
-                        toml_string(&connector.to_string_lossy())
-                    ))
+                    .arg(&folder)
+                    .args(codex_connector(connector))
                     .args(["-c", "approval_policy=\"never\""]);
                 if let Some(model) = &self.cli_model {
                     command.arg("--model").arg(model);
@@ -1239,12 +1440,12 @@ impl Chat {
                 }
                 // Pictures as files in Kreate's own folder for the tool, the
                 // only place it is let read.
-                if has_pictures {
-                    let pictures = dir.join("attachments");
+                if said.has_pictures() {
+                    let pictures = folder.join("attachments");
                     let _ = std::fs::remove_dir_all(&pictures);
                     std::fs::create_dir_all(&pictures)
                         .map_err(|e| format!("cannot keep the pictures for Codex: {e}"))?;
-                    for (i, a) in attachments.iter().filter(|a| a.is_image()).enumerate() {
+                    for (i, a) in said.files.iter().filter(|a| a.is_image()).enumerate() {
                         let path = pictures.join(format!("{i}-{}", a.name));
                         std::fs::write(&path, &a.data)
                             .map_err(|e| format!("cannot keep {} for Codex: {e}", a.name))?;
@@ -1254,26 +1455,22 @@ impl Chat {
                 if let Some(thread) = &self.session {
                     command.args(["resume", thread]);
                 }
-                // On its input, as Claude Code's: npm installs Codex as a
-                // `.cmd`, which Windows does not let be given an argument
-                // of more than one line.
+                // On its input: a command line has a length, and npm installs
+                // Codex as a `.cmd`, which Windows does not let be given an
+                // argument of more than one line.
                 command.arg("-");
-                stdin_turn = Some(words.clone());
+                told = Some(words);
                 parse_codex_line
             }
         };
-        if let Some(dir) = &folder {
-            command.current_dir(dir);
-        }
+        command.current_dir(&folder);
         // An API key kept in the settings: in the variable the program reads,
         // ahead of any account it is signed in to.
         if let Some(service) = provider.service() {
-            for (name, value) in crate::ai_keys::environment(service) {
-                command.env(name, value);
-            }
+            command.envs(crate::ai_keys::environment(service));
         }
         let mut child = command
-            .stdin(if stdin_turn.is_some() {
+            .stdin(if told.is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -1282,127 +1479,25 @@ impl Chat {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", provider.name()))?;
-        // Written on a thread of its own: a turn with pictures is megabytes,
-        // more than a pipe holds, and the tool reads it while it also writes.
-        // Closed when written, which is what ends the turn's input.
-        if let (Some(turn), Some(mut input)) = (stdin_turn, child.stdin.take()) {
+        // Written on a thread of its own: it can be more than a pipe holds,
+        // and the tool reads it while it also writes. Closed when written,
+        // which is what ends the turn's input.
+        if let (Some(told), Some(mut input)) = (told, child.stdin.take()) {
             std::thread::spawn(move || {
-                use std::io::Write;
-                let _ = input.write_all(turn.as_bytes());
+                let _ = input.write_all(told.as_bytes());
                 let _ = input.write_all(b"\n");
             });
         }
-
         let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
-        let (tx, rx) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
         let wake = Arc::clone(&self.wake);
         std::thread::spawn(move || read_turn(stdout, stderr, &tx, &*wake, parse));
-        self.turn = Some(Turn {
-            child: Some(child),
-            stop: None,
-            events: rx,
-        });
-        Ok(())
-    }
-
-    /// A message to Ollama: Kreate's own loop, on a thread, with the
-    /// connector's tools.
-    fn send_local(&mut self, words: String, attachments: &[Attachment]) -> Result<(), String> {
-        let model = self
-            .model
-            .and_then(|i| self.models.get(i))
-            .cloned()
-            .ok_or("Ollama has no model to answer with: fetch one with `ollama pull qwen3`.")?;
-        if attachments.iter().any(|a| a.kind == AttachKind::Pdf) {
-            return Err("Ollama here cannot take PDFs. Claude can.".into());
-        }
-        let pictures: Vec<String> = attachments
-            .iter()
-            .filter(|a| a.is_image())
-            .map(|a| base64::encode(&a.data))
-            .collect();
-        if !pictures.is_empty() && !model.vision {
-            return Err(format!(
-                "{} cannot see pictures. Pick a model that can (llava, qwen2.5vl, gemma3), or Claude.",
-                model.name
-            ));
-        }
-        let connector = find_connector().ok_or(
-            "kreate-mcp was not found next to Kreate. Build it with `cargo build -p kreate-mcp`.",
-        )?;
-        let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(crate::ollama::Stop::default());
-        let (history, wake, halt) = (
-            Arc::clone(&self.local),
-            Arc::clone(&self.wake),
-            Arc::clone(&stop),
-        );
-        // A model that thinks is let think only when asked for the effort.
-        let think = self.effort.as_deref() == Some("high");
-        std::thread::spawn(move || {
-            crate::ollama::turn(
-                model,
-                history,
-                words,
-                pictures,
-                think,
-                connector,
-                SYSTEM_PROMPT,
-                halt,
-                tx,
-                wake,
-            )
-        });
-        self.turn = Some(Turn {
-            child: None,
-            stop: Some(stop),
-            events: rx,
-        });
-        Ok(())
-    }
-
-    /// Runs a turn directly against Anthropic, OpenAI, Gemini, or EXAONE HTTPS
-    /// APIs using Kreate's own MCP tool loop — no external CLI binary required.
-    fn send_direct_api(
-        &mut self,
-        provider: Provider,
-        api_key: String,
-        said: serde_json::Value,
-    ) -> Result<(), String> {
-        let connector = find_connector().ok_or(
-            "kreate-mcp was not found next to Kreate. Build it with `cargo build -p kreate-mcp`.",
-        )?;
-        let model = crate::ai_api::default_model(provider, self.cli_model.as_deref());
-        let effort = self.effort.clone();
-        let (tx, rx) = mpsc::channel();
-        let stop = Arc::new(crate::ollama::Stop::default());
-        let (history, wake, halt) = (
-            Arc::clone(&self.local),
-            Arc::clone(&self.wake),
-            Arc::clone(&stop),
-        );
-        std::thread::spawn(move || {
-            crate::ai_api::turn(
-                provider,
-                api_key,
-                model,
-                effort,
-                history,
-                said,
-                connector,
-                SYSTEM_PROMPT,
-                halt,
-                tx,
-                wake,
-            )
-        });
-        self.turn = Some(Turn {
-            child: None,
-            stop: Some(stop),
-            events: rx,
-        });
-        Ok(())
+        Ok(Turn::Tool {
+            child,
+            tool,
+            events,
+        })
     }
 
     /// Stops the answer in progress. What was already done stays done.
@@ -1411,23 +1506,43 @@ impl Chat {
             let _ = self.side.0.send(Event::Done(Some("stopped".into())));
             (self.wake)();
         }
-        if let Some(turn) = &mut self.turn {
-            if let Some(child) = &mut turn.child {
-                let _ = child.kill();
+        match &mut self.turn {
+            Some(Turn::Tool { child, tool, .. }) => end(child, tool),
+            Some(Turn::Own { ear, .. }) => ear.stop(),
+            Some(Turn::Code) => {
+                if let Some(code) = &self.code {
+                    code.stop();
+                }
             }
-            if let Some(stop) = &turn.stop {
-                stop.stop();
-            }
+            None => {}
         }
     }
 
-    /// Forgets the conversation; the next message starts another.
+    /// Forgets the conversation; the next message starts another. An answer in
+    /// progress ends here, without a word more.
     pub fn reset(&mut self) {
+        self.preparing = None;
         self.stop();
+        self.turn_over();
+        self.code = None;
+        self.unheard = None;
         self.session = None;
         // Another one, not the same one emptied: a turn just stopped still
         // holds the old, and writes its last answer there.
         self.local = Arc::default();
+    }
+
+    /// The answer is over; what was said in it and never taken up.
+    fn turn_over(&mut self) -> Option<Said> {
+        match self.turn.take()? {
+            Turn::Tool { mut child, .. } => {
+                // It may take its time to go.
+                std::thread::spawn(move || child.wait());
+                None
+            }
+            Turn::Own { ear, .. } => ear.close(),
+            Turn::Code => self.code.as_ref()?.unheard(),
+        }
     }
 
     /// Everything that has happened since the last call.
@@ -1455,6 +1570,10 @@ impl Chat {
                             .unwrap_or_else(|| "stopped".into()),
                     )
                 }));
+                // One that is running took the account there was.
+                if self.turn.is_none() {
+                    self.code = None;
+                }
                 self.check_account();
                 continue;
             }
@@ -1473,8 +1592,9 @@ impl Chat {
         if let Some(p) = &self.preparing {
             match p.words.try_recv() {
                 Ok(words) => {
-                    let p = self.preparing.take().expect("checked");
-                    if let Err(why) = self.start(&words, &p.attachments) {
+                    let files = self.preparing.take().map(|p| p.files);
+                    let files = files.unwrap_or_default();
+                    if let Err(why) = self.start(Said { words, files }) {
                         out.push(Event::Done(Some(why)));
                     }
                 }
@@ -1490,40 +1610,44 @@ impl Chat {
     }
 
     fn poll_turn(&mut self) -> Vec<Event> {
-        let Some(turn) = &mut self.turn else {
-            return Vec::new();
+        let events = match (&self.turn, &self.code) {
+            (Some(Turn::Tool { events, .. } | Turn::Own { events, .. }), _) => events,
+            (Some(Turn::Code), Some(code)) => code.events(),
+            _ => return Vec::new(),
         };
         let mut out = Vec::new();
-        let mut finished = false;
-        loop {
-            match turn.events.try_recv() {
-                Ok(event) => {
-                    if let Event::Session(id) = &event {
-                        self.session = Some(id.clone());
-                    }
-                    finished |= matches!(event, Event::Done(_));
-                    // Antigravity's sign-in cannot be read beforehand: a
-                    // turn refused for the want of one says it is signed
-                    // out, and the panel offers to sign in.
-                    let signed_out = matches!(&event, Event::Done(Some(why))
-                        if self.provider == Provider::Gemini && wants_sign_in(why));
-                    out.push(event);
-                    if signed_out {
-                        out.push(Event::Account(Account::SignedOut));
-                    }
-                }
+        let mut end = None;
+        while end.is_none() {
+            match events.try_recv() {
+                Ok(Event::Done(failed)) => end = Some(failed),
+                Ok(event) => out.push(event),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    finished = true;
-                    break;
+                    end = Some(Some("the answer broke off".into()));
                 }
             }
         }
-        if finished {
-            if let Some(child) = &mut turn.child {
-                let _ = child.wait();
+        for event in &out {
+            if let Event::Session(id) = event {
+                self.session = Some(id.clone());
             }
-            self.turn = None;
+        }
+        let Some(failed) = end else { return out };
+        let by_program = !matches!(self.turn, Some(Turn::Own { .. }));
+        self.unheard = self.turn_over();
+        let why = failed.clone().unwrap_or_default();
+        out.push(Event::Done(failed));
+        // The program may not have been asked beforehand whether it is signed
+        // in, or the sign-in ran out since: a turn refused for the want of one
+        // says so, and the panel offers to sign in.
+        if by_program && wants_sign_in(&why) {
+            self.code = None;
+            out.push(Event::Account(Account::SignedOut));
+        }
+        // It keeps a conversation for a month or so; the next message begins
+        // another.
+        if by_program && why.starts_with("No conversation found") {
+            self.session = None;
         }
         out
     }
@@ -1536,6 +1660,30 @@ impl Drop for Chat {
     }
 }
 
+/// Ends a tool's program, and what it has started.
+///
+/// npm installs one on Windows as a batch file, which runs the program proper:
+/// ended alone it left that at work, on the document and on the account.
+fn end(child: &mut Child, tool: &Path) {
+    if cfg!(windows) && is_batch(tool) {
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let taskkill = Path::new(&root).join("System32").join("taskkill.exe");
+        let _ = quiet_command(taskkill)
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+}
+
+/// Whether Windows runs `tool` by its command interpreter.
+fn is_batch(tool: &Path) -> bool {
+    tool.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
 /// Whether a turn's failure is for the want of a sign-in.
 fn wants_sign_in(why: &str) -> bool {
     let why = why.to_lowercase();
@@ -1546,6 +1694,7 @@ fn wants_sign_in(why: &str) -> bool {
         "please sign in",
         "please log in",
         "not logged in",
+        "run /login",
     ]
     .iter()
     .any(|w| why.contains(w))
@@ -1770,10 +1919,7 @@ fn base64url(text: &str) -> Option<Vec<u8>> {
 /// with an argument of more than one line: a message with Shift+Enter in it,
 /// or a file attached, was answered with "batch file arguments are invalid".
 fn as_argument(words: &str, tool: &Path) -> String {
-    let batch = tool
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-    if batch {
+    if is_batch(tool) {
         words.lines().collect::<Vec<_>>().join(" ")
     } else {
         words.to_string()
@@ -1785,11 +1931,34 @@ fn toml_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// The connector as Codex's one MCP server.
+fn codex_connector(connector: &Path) -> Vec<String> {
+    let command = toml_string(&connector.to_string_lossy());
+    let window = toml_string(&std::process::id().to_string());
+    vec![
+        "-c".into(),
+        format!("mcp_servers.kreate.command={command}"),
+        "-c".into(),
+        format!("mcp_servers.kreate.env.{BRIDGE_PID}={window}"),
+    ]
+}
+
+/// The connector as the others' files of MCP servers name it.
+fn connector_entry(connector: &Path) -> Value {
+    serde_json::json!({
+        "command": connector.to_string_lossy(),
+        "args": [],
+        "env": { BRIDGE_PID: std::process::id().to_string() },
+    })
+}
+
 /// The Gemini CLI's folder: the connector as its one trusted MCP server, its
 /// own tools excluded, and the instructions where it reads them.
 fn write_gemini_folder(dir: &Path, connector: &Path) -> std::io::Result<()> {
+    let mut kreate = connector_entry(connector);
+    kreate["trust"] = true.into();
     let settings = serde_json::json!({
-        "mcpServers": { "kreate": { "command": connector, "args": [], "trust": true } },
+        "mcpServers": { "kreate": kreate },
         "tools": { "exclude": GEMINI_BUILTINS },
     });
     std::fs::create_dir_all(dir.join(".gemini"))?;
@@ -2039,53 +2208,65 @@ pub fn parse_codex_line(line: &str) -> Vec<Event> {
 
 /// The events in one line of Claude Code's `--output-format stream-json`.
 pub fn parse_line(line: &str) -> Vec<Event> {
+    serde_json::from_str(line).map_or_else(|_| Vec::new(), |message| parse_message(&message))
+}
+
+/// The events in one thing Claude Code says.
+fn parse_message(message: &Value) -> Vec<Event> {
     use std::cell::Cell;
     thread_local! {
+        // Whether what comes whole next was already said in pieces.
         static STREAMED: Cell<bool> = const { Cell::new(false) };
     }
-    let Ok(message) = serde_json::from_str::<Value>(line) else {
-        return Vec::new();
+    let of = |value: &Value, key: &str| value[key].as_str().unwrap_or("").to_string();
+    let session = || {
+        message["session_id"]
+            .as_str()
+            .map(|id| Event::Session(id.into()))
     };
     let mut out = Vec::new();
-    match message.get("type").and_then(Value::as_str) {
-        Some("system") => {
+    match message["type"].as_str() {
+        // It says all kinds of things by the way; this one begins an answer.
+        Some("system") if message["subtype"] == "init" => {
             STREAMED.with(|s| s.set(false));
-            if let Some(id) = message.get("session_id").and_then(Value::as_str) {
-                out.push(Event::Session(id.to_string()));
-            }
+            out.extend(session());
         }
         Some("stream_event") => {
-            let ev = message.get("event").unwrap_or(&Value::Null);
-            if ev.get("type").and_then(Value::as_str) == Some("content_block_delta") {
-                let delta = ev.get("delta").unwrap_or(&Value::Null);
-                if delta.get("type").and_then(Value::as_str) == Some("text_delta") {
-                    if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                        if !text.is_empty() {
-                            STREAMED.with(|s| s.set(true));
-                            out.push(Event::TextPart(text.to_string()));
-                        }
+            let event = &message["event"];
+            let (begun, delta) = (&event["content_block"], &event["delta"]);
+            match (event["type"].as_str(), delta["type"].as_str()) {
+                (Some("content_block_start"), _) if begun["type"] == "tool_use" => {
+                    out.push(Event::Calling(short_tool_name(&of(begun, "name"))));
+                }
+                (Some("content_block_delta"), Some("text_delta")) => {
+                    let words = of(delta, "text");
+                    if !words.is_empty() {
+                        STREAMED.with(|s| s.set(true));
+                        out.push(Event::TextPart(words));
                     }
                 }
+                (Some("content_block_delta"), Some("thinking_delta")) => {
+                    let words = of(delta, "thinking");
+                    if !words.is_empty() {
+                        out.push(Event::Thinking(words));
+                    }
+                }
+                _ => {}
             }
         }
         Some("assistant") => {
             let already_streamed = STREAMED.with(|s| s.replace(false));
-            for block in content(&message) {
-                match block.get("type").and_then(Value::as_str) {
+            for block in content(message) {
+                match block["type"].as_str() {
                     Some("text") if !already_streamed => {
-                        let text = block
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim();
+                        let text = of(block, "text").trim().to_string();
                         if !text.is_empty() {
-                            out.push(Event::Text(text.to_string()));
+                            out.push(Event::Text(text));
                         }
                     }
                     Some("tool_use") => {
-                        let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
-                        let name = short_tool_name(name);
-                        let detail = tool_detail(&name, block.get("input").unwrap_or(&Value::Null));
+                        let name = short_tool_name(block["name"].as_str().unwrap_or("?"));
+                        let detail = tool_detail(&name, &block["input"]);
                         out.push(Event::Tool { name, detail });
                     }
                     _ => {}
@@ -2093,36 +2274,29 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             }
         }
         Some("user") => {
-            for block in content(&message) {
-                let failed = block.get("type").and_then(Value::as_str) == Some("tool_result")
-                    && block.get("is_error").and_then(Value::as_bool) == Some(true);
-                if failed {
+            for block in content(message) {
+                if block["type"] == "tool_result" && block["is_error"] == true {
                     out.push(Event::ToolError(result_text(block.get("content"))));
                 }
             }
         }
         Some("result") => {
             STREAMED.with(|s| s.set(false));
-            if let Some(id) = message.get("session_id").and_then(Value::as_str) {
-                out.push(Event::Session(id.to_string()));
-            }
-            let failed = message.get("is_error").and_then(Value::as_bool) == Some(true)
-                || message
-                    .get("subtype")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| s != "success");
+            out.extend(session());
+            let ended = message["subtype"].as_str().unwrap_or("success");
+            let failed = message["is_error"] == true || ended != "success";
             out.extend(usage_of(
                 message.get("usage"),
-                message.get("total_cost_usd").and_then(Value::as_f64),
+                message["total_cost_usd"].as_f64(),
             ));
-            out.push(Event::Done(failed.then(|| {
-                message
-                    .get("result")
-                    .and_then(Value::as_str)
-                    .or_else(|| message.get("subtype").and_then(Value::as_str))
-                    .unwrap_or("Claude did not answer")
-                    .to_string()
-            })));
+            // Why, in its words where it has any.
+            let why = || {
+                let told = [&message["result"], &message["errors"][0]];
+                let told = told.iter().find_map(|v| v.as_str());
+                let told = told.filter(|t| !t.trim().is_empty());
+                told.unwrap_or(ended).to_string()
+            };
+            out.push(Event::Done(failed.then(why)));
         }
         _ => {}
     }
@@ -2159,18 +2333,25 @@ fn content(message: &Value) -> &[Value] {
         .unwrap_or(&[])
 }
 
-/// A line about a tool's input: the script for `run_script`, otherwise the
-/// arguments as they were given.
+/// A line about a tool's input: the script for `run_script`, or its lines
+/// put right, otherwise the arguments by name.
 pub(crate) fn tool_detail(name: &str, input: &Value) -> String {
+    let shown = |value: &Value| match value.as_str() {
+        Some(text) => text.to_string(),
+        None => value.to_string(),
+    };
     if name == "run_script" {
-        if let Some(script) = input.get("script").and_then(Value::as_str) {
+        if let Some(script) = input["script"].as_str() {
             return script.trim().to_string();
         }
+        if let Some(lines) = input["fix"].as_array() {
+            let line = |l: &Value| format!("{}: {}", shown(&l["line"]), shown(&l["text"]));
+            return lines.iter().map(line).collect::<Vec<_>>().join("\n");
+        }
     }
-    match input.as_object() {
-        Some(fields) if !fields.is_empty() => input.to_string(),
-        _ => String::new(),
-    }
+    let given = input.as_object().into_iter().flatten();
+    let given = given.map(|(key, value)| format!("{key}={}", shown(value)));
+    given.collect::<Vec<_>>().join(", ")
 }
 
 /// A tool result's text, whether it came as a string or as content blocks.
@@ -2385,7 +2566,7 @@ fn is_agy(tool: &Path) -> bool {
 /// and file tools stay behind their prompts, which a headless run refuses.
 fn write_agy_folder(dir: &Path, connector: &Path) -> std::io::Result<()> {
     let config = serde_json::json!({
-        "mcpServers": { "kreate": { "command": connector, "args": [] } },
+        "mcpServers": { "kreate": connector_entry(connector) },
     });
     std::fs::create_dir_all(dir.join(".agents"))?;
     std::fs::write(
@@ -2890,10 +3071,99 @@ mod tests {
         assert!(parse_line(r#"{"type":"stream_event"}"#).is_empty());
     }
 
+    /// Its words in pieces are not said again when they come whole, whatever
+    /// it says by the way between the two; its thoughts and the call it has
+    /// begun to write are told as they come.
+    #[test]
+    fn an_answer_in_pieces_is_said_once() {
+        let piece = |delta: Value| {
+            let event = serde_json::json!({ "type": "content_block_delta", "delta": delta });
+            serde_json::json!({ "type": "stream_event", "event": event }).to_string()
+        };
+        let thought = serde_json::json!({ "type": "thinking_delta", "thinking": "A cup." });
+        let words = serde_json::json!({ "type": "text_delta", "text": "Looking." });
+        let lines = [
+            r#"{"type":"system","subtype":"init","session_id":"abc"}"#.to_string(),
+            piece(thought),
+            piece(words),
+            r#"{"type":"system","subtype":"status","session_id":"abc"}"#.into(),
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Looking."}]}}"#
+                .into(),
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"mcp__kreate__run_script"}}}"#
+                .into(),
+        ];
+        let events: Vec<Event> = lines.iter().flat_map(|l| parse_line(l)).collect();
+        assert_eq!(
+            events,
+            [
+                Event::Session("abc".into()),
+                Event::Thinking("A cup.".into()),
+                Event::TextPart("Looking.".into()),
+                Event::Calling("run_script".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_session_that_is_gone_is_said_to_be() {
+        let end = parse_line(
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":null,"errors":["No conversation found with session ID: s-1"],"session_id":"s-1"}"#,
+        );
+        let why = "No conversation found with session ID: s-1".to_string();
+        assert_eq!(end.last(), Some(&Event::Done(Some(why))));
+    }
+
+    /// What a tool was given is a line a person can read.
+    #[test]
+    fn a_tools_input_is_told_by_name() {
+        let input = serde_json::json!({ "names": ["Cup", "Lid"], "camera": true, "view": "top" });
+        assert_eq!(
+            tool_detail("capture_viewport", &input),
+            r#"camera=true, names=["Cup","Lid"], view=top"#
+        );
+        let fix = serde_json::json!({ "fix": [
+            { "line": 3, "text": "kreate.ops.object.hide()" },
+            { "line": 7, "text": "" },
+        ]});
+        assert_eq!(
+            tool_detail("run_script", &fix),
+            "3: kreate.ops.object.hide()\n7: "
+        );
+        assert_eq!(tool_detail("get_scene", &serde_json::json!({})), "");
+    }
+
+    /// Of several windows open, the assistant's own program works on the one
+    /// it was asked in: its connector is told which.
+    #[test]
+    fn the_connector_is_told_whose_it_is() {
+        let connector = Path::new(r"C:\Kreate\kreate-mcp.exe");
+        let me = std::process::id().to_string();
+        let codex = codex_connector(connector);
+        assert_eq!(
+            codex[1],
+            r#"mcp_servers.kreate.command="C:\\Kreate\\kreate-mcp.exe""#
+        );
+        assert_eq!(
+            codex[3],
+            format!(r#"mcp_servers.kreate.env.KREATE_BRIDGE_PID="{me}""#)
+        );
+        let folder = std::env::temp_dir().join(format!("kreate-gemini-folder-{me}"));
+        write_gemini_folder(&folder, connector).unwrap();
+        let settings = std::fs::read_to_string(folder.join(".gemini/settings.json")).unwrap();
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        let kreate = &settings["mcpServers"]["kreate"];
+        assert_eq!(kreate["env"]["KREATE_BRIDGE_PID"], me);
+        assert_eq!(kreate["trust"], true);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     /// Each assistant's model is its own line; the default drops it, and the
     /// others' lines stay.
     #[test]
     fn the_models_picked_are_kept_one_line_each() {
+        assert!(GONE
+            .iter()
+            .all(|m| !Provider::ChatGpt.suggested_models().contains(m)));
         let text = with_saved_model("", "claude", Some("opus"));
         let text = with_saved_model(&text, "gemini", Some(" gemini-2.5-pro "));
         assert_eq!(saved_model_in(&text, "claude").as_deref(), Some("opus"));
@@ -2974,7 +3244,8 @@ mod tests {
         let mut chat = Chat::new(|| {});
         chat.set_provider(Provider::ChatGpt);
         chat.set_effort(0);
-        assert_eq!(chat.effort_names(), ["", "low", "medium", "high"]);
+        let efforts = ["", "low", "medium", "high", "xhigh", "max"];
+        assert_eq!(chat.effort_names(), efforts);
         assert_eq!((chat.effort(), chat.effort_index()), (None, 0));
         chat.set_effort(3);
         assert_eq!((chat.effort(), chat.effort_index()), (Some("high"), 3));

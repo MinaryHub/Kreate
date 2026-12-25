@@ -322,7 +322,14 @@ impl PickTarget {
             (cursor.1 - half).clamp(0, max_y.max(0)),
         );
 
-        let slot = &mut self.slots[self.next];
+        let failed = |i: &usize| self.slots[*i].state.load(Ordering::Acquire) == FAILED;
+        let Some(next) = (self.next..self.next + SLOTS)
+            .map(|i| i % SLOTS)
+            .find(|i| !failed(i))
+        else {
+            return;
+        };
+        let slot = &mut self.slots[next];
         // A slot still in flight cannot be written. Dropping this frame's capture
         // is correct: the next frame will try again, and the alternative is
         // waiting on the GPU inside frame construction.
@@ -359,7 +366,7 @@ impl PickTarget {
         );
         slot.state.store(IN_FLIGHT, Ordering::Release);
         self.requested += 1;
-        self.next = (self.next + 1) % SLOTS;
+        self.next = (next + 1) % SLOTS;
     }
 
     /// Starts the map for anything captured this frame.
@@ -390,27 +397,22 @@ impl PickTarget {
         let _ = device.poll(wgpu::PollType::Poll);
         let mut fresh = None;
         for slot in &self.slots {
-            match slot.state.load(Ordering::Acquire) {
-                READY => {
-                    let ids = decode(&slot.buffer.get_mapped_range(..));
-                    slot.buffer.unmap();
-                    slot.state.store(IDLE, Ordering::Release);
-                    self.received += 1;
-                    fresh = Some(PickRegion {
-                        centre: slot.centre,
-                        domain: slot.domain,
-                        ids,
-                    });
-                }
-                FAILED => {
-                    // A failed map leaves the slot unusable until it is released.
-                    // Dropping the frame's answer is the right outcome: picking
-                    // going quiet is recoverable, and a panic in frame
-                    // construction is not.
-                    slot.state.store(IDLE, Ordering::Release);
-                }
-                _ => {}
+            // A failed map leaves its slot out of use: wgpu takes the buffer
+            // for mapped, and panics when it is asked for once more. That is
+            // what a device which is gone does to every one of them, and
+            // picking goes quiet.
+            if slot.state.load(Ordering::Acquire) != READY {
+                continue;
             }
+            let ids = decode(&slot.buffer.get_mapped_range(..));
+            slot.buffer.unmap();
+            slot.state.store(IDLE, Ordering::Release);
+            self.received += 1;
+            fresh = Some(PickRegion {
+                centre: slot.centre,
+                domain: slot.domain,
+                ids,
+            });
         }
         // Newest wins, and only if something completed: a frame with no
         // completed map keeps answering from the previous region rather than
@@ -588,6 +590,28 @@ mod tests {
                 "row {y} decoded from the wrong offset"
             );
         }
+    }
+
+    /// Every map fails on a device that is gone, and wgpu panics at the next
+    /// one of a buffer whose last map failed.
+    #[test]
+    fn a_device_that_is_gone_leaves_picking_quiet() {
+        let opts = crate::GpuOptions::default();
+        let instance = crate::Gpu::create_instance(&opts);
+        let Ok(gpu) = pollster::block_on(crate::Gpu::new(instance, &opts, None)) else {
+            return;
+        };
+        let mut pick = PickTarget::new(&gpu.device, 64, 64);
+        gpu.device.destroy();
+        for _ in 0..3 * SLOTS {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            pick.capture(&mut encoder, (10, 10), PickDomain::Object);
+            gpu.queue.submit([encoder.finish()]);
+            pick.after_submit();
+            pick.poll(&gpu.device);
+        }
+        assert!(pick.latest().is_none());
+        assert_eq!(pick.stats(), (SLOTS as u64, 0), "asked once each");
     }
 
     #[test]

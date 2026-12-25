@@ -177,6 +177,7 @@ pub struct SetJointParams {
     pub joint: String,
     /// Radians for a joint that turns, metres for one that slides. Held to
     /// the joint's limits.
+    #[param(unit = "measure")]
     pub position: f64,
     /// Which of its ways of moving, for a joint that has more than one: a
     /// cylindrical joint's turn (0) or slide (1), a planar one's X, Y and
@@ -517,7 +518,7 @@ fn join_at(
 
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct AssemblyJointParams {
-    /// The part that moves, by its uid.
+    /// The part that moves, by its name or its uid.
     pub uid: String,
     /// Where on it the joint is — a face's middle, a hole's centre — and
     /// which way that faces, in the world.
@@ -528,7 +529,7 @@ pub struct AssemblyJointParams {
     #[param(unit = "length")]
     pub to: [f64; 3],
     pub to_normal: [f64; 3],
-    /// The part it is joined to, by its uid; empty for the world — the
+    /// The part it is joined to, by its name or its uid; empty for the world — the
     /// part is then grounded through the joint.
     pub target: String,
     /// Rigid holds it; revolute turns it about the axis; slider slides it
@@ -555,7 +556,9 @@ pub struct AssemblyJointParams {
     pub angle: f64,
     /// The first way it moves held between these: radians for a turn,
     /// metres for a slide; equal for none.
+    #[param(unit = "measure")]
     pub lower: f64,
+    #[param(unit = "measure")]
     pub upper: f64,
 }
 
@@ -603,14 +606,15 @@ impl Operator for AssemblyJoint {
         use kreate_math::{DAffine3, DQuat, DTransform, DVec3};
         use kreate_scene::robot::JointKind;
         let d = doc.document();
-        let by_uid = |text: &str| {
-            text.trim()
-                .parse::<u64>()
-                .ok()
-                .and_then(|raw| d.object_by_uid(kreate_scene::Uid::from_raw(raw)))
+        if params.uid.trim().is_empty() {
+            return Err(OpError::Failed("no part named".into()));
+        }
+        let part = super::object_asked(d, &params.uid)?;
+        let base = match params.target.trim() {
+            "" => None,
+            target => Some(super::object_asked(d, target)?),
         };
-        let part = by_uid(&params.uid).ok_or_else(|| OpError::Failed("no such part".into()))?;
-        let base = by_uid(&params.target).filter(|b| *b != part);
+        let base = base.filter(|b| *b != part);
         if base.is_some_and(|b| d.is_ancestor(part, b)) {
             return Err(OpError::Failed(
                 "the other part already moves with this one; join them the other way".into(),
@@ -898,6 +902,7 @@ pub struct MotionLinkParams {
     /// off.
     pub ratio: f64,
     /// Where the follower is when the driver is at nought.
+    #[param(unit = "measure")]
     pub offset: f64,
 }
 

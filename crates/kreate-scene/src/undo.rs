@@ -95,25 +95,22 @@ pub enum UndoPayload {
 }
 
 impl UndoPayload {
-    /// Approximate bytes held, for the undo memory budget.
+    /// Approximate bytes this record keeps alive, for the undo memory budget:
+    /// beside `after`, what came of the document it was taken of. See
+    /// [`Document::bytes_beside`].
     ///
     /// Tracked because memory regressions in this domain are silent right up
     /// until they are fatal: "millions of elements" plus snapshot undo is how a
     /// process reaches 16 GB and starts thrashing.
-    pub fn bytes(&self) -> usize {
+    pub fn bytes_beside(&self, after: &Document) -> usize {
         match self {
-            // While a snapshot's arrays are still shared with the live document
-            // it holds only the document's structure; as soon as a later edit
-            // replaces an array, `uniquely_held_bytes` charges the private copy
-            // that this snapshot alone now keeps alive.
-            UndoPayload::Snapshot(d) => d.uniquely_held_bytes(),
+            UndoPayload::Snapshot(was) => was.bytes_beside(after),
             UndoPayload::PositionDelta {
                 indices, values, ..
             } => indices.len() * 4 + values.len() * 12,
             // Only the tiles this record *uniquely* holds. A tile whose handle
             // the image still has is shared, and charging it to both would make
-            // the budget say a painting session uses twice what it does — which
-            // is the same argument `Snapshot` above makes about a mesh's arrays.
+            // the budget say a painting session uses twice what it does.
             UndoPayload::ImageTileDelta { tiles, was, .. } => {
                 let held: usize = was
                     .iter()
@@ -123,8 +120,16 @@ impl UndoPayload {
                     .sum();
                 held + tiles.len() * std::mem::size_of::<(u32, u32)>()
             }
-            UndoPayload::Multi(parts) => parts.iter().map(UndoPayload::bytes).sum(),
+            UndoPayload::Multi(parts) => parts.iter().map(|part| part.bytes_beside(after)).sum(),
             UndoPayload::Nothing => 0,
+        }
+    }
+
+    /// The whole document as it was, where that is what is recorded.
+    pub fn snapshot(&self) -> Option<&Document> {
+        match self {
+            UndoPayload::Snapshot(was) => Some(was),
+            _ => None,
         }
     }
 
@@ -501,11 +506,8 @@ mod tests {
             other => panic!("expected a delta, got {other:?}"),
         }
         // 3 vertices, not 25.
-        assert!(
-            payload.bytes() < 100,
-            "delta held {} bytes",
-            payload.bytes()
-        );
+        let held = payload.bytes_beside(&doc);
+        assert!(held < 100, "delta held {held} bytes");
     }
 
     #[test]
@@ -667,7 +669,7 @@ mod tests {
         let edit = DocMut::new(&mut doc);
         let payload = edit.finish();
         assert!(payload.is_nothing());
-        assert_eq!(payload.bytes(), 0);
+        assert_eq!(payload.bytes_beside(&doc), 0);
     }
 
     #[test]
@@ -735,9 +737,9 @@ mod tests {
         let delta = edit.finish();
 
         assert!(
-            delta.bytes() < 1_000,
+            delta.bytes_beside(&doc) < 1_000,
             "a four-vertex edit held {} bytes",
-            delta.bytes()
+            delta.bytes_beside(&doc)
         );
     }
 
@@ -755,9 +757,9 @@ mod tests {
         // The old positions array (~40,401 * 12 B ≈ 484 KB) is now uniquely
         // owned by `snap`, while topology arrays remain shared with `doc`.
         assert!(
-            snap.bytes() >= verts * 12,
+            snap.bytes_beside(&doc) >= verts * 12,
             "snapshot under-reported private mesh bytes: {}",
-            snap.bytes()
+            snap.bytes_beside(&doc)
         );
     }
 }

@@ -22,7 +22,7 @@
 use std::fmt::Write as _;
 
 use ahash::AHashMap;
-use glam::{Vec2, Vec3};
+use glam::{Affine2, Vec2, Vec3};
 use kreate_math::AxisConvention;
 use kreate_mesh::attribute::names;
 use kreate_mesh::MeshData;
@@ -336,18 +336,18 @@ pub fn parse_obj_beside(
     source.notes.append(&mut pictures.notes);
 
     let mut scene = ImportScene::new(source);
-    scene.materials = materials
-        .into_iter()
-        .map(|name| {
-            library
-                .get(&name)
-                .cloned()
-                .unwrap_or_else(|| crate::ir::ImportMaterial {
-                    name,
-                    ..Default::default()
-                })
-        })
-        .collect();
+    let mut lies = Vec::with_capacity(materials.len());
+    for name in materials {
+        let (material, lie) = library.get(&name).cloned().unwrap_or_else(|| {
+            let plain = crate::ir::ImportMaterial {
+                name,
+                ..Default::default()
+            };
+            (plain, Affine2::IDENTITY)
+        });
+        scene.materials.push(material);
+        lies.push(lie);
+    }
     scene.images = pictures.images;
     for g in groups {
         if g.faces.is_empty() {
@@ -357,6 +357,8 @@ pub fn parse_obj_beside(
             .meshes
             .push(build_mesh(g, &positions, &uvs, &normals, &colors));
     }
+    scene.lay_pictures(&lies);
+    scene.cut_out_cards();
     Ok(scene)
 }
 
@@ -593,35 +595,42 @@ pub fn write_obj_package(
         .map(|m| (*m, unique(&materials[*m].name)))
         .collect();
 
-    // Each picture they use, once.
+    // Each picture they use, once: the ones there are, and after them the
+    // roughness and the metal of each that packs the two.
+    let wearing = || worn.iter().map(|m| &materials[*m]);
+    let (amounts, greys) = crate::image_import::rough_and_metal(wearing(), images);
+    let images: Vec<&crate::ir::ImportImage> = images.iter().chain(&greys).collect();
+    let used: Vec<usize> = wearing()
+        .zip(&amounts)
+        .flat_map(|(m, [rough, metal])| {
+            let its = [m.base_color_texture, m.emissive_texture, m.normal_texture];
+            its.into_iter().chain([rough.1, metal.1])
+        })
+        .flatten()
+        .collect();
+    let mut pngs = crate::image_import::pngs_of(&images, used.iter().copied());
     let mut paths: Vec<Option<String>> = vec![None; images.len()];
-    for m in &worn {
-        let m = &materials[*m];
-        for i in [m.base_color_texture, m.emissive_texture, m.normal_texture]
-            .into_iter()
-            .flatten()
-        {
-            let Some(image) = images.get(i).filter(|_| paths[i].is_none()) else {
-                continue;
-            };
-            let Some(png) = png_of(image) else { continue };
-            let file: String = unique(&image.name)
-                .chars()
-                .map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
-                .collect();
-            let path = format!("{stem}_textures/{file}.png");
-            package.files.push((path.clone(), png));
-            paths[i] = Some(path);
-        }
+    for i in used {
+        let Some(png) = pngs.get_mut(i).and_then(Option::take) else {
+            continue;
+        };
+        let file: String = unique(&images[i].name)
+            .chars()
+            .map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c })
+            .collect();
+        let path = format!("{stem}_textures/{file}.png");
+        package.files.push((path.clone(), png));
+        paths[i] = Some(path);
     }
     let _ = writeln!(package.text, "# Written by Kreate");
     if !worn.is_empty() {
         let mut mtl = String::from("# Written by Kreate\n");
-        for m in &worn {
+        for (m, amounts) in worn.iter().zip(&amounts) {
             crate::mtl::write(
                 &mut mtl,
                 &material_names[m],
                 &materials[*m],
+                *amounts,
                 &paths,
                 &mut package.notes,
             );
@@ -652,14 +661,6 @@ pub fn write_obj_package(
         material_names.get(&material).cloned()
     });
     package
-}
-
-fn png_of(image: &crate::ir::ImportImage) -> Option<Vec<u8>> {
-    let rgba = image::RgbaImage::from_raw(image.width, image.height, image.pixels.clone())?;
-    let mut png = Vec::new();
-    rgba.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .ok()?;
-    Some(png)
 }
 
 /// Every mesh, one after another, each face's material named by
@@ -1181,6 +1182,99 @@ f 1 2 3
         assert_eq!(image.pixels, [200, 100, 50, 255, 10, 20, 30, 0]);
     }
 
+    fn png(pixels: &[[u8; 4]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::RgbaImage::from_raw(pixels.len() as u32, 1, pixels.concat())
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn roughness_and_metal_have_a_picture_each() {
+        let cube = kreate_mesh::primitives::cube(1.0);
+        let packed = crate::ir::ImportImage {
+            name: "steel".into(),
+            width: 2,
+            height: 1,
+            pixels: vec![0, 200, 255, 255, 0, 100, 0, 255],
+        };
+        let material = crate::ir::ImportMaterial {
+            name: "Steel".into(),
+            roughness: 0.5,
+            metallic: 1.0,
+            metallic_roughness_texture: Some(0),
+            ..Default::default()
+        };
+        let part = ObjPart {
+            name: "Bar".into(),
+            mesh: &cube,
+            world: glam::DAffine3::IDENTITY,
+            slots: vec![Some(0)],
+        };
+        let package = write_obj_package(&[part], &[material], &[packed], "bar", identity_opts());
+        assert!(package.notes.is_empty(), "{:?}", package.notes);
+        let files: std::collections::HashMap<String, Vec<u8>> = package.files.into_iter().collect();
+        let mtl = String::from_utf8(files["bar.mtl"].clone()).unwrap();
+        assert!(
+            mtl.contains("map_Pr bar_textures/steel_roughness.png"),
+            "{mtl}"
+        );
+        assert!(mtl.contains("map_Pm bar_textures/steel_metal.png"), "{mtl}");
+        let read = parse_obj_beside(&package.text, identity_opts(), &Default::default(), &|n| {
+            files.get(n).cloned()
+        })
+        .unwrap();
+        let m = &read.materials[0];
+        assert_eq!((m.roughness, m.metallic), (1.0, 1.0));
+        let both = &read.images[m.metallic_roughness_texture.expect("both")];
+        assert_eq!(both.pixels, [255, 100, 255, 255, 255, 50, 0, 255]);
+    }
+
+    #[test]
+    fn a_library_s_pictures_lie_and_are_cut_as_it_means_them() {
+        // Three by two times over the square, and a leaf on a card whose
+        // shape is only in its picture's opacity.
+        let library = "newmtl Tiles\nmap_Kd -s 3 2 1 -o 0.5 0 0 tiles.png\nKe 0 0 0\n\
+                       newmtl Leaf\nmap_Kd leaf.png\nmap_Ke -s 9 9 9 glow.png\n";
+        let square = |name: &str| format!("usemtl {name}\nf 1/1 2/2 3/3 4/4\n");
+        let text = format!(
+            "mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n{}{}",
+            square("Tiles"),
+            square("Leaf")
+        );
+        let (solid, clear) = ([9, 8, 7, 255], [0, 0, 0, 0]);
+        let read = parse_obj_beside(&text, identity_opts(), &Default::default(), &|n| match n {
+            "m.mtl" => Some(library.into()),
+            "tiles.png" => Some(png(&[solid, solid])),
+            "leaf.png" => Some(png(&[solid, clear])),
+            "glow.png" => Some(png(&[[255; 4]])),
+            _ => None,
+        })
+        .unwrap();
+        let uvs = read.meshes[0].corner_uvs.as_ref().unwrap();
+        assert_eq!(uvs[0], Vec2::new(0.5, 0.0));
+        assert_eq!(uvs[2], Vec2::new(3.5, 2.0));
+        assert_eq!(uvs[6], Vec2::ONE, "the leaf's own");
+        let find = |name: &str| read.materials.iter().find(|m| m.name == name).unwrap();
+        assert_eq!(find("Tiles").alpha_clip, None);
+        assert_eq!(find("Leaf").alpha_clip, Some(0.5));
+        // A glow that lies another way than the leaf would light the wrong
+        // places: left out, and said.
+        assert_eq!(find("Leaf").emissive_texture, None);
+        assert_eq!(find("Leaf").emissive, Vec3::ZERO);
+        let said = |n: &LossyNote| {
+            matches!(n, LossyNote::Unsupported { what }
+            if what.contains("emission map lies"))
+        };
+        assert!(
+            read.source.notes.iter().any(said),
+            "{:?}",
+            read.source.notes
+        );
+    }
+
     /// A library as another program writes it.
     const LIBRARY: &str = "\
 newmtl Steel #2
@@ -1196,14 +1290,6 @@ map_Bump -bm 0.3 bumps.png
 
     #[test]
     fn a_library_of_another_program_is_read() {
-        let png = |pixels: &[[u8; 4]]| {
-            let mut out = Vec::new();
-            image::RgbaImage::from_raw(pixels.len() as u32, 1, pixels.concat())
-                .unwrap()
-                .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-                .unwrap();
-            out
-        };
         let text = "mtllib my parts.mtl\nv 0 0 0\nv 1 0 0\nv 1 1 0\nusemtl Steel #2\nf 1 2 3\nusemtl Leaf\nf 3 2 1\n";
         let read = parse_obj_beside(text, identity_opts(), &Default::default(), &|n| match n {
             "my parts.mtl" => Some(LIBRARY.into()),

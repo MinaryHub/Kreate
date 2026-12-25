@@ -78,11 +78,22 @@ pub fn prune(dir: &Path, today: i64, keep: u64) -> Vec<PathBuf> {
 /// Starts logging to the console and to today's file. The file is best
 /// effort: without a settings folder the console still has it all.
 pub fn init() {
+    init_with("kreate=info,kreate_render=info");
+}
+
+/// The same for a run without a window, whose console is for what it was
+/// asked to say: only warnings go there. `RUST_LOG` has the last word in
+/// both.
+pub fn init_quiet() {
+    init_with("kreate=warn,kreate_render=warn");
+}
+
+fn init_with(console: &str) {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::Layer;
     let console_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "kreate=info,kreate_render=info".into());
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(console));
     let console = tracing_subscriber::fmt::layer().with_filter(console_filter);
     let file = log_dir().and_then(|dir| {
         std::fs::create_dir_all(&dir).ok()?;

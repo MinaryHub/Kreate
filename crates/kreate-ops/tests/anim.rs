@@ -71,6 +71,73 @@ fn two_keys_move_an_object_between_them() {
     assert_eq!(doc.playback.frame, 6.0);
 }
 
+/// How far it turned about `about` from one whole frame to the next, all the
+/// way from `first` to `last`; and the furthest it went back in one of them.
+fn turned_about(
+    doc: &mut Document,
+    id: kreate_scene::ObjectId,
+    about: DVec3,
+    (first, last): (i32, i32),
+) -> (f64, f64) {
+    let (mut on, mut back) = (0.0, 0.0f64);
+    doc.animate(first as f64);
+    let mut before = doc.object(id).unwrap().transform.rotation;
+    for frame in first + 1..=last {
+        doc.animate(frame as f64);
+        let now = doc.object(id).unwrap().transform.rotation;
+        let mut step = now * before.inverse();
+        if step.w < 0.0 {
+            step = -step;
+        }
+        let step = step.to_scaled_axis().dot(about);
+        on += step;
+        back = back.max(-step);
+        before = now;
+    }
+    (on, back)
+}
+
+#[test]
+fn a_wheel_keyed_a_third_of_a_turn_at_a_time_rolls_on() {
+    for (name, about) in [("x", DVec3::X), ("y", DVec3::Y), ("z", DVec3::Z)] {
+        let (registry, mut history, mut doc, ctx) = wired();
+        let id = a_selected_empty(&mut doc);
+        key(&registry, &mut history, &mut doc, &ctx, 0.0);
+        for frame in [10.0, 20.0, 30.0] {
+            let line = format!("object.rotate(angle=120deg, axis=\"{name}\")");
+            let ran = history.run_script(&registry, &mut doc, None, &ctx, &line);
+            assert!(ran[0].result.is_ok(), "{ran:?}");
+            key(&registry, &mut history, &mut doc, &ctx, frame);
+        }
+        let (on, back) = turned_about(&mut doc, id, about, (0, 30));
+        assert!(
+            (on - std::f64::consts::TAU).abs() < 1e-6 && back < 1e-6,
+            "about {name} it went {on} on, and {back} back"
+        );
+    }
+}
+
+#[test]
+fn a_whole_turn_typed_is_a_whole_turn_keyed() {
+    for (axis, about) in [DVec3::X, DVec3::Y, DVec3::Z].into_iter().enumerate() {
+        let (registry, mut history, mut doc, ctx) = wired();
+        let id = a_selected_empty(&mut doc);
+        key(&registry, &mut history, &mut doc, &ctx, 0.0);
+        let mut turn = [0, 0, 0];
+        turn[axis] = 720;
+        let [x, y, z] = turn;
+        let line = format!("object.set_transform(rotation=({x}deg, {y}deg, {z}deg))");
+        let ran = history.run_script(&registry, &mut doc, None, &ctx, &line);
+        assert!(ran[0].result.is_ok(), "{ran:?}");
+        key(&registry, &mut history, &mut doc, &ctx, 40.0);
+        let (on, back) = turned_about(&mut doc, id, about, (0, 40));
+        assert!(
+            (on - 2.0 * std::f64::consts::TAU).abs() < 1e-6 && back < 1e-6,
+            "about axis {axis} it went {on} on, and {back} back"
+        );
+    }
+}
+
 #[test]
 fn undoing_the_first_key_takes_the_action_away_too() {
     let (registry, mut history, mut doc, ctx) = wired();
@@ -757,4 +824,156 @@ fn the_object_tab_diamond_keys_one_property_of_the_object() {
         )
         .expect("ran");
     assert!(doc.action(action).unwrap().curves.is_empty());
+}
+
+// --- anim.keys_set: all the keys of one property, in one line ----------------
+
+/// Runs `lines` on a scene of its own, one after another, and gives it back
+/// with what the last one said when it failed.
+fn after(lines: &str) -> (Document, Option<String>) {
+    let (registry, mut history, mut doc, ctx) = wired();
+    let done = history.run_script(&registry, &mut doc, None, &ctx, lines);
+    let failed = done
+        .iter()
+        .find_map(|line| line.result.as_ref().err().map(|e| e.to_string()));
+    (doc, failed)
+}
+
+fn named(doc: &Document, name: &str) -> kreate_scene::ObjectId {
+    doc.objects().find(|(_, o)| o.name == name).expect(name).0
+}
+
+#[test]
+fn a_property_is_keyed_whole_or_by_one_of_its_numbers() {
+    let (mut doc, failed) = after(
+        "object.add_primitive(shape=\"cube\")\n\
+         object.rename(name=\"Ball\")\n\
+         anim.keys_set(target=\"Ball/location\", frames=[0, 10], \
+             values=[0, 0, 0, 1, 2, 3], interpolation=\"linear\")\n\
+         anim.keys_set(target=\"Ball/location/z\", frames=[0, 5, 10], values=[1, 0, 1], \
+             interpolation=\"constant\", extrapolation=\"cyclic\")\n\
+         anim.keys_set(target=\"Ball/rotation/y\", frames=[0, 40], values=[0, 720deg], \
+             interpolation=\"linear\", extrapolation=\"linear\")\n",
+    );
+    assert_eq!(failed, None);
+    let ball = named(&doc, "Ball");
+    doc.animate(5.0);
+    let at = doc.object(ball).unwrap().transform.translation;
+    // X and Y by the first line; Z by the second, which put all of its keys
+    // in the place of the first one's.
+    assert!((at - DVec3::new(0.5, 1.0, 0.0)).length() < 1e-9, "{at}");
+    doc.animate(12.0);
+    let z = doc.object(ball).unwrap().transform.translation.z;
+    assert_eq!(z, 1.0, "it did not begin again after its last key");
+    let (on, back) = turned_about(&mut doc, ball, DVec3::Y, (0, 60));
+    assert!((on - 3.0 * std::f64::consts::TAU).abs() < 1e-6 && back < 1e-9);
+}
+
+#[test]
+fn keys_that_are_there_stay_when_they_are_to() {
+    let (doc, failed) = after(
+        "object.add_primitive(shape=\"cube\")\n\
+         object.rename(name=\"Ball\")\n\
+         anim.keys_set(target=\"Ball/scale/x\", frames=[0, 10, 20], values=[1, 2, 3], \
+             extrapolation=\"cyclic\")\n\
+         anim.keys_set(target=\"Ball/scale/x\", frames=[10, 30], values=[5, 6], keep=True)\n",
+    );
+    assert_eq!(failed, None);
+    let action = doc.object(named(&doc, "Ball")).unwrap().action.unwrap();
+    let curve = &doc.action(action).unwrap().curves[0];
+    let keys: Vec<(f64, f64)> = curve.keys.iter().map(|k| (k.frame, k.value)).collect();
+    assert_eq!(keys, [(0.0, 1.0), (10.0, 5.0), (20.0, 3.0), (30.0, 6.0)]);
+    assert_eq!(
+        curve.extrapolation,
+        kreate_scene::animation::Extrapolation::Cyclic,
+        "adding keys took away how the curve goes on"
+    );
+}
+
+#[test]
+fn a_light_a_material_a_shape_and_a_bone_are_keyed_the_same_way() {
+    let (mut doc, failed) = after(
+        "object.add_primitive(shape=\"cube\")\n\
+         object.rename(name=\"Face\")\n\
+         object.shape_key_add(name=\"Basis\")\n\
+         object.shape_key_add(name=\"Smile\")\n\
+         anim.keys_set(target=\"Face/shape:Smile\", frames=[0, 10], values=[0, 1])\n\
+         material.new(name=\"Oak\")\n\
+         material.link(uid=\"Oak\")\n\
+         anim.keys_set(target=\"Oak/base_color\", frames=[0, 10], values=[0, 0, 0, 1, 0.5, 0])\n\
+         anim.keys_set(target=\"Face/roughness\", frames=[0, 10], values=[0.25, 0.75])\n\
+         object.add_light(kind=\"point\")\n\
+         object.rename(name=\"Lamp\")\n\
+         anim.keys_set(target=\"Lamp/intensity\", frames=[0, 10], values=[0, 80])\n\
+         object.add_armature(bone=\"Arm\")\n\
+         object.rename(name=\"Rig\")\n\
+         anim.keys_set(target=\"Rig/Arm/rotation\", frames=[0, 10, 20], \
+             values=[0, 0, 0, 90deg, 0, 0, 180deg, 0, 0])\n\
+         anim.keys_set(target=\"Rig/Arm/location/y\", frames=[0], values=[0.5])\n",
+    );
+    assert_eq!(failed, None);
+    doc.animate(10.0);
+    let face = doc.object(named(&doc, "Face")).unwrap();
+    assert_eq!(face.shape_keys.last().unwrap().value, 1.0);
+    let oak = doc.materials().find(|(_, m)| m.name == "Oak").unwrap().1;
+    // A swatch, as every colour of a line is: half as bright to the eye is a
+    // fifth of the light.
+    assert!(
+        (oak.base_color.g - 0.214).abs() < 1e-3,
+        "{:?}",
+        oak.base_color
+    );
+    assert!((oak.roughness - 0.75).abs() < 1e-6);
+    let lamp = doc
+        .lights()
+        .find(|(_, l)| l.name.contains("oint"))
+        .or(doc.lights().next());
+    assert_eq!(lamp.unwrap().1.intensity, 80.0);
+    let rig = doc.object(named(&doc, "Rig")).unwrap();
+    let arm = rig.pose.transform("Arm");
+    let quarter = kreate_math::DQuat::from_rotation_x(std::f64::consts::FRAC_PI_2);
+    assert!(arm.rotation.dot(quarter).abs() > 1.0 - 1e-12);
+    assert_eq!(arm.translation.y, 0.5);
+}
+
+#[test]
+fn a_line_of_keys_that_cannot_be_says_why_and_leaves_nothing() {
+    let scene = "object.add_primitive(shape=\"cube\")\nobject.rename(name=\"Ball\")\n";
+    for (line, why) in [
+        (
+            "target=\"Ball/location/z\", frames=[0, 10], values=[1]",
+            "wants 2 numbers",
+        ),
+        (
+            "target=\"Ball/location\", frames=[0, 10], values=[1, 2]",
+            "wants 6 numbers",
+        ),
+        ("target=\"Bal/location/z\", frames=[0], values=[1]", "Ball"),
+        (
+            "target=\"Ball/postion/z\", frames=[0], values=[1]",
+            "location, rotation",
+        ),
+        (
+            "target=\"Ball/location/w\", frames=[0], values=[1]",
+            "x, y and z",
+        ),
+        (
+            "target=\"Ball\", frames=[0], values=[1]",
+            "`target` says what",
+        ),
+        (
+            "target=\"Ball/location/z\", frames=[4, 4], values=[1, 2]",
+            "there twice",
+        ),
+        ("target=\"Ball/location/z\"", "`frames` says when"),
+        (
+            "target=\"Ball/roughness\", frames=[0], values=[1]",
+            "no material yet",
+        ),
+    ] {
+        let (doc, failed) = after(&format!("{scene}anim.keys_set({line})\n"));
+        let failed = failed.unwrap_or_default();
+        assert!(failed.contains(why), "{line}: {failed:?}, and no {why:?}");
+        assert_eq!(doc.action_count(), 0, "{line} left an action behind");
+    }
 }

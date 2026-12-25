@@ -64,8 +64,10 @@ use crate::ir::{
     ImportLight, ImportLightKind, ImportMaterial, ImportMesh, ImportNode, ImportNodeData,
     ImportScene, ImportTransform, LossyNote, SourceMetadata, UvOrigin,
 };
-use glam::{Vec2, Vec3};
+use glam::{Affine2, Vec2, Vec3};
 use kreate_math::AxisConvention;
+use std::borrow::Cow;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug)]
 pub struct GltfOptions {
@@ -99,6 +101,8 @@ pub enum GltfError {
     NoPositions { mesh: String, primitive: usize },
     #[error("the file names {0:?}, which is not a file beside it")]
     Outside(String),
+    #[error("the file is written with {0}, which Kreate does not read: export it again without")]
+    Needs(String),
     /// The glTF library gave up on the file instead of refusing it: its
     /// validation indexes an accessor a primitive names before checking the
     /// index is one the file has, and a file that is wrong there would
@@ -139,10 +143,35 @@ fn guarded<T>(read: impl FnOnce() -> Result<T, GltfError>) -> Result<T, GltfErro
 /// cannot do — [`parse_gltf_file`] does. `import_slice` handles embedded base64
 /// buffers and `.glb`.
 pub fn parse_gltf(bytes: &[u8], options: &GltfOptions) -> Result<ImportScene, GltfError> {
-    guarded(|| {
-        let (document, buffers, images) = gltf::import_slice(bytes)?;
-        from_imported(document, buffers, images, options)
-    })
+    guarded(|| read(parsed(bytes)?, None, options))
+}
+
+/// A file's description of itself. Where it cannot be read, because of what
+/// the file says nobody can read it without, if it does.
+fn parsed(bytes: &[u8]) -> Result<gltf::Gltf, GltfError> {
+    gltf::Gltf::from_slice(bytes)
+        .map_err(|e| needs(bytes).map_or(GltfError::Parse(e), GltfError::Needs))
+}
+
+fn needs(bytes: &[u8]) -> Option<String> {
+    let packed = gltf::binary::Glb::from_slice(bytes).ok();
+    let json = packed.as_ref().map_or(bytes, |g| g.json.as_ref());
+    let root: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let needed = root.get("extensionsRequired")?.as_array()?;
+    let known = [
+        ("KHR_draco_mesh_compression", "Draco compression"),
+        ("EXT_meshopt_compression", "meshopt compression"),
+        ("KHR_mesh_quantization", "quantized meshes"),
+        ("KHR_texture_basisu", "KTX2 pictures"),
+        ("EXT_texture_webp", "WebP pictures"),
+        ("EXT_texture_avif", "AVIF pictures"),
+    ];
+    let named = known
+        .iter()
+        .filter(|(name, _)| needed.iter().any(|n| n.as_str() == Some(name)))
+        .map(|(_, said)| *said);
+    let named: Vec<&str> = named.collect();
+    (!named.is_empty()).then(|| named.join(" and "))
 }
 
 /// Reads a `.gltf` or `.glb` from disk, with the buffers and images it names
@@ -152,52 +181,85 @@ pub fn parse_gltf(bytes: &[u8], options: &GltfOptions) -> Result<ImportScene, Gl
 /// from somebody else could name `../../.ssh/id_rsa` or an absolute path;
 /// read as an image, that would put a private file into a document somebody
 /// might share. So every reference is checked before anything is read: an
-/// embedded `data:` URI, or a relative path that does not climb out.
-pub fn parse_gltf_file(
-    path: &std::path::Path,
-    options: &GltfOptions,
-) -> Result<ImportScene, GltfError> {
-    let bytes = std::fs::read(path).map_err(|e| GltfError::Parse(gltf::Error::Io(e)))?;
-    let parsed = guarded(|| Ok(gltf::Gltf::from_slice(&bytes)?))?;
-    let uris = parsed
-        .buffers()
-        .filter_map(|b| match b.source() {
-            gltf::buffer::Source::Uri(u) => Some(u.to_string()),
-            gltf::buffer::Source::Bin => None,
-        })
-        .chain(parsed.images().filter_map(|i| match i.source() {
-            gltf::image::Source::Uri { uri, .. } => Some(uri.to_string()),
-            gltf::image::Source::View { .. } => None,
-        }));
-    for uri in uris {
-        if !beside(&uri) {
-            return Err(GltfError::Outside(uri));
+/// embedded `data:` URI, or a relative path that does not climb out. A
+/// buffer elsewhere is refused with the file; a picture elsewhere is looked
+/// for beside it by its name alone, and is otherwise a note.
+pub fn parse_gltf_file(path: &Path, options: &GltfOptions) -> Result<ImportScene, GltfError> {
+    let file = {
+        let bytes = std::fs::read(path).map_err(|e| GltfError::Parse(gltf::Error::Io(e)))?;
+        guarded(|| parsed(&bytes))?
+    };
+    for buffer in file.buffers() {
+        if let gltf::buffer::Source::Uri(uri) = buffer.source() {
+            if !beside(uri) {
+                return Err(GltfError::Outside(uri.to_string()));
+            }
         }
     }
-    guarded(|| {
-        let (document, buffers, images) = gltf::import(path)?;
-        from_imported(document, buffers, images, options)
-    })
+    let folder = path.parent().unwrap_or(Path::new("."));
+    guarded(|| read(file, Some(folder), options))
+}
+
+/// A whole file, the parts it names read from `folder`.
+fn read(
+    file: gltf::Gltf,
+    folder: Option<&Path>,
+    options: &GltfOptions,
+) -> Result<ImportScene, GltfError> {
+    let gltf::Gltf { document, blob } = file;
+    let buffers = gltf::import_buffers(&document, folder, blob)?;
+    from_imported(document, buffers, folder, options)
 }
 
 /// Whether a glTF reference stays with its file: embedded, or a relative
-/// path that does not climb out of the file's folder.
+/// path that does not climb out of the file's folder — neither as it is
+/// written nor as it is read, when `%2e` is a dot.
 fn beside(uri: &str) -> bool {
-    if uri.starts_with("data:") {
-        return true;
+    let stays = |path: &str| {
+        // A scheme (`file:`, `http:`), a drive letter, or a root.
+        !path.contains(':') && !path.starts_with(['/', '\\']) && !crate::scene_file::climbs(path)
+    };
+    uri.starts_with("data:") || (stays(uri) && stays(&crate::scene_file::percent_decode(uri)))
+}
+
+/// A picture's bytes: in a buffer, in the text itself, or in a file beside
+/// it. `None` where there are none to be had.
+fn packed<'a>(
+    image: &gltf::Image<'_>,
+    folder: Option<&Path>,
+    buffers: &'a [gltf::buffer::Data],
+) -> Option<Cow<'a, [u8]>> {
+    match image.source() {
+        gltf::image::Source::View { view, .. } => {
+            let end = view.offset().checked_add(view.length())?;
+            let buffer = buffers.get(view.buffer().index())?;
+            buffer.get(view.offset()..end).map(Cow::Borrowed)
+        }
+        gltf::image::Source::Uri { uri, .. } => {
+            if let Some((what, text)) = uri.strip_prefix("data:").and_then(|u| u.split_once(',')) {
+                let is_base64 = what.ends_with(";base64");
+                return is_base64
+                    .then(|| crate::gltf_export::from_base64(text))?
+                    .map(Cow::Owned);
+            }
+            // As an address, and as it stands: not every program that writes
+            // one writes `%20`.
+            let read = |named: &str| {
+                let named = match beside(uri) {
+                    true => named,
+                    false => named.rsplit(['/', '\\', ':']).next()?,
+                };
+                crate::scene_file::read_beside(folder?, named).map(Cow::Owned)
+            };
+            read(&crate::scene_file::percent_decode(uri)).or_else(|| read(uri))
+        }
     }
-    // A scheme (`file:`, `http:`), a drive letter, or a root.
-    if uri.contains(':') || uri.starts_with('/') || uri.starts_with('\\') {
-        return false;
-    }
-    !uri.split(['/', '\\'])
-        .any(|part| part == ".." || part.eq_ignore_ascii_case("%2e%2e"))
 }
 
 fn from_imported(
     document: gltf::Document,
     buffers: Vec<gltf::buffer::Data>,
-    images: Vec<gltf::image::Data>,
+    folder: Option<&Path>,
     options: &GltfOptions,
 ) -> Result<ImportScene, GltfError> {
     let mut source = SourceMetadata::new("gltf");
@@ -220,34 +282,34 @@ fn from_imported(
     read_animations(&document, &buffers, &mut scene);
 
     // Every image, in the file's order, so a texture's `source` index is an
-    // index here too. Decoded already — `import_slice` unpacks embedded PNG and
-    // JPEG — and widened or narrowed to the one layout the document takes.
-    for (index, (data, image)) in images.iter().zip(document.images()).enumerate() {
-        let name = image
-            .name()
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("image{index}"));
-        let pixels = match rgba8(data) {
-            Some(pixels) => pixels,
-            None => {
-                // A float image as a material map: glTF's core has no such
-                // thing, so this is an extension's, and keeping its range
-                // would need a float path this reader does not have. Said,
-                // and left as an empty slot rather than a wrong texture.
-                scene.source.notes.push(LossyNote::Unsupported {
-                    what: format!("{name}: a {:?} image was not read", data.format),
-                });
-                Vec::new()
+    // index here too. One that is not there, or that nothing here can read,
+    // is an empty place and said: a chair without its wood is a chair.
+    let pictures = document
+        .images()
+        .enumerate()
+        .map(|(index, image)| {
+            let name = image.name().map(str::to_string);
+            let bytes = packed(&image, folder, &buffers).unwrap_or_default();
+            (name.unwrap_or_else(|| format!("image{index}")), bytes)
+        })
+        .collect::<Vec<_>>();
+    let names: Vec<String> = pictures.iter().map(|(name, _)| name.clone()).collect();
+    let unpacked = crate::image_import::unpack_all(pictures);
+    for (name, image) in names.into_iter().zip(unpacked) {
+        scene.images.push(image.unwrap_or_else(|| {
+            scene.source.notes.push(LossyNote::Unsupported {
+                what: format!("the picture {name} was not found or not read"),
+            });
+            ImportImage {
+                name,
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
             }
-        };
-        scene.images.push(ImportImage {
-            name,
-            width: if pixels.is_empty() { 0 } else { data.width },
-            height: if pixels.is_empty() { 0 } else { data.height },
-            pixels,
-        });
+        }));
     }
 
+    let mut lies: Vec<Lie> = Vec::new();
     for material in document.materials() {
         let pbr = material.pbr_metallic_roughness();
         // An older file's specular-glossiness material — Sketchfab's of a
@@ -260,51 +322,47 @@ fn from_imported(
             None => pbr.base_color_factor(),
         };
         let material_name = material.name().unwrap_or("material").to_string();
-        // Only the first coordinate set is read, so a texture that asks for
-        // another would land on the wrong coordinates. Kept — the image is
-        // right and the mapping is the approximation — and said.
-        let mut texture = |slot: &str, tex_coord: u32, source: usize| {
-            if tex_coord != 0 {
-                scene.source.notes.push(LossyNote::Unsupported {
-                    what: format!(
-                        "{material_name}: the {slot} map uses texture coordinates {tex_coord}; \
-                         only the first set is read"
-                    ),
-                });
-            }
-            Some(source)
-        };
-        let base_color_texture = match &gloss {
-            Some(g) => g
-                .diffuse_texture()
-                .and_then(|t| texture("diffuse", t.tex_coord(), t.texture().source().index())),
-            None => pbr
-                .base_color_texture()
-                .and_then(|t| texture("base colour", t.tex_coord(), t.texture().source().index())),
-        };
-        let metallic_roughness_texture = pbr.metallic_roughness_texture().and_then(|t| {
-            texture(
-                "metallic-roughness",
-                t.tex_coord(),
+        let info = |t: gltf::texture::Info<'_>| {
+            let placed = t.texture_transform();
+            let placed = placed.map(|p| (p.scale(), p.rotation(), p.offset(), p.tex_coord()));
+            (
+                Lie::new(t.tex_coord(), placed),
                 t.texture().source().index(),
             )
-        });
-        let emissive_texture = material
-            .emissive_texture()
-            .and_then(|t| texture("emission", t.tex_coord(), t.texture().source().index()));
-        let (occlusion_texture, occlusion_strength) = match material.occlusion_texture() {
-            Some(t) => (
-                texture("occlusion", t.tex_coord(), t.texture().source().index()),
-                t.strength(),
-            ),
-            None => (None, 1.0),
         };
-        let (normal_texture, normal_scale) = match material.normal_texture() {
-            Some(t) => (
-                texture("normal", t.tex_coord(), t.texture().source().index()),
-                t.scale(),
-            ),
-            None => (None, 1.0),
+        let colour = match &gloss {
+            Some(g) => g.diffuse_texture(),
+            None => pbr.base_color_texture(),
+        }
+        .map(info);
+        let metal_rough = pbr.metallic_roughness_texture().map(info);
+        let glow = material.emissive_texture().map(info);
+        let bumps = material.normal_texture();
+        let normal_scale = bumps.as_ref().map_or(1.0, |t| t.scale());
+        let bumps = bumps.map(|t| {
+            let lie = Lie::told(t.tex_coord(), t.extension_value(TRANSFORM));
+            (lie, t.texture().source().index())
+        });
+        let shade = material.occlusion_texture();
+        let occlusion_strength = shade.as_ref().map_or(1.0, |t| t.strength());
+        let shade = shade.map(|t| {
+            let lie = Lie::told(t.tex_coord(), t.extension_value(TRANSFORM));
+            (lie, t.texture().source().index())
+        });
+        let maps = [
+            ("base colour", colour, true),
+            ("normal", bumps, true),
+            ("metallic-roughness", metal_rough, true),
+            ("emission", glow, false),
+            ("occlusion", shade, false),
+        ];
+        let (lie, maps) = crate::ir::laid_alike(&material_name, maps, &mut scene.source.notes);
+        lies.push(lie.unwrap_or(Lie::PLAIN));
+        let [base_color_texture, normal_texture, metallic_roughness_texture, emissive_texture, occlusion_texture] =
+            maps;
+        let emissive = match glow.is_some() && emissive_texture.is_none() {
+            true => Vec3::ZERO,
+            false => Vec3::from_array(material.emissive_factor()),
         };
         scene.materials.push(ImportMaterial {
             name: material
@@ -321,7 +379,7 @@ fn from_imported(
                 Some(g) => 1.0 - g.glossiness_factor(),
                 None => pbr.roughness_factor(),
             },
-            emissive: Vec3::from_array(material.emissive_factor()),
+            emissive,
             base_color_texture,
             metallic_roughness_texture,
             normal_texture,
@@ -448,8 +506,11 @@ fn from_imported(
                     .push(weights.get(v).copied().unwrap_or([0.0; 4]));
             }
 
-            let primitive_uvs: Option<Vec<Vec2>> = reader
-                .read_tex_coords(0)
+            // The set its material's pictures lie by, or the one there is.
+            let lie = primitive.material().index().and_then(|m| lies.get(m));
+            let primitive_uvs: Option<Vec<Vec2>> = lie
+                .and_then(|l| reader.read_tex_coords(l.set))
+                .or_else(|| reader.read_tex_coords(0))
                 .map(|t| t.into_f32().map(Vec2::from_array).collect());
             let primitive_normals: Option<Vec<Vec3>> = reader
                 .read_normals()
@@ -607,8 +668,69 @@ fn from_imported(
         scene.meshes.push(import);
     }
 
+    scene.lay_pictures(&lies.iter().map(|l| l.by).collect::<Vec<_>>());
     note_unread_features(&document, &mut scene);
     Ok(scene)
+}
+
+/// The extension that scales, turns and moves a picture on its surface.
+const TRANSFORM: &str = "KHR_texture_transform";
+
+/// How a picture lies on a surface: by which set of coordinates, and what is
+/// done to those first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Lie {
+    set: u32,
+    by: Affine2,
+}
+
+/// What the extension says of a picture: its scale, its turn, its offset and a
+/// set of coordinates of the extension's own.
+type Placed = ([f32; 2], f32, [f32; 2], Option<u32>);
+
+impl Lie {
+    const PLAIN: Lie = Lie {
+        set: 0,
+        by: Affine2::IDENTITY,
+    };
+
+    /// By the set a map names, and what the extension says of it.
+    fn new(set: u32, placed: Option<Placed>) -> Self {
+        let Some((scale, turn, offset, own)) = placed else {
+            return Lie { set, ..Lie::PLAIN };
+        };
+        // Counter-clockwise as it is seen, and `v` runs down the picture. The
+        // sample in the extension's text turns the other way; three.js,
+        // Blender and Khronos' own viewer all turn this one.
+        let by = Affine2::from_scale_angle_translation(scale.into(), -turn, offset.into());
+        Lie {
+            set: own.unwrap_or(set),
+            by: match by.is_finite() {
+                true => by,
+                false => Affine2::IDENTITY,
+            },
+        }
+    }
+
+    /// The same from the extension's own words, for the maps that the library
+    /// does not read it for.
+    fn told(set: u32, extension: Option<&serde_json::Value>) -> Self {
+        let Some(said) = extension else {
+            return Lie::new(set, None);
+        };
+        let number = |v: &serde_json::Value| v.as_f64().map(|n| n as f32);
+        let two = |key: &str, or: f32| {
+            let v = said.get(key).and_then(|v| v.as_array());
+            [0, 1].map(|i| v.and_then(|v| number(v.get(i)?)).unwrap_or(or))
+        };
+        let turn = said.get("rotation").and_then(number).unwrap_or(0.0);
+        let own = said.get("texCoord").and_then(|v| v.as_u64());
+        let own = own.and_then(|s| u32::try_from(s).ok());
+        Lie::new(
+            set,
+            Some((two("scale", 1.0), turn, two("offset", 0.0), own)),
+        )
+    }
 }
 
 /// Reads the faces recorded in `KREATE_ngons`, if this primitive has them.
@@ -1024,55 +1146,4 @@ fn note_unread_features(document: &gltf::Document, scene: &mut ImportScene) {
         mention(format!("{n} cameras were not read"));
     }
     scene.source.notes.extend(notes);
-}
-
-/// A decoded glTF image as eight-bit RGBA, or `None` for a float one.
-///
-/// Sixteen-bit channels keep their high byte: a material map is sampled
-/// through an eight-bit atlas anyway, and rounding here rather than there is
-/// the same answer. The `gltf` crate hands sixteen-bit data over in the
-/// machine's own byte order.
-fn rgba8(data: &gltf::image::Data) -> Option<Vec<u8>> {
-    use gltf::image::Format;
-    let count = data.width as usize * data.height as usize;
-    let wide = |i: usize| -> u8 {
-        let at = i * 2;
-        data.pixels
-            .get(at..at + 2)
-            .map(|b| (u16::from_ne_bytes([b[0], b[1]]) >> 8) as u8)
-            .unwrap_or(0)
-    };
-    let narrow = |i: usize| data.pixels.get(i).copied().unwrap_or(0);
-    let mut out = Vec::with_capacity(count * 4);
-    for p in 0..count {
-        let texel = match data.format {
-            Format::R8 => {
-                let v = narrow(p);
-                [v, v, v, 255]
-            }
-            Format::R8G8 => [narrow(p * 2), narrow(p * 2 + 1), 0, 255],
-            Format::R8G8B8 => [narrow(p * 3), narrow(p * 3 + 1), narrow(p * 3 + 2), 255],
-            Format::R8G8B8A8 => [
-                narrow(p * 4),
-                narrow(p * 4 + 1),
-                narrow(p * 4 + 2),
-                narrow(p * 4 + 3),
-            ],
-            Format::R16 => {
-                let v = wide(p);
-                [v, v, v, 255]
-            }
-            Format::R16G16 => [wide(p * 2), wide(p * 2 + 1), 0, 255],
-            Format::R16G16B16 => [wide(p * 3), wide(p * 3 + 1), wide(p * 3 + 2), 255],
-            Format::R16G16B16A16 => [
-                wide(p * 4),
-                wide(p * 4 + 1),
-                wide(p * 4 + 2),
-                wide(p * 4 + 3),
-            ],
-            Format::R32G32B32FLOAT | Format::R32G32B32A32FLOAT => return None,
-        };
-        out.extend_from_slice(&texel);
-    }
-    Some(out)
 }

@@ -498,3 +498,59 @@ fn one_simulation_bakes_and_frees_on_its_own() {
     assert_eq!(doc.physics_cache.particles[0].frames.len(), first);
     assert!(!doc.physics_cache.rigid.is_empty());
 }
+
+/// Runs lines as a script does, what each leaves out filled in from what is
+/// there.
+fn lines(registry: &OperatorRegistry, history: &mut History, doc: &mut Document, script: &str) {
+    for ran in history.run_script(registry, doc, None, &Context::default(), script) {
+        let done = Ok(kreate_ops::OpResult::Finished);
+        assert_eq!(ran.result, done, "{}", ran.text);
+    }
+}
+
+/// A line that says how heavy a thing is, or how stiff, makes it what has a
+/// weight or a stiffness: it did nothing before, without a word.
+#[test]
+fn a_line_that_sets_something_of_a_body_makes_it_one() {
+    let (registry, mut history, mut doc) = wired();
+    let cube = add(&mut doc, "Cube", kreate_mesh::primitives::cube(1.0), 0.0);
+    select(&mut doc, cube);
+    let run = |history: &mut History, doc: &mut Document, line: &str| {
+        lines(&registry, history, doc, line);
+        doc.object(cube).unwrap().physics.clone()
+    };
+    let (h, d) = (&mut history, &mut doc);
+    let p = run(h, d, "kreate.ops.physics.rigid_body_set(mass=2.5)");
+    assert_eq!(p.rigid.expect("a body").mass, 2.5);
+    let p = run(h, d, "kreate.ops.physics.rigid_body_set(enabled=False)");
+    assert!(p.rigid.is_none());
+    let p = run(h, d, "kreate.ops.physics.collision_set(friction=0.75)");
+    assert_eq!(p.collision.expect("in the way").friction, 0.75);
+
+    // Another kind takes that kind's settings, but for those that are said.
+    let p = run(
+        h,
+        d,
+        "kreate.ops.physics.soft_set(kind=\"cloth\", stiffness=0.5, pin_group=\"Top\")",
+    );
+    assert_eq!(p.soft.as_ref().unwrap().stiffness, 0.5);
+    let p = run(
+        h,
+        d,
+        "kreate.ops.physics.soft_set(kind=\"soft_body\", pressure=0.25)",
+    );
+    let soft = p.soft.unwrap();
+    let own = kreate_scene::physics::SoftBody::new(SoftKind::Soft);
+    assert_eq!((soft.kind, soft.pressure), (SoftKind::Soft, 0.25));
+    assert_eq!(soft.shape_stiffness, own.shape_stiffness);
+    assert_eq!(soft.pin_group.as_deref(), Some("Top"));
+
+    // What only a domain has, or only a flow, says which of them it is.
+    use kreate_scene::physics::{FlowKind, Fluid};
+    let p = run(h, d, "kreate.ops.physics.fluid_set(resolution=32)");
+    assert!(matches!(p.fluid, Some(Fluid::Domain(f)) if f.resolution == 32));
+    let p = run(h, d, "kreate.ops.physics.fluid_set(role=\"none\")");
+    assert!(p.fluid.is_none());
+    let p = run(h, d, "kreate.ops.physics.fluid_set(flow=\"inflow\")");
+    assert!(matches!(p.fluid, Some(Fluid::Flow(f)) if f.kind == FlowKind::Inflow));
+}

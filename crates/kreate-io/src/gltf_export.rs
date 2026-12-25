@@ -47,8 +47,8 @@
 //! on degenerate input. Explicit is worth the third.
 
 use crate::ir::{
-    ExportScene, ImportLightKind, ImportMaterial, ImportNodeData, ImportTransform, LossyNote,
-    SourceMetadata, UvOrigin,
+    ExportScene, ImportImage, ImportLightKind, ImportMaterial, ImportNodeData, ImportTransform,
+    LossyNote, SourceMetadata, UvOrigin,
 };
 use glam::{Vec2, Vec3};
 use gltf::json;
@@ -56,6 +56,7 @@ use json::validation::{Checked, USize64};
 use kreate_math::AxisConvention;
 use kreate_mesh::attribute::names;
 use kreate_mesh::MeshData;
+use rayon::prelude::*;
 use std::collections::HashMap;
 
 /// The vendor extension carrying the pre-triangulation face list.
@@ -1411,52 +1412,32 @@ fn write_textures(
         wrap_t: Checked::Valid(json::texture::WrappingMode::Repeat),
         ..Default::default()
     });
-    for (index, image) in images.iter().enumerate() {
-        let is_opaque = image
-            .pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|px| px[3] == 255);
+    let pack = |(index, image): (usize, &ImportImage)| -> (Option<Vec<u8>>, &'static str) {
+        let texels = image.pixels.as_chunks::<4>().0;
+        let is_opaque = texels.iter().all(|px| px[3] == 255);
         let use_jpeg = options
             .texture_jpeg_quality
             .filter(|_| is_opaque && !data_images.contains(&index));
-
-        let (encoded, mime) = if let Some(quality) = use_jpeg {
-            let mut rgb = Vec::with_capacity((image.width as usize) * (image.height as usize) * 3);
-            for px in image.pixels.as_chunks::<4>().0 {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
-            let mut out = Vec::new();
-            let mut enc =
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100));
-            if enc
+        let Some(quality) = use_jpeg else {
+            return (crate::image_import::png_of(image), "image/png");
+        };
+        let rgb: Vec<u8> = texels.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
+        let mut out = Vec::new();
+        let done =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(1, 100))
                 .encode(
                     &rgb,
                     image.width,
                     image.height,
                     image::ExtendedColorType::Rgb8,
-                )
-                .is_ok()
-            {
-                (Some(out), "image/jpeg")
-            } else {
-                (None, "image/png")
-            }
-        } else {
-            let png = image::RgbaImage::from_raw(image.width, image.height, image.pixels.clone())
-                .and_then(|pixels| {
-                    let mut out = std::io::Cursor::new(Vec::new());
-                    image::DynamicImage::ImageRgba8(pixels)
-                        .write_to(&mut out, image::ImageFormat::Png)
-                        .ok()
-                        .map(|_| out.into_inner())
-                });
-            (png, "image/png")
-        };
-
+                );
+        match done {
+            Ok(()) => (Some(out), "image/jpeg"),
+            Err(_) => (None, "image/png"),
+        }
+    };
+    let packed: Vec<_> = images.par_iter().enumerate().map(pack).collect();
+    for (index, (image, (encoded, mime))) in images.iter().zip(packed).enumerate() {
         // An image that will not encode still gets its slot in the table, as a
         // one-pixel white stand-in: dropping it would shift every later
         // texture index onto its neighbour's picture.
@@ -1886,6 +1867,32 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// The same read back, over line ends and without what pads it. `None` for
+/// text that is something else.
+pub(crate) fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    // What has been read of the next byte, and how many bits of it.
+    let (mut held, mut bits) = (0u32, 0);
+    for c in text.bytes() {
+        let six = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return None,
+        };
+        held = ((held << 6) | u32::from(six)) & 0xffff;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((held >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1924,5 +1931,15 @@ mod tests {
         // The high bits, which is where a wrong alphabet index or a sign
         // extension shows up and lowercase ASCII never would.
         assert_eq!(base64(&[0xff, 0xef, 0xbf]), "/++/");
+    }
+
+    #[test]
+    fn base64_is_read_back() {
+        for n in 0..9u8 {
+            let bytes: Vec<u8> = (0..n).map(|i| i.wrapping_mul(97) ^ 0xa5).collect();
+            assert_eq!(from_base64(&base64(&bytes)).as_deref(), Some(&bytes[..]));
+        }
+        assert_eq!(from_base64("Zm9v\r\nYmE=").as_deref(), Some(&b"fooba"[..]));
+        assert_eq!(from_base64("not base64!"), None);
     }
 }

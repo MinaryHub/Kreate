@@ -765,6 +765,62 @@ fn a_light_whose_datablock_is_gone_lights_nothing_rather_than_panicking() {
 }
 
 #[test]
+fn a_scene_with_no_world_gets_one_when_it_is_set() {
+    // What another program's file brings: things, and no world. There was no
+    // way to give such a scene a sky.
+    let (registry, mut history, mut doc, ctx) = setup();
+    let set = |history: &mut History, doc: &mut Document, op, name, value| {
+        run(&registry, history, doc, &ctx, op, &[(name, value)])
+    };
+    let none = set(
+        &mut history,
+        &mut doc,
+        "world.set_image",
+        "uid",
+        PropertyValue::Text(String::new()),
+    );
+    assert_eq!(none, kreate_ops::OpResult::Cancelled);
+    assert_eq!(doc.world_count(), 0, "taking away a picture made a world");
+
+    let strength = PropertyValue::Float(40.0);
+    set(
+        &mut history,
+        &mut doc,
+        "world.set_properties",
+        "strength",
+        strength,
+    );
+    let world = doc.active_world().expect("a world");
+    assert_eq!(doc.world(world).expect("there").strength, 40.0);
+    // One step, the world with it; and the next line sets the same one.
+    assert!(history.undo(&mut doc));
+    assert_eq!(doc.world_count(), 0);
+    let picture = doc.add_image(kreate_scene::Image::new(
+        "Sky",
+        4,
+        4,
+        kreate_scene::PixelFormat::Rgba8,
+    ));
+    let uid = doc.image_uid(picture).expect("there").raw().to_string();
+    let uid = PropertyValue::Text(uid);
+    set(&mut history, &mut doc, "world.set_image", "uid", uid);
+    let turned = PropertyValue::Float(1.0);
+    set(
+        &mut history,
+        &mut doc,
+        "world.set_properties",
+        "rotation",
+        turned,
+    );
+    assert_eq!(doc.world_count(), 1);
+    let world = doc
+        .world(doc.active_world().expect("a world"))
+        .expect("there");
+    assert_eq!(world.background, kreate_scene::Background::Image(picture));
+    assert_eq!((world.strength, world.rotation), (1.0, 1.0));
+}
+
+#[test]
 fn the_world_is_a_datablock_and_the_scene_points_at_one() {
     // A pointer, so that swapping a lighting setup is one assignment and the
     // setup that was there is still in the file — which is what a studio
@@ -843,6 +899,14 @@ fn each_kind_offers_only_the_numbers_it_has() {
     assert!(!light_param_applies(AREA, "radius"));
     assert!(!light_param_applies(AREA, "cone_angle"));
     assert!(!light_param_applies(AREA, "angular_diameter"));
+
+    // And a face the camera can see, or be told not to.
+    for param in ["spread", "visible_to_camera"] {
+        assert!(light_param_applies(AREA, param));
+        for other in [POINT, SUN, SPOT] {
+            assert!(!light_param_applies(other, param), "{param} of {other}");
+        }
+    }
 }
 
 #[test]

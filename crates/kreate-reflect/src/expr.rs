@@ -68,18 +68,20 @@ pub fn eval_in(text: &str, unit: Unit, bare_length: crate::LengthUnit) -> Result
     }
 
     let (body, suffix) = split_suffix(text);
-    let scale = match (suffix, unit) {
-        (None, Unit::Angle) => std::f64::consts::PI / 180.0,
-        (None, Unit::Length) => bare_length.metres(),
-        (None, _) => 1.0,
-        (Some("m"), Unit::Length) => 1.0,
-        (Some("cm"), Unit::Length) => 0.01,
-        (Some("mm"), Unit::Length) => 0.001,
-        (Some("km"), Unit::Length) => 1000.0,
-        (Some("in"), Unit::Length) => 0.0254,
-        (Some("ft"), Unit::Length) => 0.3048,
-        (Some("deg" | "d" | "°"), Unit::Angle) => std::f64::consts::PI / 180.0,
-        (Some("rad" | "r"), Unit::Angle) => 1.0,
+    // Times one and then by the other, both whole: 70 cm times 0.01 is
+    // 0.7000000000000001, and by 100 it is 0.7.
+    let (times, by) = match (suffix, unit) {
+        (None, Unit::Angle) => (std::f64::consts::PI / 180.0, 1.0),
+        (None, Unit::Length) => (bare_length.metres(), 1.0),
+        (None, _) => (1.0, 1.0),
+        (Some("m"), Unit::Length) => (1.0, 1.0),
+        (Some("cm"), Unit::Length) => (1.0, 100.0),
+        (Some("mm"), Unit::Length) => (1.0, 1000.0),
+        (Some("km"), Unit::Length) => (1000.0, 1.0),
+        (Some("in"), Unit::Length) => (254.0, 10_000.0),
+        (Some("ft"), Unit::Length) => (3048.0, 10_000.0),
+        (Some("deg" | "d" | "°"), Unit::Angle) => (std::f64::consts::PI / 180.0, 1.0),
+        (Some("rad" | "r"), Unit::Angle) => (1.0, 1.0),
         // A suffix the field cannot use. Refused rather than ignored: `30deg`
         // in a distance is a mistake, and reading it as thirty metres would move
         // something a very long way.
@@ -100,7 +102,7 @@ pub fn eval_in(text: &str, unit: Unit, bare_length: crate::LengthUnit) -> Result
         // infinite translation is not a thing to apply and then undo.
         return Err(ExprError::Bad);
     }
-    Ok(value * scale)
+    Ok(value * times / by)
 }
 
 /// Splits a trailing alphabetic unit off the end.

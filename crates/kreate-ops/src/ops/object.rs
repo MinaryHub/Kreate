@@ -3,7 +3,8 @@
 use kreate_math::{DAffine3, DQuat, DVec3};
 use kreate_mesh::edit;
 use kreate_scene::document::{MeshId, ObjectId};
-use kreate_scene::{DocMut, Document};
+use kreate_scene::shader::ShaderGraph;
+use kreate_scene::{material_library, DocMut, Document};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
 use crate::property::PropertyMap;
@@ -42,10 +43,14 @@ pub struct AddPrimitiveParams {
     /// Overall size, in metres: a plane's, grid's or cube's edge; a sphere's
     /// diameter; a cylinder's or cone's diameter and also its height; a
     /// torus's ring diameter through the tube's centre, with a tube 0.3 of it
-    /// thick. Centred on `location`. `object.set_dimensions` sizes it exactly
-    /// afterwards.
+    /// thick. Centred on `location`. `dimensions` says each axis by itself.
     #[param(min = 0.0001, soft_max = 100.0, unit = "length")]
     pub size: f64,
+    /// How big it is along X, Y and Z, for a board or a post rather than a
+    /// cube: an axis left at zero is as `size` has it. The shape is made that
+    /// big, so the object's scale stays one.
+    #[param(min = 0.0, soft_max = 100.0, unit = "length")]
+    pub dimensions: [f64; 3],
     /// Segments around the main axis, for the rounded shapes.
     #[param(min = 3, max = 512, unit = "count")]
     pub segments: u32,
@@ -53,6 +58,7 @@ pub struct AddPrimitiveParams {
     #[param(min = 2, max = 512, unit = "count")]
     pub rings: u32,
     /// Where to place the new object.
+    #[param(unit = "length")]
     pub location: [f64; 3],
     /// How it is turned, as Euler XYZ: square to the work plane when the
     /// Cursor orientation is chosen.
@@ -71,6 +77,7 @@ impl Default for AddPrimitiveParams {
             shape: 1, // cube
             // A 500 mm cube: the size of a part on a desk, not a room.
             size: 0.5,
+            dimensions: [0.0; 3],
             segments: 32,
             rings: 16,
             location: [0.0; 3],
@@ -117,6 +124,21 @@ impl Operator for AddPrimitive {
             "torus" => p::torus(size * 0.5, size * 0.15, seg, rings),
             _ => p::cube(size),
         };
+        let bounds = mesh.bounds();
+        let extent = (bounds.max - bounds.min).as_dvec3();
+        let mut by = DVec3::ONE;
+        for axis in 0..3 {
+            let wanted = params.dimensions[axis];
+            // A plane has no thickness to give it.
+            if wanted > 0.0 && wanted.is_finite() && extent[axis] > 1e-9 {
+                by[axis] = wanted / extent[axis];
+            }
+        }
+        if by != DVec3::ONE {
+            for p in mesh.positions_mut() {
+                *p = (p.as_dvec3() * by).as_vec3();
+            }
+        }
 
         // Validated here rather than trusted: a primitive generator that emits
         // invalid topology would seed corruption that only surfaces three
@@ -232,6 +254,7 @@ pub struct AddGearParams {
     #[param(min = 0.35, max = 2.8, unit = "angle")]
     pub shaft_angle: f64,
     /// Where the gear's axis stands, on its bottom face.
+    #[param(unit = "length")]
     pub location: [f64; 3],
 }
 
@@ -566,6 +589,7 @@ pub struct AddCameraParams {
     #[param(min = 0.0, soft_max = 100.0, unit = "length")]
     pub focus_distance: f64,
     /// Where to place the new camera.
+    #[param(unit = "length")]
     pub location: [f64; 3],
 }
 
@@ -676,17 +700,8 @@ impl Operator for AddCamera {
         } else {
             eye + DVec3::Y
         };
-        let forward = (target - eye).normalize_or_zero();
-        let up = if forward.dot(DVec3::Z).abs() > 0.999 {
-            DVec3::Y
-        } else {
-            DVec3::Z
-        };
         object.transform.translation = eye;
-        object.transform.rotation = kreate_math::DQuat::from_mat4(
-            &kreate_math::DMat4::look_at_rh(eye, target, up).inverse(),
-        )
-        .normalize();
+        object.transform.rotation = super::look_at::aimed(eye, target);
         let id = d.add_object(object);
         d.selection.clear();
         d.selection.add(id);
@@ -723,6 +738,7 @@ pub struct AddLightParams {
     #[param(soft_min = -10.0, soft_max = 10.0)]
     pub exposure: f64,
     /// Where to put it.
+    #[param(unit = "length")]
     pub location: [f64; 3],
 }
 
@@ -799,16 +815,19 @@ pub struct SetLightParams {
     /// An area light's height in metres. A disc has only a width.
     #[param(min = 0.0, soft_max = 10.0, unit = "length")]
     pub height: f64,
-    /// How far off its face an area light reaches, in radians: a half turn
-    /// is a full hemisphere, less narrows it towards a beam.
-    #[param(min = 0.0, soft_max = 3.1, unit = "angle")]
+    /// How wide an area light shines from side to side: a half turn is every
+    /// way it faces, less narrows it towards a beam, as a softbox's grid does.
+    #[param(min = 0.0, soft_max = 3.15, unit = "angle")]
     pub spread: f64,
     /// Whether the light casts a shadow.
     pub cast_shadow: bool,
-    /// Whether it lights the diffuse response. §2.2's lighting cheat.
+    /// Whether it lights what surfaces scatter: their light and shade.
     pub affect_diffuse: bool,
-    /// And the specular one.
+    /// Whether surfaces mirror it: highlights and reflections.
     pub affect_specular: bool,
+    /// Whether the camera sees an area light's own panel in a rendered
+    /// picture. Off, it lights the scene all the same.
+    pub visible_to_camera: bool,
 }
 
 impl Default for SetLightParams {
@@ -829,6 +848,7 @@ impl Default for SetLightParams {
             cast_shadow: true,
             affect_diffuse: true,
             affect_specular: true,
+            visible_to_camera: true,
         }
     }
 }
@@ -949,6 +969,7 @@ impl Operator for SetLight {
         active_light(doc).is_some()
     }
 
+    const KEEPS: bool = true;
     fn current(_ctx: &Context, doc: &Document, _given: &PropertyMap) -> Option<Self::Params> {
         doc.light(active_light(doc)?).map(light_params)
     }
@@ -1014,6 +1035,7 @@ impl Operator for SetLight {
         light.cast_shadow = params.cast_shadow;
         light.affect_diffuse = params.affect_diffuse;
         light.affect_specular = params.affect_specular;
+        light.visible_to_camera = params.visible_to_camera;
         Ok(OpResult::Finished)
     }
 }
@@ -1048,6 +1070,7 @@ pub fn light_params(light: &kreate_scene::Light) -> SetLightParams {
         cast_shadow: light.cast_shadow,
         affect_diffuse: light.affect_diffuse,
         affect_specular: light.affect_specular,
+        visible_to_camera: light.visible_to_camera,
         ..SetLightParams::default()
     };
     // The kind's own numbers, and only the ones this kind has: a spot's cone
@@ -1109,6 +1132,8 @@ pub fn light_param_applies(kind: u32, param: &str) -> bool {
         // field stays: hiding it as the shape changes would move the rows
         // under the pointer.
         "shape" | "width" | "height" | "spread" => area,
+        // And a face to see, where the others are a point or are nowhere.
+        "visible_to_camera" => area,
         // The size of the source, which is what makes a shadow soft. An area
         // light has its own shape instead.
         "radius" => point || spot,
@@ -1153,6 +1178,22 @@ impl Default for SetWorldParams {
     }
 }
 
+/// The world the scene points at, to be set: a new one, when it points at
+/// none. A document read from another program's file has none, and there was no
+/// way to give it a sky.
+fn the_world<'a>(doc: &'a mut DocMut<'_>) -> Option<&'a mut kreate_scene::World> {
+    let d = doc.document_mut();
+    let id = match d.active_world() {
+        Some(id) => id,
+        None => {
+            let id = d.add_world(kreate_scene::World::new("World"));
+            d.set_active_world(Some(id));
+            id
+        }
+    };
+    d.world_mut(id)
+}
+
 /// Sets the active world exactly.
 ///
 /// The *active* one, which is the document's pointer and not a selection: a
@@ -1170,10 +1211,11 @@ impl Operator for SetWorld {
     fn label() -> &'static str {
         "Set World"
     }
-    fn poll(_ctx: &Context, doc: &Document) -> bool {
-        doc.active_world().is_some()
+    fn poll(_ctx: &Context, _doc: &Document) -> bool {
+        true
     }
 
+    const KEEPS: bool = true;
     fn current(_ctx: &Context, doc: &Document, _given: &PropertyMap) -> Option<Self::Params> {
         doc.world(doc.active_world()?).map(world_params)
     }
@@ -1183,11 +1225,7 @@ impl Operator for SetWorld {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let Some(id) = doc.document().active_world() else {
-            return Ok(OpResult::Cancelled);
-        };
-        let d = doc.document_mut();
-        let Some(world) = d.world_mut(id) else {
+        let Some(world) = the_world(doc) else {
             return Ok(OpResult::Cancelled);
         };
         // An image background keeps its image: the panel offers a colour, and
@@ -1266,8 +1304,8 @@ impl Operator for SetWorldImage {
     fn label() -> &'static str {
         "Set World Image"
     }
-    fn poll(_ctx: &Context, doc: &Document) -> bool {
-        doc.active_world().is_some()
+    fn poll(_ctx: &Context, _doc: &Document) -> bool {
+        true
     }
 
     fn execute(
@@ -1275,9 +1313,6 @@ impl Operator for SetWorldImage {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let Some(id) = doc.document().active_world() else {
-            return Ok(OpResult::Cancelled);
-        };
         // Resolved before the world is borrowed mutably, and resolved against
         // the *document* rather than trusted: a uid naming an image that is not
         // here is a parameter from a script or a stale redo, and the honest
@@ -1285,21 +1320,12 @@ impl Operator for SetWorldImage {
         // points at nothing.
         let image = match params.uid.trim() {
             "" => None,
-            text => {
-                let Ok(raw) = text.parse::<u64>() else {
-                    return Ok(OpResult::Cancelled);
-                };
-                match doc
-                    .document()
-                    .image_by_uid(kreate_scene::Uid::from_raw(raw))
-                {
-                    Some(image) => Some(image),
-                    None => return Ok(OpResult::Cancelled),
-                }
-            }
+            image => Some(super::image_asked(doc.document(), image)?),
         };
-        let d = doc.document_mut();
-        let Some(world) = d.world_mut(id) else {
+        if image.is_none() && doc.document().active_world().is_none() {
+            return Ok(OpResult::Cancelled);
+        }
+        let Some(world) = the_world(doc) else {
             return Ok(OpResult::Cancelled);
         };
         world.background = match image {
@@ -1412,14 +1438,14 @@ pub struct SetMaterialParams {
     pub subsurface_color: [f64; 3],
     /// How far light travels inside before it scatters, in metres: a few
     /// millimetres for skin, centimetres for wax.
-    #[param(min = 0.0, soft_max = 0.1)]
+    #[param(min = 0.0, soft_max = 0.1, unit = "length")]
     pub subsurface_radius: f64,
     /// The colour light passing through keeps after the distance below:
     /// tinted glass, wine, sea water.
     #[param(color)]
     pub attenuation_color: [f64; 3],
     /// The distance it has that colour after, in metres. Zero is clear.
-    #[param(min = 0.0, soft_max = 1.0)]
+    #[param(min = 0.0, soft_max = 1.0, unit = "length")]
     pub attenuation_distance: f64,
     /// OpenPBR Energy-Preserving Oren-Nayar diffuse roughness (0..=1).
     #[param(min = 0.0, max = 1.0)]
@@ -1492,6 +1518,11 @@ impl Default for SetMaterialParams {
 
 /// Sets the material in one of the active object's slots.
 ///
+/// **One from the library keeps what makes it that.** Oak in a darker colour
+/// is oak whose grain is darker too: its pattern is made again of the numbers.
+/// One with nodes somebody made has the numbers where a number goes, and says
+/// so of what a wire decides.
+///
 /// Any slot, now that the rendered pass draws one call per slot. It used to be
 /// the first and only the first, because that was the only one that reached
 /// the screen: a panel offering the others would have been editing materials
@@ -1511,6 +1542,7 @@ impl Operator for SetMaterial {
         active_slot_count(doc) > 0
     }
 
+    const KEEPS: bool = true;
     fn current(_ctx: &Context, doc: &Document, given: &PropertyMap) -> Option<Self::Params> {
         let slot = match given.get("slot") {
             Some(kreate_reflect::PropertyValue::Int(i)) => u32::try_from(*i).ok()?,
@@ -1532,141 +1564,111 @@ impl Operator for SetMaterial {
         let Some(material) = d.material_mut(id) else {
             return Ok(OpResult::Cancelled);
         };
-        // Linear on both sides: glTF's `baseColorFactor` is linear too, and a
-        // material's base colour is a reflectance rather than a swatch — so
-        // unlike a light's tint there is no transfer function in the way.
-        material.base_color = kreate_math::Srgb::new(
-            params.color[0] as f32,
-            params.color[1] as f32,
-            params.color[2] as f32,
-        )
-        .as_reflectance();
-        material.metallic = params.metallic.clamp(0.0, 1.0) as f32;
-        material.roughness = params.roughness.clamp(0.0, 1.0) as f32;
-        material.normal_strength = params.normal_strength.max(0.0) as f32;
-        material.alpha = params.alpha.clamp(0.0, 1.0) as f32;
-        material.emission = kreate_math::Srgb::new(
-            params.emission[0] as f32,
-            params.emission[1] as f32,
-            params.emission[2] as f32,
-        )
-        .as_reflectance();
-        material.emission_strength = params.emission_strength.max(0.0) as f32;
-        material.transmission = params.transmission.clamp(0.0, 1.0) as f32;
-        material.ior = params.ior.max(1.0) as f32;
-        material.thin = params.thin;
-        material.alpha_clip = (params.alpha_clip > 0.0).then(|| params.alpha_clip.min(1.0) as f32);
-        material.double_sided = params.double_sided;
-        // Colours as the base colour's are: a swatch to a reflectance.
-        let reflectance = |c: [f64; 3]| {
-            kreate_math::Srgb::new(c[0] as f32, c[1] as f32, c[2] as f32).as_reflectance()
-        };
-        let (sheen, sub, through, coat_tint) = (
-            reflectance(params.sheen),
-            reflectance(params.subsurface_color),
-            reflectance(params.attenuation_color),
-            reflectance(params.coat_tint),
-        );
-        material.layers = kreate_scene::shader::SurfaceLayers::from_slice(&[
-            params.specular as f32,
-            params.coat as f32,
-            params.coat_roughness as f32,
-            sheen.r,
-            sheen.g,
-            sheen.b,
-            params.sheen_roughness as f32,
-            params.anisotropy as f32,
-            params.anisotropy_rotation as f32,
-            params.subsurface as f32,
-            sub.r,
-            sub.g,
-            sub.b,
-            params.subsurface_radius as f32,
-            through.r,
-            through.g,
-            through.b,
-            params.attenuation_distance as f32,
-            params.diffuse_roughness as f32,
-            params.coat_ior as f32,
-            coat_tint.r,
-            coat_tint.g,
-            coat_tint.b,
-            params.iridescence as f32,
-            params.iridescence_ior as f32,
-            params.iridescence_thickness as f32,
-            if params.shadow_catcher { 1.0 } else { 0.0 },
-            params.dispersion as f32,
-            params.dispersion_abbe as f32,
-        ]);
-        let layers = material.layers;
-        let (glass, bend) = (material.transmission, material.ior);
-        let (opacity, cut) = (material.alpha, material.alpha_clip.unwrap_or(0.0));
-        // The glow has no socket, so a material with its own graph takes it
-        // from here too: the panel's dial is the one place it is set.
-        let emitted = material.emitted();
+        if material.graph.is_none() || material_library::has_own_finish(material) {
+            material_library::change(material, |m| put_numbers(m, params));
+            return Ok(OpResult::Finished);
+        }
+        // One with nodes of its own is given them where it has them: on its
+        // surface, and beside the pictures that go into it plainly.
+        let before = material_params(material, params.slot);
+        let kreate_scene::document::Flat {
+            material: mut drawn,
+            beyond,
+        } = material.flat();
+        put_numbers(&mut drawn, params);
+        put_numbers(material, params);
+        let asked = [
+            (0, "colour", params.color != before.color),
+            (1, "metal", params.metallic != before.metallic),
+            (2, "roughness", params.roughness != before.roughness),
+            (
+                3,
+                "normals",
+                params.normal_strength != before.normal_strength,
+            ),
+        ];
+        let asked: Vec<_> = asked.into_iter().filter(|(_, _, asked)| *asked).collect();
         if let Some(graph) = material.graph.as_mut() {
-            if let Some(o) = graph.output() {
-                if let kreate_scene::shader::NodeKind::Surface {
-                    emission,
-                    transmission,
-                    ior,
-                    alpha,
-                    clip,
-                    specular,
-                    coat,
-                    coat_roughness,
-                    sheen_color,
-                    sheen_roughness,
-                    anisotropy,
-                    anisotropy_rotation,
-                    subsurface,
-                    subsurface_color,
-                    subsurface_radius,
-                    attenuation_color,
-                    attenuation_distance,
-                    diffuse_roughness,
-                    coat_ior,
-                    coat_tint,
-                    iridescence,
-                    iridescence_ior,
-                    iridescence_thickness,
-                    shadow_catcher,
-                    dispersion,
-                    dispersion_abbe,
-                    ..
-                } = &mut graph.nodes[o].kind
-                {
-                    *emission = emitted;
-                    *transmission = glass;
-                    *ior = bend;
-                    *alpha = opacity;
-                    *clip = cut;
-                    *specular = layers.specular;
-                    *coat = layers.coat;
-                    *coat_roughness = layers.coat_roughness;
-                    *sheen_color = layers.sheen_color;
-                    *sheen_roughness = layers.sheen_roughness;
-                    *anisotropy = layers.anisotropy;
-                    *anisotropy_rotation = layers.anisotropy_rotation;
-                    *subsurface = layers.subsurface;
-                    *subsurface_color = layers.subsurface_color;
-                    *subsurface_radius = layers.subsurface_radius;
-                    *attenuation_color = layers.attenuation_color;
-                    *attenuation_distance = layers.attenuation_distance;
-                    *diffuse_roughness = layers.diffuse_roughness;
-                    *coat_ior = layers.coat_ior;
-                    *coat_tint = layers.coat_tint;
-                    *iridescence = layers.iridescence;
-                    *iridescence_ior = layers.iridescence_ior;
-                    *iridescence_thickness = layers.iridescence_thickness;
-                    *shadow_catcher = layers.shadow_catcher;
-                    *dispersion = layers.dispersion;
-                    *dispersion_abbe = layers.dispersion_abbe;
+            let mut anew: Vec<usize> = asked.iter().map(|(socket, ..)| *socket).collect();
+            // Metal and roughness share a picture, and a colour with a cut-out.
+            for (of, with) in [(1, 2), (2, 1), (0, 5)] {
+                if anew.contains(&of) && !anew.contains(&with) {
+                    anew.push(with);
                 }
             }
+            let fed = |s: &usize| graph.output().and_then(|o| graph.incoming(o, *s)).is_some();
+            anew.retain(|s| fed(s) && !beyond.contains(s));
+            graph.take_from(&ShaderGraph::for_material(&drawn), &anew);
+        }
+        let by_nodes = asked.iter().filter(|(s, ..)| beyond.contains(s));
+        let by_nodes: Vec<&str> = by_nodes.map(|(_, name, _)| *name).collect();
+        if !by_nodes.is_empty() {
+            crate::report::say(format!(
+                "its {} comes from its nodes, which stay as they are: change those with node.*, \
+                 or have it go by its numbers with material.use_nodes(enabled=False)",
+                by_nodes.join(" and ")
+            ));
         }
         Ok(OpResult::Finished)
     }
+}
+
+/// Sets a material's own numbers, whatever nodes it has.
+fn put_numbers(material: &mut kreate_scene::Material, params: &SetMaterialParams) {
+    // A swatch in the panel, a reflectance in the material: glTF's
+    // `baseColorFactor` is linear too.
+    let reflectance = |c: [f64; 3]| {
+        kreate_math::Srgb::new(c[0] as f32, c[1] as f32, c[2] as f32).as_reflectance()
+    };
+    material.base_color = reflectance(params.color);
+    material.metallic = params.metallic.clamp(0.0, 1.0) as f32;
+    material.roughness = params.roughness.clamp(0.0, 1.0) as f32;
+    material.normal_strength = params.normal_strength.max(0.0) as f32;
+    material.alpha = params.alpha.clamp(0.0, 1.0) as f32;
+    material.emission = reflectance(params.emission);
+    material.emission_strength = params.emission_strength.max(0.0) as f32;
+    material.transmission = params.transmission.clamp(0.0, 1.0) as f32;
+    material.ior = params.ior.max(1.0) as f32;
+    material.thin = params.thin;
+    material.alpha_clip = (params.alpha_clip > 0.0).then(|| params.alpha_clip.min(1.0) as f32);
+    material.double_sided = params.double_sided;
+    let (sheen, sub, through, coat_tint) = (
+        reflectance(params.sheen),
+        reflectance(params.subsurface_color),
+        reflectance(params.attenuation_color),
+        reflectance(params.coat_tint),
+    );
+    material.layers = kreate_scene::shader::SurfaceLayers::from_slice(&[
+        params.specular as f32,
+        params.coat as f32,
+        params.coat_roughness as f32,
+        sheen.r,
+        sheen.g,
+        sheen.b,
+        params.sheen_roughness as f32,
+        params.anisotropy as f32,
+        params.anisotropy_rotation as f32,
+        params.subsurface as f32,
+        sub.r,
+        sub.g,
+        sub.b,
+        params.subsurface_radius as f32,
+        through.r,
+        through.g,
+        through.b,
+        params.attenuation_distance as f32,
+        params.diffuse_roughness as f32,
+        params.coat_ior as f32,
+        coat_tint.r,
+        coat_tint.g,
+        coat_tint.b,
+        params.iridescence as f32,
+        params.iridescence_ior as f32,
+        params.iridescence_thickness as f32,
+        if params.shadow_catcher { 1.0 } else { 0.0 },
+        params.dispersion as f32,
+        params.dispersion_abbe as f32,
+    ]);
 }
 
 /// The material the active object draws with in its first slot, if it has one.
@@ -1703,11 +1705,20 @@ pub struct SetMaterialImageParams {
     #[param(min = 0.0)]
     pub slot: u32,
     /// Which of the material's textures: the order of
-    /// [`MaterialMap::ALL`](kreate_scene::MaterialMap::ALL).
+    /// [`MaterialMap::ALL`](kreate_scene::MaterialMap::ALL), and then the two
+    /// that glTF packs into one, for a picture that is of one of them alone.
     ///
     /// Base colour first and so the default, which keeps every script written
     /// before there were other maps meaning what it meant.
-    #[param(variants("base_color", "metallic_roughness", "normal", "emission"))]
+    #[param(variants(
+        "base_color",
+        "metallic_roughness",
+        "normal",
+        "emission",
+        "occlusion",
+        "roughness",
+        "metallic"
+    ))]
     pub map: u32,
     /// The image datablock's identity, in decimal. Empty takes the texture off.
     ///
@@ -1729,7 +1740,151 @@ pub struct SetMaterialImageParams {
 /// [`ShaderGraph::for_material`](kreate_scene::shader::ShaderGraph::for_material)
 /// builds exactly that — so the colour in the panel goes on meaning something
 /// once a texture is assigned, which is what a person adjusting it expects.
+/// A colour nobody chose means nothing, though, and makes way for the picture
+/// (see [`put_picture`]).
+///
+/// **A leaf on a card is cut out of it**, where the colour's picture has a
+/// shape for its opacity and the material says nothing about cutting yet.
+///
+/// **On a material with nodes** the picture is wired into that input of its
+/// surface, in place of what was, and the others stay.
+///
+/// **A picture of roughness alone, or of metal,** as a set of texture files
+/// has them, is put into its channel of the metallic and roughness map, whose
+/// other channels stay as they were. The number beside it becomes one, so
+/// that the picture says all of it.
 pub struct SetMaterialImage;
+
+/// Puts a picture in one of a material's places, or takes it out, and has the
+/// numbers beside it leave it alone.
+///
+/// The two are multiplied, and what a material starts as is nobody's choice:
+/// its grey would darken every photograph put on a new material, its half of a
+/// roughness polish every stone, and its want of metal lose all there is in a
+/// map. So where a picture comes, a number nobody chose becomes one. A chosen
+/// one stays, and tints. With the picture taken off, a material has its own
+/// colour again. `one_number` is a map with the same in every channel, which
+/// is of roughness and says nothing about metal.
+fn put_picture(
+    material: &mut kreate_scene::Material,
+    map: kreate_scene::MaterialMap,
+    image: Option<kreate_scene::document::ImageId>,
+    one_number: bool,
+) {
+    use kreate_scene::MaterialMap;
+    let had = material.map(map).is_some();
+    *material.map_mut(map) = image;
+    let (colour, metallic, roughness) = material_library::own_numbers(material);
+    let white = kreate_math::SceneRgb::new(1.0, 1.0, 1.0);
+    // The panel has them as a swatch and back.
+    let near = |a: f32, b: f32| (a - b).abs() < 2e-3;
+    let alike = |a: kreate_math::SceneRgb, b: kreate_math::SceneRgb| {
+        near(a.r, b.r) && near(a.g, b.g) && near(a.b, b.b)
+    };
+    match (map, had, image.is_some()) {
+        (MaterialMap::BaseColor, false, true) if alike(material.base_color, colour) => {
+            material.base_color = white;
+        }
+        (MaterialMap::BaseColor, true, false) if alike(material.base_color, white) => {
+            material.base_color = colour;
+        }
+        (MaterialMap::MetallicRoughness, false, true) => {
+            if near(material.roughness, roughness) {
+                material.roughness = 1.0;
+            }
+            if near(material.metallic, metallic) && !one_number {
+                material.metallic = 1.0;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Where glTF packs the two: roughness in green, metal in blue.
+pub const ROUGHNESS_CHANNEL: usize = 1;
+pub const METALLIC_CHANNEL: usize = 2;
+
+/// The image, read as `space` has it: a colour is a value somebody chose by
+/// eye, along sRGB's curve, and a roughness or a normal is a plain number.
+///
+/// Which one a picture is says the slot it goes into, not the file (§2.1). An
+/// image opened for the other kind and shown by nothing yet is read this way
+/// from now on; one that is shown as it is stays so, and a copy of it is made
+/// that shares its pixels.
+fn image_read_as(
+    d: &mut Document,
+    id: kreate_scene::document::ImageId,
+    space: kreate_scene::ColorSpace,
+) -> kreate_scene::document::ImageId {
+    // A float file has no curve to undo: it reads the same either way.
+    let as_it_is = |i: &kreate_scene::Image| {
+        i.color_space == space || i.format == kreate_scene::image::PixelFormat::Rgba16F
+    };
+    let Some(image) = d.image(id) else { return id };
+    if as_it_is(image) {
+        return id;
+    }
+    if !d.images_in_use().contains(&id) {
+        if let Some(image) = d.image_mut(id) {
+            image.color_space = space;
+        }
+        return id;
+    }
+    let made = d
+        .images()
+        .find(|(_, i)| as_it_is(i) && i.shares_pixels(image));
+    if let Some((made, _)) = made {
+        return made;
+    }
+    let mut copy = image.clone();
+    copy.color_space = space;
+    d.add_image(copy)
+}
+
+/// The metallic and roughness map `packed` with one channel out of `picture`,
+/// by how bright it is — or all one, without a picture. `None` when nothing
+/// but ones is left in it.
+fn with_channel(
+    d: &Document,
+    packed: Option<kreate_scene::document::ImageId>,
+    picture: Option<kreate_scene::document::ImageId>,
+    channel: usize,
+) -> Result<Option<kreate_scene::Image>, OpError> {
+    let (packed, picture) = (
+        packed.and_then(|i| d.image(i)),
+        picture.and_then(|i| d.image(i)),
+    );
+    packed_with(packed, &[(channel, picture)]).map_err(OpError::Failed)
+}
+
+/// A metallic and roughness map: `packed`, if there is one, with these of its
+/// channels ([`ROUGHNESS_CHANNEL`], [`METALLIC_CHANNEL`]) out of pictures of
+/// that alone, or all one. `None` when nothing but ones is left in it.
+pub fn packed_with(
+    packed: Option<&kreate_scene::Image>,
+    channels: &[(usize, Option<&kreate_scene::Image>)],
+) -> Result<Option<kreate_scene::Image>, String> {
+    use kreate_io::image_import::{self, Reading};
+    let mut parts = [0, 1, 2].map(|c| packed.map(|p| (p, Reading::Channel(c))));
+    for (channel, picture) in channels {
+        parts[*channel] = picture.map(|p| (p, Reading::Brightness));
+    }
+    let Some((w, h, pixels)) = image_import::packed(parts) else {
+        return Ok(None);
+    };
+    let white = |p: &[u8; 4]| p[ROUGHNESS_CHANNEL] == 255 && p[METALLIC_CHANNEL] == 255;
+    if pixels.as_chunks().0.iter().all(white) {
+        return Ok(None);
+    }
+    let first = channels.iter().find_map(|(_, picture)| *picture);
+    let name = match (packed, first) {
+        (Some(packed), _) => packed.name.to_string(),
+        (None, first) => format!("{} (packed)", first.map_or("", |i| i.name.as_str())),
+    };
+    image_import::image_from_rgba8(&name, w, h, &pixels, kreate_scene::ColorSpace::Raw)
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
 
 impl Operator for SetMaterialImage {
     type Params = SetMaterialImageParams;
@@ -1758,30 +1913,179 @@ impl Operator for SetMaterialImage {
         // pointing at nothing is worse than one that declined to change.
         let image = match params.uid.trim() {
             "" => None,
-            text => {
-                let Ok(raw) = text.parse::<u64>() else {
-                    return Ok(OpResult::Cancelled);
-                };
-                match doc
-                    .document()
-                    .image_by_uid(kreate_scene::Uid::from_raw(raw))
-                {
-                    Some(image) => Some(image),
-                    None => return Ok(OpResult::Cancelled),
-                }
-            }
+            image => Some(super::image_asked(doc.document(), image)?),
         };
+        use kreate_scene::MaterialMap;
         let d = doc.document_mut();
-        let Some(material) = d.material_mut(id) else {
+        let of_its_own = MaterialMap::ALL.len() as u32;
+        let Some(drawn) = d.material(id).map(|m| m.flat()) else {
             return Ok(OpResult::Cancelled);
         };
-        let map = kreate_scene::MaterialMap::ALL
-            .get(params.map as usize)
-            .copied()
-            .unwrap_or(kreate_scene::MaterialMap::BaseColor);
-        *material.map_mut(map) = image;
-        Ok(OpResult::Finished)
+        // Which inputs of its surface the picture is for, what becomes of the
+        // material's own fields, and whether it is one of roughness alone or
+        // of metal, whose number becomes one with it.
+        let (map, image, alone) = if params.map >= of_its_own {
+            let (channel, socket) = match params.map == of_its_own {
+                true => (ROUGHNESS_CHANNEL, 2),
+                false => (METALLIC_CHANNEL, 1),
+            };
+            let made = with_channel(d, drawn.material.metallic_roughness_image, image, channel)?;
+            let made = made.map(|made| d.add_image(made));
+            (
+                MaterialMap::MetallicRoughness,
+                made,
+                Some((socket, image.is_some())),
+            )
+        } else {
+            let map = MaterialMap::ALL.get(params.map as usize).copied();
+            let map = map.unwrap_or(MaterialMap::BaseColor);
+            let image = image.map(|image| image_read_as(d, image, map.color_space()));
+            (map, image, None)
+        };
+        match picture_on(d, id, map, image, alone, false) {
+            true => Ok(OpResult::Finished),
+            false => Ok(OpResult::Cancelled),
+        }
     }
+}
+
+/// Puts a picture on one of a material's maps, or takes it off, and says
+/// whether it did: on its nodes, where it has some of its own.
+///
+/// `alone` is for one of roughness or of metal, in its channel of the packed
+/// map: which input of the surface it is for, and whether there is one.
+/// `whole` is for a picture that says all there is, as a baked one does,
+/// whatever numbers the material has.
+pub(crate) fn picture_on(
+    d: &mut Document,
+    id: kreate_scene::MaterialId,
+    map: kreate_scene::MaterialMap,
+    image: Option<kreate_scene::document::ImageId>,
+    alone: Option<(usize, bool)>,
+    whole: bool,
+) -> bool {
+    use kreate_scene::MaterialMap;
+    let Some(drawn) = d.material(id).map(|m| m.flat()) else {
+        return false;
+    };
+    let picture = image.and_then(|i| d.image(i));
+    let one_number = map == MaterialMap::MetallicRoughness
+        && alone.is_none()
+        && picture.is_some_and(kreate_io::image_import::has_no_colour);
+    let cut_out = map == MaterialMap::BaseColor
+        && !drawn.beyond.contains(&5)
+        && picture.is_some_and(kreate_io::image_import::has_a_shape);
+    // The numbers the picture says all of, by the surface's inputs.
+    let told: &[usize] = match (alone, map) {
+        (Some((2, true)), _) => &[2],
+        (Some((_, true)), _) => &[1],
+        (None, MaterialMap::BaseColor) if whole => &[0],
+        (None, MaterialMap::MetallicRoughness) if whole => &[1, 2],
+        _ => &[],
+    };
+    let white = kreate_math::SceneRgb::new(1.0, 1.0, 1.0);
+    let set = |material: &mut kreate_scene::Material| {
+        if alone.is_some() {
+            *material.map_mut(map) = image;
+        } else {
+            put_picture(material, map, image, one_number);
+        }
+        for input in told {
+            match input {
+                0 => material.base_color = white,
+                1 => material.metallic = 1.0,
+                _ => material.roughness = 1.0,
+            }
+        }
+        // Glass and what is faint all over are seen through already.
+        let solid = material.transmission <= 0.0 && material.alpha > 0.999;
+        if cut_out && solid && material.alpha_clip.is_none() {
+            material.alpha_clip = Some(0.5);
+        }
+    };
+    if map == MaterialMap::Emission && image.is_some() && drawn.material.emission_strength <= 0.0 {
+        crate::report::say(
+            "the picture is on, but the material does not glow yet: give it an \
+             emission_strength, in nits (a screen has about 300)",
+        );
+    }
+    let Some(material) = d.material_mut(id) else {
+        return false;
+    };
+    if material.graph.is_none() || material_library::has_own_finish(material) {
+        material_library::change(material, set);
+        return true;
+    }
+    let Some(graph) = material.graph.as_ref() else {
+        return false;
+    };
+    let kreate_scene::document::Flat {
+        material: mut drawn,
+        beyond,
+    } = drawn;
+    let mut sockets = match (map, alone) {
+        (_, Some((socket, _))) => vec![socket],
+        (MaterialMap::BaseColor, _) => vec![0],
+        (MaterialMap::MetallicRoughness, _) => vec![1, 2],
+        (MaterialMap::Normal, _) => vec![3],
+        (MaterialMap::Emission, _) => vec![4],
+        (MaterialMap::Occlusion, _) => vec![6],
+    };
+    let is_picture = |s: usize| match s {
+        3 => graph.plain_normal().is_some(),
+        6 => graph.plain_occlusion().is_some(),
+        s => graph.plain_input(s).is_some_and(|f| f.image.is_some()),
+    };
+    let taken_off = alone.map_or(image.is_none(), |(_, on)| !on);
+    if taken_off && !sockets.iter().any(|s| is_picture(*s)) {
+        let fed = |s: usize| graph.output().and_then(|o| graph.incoming(o, s));
+        if sockets.iter().any(|s| fed(*s).is_some()) {
+            crate::report::say(
+                "no picture goes in there but other nodes, which stay: node.unlink cuts them off",
+            );
+        }
+        return false;
+    }
+    let cut_by_it = is_picture(5);
+    // What a number behind other nodes says is seen by nobody, and does
+    // not tint the picture that takes their place.
+    if map == MaterialMap::BaseColor && beyond.contains(&0) {
+        drawn.base_color = white;
+        material.base_color = white;
+    }
+    if map == MaterialMap::MetallicRoughness && alone.is_none() {
+        for (socket, number) in [(1, &mut drawn.metallic), (2, &mut drawn.roughness)] {
+            if beyond.contains(&socket) {
+                *number = 1.0;
+            }
+        }
+        (material.metallic, material.roughness) = (drawn.metallic, drawn.roughness);
+    }
+    // The other channels of the same picture, and the colour's cut-out.
+    if let Some((socket, _)) = alone {
+        sockets.extend(
+            [1, 2]
+                .iter()
+                .filter(|s| **s != socket && !beyond.contains(s)),
+        );
+    }
+    if map == MaterialMap::BaseColor && (drawn.alpha_clip.is_some() || cut_by_it || cut_out) {
+        sockets.push(5);
+    }
+    let packed = drawn.metallic_roughness_image;
+    if map == MaterialMap::MetallicRoughness
+        && packed.is_some()
+        && drawn.occlusion_image == packed
+        && !beyond.contains(&6)
+    {
+        sockets.push(6);
+    }
+    set(&mut drawn);
+    set(material);
+    if let Some(graph) = material.graph.as_mut() {
+        graph.take_from(&ShaderGraph::for_material(&drawn), &sockets);
+    }
+    true
 }
 
 /// Gives the active object a material, so that there is one to edit.
@@ -1798,11 +2102,123 @@ impl Operator for SetMaterialImage {
 /// index points at and what a linked copy shares, so this is "the material of
 /// this chair" rather than "the material of this one copy of it". The override
 /// stays what it is for — making one copy differ.
-#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+///
+/// **By its name, on nothing.** A material with a name is made before what it
+/// is for: `material.new(name="Oak")`, and then as many tables of it as are
+/// wanted. It is on no object until one is given it, and not on whatever was
+/// active when it was made.
+#[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct NewMaterialParams {
-    /// Which slot to fill. See [`SetMaterialParams::slot`].
+    /// Which empty slot of the active object to fill, for one made without a
+    /// name. See [`SetMaterialParams::slot`].
     #[param(min = 0.0)]
     pub slot: u32,
+    /// What to call it: then it is made by itself, on no object yet.
+    pub name: String,
+    #[param(color)]
+    pub color: [f64; 3],
+    #[param(min = 0.0, max = 1.0)]
+    pub metallic: f64,
+    #[param(min = 0.0, max = 1.0)]
+    pub roughness: f64,
+    #[param(min = 0.0, max = 1.0)]
+    pub alpha: f64,
+    /// How much of the light passes through: zero is solid, one is glass.
+    #[param(min = 0.0, max = 1.0)]
+    pub transmission: f64,
+    /// How sharply what passes through bends: 1.5 is glass, 1.33 water.
+    #[param(min = 1.0, soft_max = 3.0)]
+    pub ior: f64,
+    /// The colour the surface glows with.
+    #[param(color)]
+    pub emission: [f64; 3],
+    /// How bright the glow is, in nits (cd/m²). Zero is none.
+    #[param(min = 0.0, soft_max = 10000.0)]
+    pub emission_strength: f64,
+}
+
+impl Default for NewMaterialParams {
+    fn default() -> Self {
+        let m = material_params(&kreate_scene::Material::default(), 0);
+        Self {
+            slot: 0,
+            name: String::new(),
+            color: m.color,
+            metallic: m.metallic,
+            roughness: m.roughness,
+            alpha: m.alpha,
+            transmission: m.transmission,
+            ior: m.ior,
+            emission: m.emission,
+            emission_strength: m.emission_strength,
+        }
+    }
+}
+
+impl NewMaterialParams {
+    /// The material these describe. Blender's defaults, and not an accident: a
+    /// mid grey at 0.5 roughness is the surface a modeller can read form from.
+    /// Pure white blows out under any light worth having and a mirror shows
+    /// the room instead of the model.
+    fn material(&self, name: String) -> kreate_scene::Material {
+        let plain = Self::default();
+        let colour = |c: [f64; 3]| {
+            kreate_math::Srgb::new(c[0] as f32, c[1] as f32, c[2] as f32).as_reflectance()
+        };
+        let mut m = kreate_scene::Material {
+            name,
+            ..Default::default()
+        };
+        // What was not asked for stays exactly what a material starts as, and
+        // not that through a swatch and back.
+        if self.color != plain.color {
+            m.base_color = colour(self.color);
+        }
+        if self.emission != plain.emission {
+            m.emission = colour(self.emission);
+        }
+        m.metallic = self.metallic.clamp(0.0, 1.0) as f32;
+        m.roughness = self.roughness.clamp(0.0, 1.0) as f32;
+        m.alpha = self.alpha.clamp(0.0, 1.0) as f32;
+        m.transmission = self.transmission.clamp(0.0, 1.0) as f32;
+        m.ior = self.ior.max(1.0) as f32;
+        m.emission_strength = self.emission_strength.max(0.0) as f32;
+        m
+    }
+}
+
+/// The document's material that `what` names: by its uid in decimal, or by
+/// its name, as it is written or else in any case.
+pub(crate) fn material_named(doc: &Document, what: &str) -> Option<kreate_scene::MaterialId> {
+    let what = what.trim();
+    let find = |fits: &dyn Fn(&str) -> bool| {
+        let found = doc.materials().find(|(_, m)| fits(&m.name));
+        found.map(|(id, _)| id)
+    };
+    let by_uid = || doc.material_by_uid(kreate_scene::Uid::from_raw(what.parse().ok()?));
+    find(&|name| name == what)
+        .or_else(by_uid)
+        .or_else(|| find(&|name| name.eq_ignore_ascii_case(what)))
+        .filter(|_| !what.is_empty())
+}
+
+/// `base`, or that with the first number no other material has.
+pub fn free_material_name(
+    doc: &Document,
+    base: &str,
+    but: Option<kreate_scene::MaterialId>,
+) -> String {
+    let taken = |name: &str| {
+        let mut all = doc.materials();
+        all.any(|(id, m)| Some(id) != but && m.name == name)
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    (1..)
+        .map(|i| format!("{base}.{i:03}"))
+        .find(|n| !taken(n))
+        .expect("names run out after integers")
 }
 
 pub struct NewMaterial;
@@ -1816,15 +2232,11 @@ impl Operator for NewMaterial {
     fn label() -> &'static str {
         "New Material"
     }
-    /// Any mesh. Whether the *slot* is already filled is decided in `execute`,
-    /// because `poll` cannot see the parameter.
-    ///
-    /// This used to refuse whenever the object had a material at all, on the
-    /// grounds that a second one would be created, assigned, and left with
-    /// nothing pointing at it — true while the panel had no slot list and the
-    /// renderer drew one material per object. Both of those have changed.
-    fn poll(_ctx: &Context, doc: &Document) -> bool {
-        active_mesh(doc).is_some()
+    /// Always: one with a name needs no object, and `poll` cannot see whether
+    /// there is one. A slot that is filled, or an object that has none, is
+    /// declined in `execute`.
+    fn poll(_ctx: &Context, _doc: &Document) -> bool {
+        true
     }
 
     fn execute(
@@ -1832,25 +2244,33 @@ impl Operator for NewMaterial {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
+        let base = params.name.trim();
+        if !base.is_empty() {
+            let name = free_material_name(doc.document(), base, None);
+            doc.document_mut().add_material(params.material(name));
+            return Ok(OpResult::Finished);
+        }
         let Some(mesh) = active_mesh(doc.document()) else {
-            return Ok(OpResult::Cancelled);
+            return Err(OpError::Failed(
+                "the active object has no surface to put a material on; with a name it is made by \
+                 itself"
+                    .into(),
+            ));
         };
         // A slot that already holds a material is left alone rather than
         // overwritten. The button is only offered on an empty slot, so
         // reaching here means a script or a replayed step — and silently
         // replacing somebody's material is the worse of the two answers.
         if material_in_slot(doc.document(), params.slot).is_some() {
+            crate::report::say(format!(
+                "slot {} already holds a material: material.set_properties changes it, and with a \
+                 name another is made",
+                params.slot
+            ));
             return Ok(OpResult::Cancelled);
         }
-        // Blender's defaults, and not an accident: a mid grey at 0.5 roughness
-        // is the surface a modeller can read form from. Pure white blows out
-        // under any light worth having and a mirror shows the room instead of
-        // the model.
         let d = doc.document_mut();
-        let material = d.add_material(kreate_scene::Material {
-            name: "Material".into(),
-            ..Default::default()
-        });
+        let material = d.add_material(params.material("Material".into()));
         d.set_mesh_slot(mesh, params.slot as usize, Some(material));
         Ok(OpResult::Finished)
     }
@@ -2073,7 +2493,9 @@ pub struct ApplyPhysicalMaterialParams {
     /// The library entry, by id: `oak`, `aluminum`, `abs_black`. See
     /// `kreate_scene::material_library::LIBRARY`.
     pub preset: String,
-    /// What to call the material; empty is the entry's own name in English.
+    /// What to call the material: one of this stuff that has the name already
+    /// is used again, and else a new one made. Empty is the entry's own name
+    /// in English, or the one there is that nobody has changed.
     pub name: String,
     /// Which slot of each object. See [`SetMaterialParams::slot`].
     #[param(min = 0.0)]
@@ -2085,6 +2507,8 @@ pub struct ApplyPhysicalMaterialParams {
 ///
 /// One material per library entry, reused: a second part made of oak shares
 /// the first one's, so changing the oak changes both, as it would in Fusion.
+/// One that has been changed since is not what the library has, and a part
+/// made of oak then has oak as it was, beside it.
 pub struct ApplyPhysicalMaterial;
 
 /// The meshes it acts on: the selected ones, or the active one.
@@ -2099,6 +2523,44 @@ fn physical_targets(doc: &Document) -> Vec<MeshId> {
     meshes.sort_unstable();
     meshes.dedup();
     meshes
+}
+
+/// The document's material of a library entry, made if it has none yet, and
+/// whether it was: the one called `name`, or without a name the one that is
+/// still as the library makes it.
+fn library_material(
+    d: &mut Document,
+    entry: &kreate_scene::material_library::PhysicalMaterial,
+    name: &str,
+) -> (kreate_scene::MaterialId, bool) {
+    let name = name.trim();
+    let there = d.materials().find(|(_, m)| {
+        m.physical.as_deref() == Some(entry.id)
+            && match name {
+                "" => material_library::is_as_made(m),
+                name => m.name == name,
+            }
+    });
+    if let Some(id) = there.map(|(id, _)| id) {
+        return (id, false);
+    }
+    let name = match name {
+        // i18n-exempt: the English name a script reads back
+        "" => entry
+            .id
+            .split('_')
+            .map(|w| {
+                let mut c = w.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        name => name.to_string(),
+    };
+    let name = free_material_name(d, &name, None);
+    (d.add_material(entry.material(&name)), true)
 }
 
 impl Operator for ApplyPhysicalMaterial {
@@ -2144,32 +2606,8 @@ impl Operator for ApplyPhysicalMaterial {
                 "a part has {have} slot(s); slot {slot} would leave a gap"
             )));
         }
-        let existing = doc
-            .document()
-            .materials()
-            .find(|(_, m)| m.physical.as_deref() == Some(entry.id))
-            .map(|(id, _)| id);
         let d = doc.document_mut();
-        let material = existing.unwrap_or_else(|| {
-            let name = if params.name.trim().is_empty() {
-                // i18n-exempt: the English name a script reads back
-                entry
-                    .id
-                    .split('_')
-                    .map(|w| {
-                        let mut c = w.chars();
-                        c.next()
-                            .map(|f| f.to_uppercase().chain(c).collect::<String>())
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            } else {
-                params.name.trim().to_string()
-            };
-            d.add_material(entry.material(&name))
-        });
-        let mut changed = existing.is_none();
+        let (material, mut changed) = library_material(d, entry, &params.name);
         for mesh in meshes {
             if d.mesh_slots(mesh).get(slot) != Some(&Some(material)) {
                 d.set_mesh_slot(mesh, slot, Some(material));
@@ -2189,8 +2627,8 @@ pub struct LinkMaterialParams {
     /// Which slot. See [`SetMaterialParams::slot`].
     #[param(min = 0.0)]
     pub slot: u32,
-    /// The material's identity, in decimal: an identity rather than a name
-    /// or a position, so a script naming it survives both changing.
+    /// The material: its identity, in decimal, which survives its name
+    /// changing; or that name; or the id of one in the library, `oak`.
     pub uid: String,
 }
 
@@ -2220,17 +2658,20 @@ impl Operator for LinkMaterial {
             crate::report::say("the active object is not a mesh");
             return Ok(OpResult::Cancelled);
         };
-        let uid = params.uid.trim();
-        let material = uid
-            .parse::<u64>()
-            .ok()
-            .and_then(|raw| {
-                doc.document()
-                    .material_by_uid(kreate_scene::Uid::from_raw(raw))
-            })
-            .ok_or_else(|| {
-                OpError::Failed(format!("no material has uid {uid:?}; get_scene lists them"))
-            })?;
+        let called = params.uid.trim();
+        let there = material_named(doc.document(), called);
+        let of_library =
+            kreate_scene::material_library::find(&called.to_lowercase().replace([' ', '-'], "_"));
+        if there.is_none() && of_library.is_none() {
+            let d = doc.document();
+            let own = d.materials().map(|(_, m)| m.name.as_str());
+            let library = kreate_scene::material_library::LIBRARY.iter();
+            let near = crate::script::did_you_mean(called, own.chain(library.map(|m| m.id)));
+            return Err(OpError::Failed(format!(
+                "no material has the uid or the name {called:?}{near}; get_scene lists them, and \
+                 material.new makes one"
+            )));
+        }
         // The next slot as well as an existing one: a freshly added object
         // has none, and making the slot first is a step a script should not
         // have to know about.
@@ -2242,11 +2683,18 @@ impl Operator for LinkMaterial {
                 slots.len()
             )));
         }
-        if slots.get(slot) == Some(&Some(material)) {
+        let held = slots.get(slot).copied().flatten();
+        let d = doc.document_mut();
+        let material = match (there, of_library) {
+            (Some(material), _) => material,
+            (None, Some(entry)) => library_material(d, entry, "").0,
+            (None, None) => return Ok(OpResult::Cancelled),
+        };
+        if held == Some(material) {
             crate::report::say(format!("slot {slot} already holds that material"));
             return Ok(OpResult::Cancelled);
         }
-        doc.document_mut().set_mesh_slot(mesh, slot, Some(material));
+        d.set_mesh_slot(mesh, slot, Some(material));
         Ok(OpResult::Finished)
     }
 }
@@ -2290,15 +2738,7 @@ impl Operator for SetVisible {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let Ok(raw) = params.uid.trim().parse::<u64>() else {
-            return Ok(OpResult::Cancelled);
-        };
-        let Some(id) = doc
-            .document()
-            .object_by_uid(kreate_scene::Uid::from_raw(raw))
-        else {
-            return Ok(OpResult::Cancelled);
-        };
+        let id = super::object_asked(doc.document(), &params.uid)?;
         if doc.document().object(id).map(|o| o.visible) == Some(params.visible) {
             return Ok(OpResult::Cancelled);
         }
@@ -2340,8 +2780,10 @@ pub fn material_image_params(
     }
 }
 
-/// The parameters that would leave the material in `slot` exactly as it is.
+/// The parameters that would leave the material in `slot` exactly as it is:
+/// of one with nodes, the numbers its surface has.
 pub fn material_params(material: &kreate_scene::Material, slot: u32) -> SetMaterialParams {
+    let material = &material.flat().material;
     let c = material.base_color.as_swatch();
     let layers = material.surface_layers();
     SetMaterialParams {
@@ -2429,6 +2871,8 @@ pub struct SetCameraParams {
     pub clip_far: f64,
     /// Whether the exposure is metered off the scene.
     pub auto_exposure: bool,
+    /// Whether a path-traced picture is metered too, so that a room is exposed for the room and not for the sun outside.
+    pub meter_picture: bool,
     /// The f-number. Zero is a pinhole: everything in focus, and no cost.
     #[param(min = 0.0, soft_max = 22.0)]
     pub f_stop: f64,
@@ -2469,6 +2913,7 @@ impl Operator for SetCamera {
         active_camera(doc).is_some()
     }
 
+    const KEEPS: bool = true;
     fn current(_ctx: &Context, doc: &Document, _given: &PropertyMap) -> Option<Self::Params> {
         doc.camera(active_camera(doc)?).map(camera_params)
     }
@@ -2503,6 +2948,7 @@ impl Operator for SetCamera {
         camera.clip_near = params.clip_near.max(1e-4);
         camera.clip_far = params.clip_far.max(camera.clip_near + 0.1);
         camera.auto_exposure = params.auto_exposure;
+        camera.meter_picture = params.meter_picture;
         camera.f_stop = (params.f_stop > 0.0).then_some(params.f_stop);
         camera.focus_distance = params.focus_distance.max(0.0);
         camera.shutter = params.shutter.clamp(0.0, 1.0);
@@ -2538,6 +2984,7 @@ pub fn camera_params(camera: &kreate_scene::Camera) -> SetCameraParams {
         clip_near: camera.clip_near,
         clip_far: camera.clip_far,
         auto_exposure: camera.auto_exposure,
+        meter_picture: camera.meter_picture,
         f_stop: camera.f_stop.unwrap_or(0.0),
         focus_distance: camera.focus_distance,
         shutter: camera.shutter,
@@ -2643,9 +3090,7 @@ impl Operator for Delete {
             return Ok(OpResult::Cancelled);
         }
         let d = doc.document_mut();
-        for id in targets {
-            d.remove_object(id);
-        }
+        d.remove_objects(&targets);
         d.selection.clear();
         Ok(OpResult::Finished)
     }
@@ -2657,6 +3102,9 @@ pub struct DuplicateParams {
     ///
     /// A linked duplicate costs one transform; editing either copy changes both.
     pub linked: bool,
+    /// Copy all that hangs from them as well: a chair with its legs. The new
+    /// chair is what is selected then, and its legs follow it.
+    pub children: bool,
 }
 
 /// Duplicates the selected objects.
@@ -2680,9 +3128,25 @@ impl Operator for Duplicate {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let targets = doc.document().selection.objects.clone();
+        let chosen = doc.document().selection.clone();
+        let mut targets = chosen.objects.clone();
         if targets.is_empty() {
             return Ok(OpResult::Cancelled);
+        }
+        if params.children {
+            let selected = chosen.lookup();
+            // How deep the selected object is that the walk is under.
+            let mut under: Option<usize> = None;
+            for (id, depth) in doc.document().hierarchy() {
+                if under.is_some_and(|top| depth <= top) {
+                    under = None;
+                }
+                match (under, selected.contains(&id)) {
+                    (Some(_), false) => targets.push(id),
+                    (None, true) => under = Some(depth),
+                    _ => {}
+                }
+            }
         }
         let d = doc.document_mut();
         let mut copies = Vec::with_capacity(targets.len());
@@ -2694,7 +3158,9 @@ impl Operator for Duplicate {
                 d.duplicate_full(id)
             };
             if let Some(c) = copy {
-                copies.push(c);
+                if copied.len() < chosen.objects.len() {
+                    copies.push(c);
+                }
                 copied.push((id, c));
             }
         }
@@ -2705,21 +3171,26 @@ impl Operator for Duplicate {
         // Blender: a rig duplicated whole is a second rig, not legs hung
         // from the first one's hips. The copied parent stands where the
         // original did, so the child's place is kept as it is.
+        let by_original: std::collections::HashMap<ObjectId, ObjectId> =
+            copied.iter().copied().collect();
         for (original, copy) in &copied {
             let Some(parent) = d.object(*original).and_then(|o| o.parent) else {
                 continue;
             };
-            if let Some((_, new_parent)) = copied.iter().find(|(o, _)| *o == parent) {
+            if let Some(new_parent) = by_original.get(&parent) {
                 if let Some(c) = d.object_mut(*copy) {
                     c.parent = Some(*new_parent);
                 }
             }
         }
         // The copies become the selection, so a duplicate-then-move macro moves
-        // the new objects rather than the originals.
+        // the new objects rather than the originals. The active one's copy is
+        // the active one, as in Blender.
         d.selection.clear();
-        for c in copies {
-            d.selection.add(c);
+        d.selection.add_all(copies);
+        let active = chosen.active.and_then(|a| by_original.get(&a));
+        if let Some(active) = active.filter(|a| d.selection.contains(**a)) {
+            d.selection.active = Some(*active);
         }
         Ok(OpResult::Finished)
     }
@@ -2794,18 +3265,38 @@ impl Operator for Paste {
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct ImportParams {
-    /// The scene file: glTF, FBX, OBJ, STL, PLY, 3MF, OFF or a `.kreate`.
+    /// The scene file: glTF, FBX, USD, OBJ, COLLADA, STL, PLY, 3MF, OFF,
+    /// URDF, STEP, DXF or a `.kreate`.
     pub path: String,
     /// How far the whole model is moved from where its file puts it. The
     /// application sets it so a model lands beside what is already there
     /// rather than inside it — every asset is made at the origin, and a
     /// bottle imported after a barrel otherwise disappears into it.
+    #[param(unit = "length")]
     pub offset: [f64; 3],
     /// How tall the model is made, in metres, scaled evenly about the
     /// origin before it is moved; 0 keeps the file's size. Assets come in
     /// every scale a maker chose.
     #[param(unit = "length", min = 0.0)]
     pub height: f64,
+    /// What it is called, as one thing: what the file has at its top takes
+    /// the name, and where that is several, they hang from an empty of the
+    /// name that stands at their foot. Empty keeps the names of the file.
+    pub name: String,
+}
+
+/// Whether keys of its own move the object, and not only its bones or shapes.
+fn moves_by_keys(doc: &Document, id: ObjectId) -> bool {
+    let Some(object) = doc.object(id) else {
+        return false;
+    };
+    let strips = object.nla.iter().map(|strip| strip.action);
+    object.action.into_iter().chain(strips).any(|action| {
+        doc.action(action).is_some_and(|action| {
+            let mut paths = action.curves.iter().map(|c| &*c.path.property);
+            paths.any(|path| matches!(path, "location" | "rotation_euler" | "scale"))
+        })
+    })
 }
 
 /// Adds a scene file's contents beside what is there: File ▸ Import, a
@@ -2845,8 +3336,8 @@ impl Operator for Import {
             return Ok(OpResult::Cancelled);
         }
         // Scaled to the height asked for, measured as the file stands.
+        let bounds = fragment.world_bounds();
         let factor = {
-            let bounds = fragment.world_bounds();
             let tall = (bounds.max.z - bounds.min.z) as f64;
             if params.height > 0.0 && !bounds.is_empty() && tall > 1e-9 {
                 params.height / tall
@@ -2860,20 +3351,64 @@ impl Operator for Import {
             return Ok(OpResult::Cancelled);
         }
         // The roots only: a child rides on its parent.
+        let is_root = |id: &ObjectId| d.object(*id).is_some_and(|o| o.parent.is_none());
+        let roots: Vec<ObjectId> = added.iter().copied().filter(is_root).collect();
         let offset = DVec3::from_array(params.offset);
-        if offset != DVec3::ZERO || factor != 1.0 {
-            for id in &added {
-                if let Some(object) = d.object_mut(*id).filter(|o| o.parent.is_none()) {
+        let moved = offset != DVec3::ZERO || factor != 1.0;
+        // Moved itself, a root with keys would play back to where its file
+        // had it: what it hangs from is moved instead.
+        let keyed = moved && roots.iter().any(|id| moves_by_keys(d, *id));
+        let name = params.name.trim();
+        let holder = (keyed || (!name.is_empty() && roots.len() > 1)).then(|| {
+            let stem = path.file_stem().map(|s| s.to_string_lossy());
+            let called = match name {
+                "" => stem.unwrap_or_default().into_owned(),
+                name => name.to_string(),
+            };
+            let foot = if keyed || bounds.is_empty() {
+                DVec3::ZERO
+            } else {
+                let (lo, hi) = (bounds.min.as_dvec3(), bounds.max.as_dvec3());
+                DVec3::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0, lo.z)
+            };
+            let mut empty =
+                kreate_scene::Object::new(called, kreate_scene::document::ObjectData::Empty);
+            empty.transform.translation = foot * factor + offset;
+            empty.transform.scale = DVec3::splat(factor);
+            let holder = d.add_object(empty);
+            for root in &roots {
+                if let Some(object) = d.object_mut(*root) {
+                    object.parent = Some(holder);
+                    object.transform.translation -= foot;
+                }
+            }
+            holder
+        });
+        if holder.is_none() {
+            for root in &roots {
+                let free = (!name.is_empty()).then(|| match d.object(*root) {
+                    Some(o) if o.name == name => name.to_string(),
+                    _ => d.unique_object_name(name),
+                });
+                let Some(object) = d.object_mut(*root) else {
+                    continue;
+                };
+                if moved {
                     object.transform.translation = object.transform.translation * factor + offset;
                     object.transform.scale *= factor;
                 }
+                if let Some(free) = free {
+                    object.name = free;
+                }
             }
         }
+        // The whole of it is selected, and what the rest hangs from is the
+        // active one: not whichever part the file had last.
         d.selection.clear();
-        for id in &added {
-            d.selection.add(*id);
+        for id in added.iter().copied().chain(holder) {
+            d.selection.add(id);
         }
-        d.selection.active = added.last().copied();
+        d.selection.active = holder.or(roots.last().copied());
         Ok(OpResult::Finished)
     }
 }
@@ -3012,12 +3547,9 @@ pub struct SetTransformParams {
     /// How it is turned, as XYZ euler angles.
     ///
     /// Euler rather than the quaternion the object stores, because these are
-    /// numbers a person types. The conversion is not one-to-one — several euler
-    /// triples name the same rotation — so reading a rotation back can give a
-    /// different triple from the one that was written. That is visible only when
-    /// a rotation is *read*, it never changes where the object points, and the
-    /// fix is a rotation mode on the object itself. The plan wants one for
-    /// animation regardless.
+    /// numbers a person types. Several triples say one rotation, so the object
+    /// keeps the one it was given: what is typed is what is shown, and what is
+    /// keyed — 720° is twice round, though it looks like none.
     #[param(unit = "angle")]
     pub rotation: [f64; 3],
     pub scale: [f64; 3],
@@ -3078,12 +3610,13 @@ impl Operator for SetTransform {
         doc.selection.active.is_some()
     }
 
+    const KEEPS: bool = true;
     fn current(_ctx: &Context, doc: &Document, _given: &PropertyMap) -> Option<Self::Params> {
-        let t = &doc.object(doc.selection.active?)?.transform;
-        let r = kreate_scene::animation::to_euler(t.rotation);
+        let object = doc.object(doc.selection.active?)?;
+        let t = &object.transform;
         Some(SetTransformParams {
             location: t.translation.to_array(),
-            rotation: r.to_array(),
+            rotation: object.angles().to_array(),
             scale: t.scale.to_array(),
             ..SetTransformParams::default()
         })
@@ -3100,44 +3633,56 @@ impl Operator for SetTransform {
         let Some(active) = doc.document().selection.active else {
             return Ok(OpResult::Cancelled);
         };
+        // Blender's XYZ Euler — X first, then Y, then Z — the convention the
+        // rotation curves are keyed in, so the numbers in the sidebar and the
+        // values on a curve are the same numbers.
+        let angles = DVec3::from_array(params.rotation);
+        let d = doc.document_mut();
+        let Some((old_active, old_angles)) = d.object(active).map(|o| (o.transform, o.angles()))
+        else {
+            return Ok(OpResult::Cancelled);
+        };
         let wanted = kreate_math::DTransform {
             translation: DVec3::from_array(params.location),
-            // Blender's XYZ Euler — X first, then Y, then Z — the convention
-            // the rotation curves are keyed in, so the numbers in the sidebar
-            // and the values on a curve are the same numbers.
-            rotation: kreate_scene::animation::from_euler(DVec3::from_array(params.rotation))
-                .normalize(),
+            // Angles that are the ones it has leave the rotation to the last
+            // digit what it was.
+            rotation: match angles == old_angles {
+                true => old_active.rotation,
+                false => kreate_scene::animation::from_euler(angles).normalize(),
+            },
             scale: DVec3::from_array(params.scale),
-        };
-        let d = doc.document_mut();
-        let Some(old_active) = d.object(active).map(|o| o.transform) else {
-            return Ok(OpResult::Cancelled);
         };
         // Nothing to record if nothing moved. An operator that reports success
         // for a no-op puts an entry in the history that undoes to the same
         // scene — and this one runs on every keystroke in a coordinate field,
         // where the value is usually the one already there.
-        if old_active == wanted {
+        if old_active == wanted && angles == old_angles {
             crate::report::say("the object is already at that transform");
             return Ok(OpResult::Cancelled);
         }
-        d.object_mut(active).unwrap().transform = wanted;
+        if let Some(o) = d.object_mut(active) {
+            o.transform = wanted;
+            o.euler = angles;
+        }
         let mut keyed_targets = vec![active];
         if params.all_selected && d.selection.objects.len() > 1 {
             let delta_pos = wanted.translation - old_active.translation;
             let delta_rot = (wanted.rotation * old_active.rotation.inverse()).normalize();
             let delta_scale = wanted.scale - old_active.scale;
-            let others: Vec<_> = d
-                .selection
-                .objects
-                .iter()
-                .copied()
-                .filter(|&id| id != active)
-                .collect();
+            // Not one that hangs from another that moves: it is carried along,
+            // and would go twice as far.
+            let chosen = d.selection.lookup();
+            let carried = |id: ObjectId| {
+                let parent = |id: ObjectId| d.object(id).and_then(|o| o.parent);
+                std::iter::successors(parent(id), |id| parent(*id)).any(|id| chosen.contains(&id))
+            };
+            let others = d.selection.objects.iter().copied();
+            let others: Vec<_> = others.filter(|&id| id != active && !carried(id)).collect();
             for other_id in others {
                 if let Some(other) = d.object_mut(other_id) {
                     other.transform.translation += delta_pos;
                     other.transform.rotation = (delta_rot * other.transform.rotation).normalize();
+                    other.keep_angles();
                     other.transform.scale += delta_scale;
                     keyed_targets.push(other_id);
                 }
@@ -3232,26 +3777,23 @@ impl Operator for Rotate {
             _ => DVec3::Z,
         };
         let custom_axis = DVec3::from_array(params.custom_axis);
-        let custom_rotation = (custom_axis.length_squared() > 1e-12)
-            .then(|| DQuat::from_axis_angle(custom_axis.normalize(), params.angle));
-        let world_rotation = DQuat::from_axis_angle(axis, params.angle);
+        let custom_axis = (custom_axis.length_squared() > 1e-12).then(|| custom_axis.normalize());
         let pivot = pivot_point(doc.document(), &targets, params.pivot);
 
         let d = doc.document_mut();
         let cursor_turn = d.cursor_rotation.normalize();
         for id in movable(d, &targets) {
             // Custom axis (Normal/View) > Local > Cursor > Global.
-            let rotation = if let Some(rot) = custom_rotation {
-                rot
+            let axis = if let Some(axis) = custom_axis {
+                axis
             } else if params.orientation == 1 {
-                let own = (world_turn(d, id) * axis).normalize_or(axis);
-                DQuat::from_axis_angle(own, params.angle)
+                (world_turn(d, id) * axis).normalize_or(axis)
             } else if params.orientation == 2 {
-                let cur = (cursor_turn * axis).normalize_or(axis);
-                DQuat::from_axis_angle(cur, params.angle)
+                (cursor_turn * axis).normalize_or(axis)
             } else {
-                world_rotation
+                axis
             };
+            let rotation = DQuat::from_axis_angle(axis, params.angle);
             let at = d.world_transform(id).translation;
             // `individual` rotates each object about its own origin, so there is
             // no orbiting component.
@@ -3264,9 +3806,8 @@ impl Operator for Rotate {
                 .transform_point3(about + rotation * (at - about));
             if let Some(o) = d.object_mut(id) {
                 o.transform.translation = to;
-                // The world turn, seen from the parent's frame.
-                o.transform.rotation =
-                    (turn.inverse() * rotation * turn * o.transform.rotation).normalize();
+                // The world's axis, seen from the parent's frame.
+                o.turn_by((turn.inverse() * axis).normalize_or(axis), params.angle);
             }
         }
         if params.autokey {
@@ -3435,11 +3976,20 @@ fn axis_factor(axis: DVec3, factor: DVec3) -> f64 {
 /// The selected objects a transform moves itself: those with no selected
 /// object above them, which carry them along — moved twice otherwise.
 fn movable(doc: &Document, targets: &[ObjectId]) -> Vec<ObjectId> {
-    targets
-        .iter()
-        .copied()
-        .filter(|id| !targets.iter().any(|a| a != id && doc.is_ancestor(*a, *id)))
-        .collect()
+    let chosen: std::collections::HashSet<ObjectId> = targets.iter().copied().collect();
+    let carried = |id: ObjectId| {
+        let mut at = doc.object(id).and_then(|o| o.parent);
+        // Bounded, so a parent loop in a file cannot hang a drag.
+        for _ in 0..=doc.object_count() {
+            match at {
+                Some(p) if p != id && chosen.contains(&p) => return true,
+                Some(p) => at = doc.object(p).and_then(|o| o.parent),
+                None => return false,
+            }
+        }
+        false
+    };
+    targets.iter().copied().filter(|id| !carried(*id)).collect()
 }
 
 /// Resolves a pivot mode to a point in the world, or `None` for
@@ -3523,16 +4073,14 @@ impl Operator for SelectAll {
         match action {
             0 => {
                 d.selection.clear();
-                for id in selectable {
-                    d.selection.add(id);
-                }
+                d.selection.add_all(selectable);
             }
             1 => d.selection.clear(),
             _ => {
                 d.selection.clear();
-                for id in selectable.into_iter().filter(|id| !currently.contains(id)) {
-                    d.selection.add(id);
-                }
+                let was: std::collections::HashSet<ObjectId> = currently.into_iter().collect();
+                d.selection
+                    .add_all(selectable.into_iter().filter(|id| !was.contains(id)));
             }
         }
         // Each `add` made its object active, which left whichever came last in
@@ -3551,10 +4099,15 @@ impl Operator for SelectAll {
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct SelectParams {
-    /// The object's name, exactly as the outliner shows it.
+    /// The object's name, exactly as the outliner shows it, or its uid; or a
+    /// name with a `*` in it, for all that fit it.
     pub name: String,
     /// Add to the selection rather than replace it.
     pub extend: bool,
+    /// More to select with it, one to a line: a script's list of names comes
+    /// apart into the last of them, which is the active one, and these.
+    #[param(hidden)]
+    pub also: String,
 }
 
 /// Selects an object by its name, and makes it the active one.
@@ -3580,19 +4133,22 @@ impl Operator for Select {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let Some(id) = doc
-            .document()
-            .objects()
-            .find(|(_, o)| o.name == params.name)
-            .map(|(id, _)| id)
-        else {
-            return Err(OpError::Failed(format!("no object called {}", params.name)));
-        };
+        if params.name.is_empty() {
+            return Err(OpError::Failed(
+                "name the object to select: name=\"Cube\", or a list of names".into(),
+            ));
+        }
+        let names = params.also.lines().chain([params.name.as_str()]);
+        let names: Vec<crate::program::Value> = names
+            .map(|name| crate::program::Value::Text(name.into()))
+            .collect();
+        let found =
+            crate::script::objects_called(doc.document(), &names).map_err(OpError::Failed)?;
         let d = doc.document_mut();
         if !params.extend {
             d.selection.clear();
         }
-        d.selection.add(id);
+        d.selection.add_all(found);
         Ok(OpResult::Finished)
     }
 }
@@ -3603,6 +4159,9 @@ pub struct ParentOneParams {
     pub child: String,
     /// The parent, the same way; empty to clear.
     pub parent: String,
+    /// A bone of the parent, when that is an armature: it is carried by the
+    /// bone, as a hand holds a tool.
+    pub bone: String,
 }
 
 /// One object parented to another, by identity — the outliner's drag and
@@ -3626,17 +4185,7 @@ impl Operator for ParentOne {
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
         // By uid as the outliner names things, or by name as a script does.
-        let find = |text: &str| -> Result<ObjectId, OpError> {
-            let text = text.trim();
-            let d = doc.document();
-            text.parse::<u64>()
-                .ok()
-                .and_then(|raw| d.object_by_uid(kreate_scene::Uid::from_raw(raw)))
-                .or_else(|| d.objects().find(|(_, o)| o.name == text).map(|(id, _)| id))
-                .ok_or_else(|| {
-                    OpError::Failed(format!("no object called {text:?} (a name, or a uid)"))
-                })
-        };
+        let find = |text: &str| super::object_asked(doc.document(), text);
         let child = find(&params.child)?;
         let parent = if params.parent.trim().is_empty() {
             None
@@ -3646,13 +4195,38 @@ impl Operator for ParentOne {
         if parent == Some(child) {
             return Err(OpError::Failed("an object cannot be its own parent".into()));
         }
-        if doc.document().object(child).map(|o| o.parent) == Some(parent) {
+        let d = doc.document();
+        let bone = match (params.bone.trim(), parent) {
+            ("", _) => None,
+            (_, None) => {
+                return Err(OpError::Failed(
+                    "a bone is a parent's: name the armature too, parent=\"...\"".into(),
+                ))
+            }
+            (bone, Some(rig)) => {
+                let Some((_, armature)) = d.armature_of(rig) else {
+                    return Err(OpError::Failed(format!(
+                        "{} has no bones: only an armature has",
+                        params.parent
+                    )));
+                };
+                let i = super::bone_asked(armature, bone)?;
+                Some((rig, armature.bones[i].name.clone()))
+            }
+        };
+        let as_asked = d
+            .object(child)
+            .is_some_and(|o| o.parent == parent && o.parent_bone == bone.clone().map(|b| b.1));
+        if as_asked {
             crate::report::say("already parented so");
             return Ok(OpResult::Cancelled);
         }
-        doc.document_mut()
-            .set_parent(child, parent)
-            .map_err(|_| OpError::Failed("that would make an object its own ancestor".into()))?;
+        let d = doc.document_mut();
+        match bone {
+            Some((rig, bone)) => d.set_parent_bone(child, rig, &bone),
+            None => d.set_parent(child, parent),
+        }
+        .map_err(|_| OpError::Failed("that would make an object its own ancestor".into()))?;
         Ok(OpResult::Finished)
     }
 }
@@ -3683,9 +4257,10 @@ impl Operator for HideObjects {
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
         let d = doc.document();
+        let selected = d.selection.lookup();
         let targets: Vec<ObjectId> = d
             .objects()
-            .filter(|(id, o)| o.visible && d.selection.objects.contains(id) != params.unselected)
+            .filter(|(id, o)| o.visible && selected.contains(id) != params.unselected)
             .map(|(id, _)| id)
             .collect();
         if targets.is_empty() {
@@ -3696,8 +4271,8 @@ impl Operator for HideObjects {
             if let Some(o) = d.object_mut(*id) {
                 o.visible = false;
             }
-            d.selection.remove(*id);
         }
+        d.selection.remove_all(targets);
         Ok(OpResult::Finished)
     }
 }
@@ -4111,6 +4686,7 @@ pub struct AddLatheParams {
     /// from one end to the other. A point at radius zero closes that end; an
     /// end off the axis is left open, like a cup's mouth. Come back down the
     /// inside to give a wall thickness.
+    #[param(unit = "length")]
     pub points: Vec<f64>,
     /// Segments around the axis.
     #[param(min = 3, max = 512, unit = "count")]
@@ -4121,6 +4697,7 @@ pub struct AddLatheParams {
     #[param(min = 1, max = 64, unit = "count")]
     pub resolution: u32,
     /// Where the axis stands; the profile's heights are measured from here.
+    #[param(unit = "length")]
     pub location: [f64; 3],
 }
 
@@ -4192,6 +4769,7 @@ impl Operator for AddLathe {
 pub struct AddSweepParams {
     /// The points the path passes through: x0, y0, z0, x1, y1, z1, … in
     /// metres from `location`. At least two.
+    #[param(unit = "length")]
     pub path: Vec<f64>,
     /// A round profile's radius, in metres. Ignored when `profile` is given.
     #[param(min = 0.0001, soft_max = 1.0, unit = "length")]
@@ -4201,6 +4779,7 @@ pub struct AddSweepParams {
     pub segments: u32,
     /// A profile of its own instead of a circle: x0, y0, x1, y1, … across the
     /// path, a closed outline — a moulding, a rail, a frame's section.
+    #[param(unit = "length")]
     pub profile: Vec<f64>,
     /// Curve steps between neighbouring path points; 1 joins them straight.
     #[param(min = 1, max = 64, unit = "count")]
@@ -4215,6 +4794,7 @@ pub struct AddSweepParams {
     pub scale_end: f64,
     /// Close the ends of an open path.
     pub caps: bool,
+    #[param(unit = "length")]
     pub location: [f64; 3],
     /// A curve object to sweep along instead of `path`, by name: its first
     /// spline, as it is sampled, closed when it is.
@@ -4399,7 +4979,7 @@ fn bounds_or_point(doc: &Document, id: ObjectId) -> Option<(DVec3, DVec3)> {
 
 /// The objects with what they hang from first, so that placing one after
 /// another never moves one already placed.
-fn parents_first(doc: &Document, ids: &[ObjectId]) -> Vec<ObjectId> {
+pub(super) fn parents_first(doc: &Document, ids: &[ObjectId]) -> Vec<ObjectId> {
     let mut ids = ids.to_vec();
     ids.sort_by_key(|id| {
         std::iter::successors(doc.object(*id).and_then(|o| o.parent), |p| {
@@ -4841,18 +5421,7 @@ impl Operator for RenameMaterial {
         if base.is_empty() || d.material(id).is_some_and(|m| m.name == base) {
             return Ok(OpResult::Cancelled);
         }
-        let taken = |name: &str| {
-            d.materials()
-                .any(|(other, m)| other != id && m.name == name)
-        };
-        let name = if taken(base) {
-            (1..)
-                .map(|i| format!("{base}.{i:03}"))
-                .find(|n| !taken(n))
-                .expect("names run out after integers")
-        } else {
-            base.to_string()
-        };
+        let name = free_material_name(d, base, Some(id));
         if let Some(material) = doc.document_mut().material_mut(id) {
             material.name = name;
         }
@@ -6618,6 +7187,42 @@ mod gear_tests {
         let oak = doc.materials().next().unwrap().1;
         assert_eq!(oak.name, "Oak");
         assert_eq!(doc.density_of(a), 750.0);
+        // Darkened, it is still the oak of the part that has it; from the
+        // library comes oak as it is there.
+        let first = doc.materials().next().unwrap().0;
+        let dark = kreate_math::SceneRgb::new(0.02, 0.01, 0.01);
+        kreate_scene::material_library::change(doc.material_mut(first).unwrap(), |m| {
+            m.base_color = dark;
+        });
+        apply(&mut doc, "oak").unwrap();
+        let worn = |doc: &Document, part| doc.material_at(part, 0).unwrap().clone();
+        assert_eq!(
+            (worn(&doc, a).base_color, worn(&doc, a).name),
+            (dark, "Oak".into())
+        );
+        assert_eq!(worn(&doc, b).name, "Oak.001");
+        assert!(worn(&doc, b).base_color != dark);
+        // By another name it is another one, and by that name the same again.
+        let named = |doc: &mut Document, name: &str| {
+            let mut p = PropertyMap::new();
+            p.set("preset", PropertyValue::Text("oak".into()));
+            p.set("name", PropertyValue::Text(name.into()));
+            History::new().dispatch(&r, doc, &Context::default(), "material.apply_physical", &p)
+        };
+        named(&mut doc, "Floor").unwrap();
+        assert_eq!(
+            (worn(&doc, b).name.as_str(), doc.materials().count()),
+            ("Floor", 3)
+        );
+        doc.selection.clear();
+        doc.selection.add(a);
+        named(&mut doc, "Floor").unwrap();
+        assert_eq!(
+            (worn(&doc, a).name.as_str(), doc.materials().count()),
+            ("Floor", 3)
+        );
+        doc.selection.clear();
+        doc.selection.add(b);
         apply(&mut doc, "aluminum").unwrap();
         assert_eq!(doc.density_of(b), 2700.0);
         assert_eq!(doc.density_of(a), 750.0, "only the selected part changed");

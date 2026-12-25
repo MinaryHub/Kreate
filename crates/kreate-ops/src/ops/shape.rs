@@ -167,6 +167,7 @@ impl Operator for SetKey {
     fn poll(ctx: &Context, doc: &Document) -> bool {
         has_mesh(ctx, doc)
     }
+    const KEEPS: bool = true;
     fn current(_ctx: &Context, doc: &Document, given: &PropertyMap) -> Option<Self::Params> {
         let name = given.get("name")?.as_text()?;
         let o = doc.object(target(doc)?)?;

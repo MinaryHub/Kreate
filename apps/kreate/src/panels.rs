@@ -91,8 +91,8 @@ impl App {
                     match *result {
                         Ok(r) => ready.push((*entry, r)),
                         Err(why) => {
-                            if let Some(mut wish) = self.asset_wishes.remove(&entry.id) {
-                                wish.answer(Err(why.clone()));
+                            for wish in self.asset_wishes.remove(&entry.id).unwrap_or_default() {
+                                self.tell(wish, Err(why.clone()));
                             }
                             self.ui.asset_error = Some(why);
                         }
@@ -117,16 +117,25 @@ impl App {
         ready: kreate::assets::Ready,
     ) {
         use kreate::assets::Ready;
-        let mut wish = self.asset_wishes.remove(&entry.id);
+        let mut wishes = self.asset_wishes.remove(&entry.id).unwrap_or_default();
+        if wishes.is_empty() {
+            wishes.push(ImportWish::default());
+        }
+        let credit = entry.credit();
+        for wish in &mut wishes {
+            wish.credit = credit.clone();
+        }
         match ready {
             Ready::Model(path) => {
-                if let Some(wish) = wish.take() {
-                    self.import_wishes.insert(path.clone(), wish);
+                // One thing, by the name it was chosen by: its file may call
+                // it Object_4 and have it in nine pieces.
+                for wish in &mut wishes {
+                    wish.name.get_or_insert_with(|| entry.name.clone());
                 }
-                self.import_into(&path);
+                self.read_in_background(&path, false, wishes);
                 // Said where the user will see it, and in the console, which
                 // keeps it: a CC-BY model is theirs to use if they credit it.
-                if let Some(credit) = entry.credit() {
+                if let Some(credit) = credit {
                     let line = self.ui.catalog.format(
                         "asset-credit-owed",
                         kreate_i18n::TextKind::Ui,
@@ -139,13 +148,25 @@ impl App {
                     self.status(&line);
                 }
             }
-            Ready::Hdri(path) => self.set_world_image_from(&path),
-            Ready::Material(maps) => self.add_material_asset(&entry.name, &maps),
-        }
-        // A material or a light is done now; a model when it is read.
-        if let Some(mut wish) = wish {
-            let said = self.ui.status.clone().unwrap_or_default();
-            wish.answer(Ok(serde_json::json!({ "message": said })));
+            // A material or a sky is there now; a model when it is read.
+            Ready::Hdri(path) => {
+                let before = self.history.cursor();
+                let there = self.set_world_image_from(&path);
+                self.done_for_assistant(before);
+                let told = there.map(|name| serde_json::json!({ "sky": name }));
+                for wish in wishes {
+                    self.tell(wish, told.clone());
+                }
+            }
+            Ready::Material(maps) => {
+                let before = self.history.cursor();
+                let onto: Vec<String> = wishes.iter().flat_map(|w| w.onto.clone()).collect();
+                let there = self.add_material_asset(&entry.name, &maps, &onto);
+                self.done_for_assistant(before);
+                for wish in wishes {
+                    self.tell(wish, there.clone());
+                }
+            }
         }
     }
 
@@ -154,30 +175,59 @@ impl App {
     ///
     /// The images and the material are added outside the history, as an image
     /// picked for a material is; putting it on the object is the undo step.
-    pub(super) fn add_material_asset(&mut self, name: &str, maps: &kreate::assets::Maps) {
-        let Some(material) = kreate::assets::material_from_maps(&mut self.doc, name, maps) else {
-            return self.status(&format!("cannot read the colour map of {name}"));
+    ///
+    /// `onto` names what it goes on instead; what it answers is what it is
+    /// called and what it is on.
+    pub(super) fn add_material_asset(
+        &mut self,
+        name: &str,
+        maps: &kreate::assets::Maps,
+        onto: &[String],
+    ) -> Result<serde_json::Value, String> {
+        let made = kreate::assets::material_from_maps(&mut self.doc, name, maps);
+        let uid = made.and_then(|material| self.doc.material_uid(material));
+        let Some(uid) = uid else {
+            let why = format!("cannot read the colour map of {name}");
+            self.status(&why);
+            return Err(why);
         };
-        let Some(uid) = self.doc.material_uid(material) else {
-            return;
-        };
-        let has_mesh = self.doc.selection.active.is_some_and(|id| {
-            matches!(
-                self.doc.object(id).map(|o| &o.data),
-                Some(kreate_scene::document::ObjectData::Mesh(_))
-            )
-        });
-        if has_mesh {
+        let uid = uid.raw().to_string();
+        let mut told = serde_json::json!({ "material": name, "uid": uid });
+        if !onto.is_empty() {
+            // As a script's line does it: each by its name, or by a pattern.
+            let named: Vec<String> = onto
+                .iter()
+                .map(|n| serde_json::json!(n).to_string())
+                .collect();
+            let line = format!(
+                "kreate.ops.material.link(uid=\"{uid}\", objects=[{}])",
+                named.join(", ")
+            );
+            for done in self.run_script_reporting(&line) {
+                done.result?;
+            }
+            told["on"] = serde_json::json!(onto);
+            self.status(&format!("{name} is on {}", onto.join(", ")));
+            return Ok(told);
+        }
+        let active = self.doc.selection.active.and_then(|id| self.doc.object(id));
+        let on = active
+            .filter(|o| matches!(o.data, kreate_scene::document::ObjectData::Mesh(_)))
+            .map(|o| o.name.clone());
+        if let Some(on) = on {
             let mut params = PropertyMap::new();
             params.set("slot", PropertyValue::Int(0));
-            params.set("uid", PropertyValue::Text(uid.raw().to_string()));
+            params.set("uid", PropertyValue::Text(uid));
             self.run_op("material.link", params);
             self.status(&format!("{name} is on the active object"));
+            told["on"] = serde_json::json!([on]);
         } else {
             self.status(&format!(
                 "made the material {name}; select a mesh and choose it in the Material tab"
             ));
+            told["on"] = serde_json::json!([]);
         }
+        Ok(told)
     }
 
     /// The panel's view of what the assistant can be asked for: its models
@@ -239,55 +289,114 @@ impl App {
         });
     }
 
-    /// Says something to Claude from the Claude panel.
+    /// Says something to the assistant from the chat panel, with what is
+    /// attached: at any time. What it cannot hear in the middle of an answer
+    /// is said when that has ended.
     pub(super) fn chat_send(&mut self, text: String) {
+        let files = std::mem::take(&mut self.chat_attachments);
+        let said = kreate::attach::Said { words: text, files };
+        match self.chat_waiting.take() {
+            // In the order it was said.
+            Some(before) => self.chat_waiting = Some(before.and(said)),
+            None => self.say(said),
+        }
+        self.publish_chat();
+        self.save_chat();
+    }
+
+    fn say(&mut self, said: kreate::attach::Said) {
+        use kreate::claude::Sent;
         use kreate_ui::chat::{ChatMessage, ChatRole};
         // What the person is looking at, sent with the words so "this" and
         // "the selected one" mean something without a question first; the
         // log shows the words alone.
-        let context = self.chat_context();
+        let words = format!("{}\n\n{}", said.words, self.chat_context());
         let Some(chat) = &mut self.chat else {
-            self.ui.chat_input = text;
+            self.unsay(said);
             return;
         };
-        match chat.send(&format!("{text}\n\n{context}"), &self.chat_attachments) {
-            Ok(()) => {
-                // The message as the log keeps it: the words, then what went with
-                // them, by name.
-                let mut shown = text;
-                for a in &self.chat_attachments {
-                    if !shown.is_empty() {
-                        shown.push('\n');
-                    }
-                    // i18n-exempt: a file's own name
-                    shown.push_str(&format!("[{}]", a.name));
-                }
+        match chat.send(&words, &said.files) {
+            Ok(Sent::Later) => self.chat_waiting = Some(said),
+            Ok(sent) => {
                 self.ui.chat_log.push(ChatMessage {
                     role: ChatRole::User,
-                    text: shown,
+                    text: as_shown(&said),
                 });
-                self.chat_attachments.clear();
-                self.chat_sent = Some(std::time::Instant::now());
-                self.chat_usage = None;
-                self.chat_turns.push(ChatTurn {
-                    start: self.history.cursor(),
-                    end: None,
-                    objects: self.doc.objects().map(|(_, o)| o.uid.raw()).collect(),
-                });
+                if sent == Sent::Begun {
+                    self.ui.chat_work.doing = Default::default();
+                    self.chat_streaming = None;
+                    self.chat_sent = Some(std::time::Instant::now());
+                    self.chat_usage = None;
+                    self.chat_turns.push(ChatTurn {
+                        start: self.history.cursor(),
+                        end: None,
+                        objects: self.doc.objects().map(|(_, o)| o.uid.raw()).collect(),
+                    });
+                }
             }
             // Kept (both typed prompt and attachments), so a message that could
             // not go can be edited or retried immediately without retyping.
             Err(e) => {
-                self.ui.chat_input = text;
+                self.unsay(said);
                 self.ui.chat_log.push(ChatMessage {
                     role: ChatRole::Error,
                     text: e,
                 });
             }
         }
-        self.ui.chat_busy = chat.busy();
+    }
+
+    /// Puts what was not said back in the box, before what has been typed
+    /// there since.
+    fn unsay(&mut self, said: kreate::attach::Said) {
+        let typed = std::mem::take(&mut self.ui.chat_input);
+        self.ui.chat_input = match typed.trim() {
+            "" => said.words,
+            typed => format!("{}\n{typed}", said.words),
+        };
+        self.chat_attachments.splice(0..0, said.files);
+    }
+
+    /// What waits for the answer to end goes back in the box.
+    pub(super) fn chat_take_back(&mut self) {
+        if let Some(said) = self.chat_waiting.take() {
+            self.unsay(said);
+        }
+        self.publish_chat();
+    }
+
+    /// Puts the conversation away: nothing of it is shown or under way, and
+    /// what comes next has a page of its own among those kept.
+    pub(super) fn clear_chat(&mut self) {
+        self.ui.chat_log.clear();
+        self.ui.chat_work = Default::default();
+        self.chat_turns.clear();
+        self.chat_streaming = None;
+        self.chat_sent = None;
+        self.chat_usage = None;
+        self.chat_record = None;
+        self.chat_take_back();
+    }
+
+    /// The panel's view of the answer under way, and of what is yet to be
+    /// said.
+    fn publish_chat(&mut self) {
+        self.ui.chat_busy = self.chat.as_ref().is_some_and(|chat| chat.busy());
+        self.ui.chat_work.waiting = self.chat_waiting.as_ref().map(as_shown);
         self.publish_chat_attachments();
-        self.save_chat();
+    }
+
+    /// Has the assistant get ready while somebody begins to type to it.
+    pub(super) fn watch_chat_box(&mut self) {
+        use kreate_ui::chat::ChatAccount;
+        if self.ui.chat_input.trim().is_empty() {
+            self.chat_ready = false;
+        } else if !self.chat_ready && matches!(self.ui.chat_account, ChatAccount::SignedIn { .. }) {
+            self.chat_ready = true;
+            if let Some(chat) = &mut self.chat {
+                chat.get_ready();
+            }
+        }
     }
 
     /// Brief active-object CAD feature count and mesh element selection summary
@@ -598,53 +707,68 @@ impl App {
 
     /// Moves what Claude has said since the last wake into the panel.
     pub(super) fn serve_chat(&mut self) {
+        let events = self.chat.as_mut().map(|chat| chat.poll());
+        if let Some(events) = events.filter(|events| !events.is_empty()) {
+            self.chat_heard(events);
+        }
+    }
+
+    /// Shows what came from the assistant.
+    pub(super) fn chat_heard(&mut self, events: Vec<kreate::claude::Event>) {
         use kreate::claude::Event;
-        use kreate_ui::chat::{ChatMessage, ChatRole};
-        let Some(chat) = &mut self.chat else { return };
+        use kreate_ui::chat::{ChatDoing, ChatMessage, ChatRole};
         let mut answered = false;
         let mut failed = false;
-        let provider = chat.provider();
-        let events = chat.poll();
-        if events.is_empty() {
-            return;
-        }
+        let provider = self.chat.as_ref().map(|chat| chat.provider());
+        let service = provider.and_then(|p| p.service());
         let mut log_dirty = false;
         for event in events {
             answered |= matches!(event, Event::Done(_));
             failed |= matches!(event, Event::Done(Some(_)));
             let (role, text) = match event {
+                // What it says after this it says anew.
                 Event::Usage {
                     input,
                     output,
                     cost,
                 } => {
+                    self.chat_streaming = None;
+                    log_dirty = true;
                     self.chat_usage = Some((input, output, cost));
                     continue;
                 }
-                Event::Session(_) => {
-                    self.chat_streaming = false;
+                Event::Session(_) | Event::Done(None) => {
+                    self.chat_streaming = None;
                     log_dirty = true;
                     continue;
                 }
-                Event::Done(None) => {
-                    self.chat_streaming = false;
-                    log_dirty = true;
+                Event::Thinking(words) => {
+                    self.chat_streaming = None;
+                    self.ui.chat_work.thinks(&words);
+                    continue;
+                }
+                Event::Calling(tool) => {
+                    self.chat_streaming = None;
+                    self.ui.chat_work.doing = ChatDoing::Calling(tool);
                     continue;
                 }
                 // A streamed reply: onto the end of what it is saying, while
                 // it is still saying it.
                 Event::TextPart(part) => {
-                    match self.ui.chat_log.last_mut() {
-                        Some(last) if last.role == ChatRole::Claude && self.chat_streaming => {
-                            last.text.push_str(&part)
-                        }
-                        _ => self.ui.chat_log.push(ChatMessage {
-                            role: ChatRole::Claude,
-                            text: part,
-                        }),
-                    }
-                    self.chat_streaming = true;
+                    self.ui.chat_work.doing = ChatDoing::Working;
                     log_dirty = true;
+                    let log = &mut self.ui.chat_log;
+                    if let Some(entry) = self.chat_streaming.and_then(|at| log.get_mut(at)) {
+                        entry.text.push_str(&part);
+                        continue;
+                    }
+                    // A break sets these words off from none before them.
+                    let text = part.trim_start_matches('\n').to_string();
+                    if !text.is_empty() {
+                        self.chat_streaming = Some(log.len());
+                        let role = ChatRole::Claude;
+                        log.push(ChatMessage { role, text });
+                    }
                     continue;
                 }
                 Event::Account(account) => {
@@ -652,14 +776,16 @@ impl App {
                     use kreate_ui::chat::ChatAccount;
                     // A sign-in waiting on the browser keeps its box until it
                     // ends, whatever an earlier question answers.
-                    if chat.signing_in() {
+                    if self.chat.as_ref().is_some_and(|chat| chat.signing_in()) {
                         continue;
                     }
                     // An API key (saved or environment) is managed under API keys,
                     // not signed out of; EXAONE and Ollama have no CLI account.
-                    self.ui.chat_leaves = provider != kreate::claude::Provider::Exaone
-                        && provider.service().is_some()
-                        && kreate::ai_api::api_key_for(provider).is_none();
+                    self.ui.chat_leaves = provider.is_some_and(|provider| {
+                        provider != kreate::claude::Provider::Exaone
+                            && service.is_some()
+                            && kreate::ai_api::api_key_for(provider).is_none()
+                    });
                     self.ui.chat_account = match account {
                         Account::Checking => ChatAccount::Checking,
                         Account::SignedOut => ChatAccount::SignedOut,
@@ -680,10 +806,7 @@ impl App {
                     continue;
                 }
                 Event::Models(_) => {
-                    self.ui.chat_models = chat.model_names();
-                    self.ui.chat_model = chat.model_index();
-                    self.ui.chat_efforts = chat.effort_names();
-                    self.ui.chat_effort = chat.effort_index();
+                    self.publish_chat_choices();
                     continue;
                 }
                 Event::SignInUrl(url) => {
@@ -732,20 +855,26 @@ impl App {
                 }
             };
             self.ui.chat_log.push(ChatMessage { role, text });
-            self.chat_streaming = false;
+            self.ui.chat_work.doing = ChatDoing::Working;
+            self.chat_streaming = None;
         }
-        self.ui.chat_busy = chat.busy();
         if answered {
             self.finish_chat_turn();
-            let keyed = provider
-                .service()
-                .is_some_and(|s| kreate::ai_keys::key(s).is_some());
+            let keyed = service.is_some_and(|s| kreate::ai_keys::key(s).is_some());
             self.note_chat_usage(failed, keyed);
+            match self.chat_waiting.take() {
+                // It was meant to come after an answer there is not: the
+                // person decides what becomes of it.
+                Some(said) if failed => self.unsay(said),
+                Some(said) => self.say(said),
+                None => {}
+            }
         }
+        self.publish_chat();
         // Kept as it goes, so a crash mid-answer loses nothing said. Written
         // off-thread and only when the log actually changed (and never on
         // every streamed fragment).
-        if answered || (log_dirty && !self.chat_streaming) {
+        if answered || (log_dirty && self.chat_streaming.is_none()) {
             self.save_chat();
         }
         if let Some(w) = &self.window {
@@ -832,4 +961,17 @@ impl App {
             text: message,
         });
     }
+}
+
+/// A message as the conversation keeps it: the words, then what went with
+/// them, by name.
+fn as_shown(said: &kreate::attach::Said) -> String {
+    let words = Some(said.words.clone()).filter(|words| !words.is_empty());
+    // i18n-exempt: a file's own name
+    let files = said.files.iter().map(|a| format!("[{}]", a.name));
+    words
+        .into_iter()
+        .chain(files)
+        .collect::<Vec<_>>()
+        .join("\n")
 }

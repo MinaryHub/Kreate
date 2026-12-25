@@ -10,10 +10,11 @@
 //! below to its own, the turn by the shorter arc — or adds its values to it,
 //! takes them away, or multiplies by them: Blender's Add, Subtract and
 //! Multiply, channel by channel, for an object's place and its shape keys.
-//! A pose's bones take a strip's values by replacing alone, for now.
+//! On a pose's bones a turn is made on from the one under it, and a size
+//! multiplied, as Blender's Combine has it: see [`NlaBlend::mix_bone`].
 
 use crate::document::ActionId;
-use kreate_math::{DQuat, DTransform};
+use kreate_math::{DQuat, DTransform, DVec3};
 
 /// What a strip does outside its own stretch of the timeline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -92,6 +93,58 @@ impl NlaBlend {
             Self::Add => under + value * t,
             Self::Subtract => under - value * t,
             Self::Multiply => under * (1.0 + (value - 1.0) * t),
+        }
+    }
+
+    /// A bone that this blend, met by it, leaves as it was: what a strip's
+    /// curves are read onto, so that what they do not key changes nothing.
+    pub fn nothing(self) -> DTransform {
+        DTransform {
+            translation: match self {
+                Self::Multiply => DVec3::ONE,
+                _ => DVec3::ZERO,
+            },
+            ..DTransform::IDENTITY
+        }
+    }
+
+    /// A bone posed as `under`, met by what a strip gives it, at influence `t`.
+    ///
+    /// A breath or a sway laid on a walk is its own small move from rest, with
+    /// every channel keyed. Added number by number, as an object's are, the
+    /// ones of its scale would double the character, and the four numbers of a
+    /// turn come to no turn. So the turn is made on from where the bone is
+    /// turned already, and the size multiplied; Subtract takes both back.
+    pub fn mix_bone(self, under: DTransform, own: DTransform, t: f64) -> DTransform {
+        let to = match own.rotation.w < 0.0 {
+            true => -own.rotation,
+            false => own.rotation,
+        };
+        let turn = DQuat::IDENTITY.slerp(to, t);
+        let size = DVec3::ONE.lerp(own.scale, t);
+        let (translation, rotation, scale) = match self {
+            Self::Replace => return mix_transform(under, own, t),
+            Self::Add => (
+                under.translation + own.translation * t,
+                under.rotation * turn,
+                under.scale * size,
+            ),
+            Self::Subtract => (
+                under.translation - own.translation * t,
+                under.rotation * turn.inverse(),
+                // A size of nothing cannot be taken back.
+                under.scale / DVec3::select(size.cmpeq(DVec3::ZERO), DVec3::ONE, size),
+            ),
+            Self::Multiply => (
+                under.translation * DVec3::ONE.lerp(own.translation, t),
+                under.rotation * turn,
+                under.scale * size,
+            ),
+        };
+        DTransform {
+            translation,
+            rotation: rotation.normalize(),
+            scale,
         }
     }
 }
@@ -308,6 +361,91 @@ mod tests {
     }
 
     use super::*;
+
+    /// A strip laid on a character's bones and face, over a walk.
+    #[test]
+    fn a_strip_that_adds_is_laid_on_the_pose_and_the_face_under_it() {
+        use crate::animation::{bone_path, shape_path, Action, Interpolation};
+        use crate::document::{Object, ObjectData};
+        let mut doc = crate::Document::new();
+        let mut key = |name: &str, keys: &[(&str, &[f64])]| {
+            let mut action = Action::new(name);
+            for (path, values) in keys {
+                for (i, v) in values.iter().enumerate() {
+                    let curve = action.curve_mut(path, i as u8);
+                    curve.insert(1.0, *v, Interpolation::Constant);
+                    curve.insert(100.0, *v, Interpolation::Constant);
+                }
+            }
+            doc.add_action(action)
+        };
+        // A quarter turn about Z, as W, X, Y, Z.
+        let (h, one) = (std::f64::consts::FRAC_1_SQRT_2, [1.0; 3]);
+        let [place, turn, size] =
+            ["location", "rotation_quaternion", "scale"].map(|p| bone_path("Bone", p));
+        let smile = shape_path("Smile");
+        let walk = key(
+            "Walk",
+            &[
+                (&place, &[2.0, 1.0, 0.0]),
+                (&turn, &[h, 0.0, 0.0, h]),
+                (&size, &[1.0, 1.0, 3.0]),
+                (&bone_path("Hand", "location"), &[0.0, 0.0, 7.0]),
+                (&smile, &[0.25]),
+            ],
+        );
+        let sway = key(
+            "Sway",
+            &[
+                (&place, &[0.5]),
+                (&turn, &[h, 0.0, 0.0, h]),
+                (&size, &one),
+                (&smile, &[0.25]),
+            ],
+        );
+        let rig = doc.add_armature(crate::armature::Armature::new("Rig"));
+        let id = doc.add_object(Object::new("Rig", ObjectData::Armature(rig)));
+        let o = doc.object_mut(id).unwrap();
+        o.shape_keys.push(crate::shape::ShapeKey {
+            name: "Smile".into(),
+            value: 0.0,
+        });
+        o.nla.push(NlaStrip::new("Walk", walk, 1.0, (1.0, 100.0)));
+        o.nla.push(NlaStrip::new("Sway", sway, 1.0, (1.0, 100.0)));
+        // Where the bone is along X, how far it is turned, and the smile.
+        for (blend, t, x, degrees, face) in [
+            (NlaBlend::Add, 1.0, 2.5, 180.0, 0.5),
+            (NlaBlend::Add, 0.5, 2.25, 135.0, 0.375),
+            (NlaBlend::Subtract, 1.0, 1.5, 0.0, 0.0),
+            (NlaBlend::Multiply, 1.0, 1.0, 180.0, 0.0625),
+            (NlaBlend::Replace, 1.0, 0.5, 90.0, 0.25),
+        ] {
+            let over = &mut doc.object_mut(id).unwrap().nla[1];
+            (over.blend, over.influence) = (blend, t);
+            // The same however often it is asked for.
+            for frame in [10.0, 11.0, 10.0] {
+                doc.animate(frame);
+                let o = doc.object(id).unwrap();
+                let bone = o.pose.transform("Bone");
+                let at = DVec3::new(x, 1.0, 0.0);
+                assert!(
+                    bone.translation.abs_diff_eq(at, 1e-9),
+                    "{blend:?}: {bone:?}"
+                );
+                let turned = DQuat::from_rotation_z(f64::to_radians(degrees));
+                assert!(
+                    bone.rotation.dot(turned).abs() > 1.0 - 1e-9,
+                    "{blend:?}: {bone:?}"
+                );
+                // Keyed at its own size, it changes none.
+                let thick = if blend == NlaBlend::Replace { 1.0 } else { 3.0 };
+                assert!((bone.scale.z - thick).abs() < 1e-9, "{blend:?}: {bone:?}");
+                assert_eq!(o.pose.transform("Hand").translation.z, 7.0, "{blend:?}");
+                let smile = o.shape_keys[0].value;
+                assert!((smile - face).abs() < 1e-6, "{blend:?}: a smile of {smile}");
+            }
+        }
+    }
 
     fn strip() -> NlaStrip {
         let action = crate::Document::new().add_action(crate::animation::Action::new("Walk"));

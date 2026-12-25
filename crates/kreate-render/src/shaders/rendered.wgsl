@@ -60,7 +60,9 @@ struct RenderedObject {
 @group(2) @binding(11) var screen_ao: texture_2d<f32>;
 
 struct VertexOut {
-    @builtin(position) clip: vec4<f32>,
+    /// Invariant: the depth is there already, from `contact_depth.wgsl`, and
+    /// this has to come out the same to the bit.
+    @invariant @builtin(position) clip: vec4<f32>,
     /// Eye-relative, in metres: the same space the lights are packed into.
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -199,6 +201,13 @@ fn fs_rendered(in: VertexOut) -> RenderedOut {
         }
     }
 
+    // A cut-out: nothing here. After every derivative this stage takes — a
+    // derivative after a discard reads a neighbour that is gone — and before
+    // the lights, which there is nothing here for.
+    if (sample.clip > 0.0 && sample.alpha < sample.clip) {
+        discard;
+    }
+
     // `in.clip` is the fragment's position in pixels here — the same builtin
     // the vertex stage wrote, reinterpreted by the rasteriser. Which tile that
     // is decides which lights this fragment sees.
@@ -232,11 +241,6 @@ fn fs_rendered(in: VertexOut) -> RenderedOut {
         1.0,
     );
     out.environment = vec4<f32>(environment_specular(surface, normal, view) * occ, 1.0);
-    // A cut-out: nothing here. Last, after every derivative this stage
-    // takes — a derivative after a discard reads a neighbour that is gone.
-    if (sample.clip > 0.0 && sample.alpha < sample.clip) {
-        discard;
-    }
     return out;
 }
 

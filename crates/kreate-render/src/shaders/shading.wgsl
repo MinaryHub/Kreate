@@ -81,7 +81,7 @@ fn shown_glow(e: vec3<f32>) -> vec3<f32> {
 }
 
 @group(2) @binding(2) var<uniform> shading: Shading;
-/// The rendered view's depth, drawn before it is shaded. See `contact_shadow`.
+/// The rendered view's depth, drawn before it is shaded. See `march_from`.
 @group(2) @binding(8) var contact_depth: texture_depth_2d;
 
 // Contact shadows: a short march from the point toward the light through the
@@ -97,51 +97,78 @@ fn shown_glow(e: vec3<f32>) -> vec3<f32> {
 // Short by design: what the march cannot see — what is off screen, or behind
 // something — it cannot shadow, and over a short distance that is rarely
 // anything. The shadow maps carry everything longer.
-fn contact_shadow(position: vec3<f32>, normal: vec3<f32>, to_light: vec3<f32>, pixel: vec2<u32>) -> f32 {
-    let region = vec2<f32>(shading.region);
-    if (shading.flags.x <= 0.0 || region.x < 1.0 || dot(normal, to_light) <= 0.0) {
-        return 1.0;
-    }
-    let distance = length(position);
+//
+// With many lamps this is most of what a pixel costs, so each gets the steps
+// that what it brings is worth: one lamp's shadow is looked for in as many as
+// show, and that of one among forty, which changes the picture by a fortieth,
+// in two. Each lamp starts at its own fraction of a step, so that forty in two
+// steps look in eighty places.
+struct March {
+    /// Where every march from this pixel starts, eye-relative and on screen.
+    start: vec3<f32>,
+    from_clip: vec4<f32>,
+    /// How far the point is from the eye, and how far a march goes.
+    distance: f32,
+    reach: f32,
+    jitter: f32,
+}
+
+fn march_from(position: vec3<f32>, normal: vec3<f32>, pixel: vec2<u32>) -> March {
+    var m: March;
+    m.distance = length(position);
     // A few percent of how far away the point is: centimetres on a close-up,
     // tens of them across a room. A fixed length in metres would be the whole
     // screen in one and a pixel in the other.
-    let reach = clamp(distance * 0.04, 0.01, 0.6);
-    let start = position + normal * (distance * 0.002);
+    m.reach = clamp(m.distance * 0.04, 0.01, 0.6);
+    m.start = position + normal * (m.distance * 0.002);
+    m.from_clip = shading.view_proj * vec4<f32>(m.start, 1.0);
     // Each pixel starts at its own fraction of a step, so the steps' banding
     // is noise — which accumulation then averages away.
-    let jitter = fract(52.9829189 * fract(0.06711056 * f32(pixel.x) + 0.00583715 * f32(pixel.y)));
-    let steps = 12;
+    m.jitter = fract(52.9829189 * fract(0.06711056 * f32(pixel.x) + 0.00583715 * f32(pixel.y)));
+    return m;
+}
+
+/// Whether something in the picture stands close before the point, toward a
+/// light that brings `share` of what the point has.
+fn blocked_close_by(m: March, to_light: vec3<f32>, light: u32, share: f32) -> bool {
+    let region = vec2<f32>(shading.region);
+    let distance = m.distance;
+    let reach = m.reach;
+    let start = m.start;
+    let from_clip = m.from_clip;
+    let step_clip = shading.view_proj * vec4<f32>(to_light * reach, 0.0);
+    let steps = clamp(i32(ceil(share * CONTACT_STEPS)), 2, 12);
+    let jitter = fract(m.jitter + f32(light) * 0.618034);
     for (var i = 0; i < steps; i++) {
         let t = (f32(i) + jitter) / f32(steps);
-        let p = start + to_light * (reach * t);
-        let clip = shading.view_proj * vec4<f32>(p, 1.0);
+        let clip = from_clip + step_clip * t;
         if (clip.w <= 0.0) {
-            return 1.0;
+            return false;
         }
         let ndc = clip.xy / clip.w;
         if (abs(ndc.x) >= 1.0 || abs(ndc.y) >= 1.0) {
-            return 1.0;
+            return false;
         }
         let at = vec2<i32>(vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * region);
         let d = textureLoad(contact_depth, at, 0);
-        // Reversed-Z: nothing there.
-        if (d <= 0.0) {
+        // Reversed-Z: nothing there, or nothing nearer the eye than the march
+        // is. That is most steps, and all there is to ask of them.
+        if (d <= max(clip.z / clip.w, 0.0)) {
             continue;
         }
         // What the picture has at that pixel, back in eye-relative metres;
         // the march is in front of it by how much nearer the eye that is.
         let back = shading.inv_view_proj * vec4<f32>(ndc, d, 1.0);
         let surface = back.xyz / back.w;
-        let behind = length(p) - length(surface);
+        let behind = length(start + to_light * (reach * t)) - length(surface);
         // Behind the surface the picture has, but not so far behind that it
         // is a different thing altogether — a thin pole in front of a far
         // wall does not shadow the wall.
         if (behind > distance * 0.003 && behind < reach) {
-            return 0.0;
+            return true;
         }
     }
-    return 1.0;
+    return false;
 }
 
 /// One entry per light, parallel to the light array.
@@ -214,13 +241,19 @@ const MAX_PENUMBRA_TEXELS: f32 = 20.0;
 const BLOCKER_TAPS: u32 = 12u;
 const FILTER_TAPS: u32 = 24u;
 
-/// A point of a sunflower spiral filling the unit disc, turned by `spin`:
-/// evenly spread for any number of taps, and with no axis for a shadow's
-/// edge to step along.
-fn vogel(i: u32, count: u32, spin: f32) -> vec2<f32> {
-    let r = sqrt((f32(i) + 0.5) / f32(count));
-    let a = f32(i) * 2.3999632 + spin;
-    return vec2<f32>(cos(a), sin(a)) * r;
+/// How far out the `i`th of `count` points of a sunflower spiral is, which
+/// fills the unit disc: evenly spread for any number of taps, and with no
+/// axis for a shadow's edge to step along.
+fn vogel_radius(i: u32, count: u32) -> f32 {
+    return sqrt((f32(i) + 0.5) / f32(count));
+}
+
+/// The direction of its next point from that of the last: the golden angle
+/// on, and no sine or cosine for a tap.
+fn vogel_turn(v: vec2<f32>) -> vec2<f32> {
+    const C: f32 = -0.7373688;
+    const S: f32 = 0.6754903;
+    return vec2<f32>(v.x * C - v.y * S, v.x * S + v.y * C);
 }
 
 /// A turn for the taps at a point: from which shadow texel the point is in,
@@ -248,8 +281,10 @@ fn average_blocker(
 ) -> f32 {
     var total = 0.0;
     var found = 0.0;
+    var turn = vec2<f32>(cos(spin), sin(spin));
     for (var i = 0u; i < BLOCKER_TAPS; i = i + 1u) {
-        let o = vogel(i, BLOCKER_TAPS, spin) * BLOCKER_SEARCH_TEXELS;
+        let o = turn * (vogel_radius(i, BLOCKER_TAPS) * BLOCKER_SEARCH_TEXELS);
+        turn = vogel_turn(turn);
         let at = clamp(
             centre + vec2<i32>(o),
             vec2<i32>(0, 0),
@@ -380,8 +415,10 @@ fn shadow_sample_face(
     }
 
     var lit = 0.0;
+    var turn = vec2<f32>(cos(spin + 1.7), sin(spin + 1.7));
     for (var i = 0u; i < FILTER_TAPS; i = i + 1u) {
-        let o = vogel(i, FILTER_TAPS, spin + 1.7) * radius;
+        let o = turn * (vogel_radius(i, FILTER_TAPS) * radius);
+        turn = vogel_turn(turn);
         let at = clamp(
             texel + vec2<i32>(round(o)),
             vec2<i32>(0, 0),
@@ -398,7 +435,7 @@ fn shadow_factor(index: u32, position: vec3<f32>, normal: vec3<f32>, to_light: v
         return 1.0;
     }
 
-    let light = lights[index];
+    let light = light_at(index);
     var face = 0;
     var blend_next = 0.0;
     if is_cube(light) {
@@ -664,26 +701,61 @@ fn shade_point(
     // reason the range had to exist before this pass could.
     let base = tile_of(pixel) * (shading.tile_capacity + 1u);
     let here = min(tile_lights[base], shading.tile_capacity);
+    let seen = brdf_seen(s, normal, view);
+    let close_by = shading.flags.x > 0.0 && shading.region.x > 0u;
+    let march = march_from(position, normal, pixel);
+    // All the light so far, the shadows close by not looked at. What a lamp's
+    // share is measured against: too little of it early on, which gives the
+    // first few more steps than they need, and never fewer.
+    var whole = luminance(total);
     for (var slot = 0u; slot < here; slot = slot + 1u) {
         let i = tile_lights[base + 1u + slot];
-        let light = lights[i];
+        let light = light_at(i);
         let to_light = direction_to(light, position);
-        var illuminance = illuminance_at(light, position);
-        if casts_shadow(light) {
-            illuminance *= shadow_factor(i, position, normal, to_light)
-                * contact_shadow(position, normal, to_light, pixel);
+        // Behind the surface, out of its reach or outside its cone: nothing
+        // comes of it, and that is known before its shadow is looked up,
+        // which is most of the work.
+        if dot(normal, to_light) <= 0.0 {
+            continue;
         }
-        total += brdf_shade(
-            s,
-            normal,
-            view,
+        var illuminance = illuminance_at(light, position);
+        if all(illuminance <= vec3<f32>(0.0)) {
+            continue;
+        }
+        let casts = casts_shadow(light);
+        if casts {
+            let reaching = shadow_factor(i, position, normal, to_light);
+            if reaching <= 0.0 {
+                continue;
+            }
+            illuminance *= reaching;
+        }
+        let brings = brdf_shade(
+            seen,
             to_light,
             illuminance,
             lights_diffuse(light),
             lights_specular(light),
         );
+        let bright = luminance(brings);
+        whole += bright;
+        if casts && close_by && bright > UNSEEN_SHARE * whole
+            && blocked_close_by(march, to_light, i, bright / whole) {
+            continue;
+        }
+        total += brings;
     }
     return total;
+}
+
+/// How many steps toward the lights a pixel takes for all it is lit by. One
+/// that brings half of it or more has the twelve that show.
+const CONTACT_STEPS: f32 = 24.0;
+/// What a lamp has to bring for its shadow close by to be looked for at all.
+const UNSEEN_SHARE: f32 = 0.005;
+
+fn luminance(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
 // --- the probe pass --------------------------------------------------------

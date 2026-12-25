@@ -93,8 +93,8 @@ pub struct DocumentFile {
     replies: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     /// Last autosave failure message to surface in the UI banner.
     last_autosave_error: Option<String>,
-    /// What the links could not be read again from when it was opened.
-    link_problems: Vec<String>,
+    /// What was not as it should be when it was opened.
+    problems: Vec<String>,
     session: Option<Session>,
     /// How long after the last change an autosave is written.
     ///
@@ -121,7 +121,7 @@ impl DocumentFile {
             autosaved_version: 0,
             replies: None,
             last_autosave_error: None,
-            link_problems: Vec::new(),
+            problems: Vec::new(),
             session: Session::acquire(),
             idle_after: AUTOSAVE_IDLE,
             at_least_every: AUTOSAVE_MAX_INTERVAL,
@@ -203,10 +203,14 @@ impl DocumentFile {
         // geometry stays and the problem is reported.
         let mut document = loaded.document;
         let directory = path.parent().unwrap_or(Path::new("."));
-        let mut link_problems = Vec::new();
+        let mut problems = Vec::new();
+        for entry in &loaded.damaged {
+            tracing::warn!(%entry, file = %path.display(), "a part of the file is damaged");
+            problems.push(format!("{entry} in it is damaged"));
+        }
         for problem in kreate_io::library::refresh_links(&mut document, directory) {
             tracing::warn!(error = %problem, "a link could not be refreshed");
-            link_problems.push(problem.to_string());
+            problems.push(problem.to_string());
         }
 
         // Read *after* refreshing, so a document whose links resolved to the
@@ -224,7 +228,7 @@ impl DocumentFile {
                 autosaved_version: version,
                 replies: None,
                 last_autosave_error: None,
-                link_problems,
+                problems,
                 session: Session::acquire(),
                 idle_after: AUTOSAVE_IDLE,
                 at_least_every: AUTOSAVE_MAX_INTERVAL,
@@ -232,10 +236,11 @@ impl DocumentFile {
         ))
     }
 
-    /// The links that show what they held when the document was last saved,
-    /// each with why.
-    pub fn link_problems(&self) -> &[String] {
-        &self.link_problems
+    /// What was not as it should be when the document was opened: the links
+    /// that show what they held when it was last saved, each with why, and the
+    /// parts of the file that are not as they were written.
+    pub fn problems(&self) -> &[String] {
+        &self.problems
     }
 
     /// Writes the document to `path` and adopts it as the document's home.
@@ -479,8 +484,13 @@ impl DocumentFile {
                 serde_json::Value::String(orig.to_string_lossy().into_owned()),
             );
         }
-        let bytes = container::write(document, &manifest, &self.unknown).ok()?;
-        write_atomic(&path, &bytes).ok()?;
+        // Straight to the disk: what brought the program down may be that
+        // there was no more memory to be had, and a second copy of the document
+        // is the last thing to ask for then.
+        write_atomic_stream(&path, |w| {
+            container::write_to(w, document, &manifest, &self.unknown).map_err(|e| e.to_string())
+        })
+        .ok()?;
         Some(path)
     }
 }
@@ -923,32 +933,10 @@ fn is_stale(lock: &Path) -> bool {
 
 /// Writes `bytes` to `path` via a temporary file and a rename.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    // Beside the destination, because a rename across volumes is a copy and a
-    // delete and would lose atomicity.
-    let temporary = path.with_extension(format!(
-        "{}.tmp{}",
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("kreate"),
-        std::process::id()
-    ));
-    {
-        let mut file = std::fs::File::create(&temporary)
-            .map_err(|e| format!("cannot create {}: {e}", temporary.display()))?;
-        file.write_all(bytes)
-            .map_err(|e| format!("cannot write {}: {e}", temporary.display()))?;
-        // Before the rename, not after. A rename that lands while the contents
-        // are still in the page cache leaves a correctly named, empty file after
-        // a power cut — which is worse than no file, because it looks like a save
-        // that worked.
-        file.sync_all()
-            .map_err(|e| format!("cannot flush {}: {e}", temporary.display()))?;
-    }
-    std::fs::rename(&temporary, path).map_err(|e| {
-        let _ = std::fs::remove_file(&temporary);
-        format!("cannot replace {}: {e}", path.display())
+    write_atomic_stream(path, |mut w| {
+        w.write_all(bytes)
+            .map_err(|e| format!("cannot write: {e}"))?;
+        Ok(w)
     })
 }
 
@@ -962,6 +950,8 @@ where
 {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    // Beside the destination, because a rename across volumes is a copy and a
+    // delete and would lose atomicity.
     let temporary = path.with_extension(format!(
         "{}.tmp{}",
         path.extension()
@@ -978,6 +968,10 @@ where
         let file = buf
             .into_inner()
             .map_err(|e| format!("cannot flush {}: {e}", temporary.display()))?;
+        // Before the rename, not after. A rename that lands while the contents
+        // are still in the page cache leaves a correctly named, empty file after
+        // a power cut — which is worse than no file, because it looks like a save
+        // that worked.
         file.sync_all()
             .map_err(|e| format!("cannot sync {}: {e}", temporary.display()))?;
         Ok(())

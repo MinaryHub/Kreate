@@ -371,6 +371,7 @@ fn composite_with(
                 id,
                 kreate_render::GpuMesh::upload(
                     &gpu.device,
+                    &gpu.queue,
                     &viewport.layouts,
                     &cpu,
                     glam::Vec4::new(0.75, 0.72, 0.68, 1.0),
@@ -399,27 +400,13 @@ fn composite_with(
             }
         })
         .collect();
-    let pixels: Vec<(u32, u32, Vec<u8>)> = images
-        .iter()
-        .filter_map(|i| doc.image(*i))
-        .map(|img| {
-            (
-                img.width(),
-                img.height(),
-                kreate::materials::encoded_rgba(img, img.color_space),
-            )
-        })
-        .collect();
-    if !pixels.is_empty() {
-        let sources: Vec<_> = pixels
+    if !images.is_empty() {
+        let pictures: Vec<_> = images
             .iter()
-            .map(|(w, h, p)| kreate_render::solid_textures::SolidImage {
-                width: *w,
-                height: *h,
-                pixels: p,
-            })
+            .filter_map(|i| Some((*i, doc.image(*i)?.color_space)))
+            .map(|(i, space)| kreate::pictures::of(doc, i, space))
             .collect();
-        viewport.set_solid_images(&gpu.device, &gpu.queue, &sources);
+        viewport.set_solid_images(&gpu.device, &gpu.queue, &pictures);
     }
     let mut draws: Vec<kreate_render::Draw> = uploaded
         .iter()
@@ -2038,6 +2025,13 @@ fn shot_claude() {
                 .to_vec();
             state.chat_effort = 3;
             state.chat_busy = true;
+            state.chat_work = kreate_ui::chat::ChatWork {
+                doing: kreate_ui::chat::ChatDoing::Thinking(
+                    "**Checking the ball**\n\nIt stands on nothing yet, so a base comes next"
+                        .into(),
+                ),
+                waiting: Some("그리고 바닥에 그림자가 보이게 해줘".into()),
+            };
             state.chat_account = kreate_ui::chat::ChatAccount::SignedIn {
                 email: "artist@studio.kr".into(),
                 detail: "Studio (team)".into(),

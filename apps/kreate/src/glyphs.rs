@@ -77,16 +77,18 @@ pub fn markers_only(
     let accent = palette::display_rgba(palette::ACCENT);
     let mut dim = palette::display_rgba(palette::HANDLE);
     dim[3] = 0.85;
+    let selected = doc.selection.lookup();
 
     for (id, object) in doc.objects() {
+        // Most of a scene is meshes, which have no marker: asked nothing
+        // further. A curve is one that has.
+        if matches!(object.data, ObjectData::Mesh(_)) && object.curve.is_none() {
+            continue;
+        }
         if !doc.is_shown(id) || only.is_some_and(|keep| !keep.contains(&id)) {
             continue;
         }
-        let color = if doc.selection.contains(id) {
-            accent
-        } else {
-            dim
-        };
+        let color = if selected.contains(&id) { accent } else { dim };
         let transform = doc.world_transform(id);
         match &object.data {
             ObjectData::Light(light) => {

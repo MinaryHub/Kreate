@@ -39,6 +39,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<Scale>();
     registry.register::<ClearTransform>();
     registry.register::<SetPoseBone>();
+    registry.register::<PointBone>();
 }
 
 /// The armature object pose mode acts on.
@@ -161,10 +162,25 @@ fn in_pose_mode(ctx: &Context, doc: &Document) -> bool {
     ctx.mode.acts_on() == crate::mode::ActsOn::Bones && posed_object(doc).is_some()
 }
 
-#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+#[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct AddArmatureParams {
     #[param(unit = "length")]
     pub location: [f64; 3],
+    /// What its one bone is called.
+    pub bone: String,
+    /// Where that bone ends, from `location`, which is where it begins.
+    #[param(unit = "length")]
+    pub tail: [f64; 3],
+}
+
+impl Default for AddArmatureParams {
+    fn default() -> Self {
+        Self {
+            location: [0.0; 3],
+            bone: "Bone".into(),
+            tail: [0.0, 0.0, 1.0],
+        }
+    }
 }
 
 /// Adds an armature with one bone — Blender's Add ▸ Armature.
@@ -186,8 +202,21 @@ impl Operator for AddArmature {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
+        let tail = DVec3::from_array(params.tail);
+        if !tail.is_finite() || tail.length() < 1e-9 {
+            return Err(OpError::Failed(
+                "the bone has no length: tail is (0, 0, 0)".into(),
+            ));
+        }
+        let mut armature = Armature::new("Armature");
+        for bone in &mut armature.bones {
+            bone.tail = tail;
+            if !params.bone.trim().is_empty() {
+                bone.name = params.bone.trim().to_string();
+            }
+        }
         let d = doc.document_mut();
-        let datablock = d.add_armature(Armature::new("Armature"));
+        let datablock = d.add_armature(armature);
         let mut object = Object::new("Armature", ObjectData::Armature(datablock));
         object.transform.translation = DVec3::from_array(params.location);
         let id = d.add_object(object);
@@ -232,22 +261,20 @@ impl Operator for SelectPick {
             return Ok(OpResult::Cancelled);
         };
         let names: Vec<String> = armature.bones.iter().map(|b| b.name.clone()).collect();
-        if !names.contains(&params.bone) {
-            return Ok(OpResult::Cancelled);
-        }
+        let bone = names[super::bone_asked(armature, &params.bone)?].clone();
         let Some(o) = doc.document_mut().object_mut(object) else {
             return Ok(OpResult::Cancelled);
         };
         let pose = &mut o.pose;
         if params.extend {
-            let was_active = pose.active.as_deref() == Some(params.bone.as_str());
-            let entry = pose.entry(&params.bone);
+            let was_active = pose.active.as_deref() == Some(bone.as_str());
+            let entry = pose.entry(&bone);
             if entry.selected && was_active {
                 entry.selected = false;
                 pose.active = None;
             } else {
                 entry.selected = true;
-                pose.active = Some(params.bone.clone());
+                pose.active = Some(bone);
             }
         } else {
             for name in &names {
@@ -255,8 +282,8 @@ impl Operator for SelectPick {
                     pose.entry(name).selected = false;
                 }
             }
-            pose.entry(&params.bone).selected = true;
-            pose.active = Some(params.bone.clone());
+            pose.entry(&bone).selected = true;
+            pose.active = Some(bone);
         }
         Ok(OpResult::Finished)
     }
@@ -481,6 +508,9 @@ impl Operator for Scale {
 pub struct ClearParams {
     #[param(variants("all", "location", "rotation", "scale"))]
     pub what: u32,
+    /// Which bones, by name, with a comma between them and `*` for any
+    /// letters: "Arm*, Head", or "*" for all. Empty: those selected.
+    pub bones: String,
 }
 
 /// Puts the selected bones back at rest — Alt+G, Alt+R, Alt+S.
@@ -520,21 +550,25 @@ impl Operator for ClearTransform {
             },
             _ => DTransform::IDENTITY,
         };
+        let named = super::anim::bones_named(doc.document(), object, &params.bones)?;
+        let meant = |b: &armature::PoseBone| match named.is_empty() {
+            true => b.selected,
+            false => named.contains(&b.name),
+        };
         let Some(o) = doc.document().object(object) else {
             return Ok(OpResult::Cancelled);
         };
-        if !o
-            .pose
-            .bones
-            .iter()
-            .any(|b| b.selected && cleared(b.transform) != b.transform)
-        {
+        let mut bones = o.pose.bones.iter().filter(|b| meant(b));
+        if !bones.any(|b| cleared(b.transform) != b.transform) {
+            if !o.pose.bones.iter().any(meant) {
+                crate::report::say("no bone is selected: name them, bones=\"Arm*\" or \"*\"");
+            }
             return Ok(OpResult::Cancelled);
         }
         let Some(o) = doc.document_mut().object_mut(object) else {
             return Ok(OpResult::Cancelled);
         };
-        for b in o.pose.bones.iter_mut().filter(|b| b.selected) {
+        for b in o.pose.bones.iter_mut().filter(|b| meant(b)) {
             b.transform = cleared(b.transform);
         }
         Ok(OpResult::Finished)
@@ -594,14 +628,26 @@ impl Default for IkParams {
 }
 
 /// The named bone, or the active one.
-fn bone_or_active(doc: &Document, object: ObjectId, bone: &str) -> Option<String> {
-    let (_, armature) = doc.armature_of(object)?;
-    let name = if bone.is_empty() {
-        doc.object(object)?.pose.active.clone()?
-    } else {
-        bone.to_string()
-    };
-    armature.bone_index(&name).map(|_| name)
+fn bone_or_active(doc: &Document, object: ObjectId, bone: &str) -> Result<String, OpError> {
+    let gone = || OpError::Failed("the object has no bones".into());
+    let (_, armature) = doc.armature_of(object).ok_or_else(gone)?;
+    if !bone.trim().is_empty() {
+        let bone = super::bone_asked(armature, bone)?;
+        return Ok(armature.bones[bone].name.clone());
+    }
+    let active = doc.object(object).and_then(|o| o.pose.active.clone());
+    active
+        .filter(|name| armature.bone_index(name).is_some())
+        .ok_or_else(|| OpError::Failed("no bone is active: name one with bone=".into()))
+}
+
+/// A bone that another reaches for or copies, by the name it has: none for an
+/// empty name.
+fn bone_beside(doc: &Document, object: ObjectId, bone: &str) -> Result<String, OpError> {
+    match bone.trim() {
+        "" => Ok(String::new()),
+        bone => bone_or_active(doc, object, bone),
+    }
 }
 
 /// Blender's Shift+I: an IK constraint on the active bone, reaching for the
@@ -628,9 +674,8 @@ impl Operator for AddIk {
             return Ok(OpResult::Cancelled);
         };
         let d = doc.document();
-        let Some(bone) = bone_or_active(d, object, &params.bone) else {
-            return Err(OpError::Failed("no active bone to put IK on".into()));
-        };
+        let bone = bone_or_active(d, object, &params.bone)?;
+        let pole = bone_beside(d, object, &params.pole)?;
         let target = if params.target.is_empty() {
             let (_, armature) = d.armature_of(object).expect("posed");
             let pose = &d.object(object).expect("posed").pose;
@@ -641,7 +686,7 @@ impl Operator for AddIk {
                 .find(|n| *n != bone && pose.is_selected(n))
                 .unwrap_or_default()
         } else {
-            params.target.clone()
+            bone_beside(d, object, &params.target)?
         };
         let Some(o) = doc.document_mut().object_mut(object) else {
             return Ok(OpResult::Cancelled);
@@ -652,7 +697,7 @@ impl Operator for AddIk {
             target,
             chain: params.chain,
             enabled: params.enabled,
-            pole: params.pole.clone(),
+            pole,
         });
         Ok(OpResult::Finished)
     }
@@ -672,6 +717,7 @@ impl Operator for SetIk {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         posed_object(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -682,7 +728,7 @@ impl Operator for SetIk {
             .get("bone")
             .and_then(|v| v.as_text())
             .unwrap_or_default();
-        let bone = bone_or_active(doc, object, bone)?;
+        let bone = bone_or_active(doc, object, bone).ok()?;
         let ik = doc
             .object(object)?
             .pose
@@ -705,15 +751,14 @@ impl Operator for SetIk {
         let Some(object) = posed_object(doc.document()) else {
             return Ok(OpResult::Cancelled);
         };
-        let Some(bone) = bone_or_active(doc.document(), object, &params.bone) else {
-            return Ok(OpResult::Cancelled);
-        };
+        let d = doc.document();
+        let bone = bone_or_active(d, object, &params.bone)?;
         let wanted = IkConstraint {
             bone: bone.clone(),
-            target: params.target.clone(),
+            target: bone_beside(d, object, &params.target)?,
             chain: params.chain,
             enabled: params.enabled,
-            pole: params.pole.clone(),
+            pole: bone_beside(d, object, &params.pole)?,
         };
         let Some(o) = doc.document_mut().object_mut(object) else {
             return Ok(OpResult::Cancelled);
@@ -751,9 +796,7 @@ impl Operator for RemoveIk {
         let Some(object) = posed_object(doc.document()) else {
             return Ok(OpResult::Cancelled);
         };
-        let Some(bone) = bone_or_active(doc.document(), object, &params.bone) else {
-            return Ok(OpResult::Cancelled);
-        };
+        let bone = bone_or_active(doc.document(), object, &params.bone)?;
         let Some(o) = doc.document_mut().object_mut(object) else {
             return Ok(OpResult::Cancelled);
         };
@@ -903,10 +946,11 @@ impl Operator for AddConstraint {
             return Ok(OpResult::Cancelled);
         };
         let d = doc.document();
-        let Some(bone) = bone_or_active(d, object, &params.bone) else {
-            return Err(OpError::Failed("no active bone to constrain".into()));
-        };
+        let bone = bone_or_active(d, object, &params.bone)?;
         let mut params = params.clone();
+        if params.target_object.trim().is_empty() {
+            params.target = bone_beside(d, object, &params.target)?;
+        }
         if params.target.is_empty() && params.target_object.trim().is_empty() {
             let (_, armature) = d.armature_of(object).expect("posed");
             let pose = &d.object(object).expect("posed").pose;
@@ -942,6 +986,7 @@ impl Operator for SetConstraint {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         posed_object(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1052,14 +1097,16 @@ impl Operator for SetPoseBone {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         posed_object(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
         given: &crate::property::PropertyMap,
     ) -> Option<Self::Params> {
-        let bone = given.get("bone")?.as_text()?;
-        let o = doc.object(posed_object(doc)?)?;
-        Some(pose_bone_params(&o.pose, bone))
+        let bone = given.get("bone").and_then(|v| v.as_text());
+        let object = posed_object(doc)?;
+        let bone = bone_or_active(doc, object, bone.unwrap_or_default()).ok()?;
+        Some(pose_bone_params(&doc.object(object)?.pose, &bone))
     }
     fn execute(
         params: &Self::Params,
@@ -1069,16 +1116,13 @@ impl Operator for SetPoseBone {
         let Some(object) = posed_object(doc.document()) else {
             return Ok(OpResult::Cancelled);
         };
-        let exists = doc
-            .document()
-            .armature_of(object)
-            .is_some_and(|(_, a)| a.bone_index(&params.bone).is_some());
+        let bone = bone_or_active(doc.document(), object, &params.bone)?;
         let (l, r, s) = (
             DVec3::from_array(params.location),
             DVec3::from_array(params.rotation),
             DVec3::from_array(params.scale),
         );
-        if !exists || !l.is_finite() || !r.is_finite() || !s.is_finite() {
+        if !l.is_finite() || !r.is_finite() || !s.is_finite() {
             return Ok(OpResult::Cancelled);
         }
         let wanted = DTransform {
@@ -1089,14 +1133,132 @@ impl Operator for SetPoseBone {
         let now = doc
             .document()
             .object(object)
-            .map(|o| o.pose.transform(&params.bone));
+            .map(|o| o.pose.transform(&bone));
         if now == Some(wanted) {
             return Ok(OpResult::Cancelled);
         }
         let Some(o) = doc.document_mut().object_mut(object) else {
             return Ok(OpResult::Cancelled);
         };
-        o.pose.entry(&params.bone).transform = wanted;
+        o.pose.entry(&bone).transform = wanted;
+        Ok(OpResult::Finished)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct PointBoneParams {
+    /// Which bone; empty for the active one.
+    pub bone: String,
+    /// The place in the world its tip is turned towards. Left out, it points
+    /// where it does.
+    #[param(unit = "length")]
+    pub at: [f64; 3],
+    /// Or the way it is turned, in the world: (0, 0, -1) is straight down.
+    /// Used in place of `at` when it is not nought.
+    pub direction: [f64; 3],
+    /// How far it is turned about its own length after that.
+    #[param(unit = "angle")]
+    pub twist: f64,
+}
+
+/// Turns a bone about its head, the shortest way, until it points at a place
+/// or along a direction of the world.
+///
+/// What a pose is said by where the hand and the knee are to be is worked out
+/// from: a bone's own angles are about axes nobody can see, and a script that
+/// has only those guesses. A parent before its child, as the child goes along
+/// with it.
+pub struct PointBone;
+
+impl Operator for PointBone {
+    type Params = PointBoneParams;
+    fn id() -> &'static str {
+        "pose.point_at"
+    }
+    fn label() -> &'static str {
+        "Point Bone At"
+    }
+    fn poll(_ctx: &Context, doc: &Document) -> bool {
+        posed_object(doc).is_some()
+    }
+    const KEEPS: bool = true;
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let bone = given.get("bone").and_then(|v| v.as_text());
+        let object = posed_object(doc)?;
+        let bone = bone_or_active(doc, object, bone.unwrap_or_default()).ok()?;
+        let (_, armature) = doc.armature_of(object)?;
+        let index = armature.bone_index(&bone)?;
+        let frame = *doc.posed_bones(object).get(index)?;
+        let tip = DVec3::Y * armature.bones[index].length();
+        Some(PointBoneParams {
+            bone,
+            at: frame.transform_point3(tip).to_array(),
+            ..Default::default()
+        })
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let d = doc.document();
+        let Some(object) = posed_object(d) else {
+            return Ok(OpResult::Cancelled);
+        };
+        let bone = bone_or_active(d, object, &params.bone)?;
+        let (Some((_, armature)), Some(o)) = (d.armature_of(object), d.object(object)) else {
+            return Ok(OpResult::Cancelled);
+        };
+        let Some(index) = armature.bone_index(&bone) else {
+            return Ok(OpResult::Cancelled);
+        };
+        let world = d.world_transform(object);
+        let frames = armature::posed(armature, &o.pose);
+        let frame = world * frames[index];
+        let head = frame.translation;
+        // A bone lies along its own Y.
+        let along = frame.matrix3 * DVec3::Y;
+        let wanted = match DVec3::from_array(params.direction) {
+            DVec3::ZERO => {
+                let from_head = DVec3::from_array(params.at) - head;
+                let length = along.length() * armature.bones[index].length();
+                // As good as at its head, there is no telling which way.
+                match from_head.length() > length * 1e-6 {
+                    true => from_head,
+                    false => DVec3::ZERO,
+                }
+            }
+            direction => direction,
+        };
+        let (Some(along), Some(wanted)) = (along.try_normalize(), wanted.try_normalize()) else {
+            return Err(OpError::Failed(format!(
+                "{bone} has nowhere to point: its head is at that place"
+            )));
+        };
+        if world.matrix3.determinant().abs() < 1e-12 || !params.twist.is_finite() {
+            return Ok(OpResult::Cancelled);
+        }
+        let turn =
+            DQuat::from_axis_angle(wanted, params.twist) * DQuat::from_rotation_arc(along, wanted);
+        let turned = DAffine3::from_translation(head)
+            * DAffine3::from_quat(turn.normalize())
+            * DAffine3::from_translation(-head)
+            * frame;
+        let pose = armature::pose_for_frame(armature, &frames, index, world.inverse() * turned);
+        let wanted = DTransform {
+            rotation: pose.rotation.normalize(),
+            // It turns and nothing else: what a scaled parent makes of the
+            // sum stays out of its own place and size.
+            ..o.pose.transform(&bone)
+        };
+        let Some(o) = doc.document_mut().object_mut(object) else {
+            return Ok(OpResult::Cancelled);
+        };
+        o.pose.entry(&bone).transform = wanted;
         Ok(OpResult::Finished)
     }
 }

@@ -213,6 +213,70 @@ pub fn rendered_studio_in(doc: &Document, room: Room) -> Preview {
 /// it: the new document's camera looks along about (0.5, 0.74).
 const DEFAULT_VIEW_YAW: f32 = -0.6;
 
+/// What lights a scene that brings no light of its own: the program's light,
+/// as the light menu has it set.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Studio {
+    /// One of the program's rooms.
+    Room(Room),
+    /// A picture of the user's, all around.
+    File(std::path::PathBuf),
+    /// A sky worked out from where the sun stands.
+    Sky(kreate_render::studio::SkyParams),
+    /// Softboxes pinned up by hand, in a room or in the dark, turned by `yaw`.
+    Pinned {
+        base: Option<Room>,
+        pins: Vec<kreate_render::studio::StudioPin>,
+        yaw: f32,
+    },
+}
+
+impl Default for Studio {
+    fn default() -> Self {
+        Self::Room(Room::default())
+    }
+}
+
+impl Studio {
+    /// The light it gives a rendered picture of `doc`.
+    pub fn preview(&self, doc: &Document) -> Preview {
+        match self {
+            Self::Room(room) => rendered_studio_in(doc, *room),
+            Self::File(_) => file_environment(),
+            Self::Sky(sky) => physical_sky_preview(sky),
+            Self::Pinned { base, pins, yaw } => pinned_studio_preview(*base, pins, *yaw),
+        }
+    }
+
+    /// The light it gives the material preview, whose view is turned by
+    /// `view`: a room turns with it.
+    pub fn material_preview(&self, doc: &Document, view: glam::DQuat) -> Preview {
+        match self {
+            Self::Room(room) => material_preview_in(view, *room),
+            _ => self.preview(doc),
+        }
+    }
+
+    /// What is seen all around in it: a picture's width, height and pixels, as
+    /// [`kreate_render::viewport::Viewport::set_environment`] takes them. Only
+    /// a file of the user's can fail to be one.
+    pub fn picture(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        use kreate_render::studio::{equirect_of, equirect_sky, equirect_with_pins, HEIGHT, WIDTH};
+        let pixels = match self {
+            Self::Room(room) => equirect_of(*room),
+            Self::Sky(sky) => equirect_sky(sky),
+            Self::Pinned { base, pins, yaw } => equirect_with_pins(*base, pins, *yaw),
+            Self::File(file) => {
+                let image = kreate_io::load_image_file(file, kreate_scene::ColorSpace::Srgb)
+                    .map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+                let pixels = crate::environment::pixels_of(&image);
+                return Ok((image.width(), image.height(), pixels));
+            }
+        };
+        Ok((WIDTH, HEIGHT, pixels))
+    }
+}
+
 /// Whether the rendered view lights the scene with the studio: when it has
 /// no lamp and its sky is not a picture. A scene lit only by a flat grey
 /// sky is a scene with no light in it, and showing it so was a flat grey
@@ -242,22 +306,16 @@ pub fn world_radiance(doc: &Document) -> [f32; 3] {
         .unwrap_or([0.0; 3])
 }
 
-/// The exposure the shot is taken at, in stops.
-///
-/// The bridge between §2.2's photometric lights and §2.1's display transform.
-/// A sun is twenty thousand lux and AgX expects scene-linear values where 0.18
-/// is mid grey, so without this a physically correct scene saturates every
-/// pixel — which is what the rendered viewport's first tests measured.
-///
-/// From the *scene* camera and not the viewport's orbit camera. The exposure
-/// is a property of the shot: looking around should not change how bright the
-/// room is, any more than turning your head does.
-///
-/// The first camera in the document, and a default one when there is none.
-/// Not an error: a scene being modelled usually has no camera yet, and it
-/// still has to be lookable-at.
+/// The exposure the shot is taken at, in stops: [`Metering::shot`] through the
+/// first camera there is, with no picture to go by.
 pub fn shot_exposure(doc: &Document, rate: f64, subject: kreate_math::DVec3) -> f64 {
-    shot(doc, rate, subject).exposure
+    let camera = doc
+        .objects()
+        .find(|(_, o)| matches!(o.data, kreate_scene::document::ObjectData::Camera(_)))
+        .map(|(id, _)| id);
+    Metering::of(doc, camera, None, rate, subject)
+        .shot(None)
+        .exposure
 }
 
 /// How the picture is being exposed, and where the number came from.
@@ -274,38 +332,129 @@ pub struct Shot {
     pub metered: bool,
 }
 
-/// The exposure for this document's picture, and how it was arrived at.
-pub fn shot(doc: &Document, rate: f64, subject: kreate_math::DVec3) -> Shot {
-    let reading = metered_illuminance(doc, subject);
-    // A document with no camera object still has a picture to expose, and the
-    // defaults are the ones a new document gets.
-    let fallback;
-    let camera = match doc.cameras().next() {
-        Some((_, camera)) => camera,
-        None => {
-            fallback = kreate_scene::Camera::new("");
-            &fallback
-        }
-    };
-    // Standard HDRIs (Poly Haven, EXR/HDR) arrive normalized around unit
-    // scene-linear rather than 20,000-lux candela; with auto-exposure on and no
-    // photometric lamps in the scene, expose around 0 EV (+ ±EV compensation)
-    // rather than dropping to -11.14 EV (pitch black).
-    if camera.auto_exposure
-        && reading.is_none()
-        && crate::environment::background_image(doc).is_some()
-    {
-        return Shot {
-            exposure: camera.exposure_compensation,
-            metered: true,
+/// What a picture's exposure is worked out from.
+///
+/// The bridge between §2.2's photometric lights and §2.1's display transform.
+/// A sun is twenty thousand lux and AgX expects scene-linear values where 0.18
+/// is mid grey, so without this a physically correct scene saturates every
+/// pixel — which is what the rendered viewport's first tests measured.
+///
+/// From the *scene* camera and not the viewport's orbit camera. The exposure
+/// is a property of the shot: looking around should not change how bright the
+/// room is, any more than turning your head does.
+#[derive(Clone, Debug)]
+pub struct Metering {
+    camera: kreate_scene::Camera,
+    /// What a meter reads at the subject, in lux.
+    at_subject: Option<f64>,
+    rate: f64,
+    /// The exposure of the program's own light, where that lights the scene.
+    studio: Option<f64>,
+}
+
+impl Metering {
+    /// For a picture of `doc` through its camera `lens` — a default one where
+    /// there is none: a scene being modelled usually has no camera yet, and it
+    /// still has to be lookable-at — at `rate` frames a second, lit by the
+    /// program's light if that is what `preview` says. `subject` is what the
+    /// picture is about.
+    pub fn of(
+        doc: &Document,
+        lens: Option<kreate_scene::ObjectId>,
+        preview: Option<&Preview>,
+        rate: f64,
+        subject: kreate_math::DVec3,
+    ) -> Self {
+        let camera = lens
+            .and_then(|id| match &doc.object(id)?.data {
+                kreate_scene::document::ObjectData::Camera(camera) => doc.camera(*camera),
+                _ => None,
+            })
+            .cloned()
+            .unwrap_or_else(|| kreate_scene::Camera::new(""));
+        let studio = preview.map(|p| f64::from(p.exposure));
+        let at_subject = match studio {
+            // What it is exposed for.
+            Some(exposure) => Some(std::f64::consts::PI * (-exposure).exp2()),
+            // Standard HDRIs (Poly Haven, EXR/HDR) arrive normalized around
+            // unit scene-linear rather than 20,000-lux candela: with no
+            // photometric lamp beside one, it is exposed at 0 EV rather than
+            // at -11.14 EV (pitch black).
+            None => metered_illuminance(doc, subject).or_else(|| {
+                crate::environment::background_image(doc).map(|_| std::f64::consts::PI)
+            }),
         };
+        Self {
+            camera,
+            at_subject,
+            rate,
+            studio,
+        }
     }
-    Shot {
-        exposure: camera.metered_exposure(reading, rate),
-        // The same condition `Camera::metered_exposure` applies, and the reason
-        // it is spelled twice rather than returned from there: that function is
-        // about a number, and this is about what to tell the user.
-        metered: camera.auto_exposure && reading.is_some_and(|lux| lux > 0.0),
+
+    /// Whether a traced picture's own light has a say in it.
+    pub fn reads_picture(&self) -> bool {
+        self.camera.auto_exposure && self.camera.meter_picture
+    }
+
+    /// The exposure, and how it was arrived at: `in_picture` is what the
+    /// picture's own surfaces stand in, in lux, where that is known.
+    pub fn shot(&self, in_picture: Option<f64>) -> Shot {
+        let read = self
+            .camera
+            .reading(self.at_subject, in_picture.filter(|_| self.reads_picture()));
+        if self.studio.is_some() {
+            // The light is the application's, so its exposure is too.
+            let lux = read.unwrap_or(std::f64::consts::PI);
+            return Shot {
+                exposure: (std::f64::consts::PI / lux).log2(),
+                metered: false,
+            };
+        }
+        Shot {
+            exposure: self.camera.metered_exposure(read, self.rate),
+            // The same condition `Camera::metered_exposure` applies, and the
+            // reason it is spelled twice rather than returned from there: that
+            // function is about a number, and this is about what to tell the
+            // user.
+            metered: self.camera.auto_exposure && read.is_some_and(|lux| lux > 0.0),
+        }
+    }
+}
+
+/// The light a view is exposed for, going over from one picture's to the next's
+/// as an eye gets used to another room.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Adapting {
+    /// Stops over one lux.
+    now: Option<f64>,
+    moving: bool,
+}
+
+impl Adapting {
+    /// Stops a second.
+    const SPEED: f64 = 4.0;
+    /// Stops that nobody sees and a reading is not sure of: nothing moves for
+    /// less.
+    const STILL: f64 = 0.1;
+
+    /// What to expose a picture for in which `lux` were read, `seconds` after
+    /// the last one: the first is what it is at once.
+    pub fn to(&mut self, lux: f64, seconds: f64) -> f64 {
+        let wanted = lux.max(1e-9).log2();
+        let now = self.now.unwrap_or(wanted);
+        let apart = wanted - now;
+        let far = (apart.abs() - Self::STILL).max(0.0);
+        let step = far.min(Self::SPEED * seconds.max(0.0));
+        self.moving = far > step;
+        let now = now + step.copysign(apart);
+        self.now = Some(now);
+        now.exp2()
+    }
+
+    /// Whether it is not there yet: another picture is wanted, of the same.
+    pub fn moving(&self) -> bool {
+        self.moving
     }
 }
 
@@ -404,6 +553,20 @@ fn luminous(rgb: [f32; 3]) -> f64 {
     0.2126 * rgb[0] as f64 + 0.7152 * rgb[1] as f64 + 0.0722 * rgb[2] as f64
 }
 
+/// The panel an area light shines from, to the renderer. `None` for the others.
+fn panel_of(light: &kreate_scene::Light) -> Option<kreate_render::pathtrace::PtPanel> {
+    let LightKind::Area { spread, .. } = light.kind else {
+        return None;
+    };
+    Some(kreate_render::pathtrace::PtPanel {
+        spread: spread as f32,
+        seen: light.visible_to_camera,
+        cast_shadow: light.cast_shadow,
+        affect_diffuse: light.affect_diffuse,
+        affect_specular: light.affect_specular,
+    })
+}
+
 /// One light, placed by the transform of the object carrying it.
 fn place(light: &kreate_scene::Light, world: &kreate_math::DAffine3) -> PlacedLight {
     // A light points down its object's -Z: glTF's convention and Blender's.
@@ -452,6 +615,9 @@ fn place(light: &kreate_scene::Light, world: &kreate_math::DAffine3) -> PlacedLi
             LightKind::Spot {
                 cone_angle, blend, ..
             } => Some((cone_angle as f32, blend as f32)),
+            // A narrow one is all in one shadow map; a wide one would be a
+            // few texels of it, and has the six of a bulb.
+            LightKind::Area { spread, .. } if spread < 2.0 => Some((spread as f32, 0.0)),
             _ => None,
         },
         cast_shadow: light.cast_shadow,
@@ -466,8 +632,12 @@ fn place(light: &kreate_scene::Light, world: &kreate_math::DAffine3) -> PlacedLi
         range: None,
         // The path tracer draws a panel for it instead. See `area_panels`.
         traced_as_geometry: matches!(light.kind, LightKind::Area { .. }),
-        // Resampled to the renderer's count, whatever the file had.
-        profile: light.profile.as_ref().and_then(|p| {
+        // A panel shines the way it faces: less aside, as less of it is seen
+        // from there, and nothing behind. Taken for a bulb it lit the ceiling
+        // it hangs from. A bulb's is as its file says, resampled to the
+        // renderer's count, whatever the file had.
+        profile: panel_of(light).map(panel_profile).or_else(|| {
+            let p = light.profile.as_ref()?;
             (p.samples.len() >= 2).then(|| {
                 let n = p.samples.len() - 1;
                 std::array::from_fn(|i| {
@@ -482,6 +652,17 @@ fn place(light: &kreate_scene::Light, world: &kreate_math::DAffine3) -> PlacedLi
     }
 }
 
+/// How a panel's light falls off about the way it faces, as a lamp's profile.
+fn panel_profile(
+    panel: kreate_render::pathtrace::PtPanel,
+) -> [f32; kreate_render::lights::PROFILE_SAMPLES] {
+    let last = (kreate_render::lights::PROFILE_SAMPLES - 1) as f32;
+    std::array::from_fn(|i| {
+        let c = (i as f32 / last * std::f32::consts::PI).cos();
+        c.max(0.0) * panel.beam(c)
+    })
+}
+
 /// An area light's panel, for the path tracer: its outline in the light's own
 /// XY plane, facing -Z the way the light shines, placed by `transform`, and
 /// glowing with `radiance` — nits, the unit an area light's intensity is in.
@@ -491,13 +672,15 @@ pub struct AreaPanel {
     pub indices: Vec<u32>,
     pub transform: kreate_math::DAffine3,
     pub radiance: [f32; 3],
+    /// How wide it shines, and what the light is let do.
+    pub lamp: kreate_render::pathtrace::PtPanel,
 }
 
 /// Every visible area light's panel.
 ///
 /// What the path tracer lights an area light with: the surface it is, glowing
-/// from its front, aimed at as any glowing surface is — rather than the sphere
-/// the rasterised view stands in for it, which shines every way at once.
+/// from its front, aimed at as any glowing surface is — rather than the point
+/// in its middle that the rasterised view stands in for it.
 pub fn area_panels(doc: &Document) -> Vec<AreaPanel> {
     use kreate_scene::AreaShape;
     doc.lit_by()
@@ -525,6 +708,7 @@ pub fn area_panels(doc: &Document) -> Vec<AreaPanel> {
                 indices,
                 transform: world,
                 radiance: light.tinted_intensity().to_array(),
+                lamp: panel_of(light)?,
             })
         })
         .collect()
@@ -680,6 +864,72 @@ mod tests {
             (open - stopped_down - 2.0).abs() < 1e-6,
             "{open} then {stopped_down}"
         );
+    }
+
+    #[test]
+    fn a_picture_is_exposed_by_the_camera_it_is_taken_through() {
+        // Two cameras, and the second opened up: not the first one's picture.
+        let mut doc = Document::new();
+        let mut add = |name: &str, stops: f64| {
+            let id = doc.add_camera(kreate_scene::Camera {
+                exposure_compensation: stops,
+                ..kreate_scene::Camera::new(name)
+            });
+            doc.add_object(Object::new(name, ObjectData::Camera(id)))
+        };
+        let (plain, opened) = (add("Plain", 0.0), add("Opened", 2.0));
+        let through = |id| {
+            Metering::of(&doc, Some(id), None, 24.0, kreate_math::DVec3::ZERO)
+                .shot(Some(500.0))
+                .exposure
+        };
+        assert!((through(opened) - through(plain) - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_room_in_the_studio_is_exposed_for_the_room() {
+        let doc = Document::new();
+        let studio = Studio::default().preview(&doc);
+        let metering = Metering::of(&doc, None, Some(&studio), 24.0, kreate_math::DVec3::ZERO);
+        // A part on the floor is shown as the studio is made to show it.
+        for lux in [None, Some(12.0), Some(29.0), Some(60.0)] {
+            let shot = metering.shot(lux);
+            assert!(
+                (shot.exposure as f32 - studio.exposure).abs() < 1e-4,
+                "{shot:?}"
+            );
+        }
+        // In a closed room its lamps do not reach, the picture says how dark.
+        let shot = metering.shot(Some(0.5));
+        assert!((shot.exposure - (std::f64::consts::PI / 0.5).log2()).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_eye_takes_a_moment_to_get_used_to_another_room() {
+        let mut eye = Adapting::default();
+        // The first thing it sees, at once.
+        assert_eq!(eye.to(1024.0, 0.0).round(), 1024.0);
+        assert!(!eye.moving());
+        // The noise in a reading is not followed.
+        assert_eq!(eye.to(1060.0, 1.0).round(), 1024.0);
+        // Three stops darker: under a second, and never past it.
+        let mut last = 1024.0;
+        let mut frames = 0;
+        loop {
+            let lux = eye.to(128.0, 1.0 / 60.0);
+            assert!(lux <= last && lux >= 128.0, "{lux} after {last}");
+            last = lux;
+            frames += 1;
+            if !eye.moving() {
+                break;
+            }
+            assert!(frames < 100, "it never gets there");
+        }
+        assert!((30..60).contains(&frames), "{frames} frames");
+        assert!(last < 128.0 * 1.1, "{last}");
+        // Who only wants the picture as it is to be does not wait.
+        let lux = eye.to(4096.0, f64::INFINITY);
+        assert!(!eye.moving() && lux > 4096.0 / 1.1, "{lux}");
     }
 
     #[test]
@@ -859,14 +1109,54 @@ mod tests {
         assert!((blend - 0.15).abs() < 1e-6, "{blend}");
     }
 
+    /// An area light of a square metre, `spread` wide.
+    fn panel(spread: f64) -> LightKind {
+        LightKind::Area {
+            shape: AreaShape::Rect {
+                width: 1.0,
+                height: 1.0,
+            },
+            spread,
+        }
+    }
+
     #[test]
-    fn only_a_spot_gets_a_cone() {
+    fn only_what_shines_one_way_gets_a_cone() {
         // A cone on a point light would darken most of the scene, and a cone
         // on a sun would darken all of it.
         for kind in [LightKind::BULB, LightKind::SUN, LightKind::PANEL] {
             let (_, placed) = one(kind);
             assert_eq!(placed.cone, None, "{} got a cone", kind.id());
         }
+        // A panel told to shine narrowly has the shadow of a spot.
+        let (_, placed) = one(panel(1.0));
+        assert_eq!(placed.cone, Some((1.0, 0.0)));
+    }
+
+    #[test]
+    fn an_area_light_shines_the_way_it_faces() {
+        // Facing down from the origin, and metered: as much light as the
+        // panel gives there, for the picture and for how it is exposed.
+        let lux = |spread: f64, x: f64, z: f64| {
+            let (doc, _) = one(panel(spread));
+            let at = kreate_math::DVec3::new(x, 0.0, z);
+            metered_illuminance(&doc, at).unwrap_or(0.0)
+        };
+        let every_way = std::f64::consts::PI;
+        let ahead = lux(every_way, 0.0, -2.0);
+        assert!(ahead > 0.0);
+        assert_eq!(lux(every_way, 0.0, 2.0), 0.0, "it lights what is behind it");
+        // Sixty degrees aside and as far away, half of its face is seen.
+        let (aside, down) = (3f64.sqrt(), -1.0);
+        let half = lux(every_way, aside, down) / ahead;
+        assert!((half - 0.5).abs() < 0.01, "{half} of it aside");
+        // A spread takes nothing from the middle, and all that is past it.
+        for spread in [2.5, 1.5] {
+            let middle = lux(spread, 0.0, -2.0) / ahead;
+            assert!((middle - 1.0).abs() < 1e-3, "{middle} of it ahead");
+        }
+        assert!(lux(2.5, aside, down) / ahead < half * 0.5);
+        assert_eq!(lux(1.5, aside, down), 0.0, "light past the spread");
     }
 
     #[test]
@@ -878,6 +1168,7 @@ mod tests {
         let mut rim = Light::of_kind("Rim", LightKind::PANEL);
         rim.cast_shadow = false;
         rim.affect_diffuse = false;
+        rim.visible_to_camera = false;
         let id = doc.add_light(rim);
         doc.add_object(Object::new("Rim", ObjectData::Light(id)));
 
@@ -885,6 +1176,13 @@ mod tests {
         assert!(!placed.cast_shadow);
         assert!(!placed.affect_diffuse);
         assert!(placed.affect_specular);
+        // And to the path tracer, on the panel it has for the lamp.
+        let lamp = area_panels(&doc)[0].lamp;
+        assert!(!lamp.cast_shadow);
+        assert!(!lamp.affect_diffuse);
+        assert!(lamp.affect_specular);
+        assert!(!lamp.seen);
+        assert_eq!(lamp.spread, std::f32::consts::PI);
     }
 
     #[test]

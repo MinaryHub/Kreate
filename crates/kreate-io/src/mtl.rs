@@ -4,13 +4,15 @@
 //! its few numbers mean here is what Blender makes of them, that being the
 //! program most of these files come from and go to: `Ns` as a roughness,
 //! `map_Bump` as a normal map, and a picture in `map_Kd` in place of the plain
-//! colour rather than multiplied by it.
+//! colour rather than multiplied by it. Roughness and metal are its extension's
+//! too: `Pr` and `Pm`, and a picture of each in `map_Pr` and `map_Pm`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use glam::Vec3;
+use glam::{Affine2, Vec2, Vec3};
 
+use crate::image_import::Amount;
 use crate::ir::{ImportImage, ImportMaterial, LossyNote};
 
 /// Reads the files an OBJ names, which are found from beside it.
@@ -26,40 +28,55 @@ pub(crate) struct Pictures {
 }
 
 impl Pictures {
-    fn get(&mut self, name: &str, file: &Beside<'_>) -> Option<usize> {
-        if let Some(known) = self.read.get(name) {
-            return *known;
+    /// Reads all of `names` that have not been, unpacking them at once.
+    fn look_at<'n>(&mut self, names: impl Iterator<Item = &'n str>, file: &Beside<'_>) {
+        let mut new: Vec<&str> = Vec::new();
+        for name in names {
+            if !self.read.contains_key(name) && !new.contains(&name) {
+                new.push(name);
+            }
         }
-        let decoded = file(name).and_then(|bytes| image::load_from_memory(&bytes).ok());
-        let index = decoded.map(|decoded| {
-            let rgba = decoded.to_rgba8();
+        let packed = new.iter().map(|name| {
             let bare = name.rsplit(['/', '\\']).next().unwrap_or(name);
             let stem = bare.rsplit_once('.').map_or(bare, |(stem, _)| stem);
-            self.images.push(ImportImage {
-                name: stem.to_string(),
-                width: rgba.width(),
-                height: rgba.height(),
-                pixels: rgba.into_raw(),
-            });
-            self.images.len() - 1
+            (stem.to_string(), file(name).unwrap_or_default())
         });
-        if index.is_none() {
-            self.notes.push(LossyNote::Unsupported {
-                what: format!("the picture {name} could not be read"),
+        let unpacked = crate::image_import::unpack_all(packed.collect());
+        for (name, image) in new.into_iter().zip(unpacked) {
+            let index = image.map(|image| {
+                self.images.push(image);
+                self.images.len() - 1
             });
+            if index.is_none() {
+                self.notes.push(LossyNote::Unsupported {
+                    what: format!("the picture {name} could not be read"),
+                });
+            }
+            self.read.insert(name.to_string(), index);
         }
-        self.read.insert(name.to_string(), index);
-        index
+    }
+
+    fn get(&self, name: &str) -> Option<usize> {
+        *self.read.get(name)?
     }
 }
 
-/// A map line's file, after its options, and its `-bm`.
+/// A map line: its file, how strong a bump it is (`-bm`), and how it lies on
+/// the surface: so many times over (`-s`), and moved (`-o`).
+struct Map<'a> {
+    file: &'a str,
+    bump: Option<f32>,
+    lie: Affine2,
+}
+
+/// Reads a map line, its options first.
 ///
 /// The file is all that is left, spaces with it: a name with a space in it is
 /// written bare by everything that writes one.
-fn map_file(rest: &str) -> Option<(&str, Option<f32>)> {
+fn map_line(rest: &str) -> Option<Map<'_>> {
     let mut rest = rest.trim();
     let mut bump = None;
+    let (mut times, mut moved) = (Vec2::ONE, Vec2::ZERO);
     while rest.starts_with('-') {
         let (option, after) = rest.split_once(char::is_whitespace)?;
         let most = match option {
@@ -75,55 +92,113 @@ fn map_file(rest: &str) -> Option<(&str, Option<f32>)> {
             let Some((value, after)) = rest.split_once(char::is_whitespace) else {
                 break;
             };
-            let number = value.parse::<f32>().ok();
+            let number = value.parse::<f32>().ok().filter(|v| v.is_finite());
             // Three numbers at most: `-s 2 file` is allowed.
             if most == 3 && nth > 0 && number.is_none() {
                 break;
             }
-            if option == "-bm" {
-                bump = number.filter(|b| b.is_finite());
+            match (option, number) {
+                ("-bm", _) => bump = number,
+                ("-s", Some(v)) if nth < 2 && v != 0.0 => times[nth] = v,
+                ("-o", Some(v)) if nth < 2 => moved[nth] = v,
+                _ => {}
             }
             rest = after.trim_start();
         }
     }
-    (!rest.is_empty()).then_some((rest, bump))
+    (!rest.is_empty()).then_some(Map {
+        file: rest,
+        bump,
+        lie: Affine2::from_scale_angle_translation(times, 0.0, moved),
+    })
 }
 
-/// The materials of one `.mtl`, by name, added to `out`. A material named
-/// twice is the first of them, as every reader has it.
+/// A material whose lines are being read. Its pictures are put on at its end,
+/// whichever of them and of its numbers was named first.
+#[derive(Default)]
+struct Making {
+    m: ImportMaterial,
+    colour: Option<(Affine2, usize)>,
+    normal: Option<(Affine2, usize)>,
+    rough: Option<(Affine2, usize)>,
+    metal: Option<(Affine2, usize)>,
+    glow: Option<(Affine2, usize)>,
+    mask: Option<(Affine2, usize)>,
+}
+
+impl Making {
+    /// The material, and how its pictures lie.
+    fn done(self, pictures: &mut Pictures) -> (ImportMaterial, Affine2) {
+        let mut m = self.m;
+        let maps = [
+            ("colour", self.colour, true),
+            ("normal", self.normal, true),
+            ("roughness", self.rough, true),
+            ("metal", self.metal, true),
+            ("emission", self.glow, false),
+        ];
+        let (lie, maps) = crate::ir::laid_alike(&m.name, maps, &mut pictures.notes);
+        let [colour, normal, rough, metal, glow] = maps;
+        m.base_color_texture = colour;
+        m.normal_texture = normal;
+        m.emissive_texture = glow;
+        if colour.is_some() {
+            m.base_color[..3].fill(1.0);
+        }
+        if self.glow.is_some() && glow.is_none() {
+            m.emissive = Vec3::ZERO;
+        } else if glow.is_some() && m.emissive == Vec3::ZERO {
+            m.emissive = Vec3::ONE;
+        }
+        let grey = |i: Option<usize>| i.map(|i| (i, 0));
+        m.wear_metal_and_rough(grey(metal), grey(rough), &mut pictures.images);
+        if let Some((_, mask)) = self.mask {
+            cut_out(&mut m, mask, &mut pictures.images, &mut pictures.notes);
+        }
+        (m, lie.unwrap_or(Affine2::IDENTITY))
+    }
+}
+
+/// The materials of one `.mtl`, by name and each with how its pictures lie,
+/// added to `out`. A material named twice is the first of them, as every
+/// reader has it.
 pub(crate) fn read(
     text: &str,
     file: &Beside<'_>,
     pictures: &mut Pictures,
-    out: &mut HashMap<String, ImportMaterial>,
+    out: &mut HashMap<String, (ImportMaterial, Affine2)>,
 ) {
-    // The material being read, and its opacity picture: put on at its end,
-    // whichever of the two was named first.
-    let mut current: Option<ImportMaterial> = None;
-    let mut mask: Option<usize> = None;
-    let mut keep = |m: Option<ImportMaterial>, mask: Option<usize>, pictures: &mut Pictures| {
-        let Some(mut m) = m else { return };
-        if m.base_color_texture.is_some() {
-            m.base_color[..3].fill(1.0);
+    let maps = [
+        "map_kd", "map_ke", "map_bump", "bump", "norm", "map_d", "map_pr", "map_pm",
+    ];
+    let named = text.lines().filter_map(|line| {
+        let (keyword, rest) = line.trim().split_once(char::is_whitespace)?;
+        let is_map = maps.iter().any(|m| keyword.eq_ignore_ascii_case(m));
+        is_map.then(|| map_line(rest)).flatten().map(|m| m.file)
+    });
+    pictures.look_at(named, file);
+    let mut current: Option<Making> = None;
+    let mut keep = |making: Option<Making>, pictures: &mut Pictures| {
+        if let Some(making) = making {
+            let name = making.m.name.clone();
+            out.entry(name).or_insert_with(|| making.done(pictures));
         }
-        if let Some(mask) = mask {
-            cut_out(&mut m, mask, pictures);
-        }
-        out.entry(m.name.clone()).or_insert(m);
     };
     for line in text.lines() {
         let line = line.trim();
         let (keyword, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let rest = rest.trim();
         if keyword.eq_ignore_ascii_case("newmtl") {
-            keep(current.take(), mask.take(), pictures);
-            current = Some(ImportMaterial {
-                name: rest.to_string(),
-                ..Default::default()
-            });
+            keep(current.take(), pictures);
+            let mut making = Making::default();
+            making.m.name = rest.to_string();
+            current = Some(making);
             continue;
         }
-        let Some(m) = current.as_mut() else { continue };
+        let Some(making) = current.as_mut() else {
+            continue;
+        };
+        let m = &mut making.m;
         let numbers: Vec<f32> = rest
             .split_whitespace()
             .map_while(|v| v.parse::<f32>().ok())
@@ -137,6 +212,10 @@ pub(crate) fn read(
         };
         let number = || numbers.first().copied();
         let unit = || number().map(|v| v.clamp(0.0, 1.0));
+        let picture = |pictures: &Pictures| {
+            let map = map_line(rest)?;
+            Some((map.lie, pictures.get(map.file)?))
+        };
         match keyword.to_ascii_lowercase().as_str() {
             "kd" => {
                 if let Some(c) = colour() {
@@ -175,62 +254,45 @@ pub(crate) fn read(
             // The physically based extension, where a file has it.
             "pr" => m.roughness = unit().unwrap_or(m.roughness),
             "pm" => m.metallic = unit().unwrap_or(m.metallic),
-            "map_kd" => {
-                if let Some(i) = map_file(rest).and_then(|(f, _)| pictures.get(f, file)) {
-                    m.base_color_texture = Some(i);
-                }
-            }
-            "map_ke" => {
-                if let Some(i) = map_file(rest).and_then(|(f, _)| pictures.get(f, file)) {
-                    m.emissive_texture = Some(i);
-                    if m.emissive == Vec3::ZERO {
-                        m.emissive = Vec3::ONE;
-                    }
-                }
-            }
+            "map_pr" => making.rough = picture(pictures),
+            "map_pm" => making.metal = picture(pictures),
+            "map_kd" => making.colour = picture(pictures),
+            "map_ke" => making.glow = picture(pictures),
+            "map_d" => making.mask = picture(pictures),
             "map_bump" | "bump" | "norm" => {
-                let Some((f, bump)) = map_file(rest) else {
+                let Some((lie, i)) = picture(pictures) else {
                     continue;
                 };
-                let Some(i) = pictures.get(f, file) else {
-                    continue;
-                };
-                // A height map is grey, and read as directions it would dent
-                // the surface at random.
-                let grey = pictures.images[i]
-                    .pixels
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(|p| p[0].abs_diff(p[1]) < 4 && p[1].abs_diff(p[2]) < 4);
-                if grey {
-                    pictures.notes.push(LossyNote::Unsupported {
-                        what: format!("{}: {f} is a height map, which is not read", m.name),
-                    });
+                if crate::image_import::is_grey(&pictures.images[i]) {
+                    let file = &pictures.images[i].name;
+                    let what = format!("{}: {file} is a height map, which is not read", m.name);
+                    pictures.notes.push(LossyNote::Unsupported { what });
                 } else {
-                    m.normal_texture = Some(i);
-                    m.normal_scale = bump.unwrap_or(1.0);
+                    making.normal = Some((lie, i));
+                    m.normal_scale = map_line(rest).and_then(|m| m.bump).unwrap_or(1.0);
                 }
-            }
-            "map_d" => {
-                mask = map_file(rest).and_then(|(f, _)| pictures.get(f, file));
             }
             _ => {}
         }
     }
-    keep(current, mask, pictures);
+    keep(current, pictures);
 }
 
 /// Puts the opacity picture `mask` where a material keeps it: in the alpha of
 /// its colour's picture.
-fn cut_out(m: &mut ImportMaterial, mask: usize, pictures: &mut Pictures) {
+pub(crate) fn cut_out(
+    m: &mut ImportMaterial,
+    mask: usize,
+    images: &mut Vec<ImportImage>,
+    notes: &mut Vec<LossyNote>,
+) {
     // Nearly always leaves and fences: cut out where it is clear.
     m.alpha_clip = Some(0.5);
-    let b = &pictures.images[mask];
+    let b = &images[mask];
     let a = match m.base_color_texture {
         // The one picture for both: its alpha is the opacity already.
         Some(colour) if colour == mask => return,
-        Some(colour) => &pictures.images[colour],
+        Some(colour) => &images[colour],
         // A plain colour, cut to shape.
         None => &ImportImage {
             name: String::new(),
@@ -239,7 +301,7 @@ fn cut_out(m: &mut ImportMaterial, mask: usize, pictures: &mut Pictures) {
         },
     };
     if (a.width, a.height) != (b.width, b.height) {
-        pictures.notes.push(LossyNote::Unsupported {
+        notes.push(LossyNote::Unsupported {
             what: format!(
                 "{}: its opacity picture is another size than its colour's, and is not read",
                 m.name
@@ -261,8 +323,8 @@ fn cut_out(m: &mut ImportMaterial, mask: usize, pictures: &mut Pictures) {
     {
         to[3] = if by_alpha { from[3] } else { from[0] };
     }
-    pictures.images.push(both);
-    m.base_color_texture = Some(pictures.images.len() - 1);
+    images.push(both);
+    m.base_color_texture = Some(images.len() - 1);
 }
 
 /// A name as an OBJ and its `.mtl` can both say it: many readers stop at a
@@ -286,11 +348,13 @@ pub(crate) fn plain_name(name: &str) -> String {
     }
 }
 
-/// Writes one material, its pictures by the paths they were written to.
+/// Writes one material, its pictures by the paths they were written to, and
+/// its roughness and metal as they are by themselves.
 pub(crate) fn write(
     out: &mut String,
     name: &str,
     m: &ImportMaterial,
+    [rough, metal]: [Amount; 2],
     pictures: &[Option<String>],
     notes: &mut Vec<LossyNote>,
 ) {
@@ -301,14 +365,14 @@ pub(crate) fn write(
     let _ = writeln!(
         out,
         "Ns {}",
-        (1.0 - m.roughness.clamp(0.0, 1.0)).powi(2) * 1000.0
+        (1.0 - rough.0.clamp(0.0, 1.0)).powi(2) * 1000.0
     );
     let _ = writeln!(out, "Kd {r} {g} {b}");
     let _ = writeln!(out, "Ke {} {} {}", e.x, e.y, e.z);
     let _ = writeln!(out, "Ni {}", m.ior);
     let _ = writeln!(out, "d {a}");
-    let _ = writeln!(out, "Pr {}", m.roughness);
-    let _ = writeln!(out, "Pm {}", m.metallic);
+    let _ = writeln!(out, "Pr {}", rough.0);
+    let _ = writeln!(out, "Pm {}", metal.0);
     if let Some(p) = picture(m.base_color_texture) {
         let _ = writeln!(out, "map_Kd {p}");
         if m.alpha_clip.is_some() {
@@ -321,12 +385,15 @@ pub(crate) fn write(
     if let Some(p) = picture(m.normal_texture) {
         let _ = writeln!(out, "map_Bump -bm {} {p}", m.normal_scale);
     }
-    if m.metallic_roughness_texture.is_some() || m.occlusion_texture.is_some() {
+    if let Some(p) = picture(rough.1) {
+        let _ = writeln!(out, "map_Pr {p}");
+    }
+    if let Some(p) = picture(metal.1) {
+        let _ = writeln!(out, "map_Pm {p}");
+    }
+    if m.occlusion_texture.is_some() {
         notes.push(LossyNote::Unsupported {
-            what: format!(
-                "{}: an .mtl has nowhere for a roughness, metal or occlusion picture",
-                m.name
-            ),
+            what: format!("{}: an .mtl has nowhere for an occlusion picture", m.name),
         });
     }
 }

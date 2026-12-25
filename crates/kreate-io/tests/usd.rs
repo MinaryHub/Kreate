@@ -328,6 +328,46 @@ fn a_usdz_carries_its_pictures_and_reads_back_with_them() {
     );
 }
 
+/// Viewers that put a `.usdz` in a room want Y up, and showed ours lying on
+/// its back; it stands now, and comes back into Kreate as it went.
+#[test]
+fn a_usdz_stands_upright_and_comes_back_as_it_was() {
+    let doc = scene();
+    let (scene, _) = kreate_io::scene_from_document(&doc);
+    let stage = |bytes: &[u8]| kreate_io::usdc::parse_usdc(bytes).expect("a stage");
+    let (packed, _) = kreate_io::usd::write_usdz(&scene);
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&packed)).expect("a zip");
+    let mut inside = Vec::new();
+    std::io::Read::read_to_end(&mut archive.by_index(0).unwrap(), &mut inside).unwrap();
+    let upright = stage(&inside);
+    assert_eq!(upright.up_axis.as_deref(), Some("Y"));
+    // What was up is along Y: a row of the matrix is where an axis goes.
+    let turn = upright.prims[0].property("xformOp:transform");
+    let turn = turn.and_then(|p| p.nums()).expect("the root is turned");
+    assert_eq!(&turn[8..11], &[0.0, 1.0, 0.0]);
+
+    let name = format!("kreate-upright-{}", std::process::id());
+    let read = |bytes: &[u8], extension: &str| {
+        let path = std::env::temp_dir().join(format!("{name}.{extension}"));
+        std::fs::write(&path, bytes).unwrap();
+        let back = kreate_io::usd_read::parse_usd_file(&path);
+        let _ = std::fs::remove_file(&path);
+        back.expect("reads")
+    };
+    let packed = read(&packed, "usdz");
+    let plain = read(&kreate_io::usd::write_usd_binary(&scene).text, "usdc");
+    assert_eq!(packed.source.axis, plain.source.axis);
+    let places = |s: &kreate_io::ImportScene| -> Vec<_> {
+        let nodes = s.nodes.iter();
+        nodes
+            .map(|n| (n.name.clone(), n.parent, n.transform))
+            .collect()
+    };
+    assert_eq!(places(&packed), places(&plain));
+    // And the shelf the materials stand on is no object of the scene.
+    assert!(plain.nodes.iter().all(|n| n.name != "Looks"));
+}
+
 /// What `doc` is after going out as a stage and coming back.
 fn there_and_back(doc: &Document) -> (String, kreate_io::ImportScene) {
     let dir = std::env::temp_dir().join(format!(

@@ -623,8 +623,11 @@ fn apply_constraint(
             let base = pose_base(armature, frames, i);
             let local = base.inverse() * before;
             let (s, r, tr) = local.to_scale_rotation_translation();
-            let euler = crate::animation::to_euler(r);
-            let held = crate::animation::from_euler(euler.clamp(*min, max.max(*min)));
+            let most = max.max(*min);
+            // The angles nearest the middle of what is allowed: a turn that
+            // can be said within the limits is within them.
+            let euler = crate::animation::nearest_euler(r, (*min + most) * 0.5);
+            let held = crate::animation::from_euler(euler.clamp(*min, most));
             base * DAffine3::from_scale_rotation_translation(s, r.slerp(held, t), tr)
         }
     };

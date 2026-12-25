@@ -6,6 +6,9 @@
 //! triangle knows, and the mask is tested against the picture's depth so the
 //! hidden part of an object is not outlined through what is in front of it.
 
+use crate::kept::Recorder;
+use crate::mesh_store::Arrays;
+
 const SOURCE: &str = include_str!("shaders/outline.wgsl");
 
 /// The shader, for the portability tests.
@@ -249,7 +252,7 @@ impl Outline {
     /// Draws the outline onto `target`. `draws` is every draw with its slot in
     /// the per-object uniform ring, those to outline marked by the caller.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw<'a>(
+    pub(crate) fn draw<'a>(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
@@ -257,7 +260,7 @@ impl Outline {
         region: (u32, u32),
         globals: &wgpu::BindGroup,
         objects: &wgpu::BindGroup,
-        outlined: impl Iterator<Item = (u32, &'a wgpu::Buffer, &'a wgpu::Buffer, u32)>,
+        outlined: impl Iterator<Item = (u32, &'a Arrays, u32)>,
     ) {
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -284,13 +287,13 @@ impl Outline {
                 multiview_mask: None,
             });
             pass.set_viewport(0.0, 0.0, region.0 as f32, region.1 as f32, 0.0, 1.0);
-            pass.set_pipeline(&self.mask_pipeline);
-            pass.set_bind_group(0, globals, &[]);
-            for (offset, positions, indices, triangles) in outlined {
-                pass.set_bind_group(1, objects, &[offset]);
-                pass.set_vertex_buffer(0, positions.slice(..));
-                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..triangles * 3, 0, 0..1);
+            let mut to = Recorder::pass(&mut pass);
+            to.set_pipeline(&self.mask_pipeline);
+            to.set_bind_group(0, globals, &[]);
+            for (offset, arrays, triangles) in outlined {
+                to.set_bind_group(1, objects, &[offset]);
+                to.set_vertices(&[&arrays.positions]);
+                to.draw_corners(arrays, 0..triangles * 3, 0..1);
             }
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

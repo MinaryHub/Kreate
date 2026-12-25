@@ -97,9 +97,14 @@ pub struct DesignSettings {
     /// The section view, when it is on.
     pub section: Option<Section>,
     /// Named numbers a design is set up by — `width = 40`, `height = width /
-    /// 2` — in the scene's length unit for lengths and degrees for angles,
-    /// each an expression of the ones before it. Fusion's user parameters.
+    /// 2`, `lid = 3mm` — each an expression of the ones before it. Fusion's
+    /// user parameters. A plain number is a length in [`Self::parameters_in`],
+    /// or an angle in degrees.
     pub parameters: Vec<Parameter>,
+    /// The unit the parameters were written in, when that is not the one the
+    /// scene shows lengths in by now: a design of 40 millimetres is not one of
+    /// 40 inches because somebody wants to read inches.
+    pub parameter_unit: Option<LengthUnit>,
     /// Dimensions and feature amounts held to expressions of the parameters:
     /// change a parameter and they follow.
     pub bindings: Vec<Binding>,
@@ -165,13 +170,21 @@ impl DesignSettings {
     /// Every parameter's value, each expression read with the others' values
     /// — in list order, then again until nothing changes, so one may name
     /// another listed after it. A parameter whose expression does not read
-    /// keeps the value it had.
+    /// keeps the value it had, and so does one that reads itself through the
+    /// others: `a = b + 1` with `b = a + 1` would grow at every look.
     pub fn evaluate_parameters(&mut self) -> Vec<(String, String)> {
+        let circular = self.circular_parameters();
+        let metres = self.parameters_in().metres();
         let mut problems = Vec::new();
         for _ in 0..self.parameters.len().max(1) {
             let mut changed = false;
             problems.clear();
-            for i in 0..self.parameters.len() {
+            for (i, circular) in circular.iter().enumerate() {
+                if *circular {
+                    let why = "it goes round in a circle, back to itself".to_string();
+                    problems.push((self.parameters[i].name.clone(), why));
+                    continue;
+                }
                 let values: Vec<(String, f64)> = self
                     .parameters
                     .iter()
@@ -179,7 +192,7 @@ impl DesignSettings {
                     .map(|p| (p.name.clone(), p.value))
                     .collect();
                 let p = &self.parameters[i];
-                match crate::expression::evaluate(&p.expression, &|n| {
+                match crate::expression::evaluate_in(&p.expression, metres, &|n| {
                     values.iter().find(|(name, _)| name == n).map(|(_, v)| *v)
                 }) {
                     Ok(v) => {
@@ -198,9 +211,66 @@ impl DesignSettings {
         problems
     }
 
+    /// Which parameters read themselves, directly or through others.
+    fn circular_parameters(&self) -> Vec<bool> {
+        let n = self.parameters.len();
+        let metres = self.parameters_in().metres();
+        let reads: Vec<Vec<usize>> = self
+            .parameters
+            .iter()
+            .map(|p| {
+                let seen = std::cell::RefCell::new(Vec::new());
+                let _ = crate::expression::evaluate_in(&p.expression, metres, &|name| {
+                    let i = self.parameters.iter().position(|p| p.name == name)?;
+                    seen.borrow_mut().push(i);
+                    Some(self.parameters[i].value)
+                });
+                seen.into_inner()
+            })
+            .collect();
+        (0..n)
+            .map(|start| {
+                let mut visited = vec![false; n];
+                let mut next = reads[start].clone();
+                while let Some(i) = next.pop() {
+                    if i == start {
+                        return true;
+                    }
+                    if !std::mem::replace(&mut visited[i], true) {
+                        next.extend(&reads[i]);
+                    }
+                }
+                false
+            })
+            .collect()
+    }
+
+    /// The unit of a length that is a plain number in a parameter, or in what
+    /// is held to one.
+    pub fn parameters_in(&self) -> LengthUnit {
+        self.parameter_unit.unwrap_or(self.length_unit)
+    }
+
+    /// Shows lengths in `unit` from now on, and reads them in it. What the
+    /// parameters hold stays as large as it is: their plain numbers go on being
+    /// what they were written as.
+    pub fn show_lengths_in(&mut self, unit: LengthUnit) {
+        self.parameter_unit = Some(self.parameters_in());
+        self.length_unit = unit;
+        self.settle_parameter_unit();
+    }
+
+    /// Forgets the parameters' own unit when it is the scene's again, or there
+    /// is nothing left that is written in it.
+    pub fn settle_parameter_unit(&mut self) {
+        let any = !self.parameters.is_empty() || !self.bindings.is_empty();
+        let own = self.parameter_unit;
+        self.parameter_unit = own.filter(|u| any && *u != self.length_unit);
+    }
+
     /// What `expression` comes to with the parameters as they are.
     pub fn evaluate(&self, expression: &str) -> Result<f64, crate::expression::ExprError> {
-        crate::expression::evaluate(expression, &|n| {
+        crate::expression::evaluate_in(expression, self.parameters_in().metres(), &|n| {
             self.parameters
                 .iter()
                 .find(|p| p.name == n)
@@ -223,7 +293,7 @@ impl Document {
             return 0;
         }
         self.design.evaluate_parameters();
-        let unit = self.design.length_unit.metres();
+        let unit = self.design.parameters_in().metres();
         let mut changed = 0;
         let mut solve: Vec<crate::document::ObjectId> = Vec::new();
         let bindings = self.design.bindings.clone();
@@ -366,6 +436,7 @@ impl Default for DesignSettings {
             density: DEFAULT_DENSITY,
             section: None,
             parameters: Vec::new(),
+            parameter_unit: None,
             bindings: Vec::new(),
             rollback: None,
             assembly_mates: Vec::new(),

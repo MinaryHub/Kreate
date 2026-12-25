@@ -28,7 +28,7 @@
 
 use std::sync::Arc;
 
-use kreate_math::{DAffine3, DTransform, DVec3};
+use kreate_math::{DAffine3, DQuat, DTransform, DVec3};
 use kreate_mesh::arena::Arena;
 use kreate_mesh::{define_id, MeshData};
 use kreate_reflect::{DatablockKind, Uid};
@@ -208,6 +208,10 @@ pub struct Object {
     /// for an ordinary parent, and when the bone is not there.
     pub parent_bone: Option<String>,
     pub transform: DTransform,
+    /// The angles its rotation was last said in, by a person, a key or a
+    /// driver. Asked for with [`Object::angles`], which looks whether they are
+    /// still true: whatever writes the rotation alone leaves them behind.
+    pub euler: DVec3,
     pub data: ObjectData,
     pub visible: bool,
     pub selectable: bool,
@@ -322,6 +326,7 @@ impl Object {
             parent_inverse: DAffine3::IDENTITY,
             parent_bone: None,
             transform: DTransform::IDENTITY,
+            euler: DVec3::ZERO,
             data,
             visible: true,
             selectable: true,
@@ -363,6 +368,56 @@ impl Object {
         match self.data {
             ObjectData::Mesh(id) => Some(id),
             _ => None,
+        }
+    }
+
+    /// How it is turned, in angles: about X first, then Y, then Z. What a
+    /// field shows, a key holds and a driver reads.
+    ///
+    /// Those it was last turned to, whole turns and all; or, once something
+    /// has turned it without saying angles, the ones nearest to those.
+    pub fn angles(&self) -> DVec3 {
+        // Not turned at all is what clearing a rotation leaves, and that is
+        // no turn, not as many whole ones as it had before.
+        if self.transform.rotation == DQuat::IDENTITY {
+            return DVec3::ZERO;
+        }
+        crate::animation::nearest_euler(self.transform.rotation, self.euler)
+    }
+
+    /// Turns it to `angles` and keeps them as they are said: two whole turns
+    /// look like none, and are two whole turns to the key that takes them.
+    pub fn turn_to(&mut self, angles: DVec3) {
+        self.transform.rotation = crate::animation::from_euler(angles).normalize();
+        self.euler = angles;
+    }
+
+    /// Turns it on by `angle` about `axis`, a direction in its parent's space,
+    /// its angles going the whole way with it.
+    pub fn turn_by(&mut self, axis: DVec3, angle: f64) {
+        let from = self.transform.rotation;
+        // By quarters: nearer than that, the angles nearest the last ones are
+        // the ones it passed through.
+        let steps = (angle.abs() / std::f64::consts::FRAC_PI_2).ceil();
+        let steps = steps.clamp(1.0, 4000.0);
+        for step in 1..=steps as u32 {
+            let turn = DQuat::from_axis_angle(axis, angle * f64::from(step) / steps);
+            self.transform.rotation = (turn * from).normalize();
+            self.keep_angles();
+        }
+    }
+
+    /// Its rotation was written: its angles go on from the ones they were.
+    pub fn keep_angles(&mut self) {
+        self.euler = self.angles();
+    }
+
+    /// The value of a property an action or a driver can move, as its curves
+    /// see it.
+    pub fn channel(&self, property: &str) -> Option<DVec3> {
+        match property {
+            "rotation_euler" => Some(self.angles()),
+            other => crate::animation::read_object(&self.transform, other),
         }
     }
 
@@ -585,6 +640,15 @@ impl Default for Material {
     }
 }
 
+/// A material as one without nodes has it. See [`Material::flat`].
+#[derive(Clone, Debug)]
+pub struct Flat {
+    pub material: Material,
+    /// The inputs of its surface that something a material without nodes
+    /// cannot have is wired into, by their numbers.
+    pub beyond: Vec<usize>,
+}
+
 /// Which of a material's images: the texture slots a standard surface has.
 ///
 /// One enum rather than three fields read by name everywhere, because every
@@ -726,6 +790,160 @@ impl Material {
         }
     }
 
+    /// The material without nodes that is nearest to this one: the numbers of
+    /// its surface and the pictures that feed it plainly. What a panel, a
+    /// script and a file format go by, that have no nodes. Where something
+    /// else is wired in it has the number and the picture it was given
+    /// itself. Of a material without nodes, the same one.
+    pub fn flat(&self) -> Flat {
+        use crate::shader::NodeKind;
+        let mut flat = Material {
+            name: self.name.clone(),
+            base_color: self.base_color,
+            alpha: self.alpha,
+            metallic: self.metallic,
+            roughness: self.roughness,
+            base_color_image: self.base_color_image,
+            metallic_roughness_image: self.metallic_roughness_image,
+            normal_image: self.normal_image,
+            normal_strength: self.normal_strength,
+            emission_image: self.emission_image,
+            occlusion_image: self.occlusion_image,
+            occlusion_strength: self.occlusion_strength,
+            emission: self.emission,
+            emission_strength: self.emission_strength,
+            transmission: self.transmission,
+            ior: self.ior,
+            thin: self.thin,
+            alpha_clip: self.alpha_clip,
+            double_sided: self.double_sided,
+            layers: self.surface_layers(),
+            graph: None,
+            action: self.action,
+            density: self.density,
+            physical: self.physical.clone(),
+            linkage: self.linkage.clone(),
+            uid: self.uid,
+        };
+        let mut beyond = Vec::new();
+        let surface = self.graph.as_ref().and_then(|g| Some((g, g.output()?)));
+        let Some((graph, at)) = surface else {
+            return Flat {
+                material: flat,
+                beyond,
+            };
+        };
+        if let NodeKind::Surface {
+            base_color,
+            metallic,
+            roughness,
+            emission,
+            transmission,
+            ior,
+            alpha,
+            clip,
+            ..
+        } = &graph.nodes[at].kind
+        {
+            let fed = |socket| graph.incoming(at, socket).is_some();
+            (flat.transmission, flat.ior, flat.alpha) = (*transmission, *ior, *alpha);
+            flat.alpha_clip = (*clip > 0.0).then_some(*clip);
+            // Its colour.
+            match graph.plain_input(0).filter(|f| f.channel.is_none()) {
+                Some(from) => (flat.base_color, flat.base_color_image) = (from.by, from.image),
+                None if fed(0) => beyond.push(0),
+                None => (flat.base_color, flat.base_color_image) = (*base_color, None),
+            }
+            // Its metal and its roughness, which share a picture: blue and
+            // green of it. A number of its own beside the other's picture is
+            // only right as nothing, which that picture does not change.
+            let number = |socket, own: f32| match graph.plain_input(socket) {
+                Some(from) => Some((from.image.zip(from.channel), from.by.r)),
+                None if fed(socket) => None,
+                None => Some((None, own)),
+            };
+            let (metal, rough) = (number(1, *metallic), number(2, *roughness));
+            let picture = |of: Option<(Option<(ImageId, usize)>, f32)>| of?.0;
+            let image = picture(rough).or(picture(metal)).map(|(image, _)| image);
+            let right = |of: Option<(Option<(ImageId, usize)>, f32)>, channel| match of {
+                Some((Some(from), _)) => Some(from) == image.map(|i| (i, channel)),
+                Some((None, by)) => image.is_none() || by == 0.0,
+                None => false,
+            };
+            match right(metal, 2) && right(rough, 1) {
+                true => {
+                    flat.metallic_roughness_image = image;
+                    flat.metallic = metal.map_or(flat.metallic, |m| m.1);
+                    flat.roughness = rough.map_or(flat.roughness, |r| r.1);
+                }
+                false => {
+                    for (socket, of) in [(1, metal), (2, rough)] {
+                        if let (Some((None, by)), false) = (of, fed(socket)) {
+                            match socket {
+                                1 => flat.metallic = by,
+                                _ => flat.roughness = by,
+                            }
+                        }
+                    }
+                    beyond.extend([1, 2].into_iter().filter(|s| fed(*s)));
+                }
+            }
+            match graph.plain_normal() {
+                Some((image, strength)) => {
+                    (flat.normal_image, flat.normal_strength) = (Some(image), strength);
+                }
+                None if fed(3) => beyond.push(3),
+                None => flat.normal_image = None,
+            }
+            // The glow: as it was set, or as the surface has it, whose colour
+            // and strength are one there.
+            let glow = graph.plain_input(4).filter(|f| f.channel.is_none());
+            let mut colour = *emission;
+            match glow {
+                Some(from) => {
+                    flat.emission_image = from.image;
+                    let by = from.by;
+                    colour = kreate_math::SceneRgb::new(
+                        colour.r * by.r,
+                        colour.g * by.g,
+                        colour.b * by.b,
+                    );
+                }
+                None if fed(4) => beyond.push(4),
+                None => flat.emission_image = None,
+            }
+            if colour != self.emitted() {
+                let most = colour.r.max(colour.g).max(colour.b);
+                flat.emission_strength = most.max(0.0);
+                if most > 0.0 {
+                    let (r, g, b) = (colour.r / most, colour.g / most, colour.b / most);
+                    flat.emission = kreate_math::SceneRgb::new(r, g, b);
+                }
+            }
+            // Cut out by the colour picture's own opacity.
+            let cut = graph.plain_input(5);
+            let by_picture = cut.is_some_and(|f| {
+                f.channel == Some(3) && f.image == flat.base_color_image && *clip > 0.0
+            });
+            if fed(5) && !by_picture {
+                beyond.push(5);
+            }
+            match graph.plain_occlusion() {
+                Some((image, strength)) => {
+                    (flat.occlusion_image, flat.occlusion_strength) = (Some(image), strength);
+                }
+                None if fed(6) => beyond.push(6),
+                None => flat.occlusion_image = None,
+            }
+            let rest = graph.links.iter().filter(|l| l.to_node == at);
+            beyond.extend(rest.map(|l| l.to_socket).filter(|s| *s > 6));
+        }
+        Flat {
+            material: flat,
+            beyond,
+        }
+    }
+
     /// Every image the material holds, in its graph and in its maps: the maps
     /// under a graph too, since turning nodes off gives them back.
     pub fn images(&self) -> Vec<ImageId> {
@@ -801,9 +1019,34 @@ impl Selection {
         self.active = Some(id);
     }
 
+    /// Adds many at once, the last one active: `add` for each, without
+    /// looking through what is selected again for every one.
+    pub fn add_all(&mut self, ids: impl IntoIterator<Item = ObjectId>) {
+        let mut held = self.lookup();
+        for id in ids {
+            if held.insert(id) {
+                self.objects.push(id);
+            }
+            self.active = Some(id);
+        }
+    }
+
+    /// The selection as a set, for asking about every object of a scene:
+    /// `contains` reads the whole selection each time.
+    pub fn lookup(&self) -> std::collections::HashSet<ObjectId> {
+        self.objects.iter().copied().collect()
+    }
+
     pub fn remove(&mut self, id: ObjectId) {
-        self.objects.retain(|o| *o != id);
-        if self.active == Some(id) {
+        self.remove_all([id]);
+    }
+
+    /// Takes many out at once: `remove` for each, without looking through
+    /// what is selected again for every one.
+    pub fn remove_all(&mut self, ids: impl IntoIterator<Item = ObjectId>) {
+        let ids: std::collections::HashSet<ObjectId> = ids.into_iter().collect();
+        self.objects.retain(|o| !ids.contains(o));
+        if self.active.is_some_and(|a| ids.contains(&a)) {
             self.active = self.objects.last().copied();
         }
     }
@@ -907,8 +1150,11 @@ pub struct Document {
     /// The same for meshes: `add_mesh`, `restore_mesh`, the purge and a
     /// patch's new ones.
     mesh_index: std::collections::HashMap<Uid, MeshId>,
+    /// The objects' names, for naming a new one.
+    names: names::ObjectNames,
 }
 
+mod names;
 mod sync;
 pub use sync::{BlockKey, Changes, SITE_SHIFT};
 
@@ -986,6 +1232,13 @@ impl UidCounters {
     }
 }
 
+/// What takes `frame` back. One scaled to nothing along an axis has no such
+/// thing: its inverse is not made of finite numbers, and a document with one
+/// in it cannot be saved. What hangs from it then simply rides on it.
+fn undoing(frame: DAffine3) -> Option<DAffine3> {
+    Some(frame.inverse()).filter(|m| m.is_finite())
+}
+
 impl Document {
     pub fn new() -> Self {
         Self::default()
@@ -1046,102 +1299,42 @@ impl Document {
 
     /// An object to write without counting as a change; see `touch_version`.
     pub(crate) fn object_untouched_mut(&mut self, id: ObjectId) -> Option<&mut Object> {
+        self.names.changed(id);
         self.objects.get_mut(id).map(Arc::make_mut)
     }
 
-    /// Approximate heap bytes owned *exclusively* by this `Document` snapshot.
+    /// Approximate heap bytes this snapshot keeps alive that `after` does not:
+    /// the document as it went on, or the next snapshot that was taken of it.
     ///
-    /// Shared datablocks (`Arc::strong_count > 1`) cost only their arena slot
-    /// here; once a subsequent edit copies-on-write an object, mesh array or
-    /// image tile, the old snapshot becomes its sole owner (`strong_count == 1`)
-    /// and its true byte cost is reported to the undo budget.
-    pub fn uniquely_held_bytes(&self) -> usize {
+    /// Summed over an undo stack, each snapshot beside the next and the last
+    /// beside the live document, it is what the stack costs: a mesh that was
+    /// replaced is in every snapshot from when it was made, and counted by the
+    /// last of them alone.
+    ///
+    /// By what stands at each id and with no table of what is held where, so
+    /// it can be asked after every operator. Such a table of all the snapshots
+    /// was made after each one before, and with a thousand steps back in a
+    /// scene of a thousand objects it took a quarter of a second.
+    pub fn bytes_beside(&self, after: &Document) -> usize {
         let mut total = std::mem::size_of::<Document>()
             + (self.objects.len() + self.meshes.len() + self.images.len())
                 * std::mem::size_of::<usize>()
                 * 8;
-        for entry in self.meshes.values() {
-            if Arc::strong_count(&entry.data) == 1 {
-                total += entry.data.uniquely_held_bytes();
+        for (id, entry) in self.meshes.iter() {
+            let now = after.meshes.get(id).map(|entry| &entry.data);
+            if !now.is_some_and(|now| Arc::ptr_eq(now, &entry.data)) {
+                total += entry.data.bytes_beside(now.map(|now| &**now));
             }
         }
-        for image in self.images.values() {
-            if Arc::strong_count(image) == 1 {
-                total += image.uniquely_held_bytes();
+        for (id, image) in self.images.iter() {
+            let now = after.images.get(id);
+            if !now.is_some_and(|now| Arc::ptr_eq(now, image)) {
+                total += image.bytes_beside(now.map(|now| &**now));
             }
         }
-        for object in self.objects.values() {
-            if Arc::strong_count(object) == 1 {
-                total += std::mem::size_of::<Object>()
-                    + object
-                        .drawing
-                        .as_deref()
-                        .map_or(0, crate::drawing::Drawing::approx_bytes)
-                    + object.features.capacity() * std::mem::size_of::<crate::feature::Feature>()
-                    + object.sketch.capacity() * std::mem::size_of::<crate::sketch::Constraint>();
-            }
-        }
-        total
-    }
-
-    /// Approximate heap bytes retained solely by a set of undo snapshots.
-    ///
-    /// Counts how many references each `Arc` mesh, object, or image holds
-    /// across the undo stack; whenever `Arc::strong_count <= stack_refs`, no
-    /// live document references that datablock anymore and its full heap size
-    /// is charged exactly once — closing the blind spot where two snapshots
-    /// sharing a retired mesh both saw `strong_count == 2` and reported 0 bytes.
-    pub fn retained_bytes_across<'a>(docs: impl IntoIterator<Item = &'a Document>) -> usize {
-        let snapshots: Vec<&'a Document> = docs.into_iter().collect();
-        if snapshots.is_empty() {
-            return 0;
-        }
-        let mut mesh_refs: std::collections::HashMap<usize, (usize, &Arc<MeshData>)> =
-            std::collections::HashMap::new();
-        let mut image_refs: std::collections::HashMap<usize, (usize, &Arc<Image>)> =
-            std::collections::HashMap::new();
-        let mut object_refs: std::collections::HashMap<usize, (usize, &Arc<Object>)> =
-            std::collections::HashMap::new();
-        let mut total = 0usize;
-        for doc in &snapshots {
-            total += std::mem::size_of::<Document>()
-                + (doc.objects.len() + doc.meshes.len() + doc.images.len())
-                    * std::mem::size_of::<usize>()
-                    * 8;
-            for entry in doc.meshes.values() {
-                let ptr = Arc::as_ptr(&entry.data) as usize;
-                mesh_refs
-                    .entry(ptr)
-                    .and_modify(|(n, _)| *n += 1)
-                    .or_insert((1, &entry.data));
-            }
-            for image in doc.images.values() {
-                let ptr = Arc::as_ptr(image) as usize;
-                image_refs
-                    .entry(ptr)
-                    .and_modify(|(n, _)| *n += 1)
-                    .or_insert((1, image));
-            }
-            for object in doc.objects.values() {
-                let ptr = Arc::as_ptr(object) as usize;
-                object_refs
-                    .entry(ptr)
-                    .and_modify(|(n, _)| *n += 1)
-                    .or_insert((1, object));
-            }
-        }
-        for (refs, mesh) in mesh_refs.values() {
-            if Arc::strong_count(mesh) <= *refs {
-                total += mesh.total_heap_bytes();
-            }
-        }
-        for (refs, image) in image_refs.values() {
-            if Arc::strong_count(image) <= *refs {
-                total += image.total_tile_bytes();
-            }
-        }
-        for (refs, object) in object_refs.values() {
-            if Arc::strong_count(object) <= *refs {
+        for (id, object) in self.objects.iter() {
+            let now = after.objects.get(id);
+            if !now.is_some_and(|now| Arc::ptr_eq(now, object)) {
                 total += std::mem::size_of::<Object>()
                     + object
                         .drawing
@@ -1162,7 +1355,7 @@ impl Document {
     /// and two of the same is one neither can find — a script that added two
     /// cubes could not join them, because it could not say which was which.
     pub fn add_object(&mut self, mut object: Object) -> ObjectId {
-        object.name = self.unique_object_name(&object.name);
+        object.name = self.names.free(&self.objects, &object.name);
         let uid = self.issue(DatablockKind::Object);
         self.insert_object(object, uid)
     }
@@ -1174,14 +1367,7 @@ impl Document {
         if name.is_empty() || !self.objects.iter().any(|(_, o)| o.name == name) {
             return name.to_string();
         }
-        let stem = match name.rsplit_once('.') {
-            Some((stem, digits))
-                if digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                stem
-            }
-            _ => name,
-        };
+        let stem = names::stem(name);
         let existing: std::collections::HashSet<&str> =
             self.objects.iter().map(|(_, o)| o.name.as_str()).collect();
         (1..)
@@ -1218,6 +1404,7 @@ impl Document {
         let has_parent = object.parent.is_some();
         let id = self.objects.insert(Arc::new(object));
         self.object_index.insert(uid, id);
+        self.names.changed(id);
         if !has_parent {
             self.roots.push(id);
         }
@@ -1238,6 +1425,24 @@ impl Document {
         let counter = self.uids.of(kind);
         *counter = counter.next();
         *counter
+    }
+
+    /// The last identity this copy has handed out for a kind of datablock: to
+    /// ask [`Document::made_after`] later which ones it has made since.
+    pub fn last_uid(&self, kind: DatablockKind) -> Uid {
+        if self.site == 0 {
+            return *self.uids.clone().of(kind);
+        }
+        let base = Uid::from_raw(u64::from(self.site) << SITE_SHIFT);
+        (*self.site_uids.clone().of(kind)).max(base)
+    }
+
+    /// Whether `uid` was handed out after `last`, and by this copy: in a
+    /// shared session another participant's are higher or lower by whose they
+    /// are, and not by when.
+    pub fn made_after(&self, last: Uid, uid: Uid) -> bool {
+        let own = self.site == 0 || uid.raw() >> SITE_SHIFT == u64::from(self.site);
+        own && uid > last
     }
 
     /// This object's identity, for a property path.
@@ -1298,6 +1503,8 @@ impl Document {
         let found = self.objects.get_mut(id).is_some();
         if found {
             self.version += 1;
+            // What is written may be the name.
+            self.names.changed(id);
         }
         self.objects.get_mut(id).map(Arc::make_mut)
     }
@@ -1313,6 +1520,25 @@ impl Document {
     #[inline]
     pub fn roots(&self) -> &[ObjectId] {
         &self.roots
+    }
+
+    /// The materials that something is made of: that a mesh has in a slot, or
+    /// an object instead of its mesh's.
+    pub fn materials_in_use(&self) -> std::collections::HashSet<MaterialId> {
+        let slots = self.meshes.values().flat_map(|entry| entry.slots.iter());
+        let own = self.objects.values();
+        let own = own.flat_map(|o| o.material_overrides.iter());
+        slots.chain(own).flatten().copied().collect()
+    }
+
+    /// The images that a material or a world shows.
+    pub fn images_in_use(&self) -> std::collections::HashSet<ImageId> {
+        let skies = self.worlds.values().filter_map(|w| match w.background {
+            crate::light::Background::Image(image) => Some(image),
+            _ => None,
+        });
+        let shown = self.materials.values().flat_map(|m| m.images());
+        shown.chain(skies).collect()
     }
 
     /// Removes what nothing uses: meshes no object shows, materials no slot
@@ -1335,16 +1561,7 @@ impl Document {
             purged.meshes += 1;
         }
 
-        let mut held: std::collections::HashSet<MaterialId> = self
-            .meshes
-            .values()
-            .flat_map(|entry| entry.slots.iter().flatten().copied())
-            .collect();
-        held.extend(
-            self.objects
-                .values()
-                .flat_map(|o| o.material_overrides.iter().flatten().copied()),
-        );
+        let held = self.materials_in_use();
         let materials: Vec<MaterialId> =
             self.materials.ids().filter(|m| !held.contains(m)).collect();
         for material in materials {
@@ -1352,12 +1569,7 @@ impl Document {
             purged.materials += 1;
         }
 
-        let mut reached: std::collections::HashSet<ImageId> =
-            self.materials.values().flat_map(|m| m.images()).collect();
-        reached.extend(self.worlds.values().filter_map(|w| match w.background {
-            crate::light::Background::Image(image) => Some(image),
-            _ => None,
-        }));
+        let reached = self.images_in_use();
         let images: Vec<ImageId> = self.images.ids().filter(|i| !reached.contains(i)).collect();
         for image in images {
             self.images.remove(image);
@@ -1449,6 +1661,85 @@ impl Document {
         self.touch();
     }
 
+    /// Removes many objects, each as [`Document::remove_object`] does: what
+    /// hung from them hangs from the nearest object above that stays, where
+    /// it was. One pass over the scene rather than one for each.
+    pub fn remove_objects(&mut self, ids: &[ObjectId]) {
+        let going: std::collections::HashSet<ObjectId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.objects.get(*id).is_some())
+            .collect();
+        if going.is_empty() {
+            return;
+        }
+        // Read while everything is still there; see `remove_object`.
+        let orphans: Vec<(ObjectId, DAffine3, Option<ObjectId>)> = self
+            .objects
+            .iter()
+            .filter(|(id, _)| !going.contains(id))
+            .filter_map(|(id, o)| {
+                let mut above = o.parent.filter(|p| going.contains(p))?;
+                // Bounded, so a parent loop in a file cannot hang this.
+                let mut left = self.objects.len();
+                let stays = loop {
+                    match self.objects.get(above).and_then(|o| o.parent) {
+                        Some(p) if going.contains(&p) && left > 0 => {
+                            above = p;
+                            left -= 1;
+                        }
+                        Some(p) if going.contains(&p) => break None,
+                        other => break other,
+                    }
+                };
+                Some((id, self.above(id), stays))
+            })
+            .collect();
+        for (child, above, stays) in orphans {
+            let inverse = stays.map(|p| undoing(self.world_transform(p)));
+            let Some(c) = self.objects.get_mut(child).map(Arc::make_mut) else {
+                continue;
+            };
+            c.parent = stays;
+            c.parent_bone = None;
+            match inverse {
+                Some(inverse) => {
+                    c.parent_inverse = inverse.map_or(DAffine3::IDENTITY, |i| i * above);
+                }
+                None => {
+                    c.parent_inverse = DAffine3::IDENTITY;
+                    c.transform = DTransform::from_affine(above * c.transform.to_affine());
+                    self.roots.push(child);
+                }
+            }
+        }
+        for id in &going {
+            if let Some(removed) = self.objects.remove(*id) {
+                if self.object_index.get(&removed.uid) == Some(id) {
+                    self.object_index.remove(&removed.uid);
+                }
+                self.names.changed(*id);
+            }
+        }
+        self.roots.retain(|r| !going.contains(r));
+        self.selection.objects.retain(|o| !going.contains(o));
+        if self.selection.active.is_some_and(|a| going.contains(&a)) {
+            self.selection.active = self.selection.objects.last().copied();
+        }
+        if self.scene_camera.is_some_and(|c| going.contains(&c)) {
+            self.scene_camera = None;
+        }
+        for marker in &mut self.markers {
+            if marker.camera.is_some_and(|c| going.contains(&c)) {
+                marker.camera = None;
+            }
+        }
+        for (_, c) in self.collections.iter_mut() {
+            c.objects.retain(|o| !going.contains(o));
+        }
+        self.touch();
+    }
+
     pub fn remove_object(&mut self, id: ObjectId) -> Option<Object> {
         self.objects.get(id)?;
         // What each child hangs from now — the parent's world frame, its
@@ -1469,14 +1760,17 @@ impl Document {
         if self.object_index.get(&removed.uid) == Some(&id) {
             self.object_index.remove(&removed.uid);
         }
-        let grandparent_inverse = removed.parent.map(|g| self.world_transform(g).inverse());
+        self.names.changed(id);
+        let grandparent_inverse = removed.parent.map(|g| undoing(self.world_transform(g)));
         for (child, above) in children {
             if let Some(c) = self.objects.get_mut(child).map(Arc::make_mut) {
                 c.parent = removed.parent;
                 c.parent_bone = None;
                 match grandparent_inverse {
                     // The same frame, kept as the inverse against the new one.
-                    Some(inverse) => c.parent_inverse = inverse * above,
+                    Some(inverse) => {
+                        c.parent_inverse = inverse.map_or(DAffine3::IDENTITY, |i| i * above);
+                    }
                     // A root's transform is its world: the frame goes into it.
                     None => {
                         c.parent_inverse = DAffine3::IDENTITY;
@@ -1535,12 +1829,8 @@ impl Document {
         } else {
             self.above(id)
         };
-        // A parent scaled to nothing on an axis has no inverse — not a
-        // finite one — and that went into the file as numbers no reader
-        // takes. The child then simply rides on it.
         let parent_inverse = match parent {
-            Some(p) => Some(self.world_transform(p).inverse())
-                .filter(|m| m.is_finite())
+            Some(p) => undoing(self.world_transform(p))
                 .map(|inv| if was_root { inv } else { inv * old_above })
                 .unwrap_or(DAffine3::IDENTITY),
             None => DAffine3::IDENTITY,
@@ -1582,7 +1872,7 @@ impl Document {
         let frame =
             self.world_transform(armature) * self.bone_frame(armature, bone).expect("checked");
         let o = Arc::make_mut(&mut self.objects[id]);
-        o.parent_inverse = frame.inverse();
+        o.parent_inverse = undoing(frame).unwrap_or(DAffine3::IDENTITY);
         o.parent_bone = Some(bone.to_string());
         self.touch();
         Ok(())
@@ -2049,29 +2339,43 @@ impl Document {
             }
         }
         // Anyone's driver may read the key.
-        let reads = |v: &crate::driver::DriverVariable| {
-            uids.contains(&v.target) && *v.property == *old_driven
+        self.rename_in_drivers(&uids, |property| {
+            (*property == *old_driven).then(|| new_driven.clone())
+        });
+        self.touch();
+        true
+    }
+
+    /// Has every driver that reads one of the objects `of` by an old name read
+    /// it by the new one: `renamed` gives it, for a property that has one.
+    fn rename_in_drivers(&mut self, of: &[Uid], renamed: impl Fn(&str) -> Option<String>) {
+        let anew = |v: &crate::driver::DriverVariable| {
+            of.contains(&v.target)
+                .then(|| renamed(&v.property))
+                .flatten()
         };
         let readers: Vec<ObjectId> = self
             .objects
             .iter()
-            .filter(|(_, o)| o.drivers.iter().any(|d| d.variables.iter().any(reads)))
+            .filter(|(_, o)| {
+                let mut read = o.drivers.iter().flat_map(|d| &d.variables);
+                read.any(|v| anew(v).is_some())
+            })
             .map(|(id, _)| id)
             .collect();
         for id in readers {
             let o = Arc::make_mut(&mut self.objects[id]);
             for v in o.drivers.iter_mut().flat_map(|d| d.variables.iter_mut()) {
-                if reads(v) {
-                    v.property = new_driven.as_str().into();
+                if let Some(property) = anew(v) {
+                    v.property = property.as_str().into();
                 }
             }
         }
-        self.touch();
-        true
     }
 
     /// Renames a bone everywhere it is named: the skeleton, the pose of every
-    /// object that holds it, and the curves of those objects' actions.
+    /// object that holds it, the curves of those objects' actions, and the
+    /// drivers that read it.
     ///
     /// Blender's behaviour, and the reason a pose and a curve name bones by
     /// name is bearable: a rename that left them behind would silently drop
@@ -2096,6 +2400,12 @@ impl Document {
             .filter(|(_, o)| o.data == ObjectData::Armature(armature))
             .map(|(id, _)| id)
             .collect();
+        // `bone:Arm.L.rotation_euler`: a name may have dots in it.
+        let uids: Vec<Uid> = holders.iter().map(|id| self.objects[*id].uid).collect();
+        self.rename_in_drivers(&uids, |property| {
+            let (bone, property) = property.strip_prefix("bone:")?.rsplit_once('.')?;
+            (bone == old).then(|| format!("bone:{new}.{property}"))
+        });
         let (old_prefix, new_prefix) = (
             crate::animation::bone_path(old, ""),
             crate::animation::bone_path(new, ""),
@@ -2498,7 +2808,7 @@ impl Document {
             // part influence crept on with every frame; the same frame
             // asked for twice gave two poses.
             {
-                let mut euler = crate::animation::to_euler(o.transform.rotation);
+                let mut euler = o.angles();
                 let mut turned = false;
                 for (strip, played) in &strips {
                     if strip.action_frame(frame).is_none() || strip.influence <= 0.0 {
@@ -2537,7 +2847,7 @@ impl Document {
                     }
                 }
                 if turned {
-                    o.transform.rotation = crate::animation::from_euler(euler);
+                    o.turn_to(euler);
                 }
             }
             for (strip, played) in &strips {
@@ -2550,11 +2860,14 @@ impl Document {
                 }
                 if strip.blend == crate::nla::NlaBlend::Replace {
                     let mut transform = o.transform;
-                    crate::animation::apply_to_object(played, local, &mut transform);
+                    let under = o.angles();
+                    let mut angles = under;
+                    crate::animation::apply_to_object(played, local, &mut transform, &mut angles);
                     o.transform = crate::nla::mix_transform(o.transform, transform, t);
+                    o.euler = under.lerp(angles, t.min(1.0));
                 } else {
                     // Channel by channel: only what the strip keys is met.
-                    let mut euler = crate::animation::to_euler(o.transform.rotation);
+                    let mut euler = o.angles();
                     let mut turned = false;
                     for curve in &played.curves {
                         let (Some(i), Some(value)) = (curve.path.index, curve.evaluate(local))
@@ -2580,26 +2893,42 @@ impl Document {
                         }
                     }
                     if turned {
-                        o.transform.rotation = crate::animation::from_euler(euler);
+                        o.turn_to(euler);
                     }
                 }
-                let mut pose = o.pose.clone();
-                crate::animation::apply_to_pose(played, local, &mut pose);
-                for bone in &pose.bones {
+                // What it gives its bones, read onto a pose that changes
+                // nothing, and that laid on the one there is.
+                let mut own = crate::armature::Pose::default();
+                for curve in &played.curves {
+                    let bone = crate::animation::parse_bone_path(&curve.path.property);
+                    if let Some((bone, _)) = bone {
+                        own.entry(bone).transform = match strip.blend {
+                            crate::nla::NlaBlend::Replace => o.pose.transform(bone),
+                            blend => blend.nothing(),
+                        };
+                    }
+                }
+                crate::animation::apply_to_pose(played, local, &mut own);
+                for bone in &own.bones {
                     let under = o.pose.transform(&bone.name);
                     o.pose.entry(&bone.name).transform =
-                        crate::nla::mix_transform(under, bone.transform, t);
+                        strip.blend.mix_bone(under, bone.transform, t);
                 }
-                let mut keys = o.shape_keys.clone();
-                crate::animation::apply_to_shapes(played, local, &mut keys);
-                for (k, new) in o.shape_keys.iter_mut().zip(keys) {
-                    if new.value != k.value || strip.blend == crate::nla::NlaBlend::Replace {
-                        k.value = strip.blend.mix(k.value as f64, new.value as f64, t) as f32;
+                for curve in &played.curves {
+                    let key = crate::animation::parse_shape_path(&curve.path.property);
+                    let (Some(key), Some(value)) = (key, curve.evaluate(local)) else {
+                        continue;
+                    };
+                    if let Some(k) = o.shape_keys.iter_mut().find(|k| k.name == key) {
+                        let value = strip.blend.mix(k.value as f64, value.clamp(0.0, 1.0), t);
+                        k.value = value.clamp(0.0, 1.0) as f32;
                     }
                 }
             }
             if let Some(action) = &action {
-                crate::animation::apply_to_object(action, frame, &mut o.transform);
+                let mut angles = o.angles();
+                crate::animation::apply_to_object(action, frame, &mut o.transform, &mut angles);
+                o.euler = angles;
                 // And the bones, from the same action: Blender's model, where
                 // one action is a character's placement and its pose together.
                 crate::animation::apply_to_pose(action, frame, &mut o.pose);
@@ -2629,6 +2958,7 @@ impl Document {
             {
                 if let Some(o) = self.objects.get_mut(id).map(Arc::make_mut) {
                     o.transform = track.frames[at];
+                    o.keep_angles();
                     moved += 1;
                 }
             }
@@ -3263,6 +3593,30 @@ mod tests {
     }
 
     #[test]
+    fn what_was_made_since_is_told_in_a_session_and_out_of_one() {
+        for site in [0, 2] {
+            let (mut d, before) = doc_with_cube();
+            d.set_uid_site(site);
+            // Another participant's, numbered above all of this one's.
+            let theirs = Uid::from_raw((5 << SITE_SHIFT) + 1);
+            if site != 0 {
+                d.restore_object(Object::new("Theirs", ObjectData::Empty), theirs);
+            }
+            let last = d.last_uid(DatablockKind::Object);
+            let made = |d: &Document| -> Vec<ObjectId> {
+                let ids = d.objects().map(|(id, _)| id);
+                ids.filter(|id| d.made_after(last, d.object_uid(*id).unwrap()))
+                    .collect()
+            };
+            assert!(made(&d).is_empty(), "site {site}");
+            let a = d.add_mesh_object("A", kreate_mesh::primitives::cube(1.0));
+            let b = d.add_mesh_object("B", kreate_mesh::primitives::cube(1.0));
+            assert_eq!(made(&d), vec![a, b], "site {site}");
+            assert!(!made(&d).contains(&before));
+        }
+    }
+
+    #[test]
     fn in_a_shared_session_an_undo_neither_leaves_it_nor_reuses_an_identity() {
         // A step from before the session: undoing to it must keep this copy
         // participant 2, and the next object must not take an identity that
@@ -3505,6 +3859,54 @@ mod tests {
     }
 
     #[test]
+    fn renaming_a_bone_is_followed_by_the_drivers_that_read_it() {
+        use crate::armature::{Armature, Bone};
+        use crate::driver::{Driver, DriverVariable};
+        let mut d = Document::new();
+        let mut rig = |name: &str| {
+            let mut bones = Armature::new(name);
+            bones.bones[0].name = "Arm.L".into();
+            bones.add_bone(Bone {
+                name: "Arm".into(),
+                ..Default::default()
+            });
+            let armature = d.add_armature(bones);
+            let object = d.add_object(Object::new(name, ObjectData::Armature(armature)));
+            (armature, d.object_uid(object).unwrap())
+        };
+        let ((rig, one), (_, other)) = (rig("One"), rig("Other"));
+        let mut driver = Driver::new("location", 0, "a + b + c");
+        for (name, target, property) in [
+            ("a", one, "bone:Arm.L.rotation_euler"),
+            ("b", one, "bone:Arm.location"),
+            ("c", other, "bone:Arm.L.rotation_euler"),
+        ] {
+            let mut reads = DriverVariable::new(name);
+            reads.target = target;
+            reads.property = property.into();
+            driver.variables.push(reads);
+        }
+        let reader = d.add_object(Object::new("Reader", ObjectData::Empty));
+        d.object_mut(reader).unwrap().drivers.push(driver);
+
+        assert!(d.rename_bone(rig, "Arm.L", "Upper.L"));
+        let reads: Vec<_> = d.object(reader).unwrap().drivers[0]
+            .variables
+            .iter()
+            .map(|v| v.property.to_string())
+            .collect();
+        // The bone's own, and neither its neighbour's nor another rig's.
+        assert_eq!(
+            reads,
+            [
+                "bone:Upper.L.rotation_euler",
+                "bone:Arm.location",
+                "bone:Arm.L.rotation_euler"
+            ]
+        );
+    }
+
+    #[test]
     fn a_new_object_never_takes_a_name_in_use() {
         let mut d = Document::new();
         let a = d.add_mesh_object("Cube", kreate_mesh::primitives::cube(2.0));
@@ -3529,6 +3931,40 @@ mod tests {
         let copied = d.object(copy).unwrap().mesh().unwrap();
         d.set_mesh_slots(copied, vec![None]);
         assert_eq!(d.material_id_at(id, 0), Some(red));
+    }
+
+    #[test]
+    fn what_hangs_from_a_parent_scaled_to_nothing_has_a_place() {
+        // The inverse of such a frame is not made of finite numbers, and a
+        // document with one in it cannot be saved.
+        let flat = DTransform {
+            scale: DVec3::new(1.0, 1.0, 0.0),
+            ..DTransform::IDENTITY
+        };
+        for alone in [true, false] {
+            let mut d = Document::new();
+            let [top, middle, child] = ["Top", "Middle", "Child"]
+                .map(|name| d.add_object(Object::new(name, ObjectData::Empty)));
+            d.set_parent(middle, Some(top)).unwrap();
+            d.set_parent(child, Some(middle)).unwrap();
+            d.object_mut(top).unwrap().transform = flat;
+            if alone {
+                d.remove_object(middle);
+            } else {
+                d.remove_objects(&[middle]);
+            }
+            let left = d.object(child).unwrap();
+            assert_eq!(left.parent, Some(top));
+            assert!(left.parent_inverse.is_finite(), "{alone}: {left:?}");
+        }
+        let mut d = Document::new();
+        let armature = d.add_armature(crate::armature::Armature::new("Rig"));
+        let bone = d.armature(armature).unwrap().bones[0].name.clone();
+        let rig = d.add_object(Object::new("Rig", ObjectData::Armature(armature)));
+        d.object_mut(rig).unwrap().transform = flat;
+        let hat = d.add_object(Object::new("Hat", ObjectData::Empty));
+        d.set_parent_bone(hat, rig, &bone).unwrap();
+        assert!(d.object(hat).unwrap().parent_inverse.is_finite());
     }
 
     #[test]
@@ -3757,6 +4193,13 @@ mod tests {
             Some(a),
             "active falls back to what is left"
         );
+
+        // Many at once, as one after another.
+        let c = d.add_object(Object::new("C", ObjectData::Empty));
+        d.selection.add_all([b, c]);
+        d.selection.remove_all([c, a]);
+        assert_eq!(d.selection.objects, [b]);
+        assert_eq!(d.selection.active, Some(b));
     }
 
     #[test]

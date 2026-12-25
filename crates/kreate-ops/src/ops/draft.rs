@@ -439,10 +439,14 @@ impl Operator for NewDrawing {
                 .transform_vector3(rotation * DVec3::Z)
                 .normalize_or_zero()
                 .to_array();
+            // The last of what the part shows: not what the timeline, rolled
+            // back, leaves out.
+            let marker = doc.document().design.rollback;
+            let shown = |f: &u64| marker.is_none_or(|r| *f <= r);
             let feature_order = doc
                 .document()
                 .object(h)
-                .and_then(|o| o.features.iter().map(|f| f.order).max())
+                .and_then(|o| o.features.iter().map(|f| f.order).filter(shown).max())
                 .unwrap_or(0);
             kreate_scene::topo::FaceRef {
                 feature_order,
@@ -1024,6 +1028,7 @@ pub struct DraftDimensionParams {
     /// for an angle; a circle or an arc for a radius.
     pub refs: String,
     /// What it holds to, in metres or radians; zero takes it as it is now.
+    #[param(unit = "measure")]
     pub value: f64,
     /// Holds the geometry to its value. Off, it only measures.
     pub driving: bool,
@@ -1121,6 +1126,7 @@ impl Operator for DraftDimension {
 pub struct DraftDimensionSetParams {
     /// The dimension's id.
     pub id: u32,
+    #[param(unit = "measure")]
     pub value: f64,
     /// Whether it holds the geometry (driving) or only measures (driven).
     pub driving: bool,
@@ -1155,6 +1161,7 @@ impl Operator for DraftDimensionSet {
     }
     /// The size it has, for a line that only turns it driving or driven. A
     /// line that gives a size still means it to drive, as the defaults say.
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,

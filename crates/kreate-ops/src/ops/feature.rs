@@ -57,12 +57,12 @@ fn body_for(doc: &Document, name: &str) -> Result<ObjectId, OpError> {
 /// timeline, doing what the step before it did — joining or cutting.
 fn add_on_body(doc: &mut DocMut<'_>, body: ObjectId, shape: Shape) -> Result<OpResult, OpError> {
     let order = feature::take_order(doc.document_mut());
-    let operation = doc
-        .document()
-        .object(body)
-        .and_then(|o| o.features.last())
-        .map(|f| f.operation)
-        .unwrap_or_default();
+    let before = |o: &Object| {
+        let mut before = o.features.iter().rev().filter(|f| f.order < order);
+        before.next().map(|f| f.operation)
+    };
+    let operation = doc.document().object(body).and_then(before);
+    let operation = operation.unwrap_or_default();
     let f = Feature {
         shape,
         sketch: kreate_scene::Uid::NONE,
@@ -72,11 +72,8 @@ fn add_on_body(doc: &mut DocMut<'_>, body: ObjectId, shape: Shape) -> Result<OpR
         suppressed: false,
         name: String::new(),
     };
-    doc.document_mut()
-        .object_mut(body)
-        .expect("a body")
-        .features
-        .push(f);
+    let o = doc.document_mut().object_mut(body).expect("a body");
+    feature::put_in(&mut o.features, f);
     Ok(OpResult::Finished)
 }
 
@@ -543,7 +540,8 @@ fn add(
 
 /// Adds a feature made from `sketch`'s regions that `seeds` pick (any for
 /// a loft, which takes each sketch's largest): to a new body, or to
-/// `target`.
+/// `target`. With none picked it is what the tool takes before anybody picks:
+/// every closed outline but the face's own and the holes in the others.
 fn add_from(
     doc: &mut DocMut<'_>,
     shape: Shape,
@@ -555,14 +553,21 @@ fn add_from(
     let d = doc.document();
     let sketch_uid = d.object_uid(sketch).expect("an object");
     let regions = feature::shape_regions(d, sketch, &shape);
+    let of_regions = !matches!(shape, Shape::Hole { .. } | Shape::Loft { .. });
+    let seeds = match seeds.is_empty() && of_regions {
+        true => feature::shape_profile_seeds(d, sketch, &shape),
+        false => seeds,
+    };
     if matches!(shape, Shape::Hole { .. }) {
         if feature::hole_points(d, sketch).is_empty() {
             return Err(OpError::Failed(
                 "put points (or circles) in the sketch where the holes go".into(),
             ));
         }
-    } else if !matches!(shape, Shape::Loft { .. }) && feature::picked(&regions, &seeds).is_empty() {
-        return Err(OpError::Failed("pick a closed region of the sketch".into()));
+    } else if of_regions && feature::picked(&regions, &seeds).is_empty() {
+        return Err(OpError::Failed(
+            "there is no closed region: pick one of the sketch, or close its outline".into(),
+        ));
     }
     let order = 0;
     // 0 a new body, 1 join, 2 cut.
@@ -594,7 +599,10 @@ fn add_from(
     let mut f = f;
     f.order = feature::take_order(d);
     match into {
-        Some(body) => d.object_mut(body).expect("a body").features.push(f),
+        Some(body) => {
+            let body = d.object_mut(body).expect("a body");
+            feature::put_in(&mut body.features, f);
+        }
         None => {
             let mesh = d.add_mesh(kreate_mesh::MeshData::empty());
             let name = d.unique_object_name("Body");
@@ -870,7 +878,7 @@ pub struct SheetMetalParams {
     pub flange: f64,
     /// The edges to flange, each by a point by it as x, y pairs in the
     /// sketch's plane; empty for every edge that can take one.
-    #[param(hidden)]
+    #[param(hidden, unit = "length")]
     pub edges: Vec<f64>,
     /// Laid out flat: the blank to cut before bending.
     pub flat: bool,
@@ -974,8 +982,9 @@ impl Operator for SheetMetalFeature {
 
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct ExtrudeParams {
-    /// A point in each region, as x, y pairs in the sketch's plane.
-    #[param(hidden)]
+    /// A point in each region, as x, y pairs in the sketch's plane; empty for
+    /// every closed outline, with the holes in it.
+    #[param(hidden, unit = "length")]
     pub seeds: Vec<f64>,
     /// How far, out of the sketch's plane; negative the other way.
     #[param(soft_min = -1.0, soft_max = 1.0, unit = "length")]
@@ -1062,9 +1071,12 @@ impl Operator for Extrude {
 
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct RevolveParams {
-    #[param(hidden)]
+    /// A point in each region, as x, y pairs in the sketch's plane; empty for
+    /// every closed outline, with the holes in it.
+    #[param(hidden, unit = "length")]
     pub seeds: Vec<f64>,
-    /// The two points of the sketch the axis runs through.
+    /// The line it turns about, by its id in a drawing; in a sketch, by the
+    /// two points it runs through.
     #[param(hidden)]
     pub axis: Vec<u32>,
     /// What it turns about: the line through `axis`, or the sketch's own
@@ -1120,7 +1132,13 @@ impl Operator for Revolve {
             _ => match params.axis[..] {
                 [a] if drawing => [a, a],
                 [a, b] => [a, b],
-                _ => return Err(OpError::Failed("pick the line to turn about".into())),
+                _ => {
+                    return Err(OpError::Failed(
+                        "pick the line to turn about: axis=[its id], or about=\"sketch_x\" or \
+                         \"sketch_y\""
+                            .into(),
+                    ))
+                }
             },
         };
         let no_line = if drawing { a != b } else { a == b };
@@ -1149,6 +1167,7 @@ pub struct SetParams {
     /// Which of its features.
     pub index: u32,
     /// The extrude's distance, or the revolve's angle.
+    #[param(unit = "measure")]
     pub amount: f64,
     pub symmetric: bool,
     #[param(variants("join", "cut", "intersect"))]
@@ -1163,7 +1182,7 @@ pub struct SetParams {
     pub taper: f64,
     pub through: bool,
     /// New regions, as x, y pairs; empty keeps them.
-    #[param(hidden)]
+    #[param(hidden, unit = "length")]
     pub seeds: Vec<f64>,
     /// Shape-specific auxiliary fields used by the expanded Feature Edit dialog:
     /// - Round: `aux_u32` = chamfer (0/1)
@@ -1209,6 +1228,7 @@ impl Operator for Set {
     /// thing: `feature.set(body=…, index=1, amount=0.02)` made a cut a join
     /// and a symmetric extrude one-sided, from the defaults of what it did
     /// not say.
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1670,7 +1690,8 @@ impl Operator for Move {
         let body = body_named(doc.document(), &params.body)
             .filter(|_| !params.body.trim().is_empty())
             .ok_or_else(|| OpError::Failed("no such body".into()))?;
-        let o = doc.document_mut().object_mut(body).expect("a body");
+        let d = doc.document_mut();
+        let o = d.object_mut(body).expect("a body");
         let (from, to) = (params.index as usize, params.to as usize);
         if from >= o.features.len() || to >= o.features.len() || from == to {
             return Ok(OpResult::Cancelled);
@@ -1678,10 +1699,29 @@ impl Operator for Move {
         // The places on the timeline stay where they are and the features
         // move through them, so the list reads in the order it is built.
         let orders: Vec<u64> = o.features.iter().map(|f| f.order).collect();
+        let mut was = orders.clone();
+        let place = was.remove(from);
+        was.insert(to, place);
         let moved = o.features.remove(from);
         o.features.insert(to, moved);
-        for (f, order) in o.features.iter_mut().zip(orders) {
-            f.order = order;
+        for (f, order) in o.features.iter_mut().zip(&orders) {
+            f.order = *order;
+        }
+        // A drawing on a face of it is on what had been made by then, wherever
+        // that is now, and never on what is made from the drawing.
+        let o = d.object(body).expect("a body");
+        let drawn = d.objects().filter(|(_, o)| o.parent == Some(body));
+        let drawn = drawn.filter_map(|(id, on)| {
+            let after = on.host_face?.feature_order;
+            let made = o.features.iter().zip(&was);
+            let made = made.filter(|(_, was)| **was <= after);
+            let made = made.filter(|(f, _)| !f.references().contains(&on.uid));
+            Some((id, made.map(|(f, _)| f.order).max()?))
+        });
+        for (id, last) in drawn.collect::<Vec<_>>() {
+            if let Some(face) = d.object_mut(id).and_then(|o| o.host_face.as_mut()) {
+                face.feature_order = last;
+            }
         }
         Ok(OpResult::Finished)
     }
@@ -1854,12 +1894,10 @@ impl Operator for Round {
             name: String::new(),
         };
         let mut f = f;
-        f.order = feature::take_order(doc.document_mut());
-        doc.document_mut()
-            .object_mut(body)
-            .expect("a body")
-            .features
-            .push(f);
+        let d = doc.document_mut();
+        f.order = feature::take_order(d);
+        let body = d.object_mut(body).expect("a body");
+        feature::put_in(&mut body.features, f);
         Ok(OpResult::Finished)
     }
 }

@@ -231,6 +231,60 @@ fn bezier(p0: DVec3, p1: DVec3, p2: DVec3, p3: DVec3, t: f64) -> DVec3 {
     p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t)
 }
 
+/// Which way a thing looks: what of a follower is turned along its curve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Front {
+    #[default]
+    Y,
+    /// As a model stands that the front view sees from the front.
+    NegY,
+    X,
+    NegX,
+    /// A rocket, an arrow made of a cone.
+    Z,
+    NegZ,
+}
+
+impl Front {
+    pub const ALL: [Front; 6] = [
+        Front::Y,
+        Front::NegY,
+        Front::X,
+        Front::NegX,
+        Front::Z,
+        Front::NegZ,
+    ];
+
+    /// What a file and a script call it.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Front::Y => "y",
+            Front::NegY => "-y",
+            Front::X => "x",
+            Front::NegX => "-x",
+            Front::Z => "z",
+            Front::NegZ => "-z",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.tag() == tag)
+    }
+
+    /// The turn that brings it to +Y, with Z up where it was up.
+    pub fn to_y(self) -> kreate_math::DQuat {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        match self {
+            Front::Y => kreate_math::DQuat::IDENTITY,
+            Front::NegY => kreate_math::DQuat::from_rotation_z(PI),
+            Front::X => kreate_math::DQuat::from_rotation_z(FRAC_PI_2),
+            Front::NegX => kreate_math::DQuat::from_rotation_z(-FRAC_PI_2),
+            Front::Z => kreate_math::DQuat::from_rotation_x(-FRAC_PI_2),
+            Front::NegZ => kreate_math::DQuat::from_rotation_x(FRAC_PI_2),
+        }
+    }
+}
+
 /// An object carried along a curve object as the clock runs: Blender's
 /// Follow Path. From `start`, the whole curve takes `frames` frames;
 /// `offset` shifts where along it the object is, as a fraction.
@@ -241,10 +295,11 @@ pub struct FollowPath {
     pub start: f64,
     pub frames: f64,
     pub offset: f64,
-    /// Turned to face along the curve: its Y along the tangent.
+    /// Turned to face along the curve: its `front` along the tangent.
     pub follow: bool,
     /// Round again past the end, rather than stopping there.
     pub cyclic: bool,
+    pub front: Front,
 }
 
 impl Default for FollowPath {
@@ -256,6 +311,7 @@ impl Default for FollowPath {
             offset: 0.0,
             follow: true,
             cyclic: false,
+            front: Front::Y,
         }
     }
 }

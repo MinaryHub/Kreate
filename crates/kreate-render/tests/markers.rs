@@ -43,8 +43,13 @@ fn shoot(gpu: &Gpu, lines: &[OverlayLine], points: &[OverlayPoint]) -> (Vec<[u8;
 
     let mesh = kreate_mesh::primitives::cube(1.0);
     let cpu = RenderMeshCpu::extract(&mesh);
-    let uploaded =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let uploaded = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &cpu,
+        glam::Vec4::ONE,
+    );
     let camera = Camera {
         distance: 4.0,
         ..Camera::default()

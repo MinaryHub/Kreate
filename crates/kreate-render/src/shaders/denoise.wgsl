@@ -8,11 +8,14 @@
 // **The surface's colour is a guide, as the normals are.** A tap whose first
 // surface has another colour counts for nothing, so a texture's squares are
 // never averaged into each other: the noise is averaged within each. Dividing
-// the colour out and filtering the light alone — the other way to keep a
-// texture — was tried and lost: a dielectric's few per cent of untinted
+// the colour out altogether and filtering the light alone — the other way to
+// keep a texture — was tried and lost: a dielectric's few per cent of untinted
 // sheen divided by a saturated colour's dark channels is no smooth light, and
-// a red and blue checkerboard came out a tenth dimmer. The colour and the
-// noise come from the tracer's own sums (`pt_sum`, two vec4s a pixel).
+// a red and blue checkerboard came out a tenth dimmer. What is left between
+// two colours near enough to count, though, is taken out (`as_from`): the
+// colours of a photograph pass into each other pixel by pixel, and were
+// blurred by being averaged. The colour and the noise come from the tracer's
+// own sums (`pt_sum`, two vec4s a pixel).
 //
 // The last pass blends the filtered picture with the raw one by how few
 // samples there are: a fresh mean is mostly filter, a mean of hundreds is
@@ -98,6 +101,14 @@ fn luminance(c: vec3<f32>) -> f32 {
 
 const KERNEL: array<f32, 3> = array<f32, 3>(0.375, 0.25, 0.0625);
 
+// What a surface of colour `there` sends back, as one of colour `here` would
+// in the same light: its colour's share scaled, and the untinted sheen over
+// it, about a twenty-fifth of the light, as it is.
+fn as_from(light: vec3<f32>, there: vec3<f32>, here: vec3<f32>) -> vec3<f32> {
+    const SHEEN = 0.04;
+    return light * (here + SHEEN) / (there + SHEEN);
+}
+
 @fragment
 fn denoise_step(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let px = vec2<i32>(position.xy);
@@ -139,13 +150,14 @@ fn denoise_step(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
                 continue;
             }
             let dq = max(length(at_q.xyz), 1e-4);
-            let c = textureLoad(source, q, 0).rgb;
+            let aq = albedo(q);
+            let c = as_from(textureLoad(source, q, 0).rgb, aq, a);
             let nq = normal_at(q);
             // Relative eye-space distance difference keeps silhouettes sharp
             // across both near macro shots and distant architecture.
             let w_depth = exp(-abs(d / dq - 1.0) / (0.02 * params.step));
             let w_normal = pow(max(dot(n, nq), 0.0), 32.0);
-            let da = albedo(q) - a;
+            let da = aq - a;
             let w_albedo = exp(-dot(da, da) / 0.005);
             var w_colour = 1.0;
             if (measured) {

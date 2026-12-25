@@ -741,9 +741,10 @@ pub const OBJECT_ANIMATABLE: &[AnimatableDesc] = &[
 
 /// The properties of a material a curve can drive.
 ///
-/// The flat surface's numbers. A material that uses a node graph is shaded by
-/// the graph, so animating these changes what it would be without one — the
-/// graph's own values are keyed when the node editor learns to key them.
+/// The flat surface's numbers, and the pattern a material of the library has of
+/// them. One with nodes of somebody's own is shaded by those, so animating
+/// these changes what it would be without them — the graph's own values are
+/// keyed when the node editor learns to key them.
 pub const MATERIAL_ANIMATABLE: &[AnimatableDesc] = &[
     AnimatableDesc {
         name: "base_color",
@@ -823,6 +824,10 @@ pub fn read_material(m: &crate::document::Material, property: &str) -> Option<Ve
 
 /// Plays `action` onto a material at `frame`.
 pub fn apply_to_material(action: &Action, frame: f64, m: &mut crate::document::Material) {
+    crate::material_library::change(m, |m| play_on_material(action, frame, m));
+}
+
+fn play_on_material(action: &Action, frame: f64, m: &mut crate::document::Material) {
     let mut colour = m.base_color.to_array();
     for curve in &action.curves {
         let (Some(i), Some(v)) = (curve.path.index, curve.evaluate(frame)) else {
@@ -1011,9 +1016,53 @@ pub fn apply_to_pose(action: &Action, frame: f64, pose: &mut crate::armature::Po
 }
 
 /// A rotation as Blender's XYZ Euler angles: X applied first, then Y, then Z.
+///
+/// Of all the triples that say it, the one with the smallest angles: a third
+/// of a turn about Y is (0°, 120°, 0°), and not the (180°, 60°, 180°) that
+/// comes to the same. For something that goes on turning, see
+/// [`nearest_euler`].
 pub fn to_euler(q: DQuat) -> DVec3 {
+    nearest_euler(q, DVec3::ZERO)
+}
+
+/// The Euler angles of `q` (see [`from_euler`]) that are nearest `near`.
+///
+/// Every rotation has two XYZ triples, and each angle any number of whole
+/// turns. The one nearest the angles it had a moment ago is the one that goes
+/// on from them: a wheel past half a turn is at 190°, not back at -170°, and
+/// two keys either side of there turn it on by twenty degrees and not round
+/// the other way by three hundred and forty.
+///
+/// `near` itself, to the last digit, when it already says this rotation.
+pub fn nearest_euler(q: DQuat, near: DVec3) -> DVec3 {
+    use std::f64::consts::{FRAC_PI_2, PI, TAU};
+    let near = if near.is_finite() { near } else { DVec3::ZERO };
+    let said = from_euler(near);
+    if said.abs_diff_eq(q, 1e-12) || (-said).abs_diff_eq(q, 1e-12) {
+        return near;
+    }
+    // Whole turns put on each angle until it is within half a turn of the one
+    // it is to be near. Just half a turn away it stays as it is.
+    let unwound = |v: DVec3| {
+        let away = (near - v) / TAU;
+        v + ((away.abs() - DVec3::splat(1e-9)).round() * away.signum()) * TAU
+    };
     let (z, y, x) = q.to_euler(kreate_math::glam::EulerRot::ZYX);
-    DVec3::new(x, y, z)
+    if FRAC_PI_2 - y.abs() < 1e-6 {
+        // Straight up or straight down, X and Z turn about the same line, and
+        // the rotation says only what they come to together: X stays where it
+        // was, and Z has the rest.
+        let up = y.signum();
+        let together = x - up * z;
+        return unwound(DVec3::new(near.x, y, up * (near.x - together)));
+    }
+    let one = unwound(DVec3::new(x, y, z));
+    let other = unwound(DVec3::new(x + PI, PI - y, z + PI));
+    if one.distance_squared(near) <= other.distance_squared(near) + 1e-9 {
+        one
+    } else {
+        other
+    }
 }
 
 /// The inverse of [`to_euler`].
@@ -1038,9 +1087,19 @@ pub fn read_object(t: &DTransform, property: &str) -> Option<DVec3> {
 
 /// Plays `action` onto `transform` at `frame`: every keyed component is set,
 /// and every component nothing keys is left as it was.
-pub fn apply_to_object(action: &Action, frame: f64, transform: &mut DTransform) {
+///
+/// `angles` are the transform's own (`Object::angles`), and become the ones it
+/// was turned to. They are asked for and not read off the rotation, because
+/// the rotation does not say them: with Y alone keyed past a quarter turn, X
+/// and Z came back as half a turn each, and stayed so with the next frame's Y.
+pub fn apply_to_object(
+    action: &Action,
+    frame: f64,
+    transform: &mut DTransform,
+    angles: &mut DVec3,
+) {
     let mut location = transform.translation;
-    let mut euler: Option<DVec3> = None;
+    let mut turned = false;
     let mut scale = transform.scale;
     for curve in &action.curves {
         let (Some(index), Some(value)) = (curve.path.index, curve.evaluate(frame)) else {
@@ -1054,16 +1113,16 @@ pub fn apply_to_object(action: &Action, frame: f64, transform: &mut DTransform) 
             "location" => location[i] = value,
             "scale" => scale[i] = value,
             "rotation_euler" => {
-                let e = euler.get_or_insert_with(|| to_euler(transform.rotation));
-                e[i] = value;
+                angles[i] = value;
+                turned = true;
             }
             _ => {}
         }
     }
     transform.translation = location;
     transform.scale = scale;
-    if let Some(e) = euler {
-        transform.rotation = from_euler(e);
+    if turned {
+        transform.rotation = from_euler(*angles);
     }
 }
 
@@ -1186,7 +1245,8 @@ mod tests {
             translation: DVec3::new(99.0, 5.0, 6.0),
             ..DTransform::IDENTITY
         };
-        apply_to_object(&action, 6.0, &mut t);
+        let mut angles = DVec3::ZERO;
+        apply_to_object(&action, 6.0, &mut t, &mut angles);
         assert!((t.translation.x - 5.0).abs() < 1e-12);
         assert_eq!((t.translation.y, t.translation.z), (5.0, 6.0));
         assert_eq!(
@@ -1194,6 +1254,25 @@ mod tests {
             DQuat::IDENTITY,
             "an unkeyed rotation was rewritten"
         );
+    }
+
+    /// Oak whose colour is keyed: its grain goes with it. The number used to
+    /// play and the wood to stay as it was.
+    #[test]
+    fn a_keyed_colour_plays_on_a_material_of_the_library() {
+        let oak = crate::material_library::find("oak").expect("oak");
+        let mut material = oak.material("Oak");
+        let mut action = Action::new("Stain");
+        for (i, value) in [0.1, 0.05, 0.02].into_iter().enumerate() {
+            let curve = action.curve_mut("base_color", i as _);
+            curve.insert(1.0, value, Interpolation::Linear);
+        }
+        let before = material.graph.clone();
+        apply_to_material(&action, 1.0, &mut material);
+        let stained = kreate_math::SceneRgb::new(0.1, 0.05, 0.02);
+        assert_eq!(material.base_color, stained);
+        assert_ne!(material.graph, before);
+        assert!(crate::material_library::has_own_finish(&material));
     }
 
     #[test]
@@ -1405,8 +1484,57 @@ mod tests {
         assert!((pose.transform("Upper Arm").rotation.length() - 1.0).abs() < 1e-12);
         // And an object transform ignores the bone's curves.
         let mut t = DTransform::IDENTITY;
-        apply_to_object(&a, 11.0, &mut t);
-        assert_eq!(t, DTransform::IDENTITY);
+        let mut angles = DVec3::ZERO;
+        apply_to_object(&a, 11.0, &mut t, &mut angles);
+        assert_eq!((t, angles), (DTransform::IDENTITY, DVec3::ZERO));
+    }
+
+    fn degrees(x: f64, y: f64, z: f64) -> DVec3 {
+        DVec3::new(x.to_radians(), y.to_radians(), z.to_radians())
+    }
+
+    #[test]
+    fn a_turn_is_said_in_its_smallest_angles() {
+        for angles in [
+            degrees(0.0, 120.0, 0.0),
+            degrees(0.0, -170.0, 0.0),
+            degrees(20.0, 100.0, -30.0),
+            degrees(0.0, 90.0, 0.0),
+            degrees(0.0, -90.0, 35.0),
+            degrees(150.0, 0.0, 0.0),
+        ] {
+            let back = to_euler(from_euler(angles));
+            assert!((back - angles).length() < 1e-9, "{angles} came as {back}");
+        }
+    }
+
+    /// Round and round on every axis at once: the angles nearest the last
+    /// ones say the turn, and never leave them by more than it turned.
+    #[test]
+    fn the_nearest_angles_go_on_from_the_last_ones() {
+        let at = |n: f64| degrees(7.0 * n, 40.0 * (n * 0.05).sin(), -11.0 * n);
+        let mut last = at(0.0);
+        for n in 1..400 {
+            let should = at(n as f64);
+            let q = from_euler(should);
+            let now = nearest_euler(q, last);
+            assert!((now - should).length() < 1e-9, "{n}: {now}, not {should}");
+            assert!(from_euler(now).dot(q).abs() > 1.0 - 1e-12);
+            last = now;
+        }
+        // And straight up, where X and Z turn about one line, the turn it
+        // says is still the turn it was asked for.
+        for near in [DVec3::ZERO, degrees(40.0, 80.0, 700.0)] {
+            for up in [90.0, -90.0] {
+                let q = from_euler(degrees(25.0, up, 60.0));
+                let now = nearest_euler(q, near);
+                assert!(from_euler(now).dot(q).abs() > 1.0 - 1e-9, "{now}");
+                assert!((now - near).abs().max_element() <= std::f64::consts::PI + 1e-6);
+            }
+        }
+        // What it already says stays to the last digit, whole turns and all.
+        let said = degrees(0.0, 720.0 + 95.0, 0.0);
+        assert_eq!(nearest_euler(from_euler(said), said), said);
     }
 
     #[test]

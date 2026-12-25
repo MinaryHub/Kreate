@@ -47,6 +47,7 @@ pub const KINDS: &[&str] = &[
     "decimate",
     "shrinkwrap",
     "weighted_normal",
+    "openings",
 ];
 
 fn kind_of(index: u32) -> ModifierKind {
@@ -65,6 +66,7 @@ fn kind_of(index: u32) -> ModifierKind {
         12 => ModifierKind::Decimate(DecimateParams::default()),
         13 => ModifierKind::Shrinkwrap(kreate_scene::modifier::ShrinkwrapModifier::default()),
         14 => ModifierKind::WeightedNormal(WeightedNormalParams::default()),
+        15 => ModifierKind::Openings,
         _ => ModifierKind::Array(ArrayParams::default()),
     }
 }
@@ -108,7 +110,8 @@ pub struct AddParams {
         "screw",
         "decimate",
         "shrinkwrap",
-        "weighted_normal"
+        "weighted_normal",
+        "openings"
     ))]
     pub kind: u32,
 }
@@ -444,7 +447,7 @@ pub fn setter_params(
             );
             p.set("align", kreate_reflect::PropertyValue::Bool(m.params.align));
         }
-        ModifierKind::Triangulate => {}
+        ModifierKind::Triangulate | ModifierKind::Openings => {}
         ModifierKind::Weld(w) => {
             p.set(
                 "distance",
@@ -556,16 +559,20 @@ pub fn setter_params(
 
 /// What a setter's line left out, from the modifier at the index it names:
 /// see [`Operator::current`]. `None` when that modifier is another kind.
+///
+/// The index left out too, it is the last of its kind, which is the one just
+/// added: an array beside a mirror is not the first in the stack, and a script
+/// that did not count got nothing done.
 fn current_modifier<P: crate::property::OpParams>(
     doc: &Document,
     given: &crate::property::PropertyMap,
     id: &str,
 ) -> Option<P> {
+    let object = doc.object(target(doc)?)?;
     let index = match given.get("index") {
         Some(kreate_reflect::PropertyValue::Int(i)) => u32::try_from(*i).ok()?,
-        _ => 0,
+        _ => object.modifiers.iter().rposition(|m| m.kind.id() == id)? as u32,
     };
-    let object = doc.object(target(doc)?)?;
     let kind = &object.modifiers.get(index as usize)?.kind;
     (kind.id() == id).then(|| P::from_map(&setter_params(doc, index, kind)))
 }
@@ -574,15 +581,29 @@ fn set_kind(doc: &mut DocMut<'_>, index: u32, kind: ModifierKind) -> Result<OpRe
     let Some(id) = target(doc.document()) else {
         return Ok(OpResult::Cancelled);
     };
-    if !has(doc.document(), id, index) {
-        return Ok(OpResult::Cancelled);
+    let is = doc.document().object(id).map(|o| {
+        let there = o.modifiers.get(index as usize);
+        there.map(|m| m.kind.id())
+    });
+    match is.flatten() {
+        Some(is) if is == kind.id() => {}
+        Some(is) => {
+            crate::report::say(format!(
+                "modifier {index} of this object is a {is}, and not a {}",
+                kind.id()
+            ));
+            return Ok(OpResult::Cancelled);
+        }
+        None => {
+            crate::report::say(format!(
+                "this object has no modifier {index}: object.modifier_add(kind={:?}) adds one",
+                kind.id()
+            ));
+            return Ok(OpResult::Cancelled);
+        }
     }
     let object = doc.document_mut().object_mut(id).expect("target checked");
-    let entry = &mut object.modifiers[index as usize];
-    if entry.kind.id() != kind.id() {
-        return Ok(OpResult::Cancelled);
-    }
-    entry.kind = kind;
+    object.modifiers[index as usize].kind = kind;
     Ok(OpResult::Finished)
 }
 
@@ -630,6 +651,7 @@ impl Operator for SetMirror {
         target(doc).is_some()
     }
 
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -697,6 +719,7 @@ impl Operator for SetSubdivide {
         target(doc).is_some()
     }
 
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -771,6 +794,7 @@ impl Operator for SetArray {
         target(doc).is_some()
     }
 
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -833,6 +857,7 @@ impl Operator for SetSolidify {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         target(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -886,6 +911,36 @@ impl Operator for SetTriangulate {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct SetOpeningsParams {
+    #[param(min = 0, unit = "count")]
+    pub index: u32,
+}
+
+/// Openings have nothing to set either: the doors and windows that hang from
+/// the object say what they are.
+pub struct SetOpenings;
+
+impl Operator for SetOpenings {
+    type Params = SetOpeningsParams;
+    fn id() -> &'static str {
+        "object.modifier_set_openings"
+    }
+    fn label() -> &'static str {
+        "Openings Modifier"
+    }
+    fn poll(_ctx: &Context, doc: &Document) -> bool {
+        target(doc).is_some()
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        set_kind(doc, params.index, ModifierKind::Openings)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct SetWeldParams {
     #[param(min = 0, unit = "count")]
@@ -918,6 +973,7 @@ impl Operator for SetWeld {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         target(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -981,6 +1037,7 @@ impl Operator for SetDisplace {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         target(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1015,7 +1072,7 @@ pub struct SetSimpleDeformParams {
     pub axis: u32,
     /// Radians for a twist or a bend; a factor for a taper (1 is a point)
     /// or a stretch (1 is twice as long).
-    #[param(soft_min = -6.3, soft_max = 6.3)]
+    #[param(soft_min = -6.3, soft_max = 6.3, unit = "measure")]
     pub amount: f64,
 }
 
@@ -1045,6 +1102,7 @@ impl Operator for SetSimpleDeform {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         target(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1121,6 +1179,7 @@ impl Operator for SetScrew {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         target(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1179,6 +1238,7 @@ impl Operator for SetDecimate {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         target(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1242,6 +1302,7 @@ impl Operator for SetShrinkwrap {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         target(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1322,6 +1383,7 @@ impl Operator for SetBevel {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         target(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1372,6 +1434,7 @@ impl Operator for SetBoolean {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         target(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1467,6 +1530,7 @@ impl Operator for SetPathArray {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         target(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1715,6 +1779,7 @@ impl Operator for SetWeightedNormal {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         target(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1754,6 +1819,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<SetDecimate>();
     registry.register::<SetShrinkwrap>();
     registry.register::<SetWeightedNormal>();
+    registry.register::<SetOpenings>();
     registry.register::<Add>();
     registry.register::<Apply>();
     registry.register::<Remove>();
@@ -2263,7 +2329,7 @@ mod tests {
     fn the_add_menu_and_the_kind_list_agree() {
         // The variant list drives the dropdown; `kind_of` turns the choice into a
         // modifier. They are two lists and would otherwise drift apart silently.
-        assert_eq!(KINDS.len(), 15);
+        assert_eq!(KINDS.len(), 16);
         for (i, name) in KINDS.iter().enumerate() {
             assert_eq!(kind_of(i as u32).id(), *name);
         }

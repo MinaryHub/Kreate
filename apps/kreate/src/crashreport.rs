@@ -47,6 +47,8 @@ pub const REPORTER_FLAG: &str = "--crash-reporter";
 pub struct Reporter {
     _handler: crash_handler::CrashHandler,
     child: std::process::Child,
+    /// Where the two met: a file of its own on some systems.
+    socket: PathBuf,
 }
 
 impl Drop for Reporter {
@@ -57,6 +59,8 @@ impl Drop for Reporter {
         // shutdown there is nothing for it to report.
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // Killed, it does not tidy up after itself.
+        let _ = std::fs::remove_file(&self.socket);
     }
 }
 
@@ -116,6 +120,7 @@ pub fn install() -> Option<Reporter> {
     Some(Reporter {
         _handler: handler,
         child,
+        socket,
     })
 }
 
@@ -151,13 +156,12 @@ pub fn run_reporter(socket: &Path) -> ! {
         .unwrap_or_else(|| "crash".to_string());
     let shutdown = AtomicBool::new(false);
     let handler = Handler { dir, subject };
-    // A stale timeout, so a reporter whose parent vanished without disconnecting
-    // — killed from a task manager, say — exits instead of living forever.
-    let result = server.run(
-        Box::new(handler),
-        &shutdown,
-        Some(std::time::Duration::from_secs(5)),
-    );
+    // No stale timeout: it drops a client that has *said* nothing for that
+    // long, and this one has nothing to say until it crashes — with five
+    // seconds here, no crash after the first five was ever written down. The
+    // parent's going is seen by its connection's going: see
+    // `on_client_disconnected`.
+    let result = server.run(Box::new(handler), &shutdown, None);
     if let Err(e) = result {
         eprintln!("crash reporter stopped: {e}");
     }
@@ -202,6 +206,15 @@ impl minidumper::ServerHandler for Handler {
         // not be a second request, and staying alive would leave a stray process
         // behind after every crash.
         minidumper::LoopAction::Exit
+    }
+
+    /// The process watched is gone — ended, or killed from a task manager —
+    /// and there is nothing left to wait for.
+    fn on_client_disconnected(&self, clients: usize) -> minidumper::LoopAction {
+        match clients {
+            0 => minidumper::LoopAction::Exit,
+            _ => minidumper::LoopAction::Continue,
+        }
     }
 
     fn on_message(&self, kind: u32, buffer: Vec<u8>) {

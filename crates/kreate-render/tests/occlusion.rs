@@ -65,12 +65,14 @@ impl Scene {
         let meshes = vec![
             GpuMesh::upload(
                 &gpu.device,
+                &gpu.queue,
                 &viewport.layouts,
                 &RenderMeshCpu::extract(&occluder).with_clusters(),
                 Vec4::new(0.45, 0.45, 0.47, 1.0),
             ),
             GpuMesh::upload(
                 &gpu.device,
+                &gpu.queue,
                 &viewport.layouts,
                 &hidden_cpu,
                 Vec4::new(0.45, 0.45, 0.47, 1.0),

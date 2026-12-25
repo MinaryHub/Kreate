@@ -274,6 +274,10 @@ pub struct Light {
     /// physical would have them faked with geometry.
     pub affect_diffuse: bool,
     pub affect_specular: bool,
+    /// Whether the camera sees the lamp itself: the panel of an area light,
+    /// the one kind with a face to see. Off, it lights the scene as before,
+    /// and mirrors still show it. Renderer only.
+    pub visible_to_camera: bool,
     /// How many bounces this light contributes to. Renderer only.
     pub max_bounces: u8,
     /// The action animating this light's colour and brightness, if any.
@@ -311,6 +315,7 @@ impl Default for Light {
             cast_shadow: true,
             affect_diffuse: true,
             affect_specular: true,
+            visible_to_camera: true,
             max_bounces: 8,
             action: None,
             profile: None,

@@ -93,12 +93,18 @@ impl QualityTier {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct QualityProfile {
     pub tier: QualityTier,
-    /// Maximum texture dimension uploaded to material atlases (linear-light downscaled above this).
+    /// The most a material's picture is on a side, on the device: a larger
+    /// one is halved, in light, until it is.
     pub max_texture_size: u32,
+    /// The most bytes a scene's pictures take there together, before the
+    /// largest of them are halved.
+    pub texture_budget: u64,
     /// Recommended interactive resolution scale (`0.5..=1.0`).
     pub resolution_scale: f32,
-    /// Recommended offline path-tracer GPU batch size (`1..=8`).
-    pub path_trace_batch: u32,
+    /// The most pixels of a finished render traced in one piece: what each
+    /// takes, a hundred and twenty-eight bytes, is more than a small card has
+    /// for a large picture, which is then made in bands.
+    pub path_trace_pixels: u32,
     /// Whether screen-space reflections should default to enabled.
     pub ssr_enabled: bool,
     /// Whether screen-space GTAO should default to enabled.
@@ -199,32 +205,36 @@ impl Capabilities {
             QualityTier::Ultra => QualityProfile {
                 tier,
                 max_texture_size: 4096.min(cap),
+                texture_budget: 3 << 30,
                 resolution_scale: 1.0,
-                path_trace_batch: 4,
+                path_trace_pixels: 4_500_000,
                 ssr_enabled: true,
                 ao_enabled: true,
             },
             QualityTier::High => QualityProfile {
                 tier,
                 max_texture_size: 4096.min(cap),
+                texture_budget: 3 << 30,
                 resolution_scale: 1.0,
-                path_trace_batch: 4,
+                path_trace_pixels: 4_500_000,
                 ssr_enabled: true,
                 ao_enabled: true,
             },
             QualityTier::Medium => QualityProfile {
                 tier,
                 max_texture_size: 2048.min(cap),
+                texture_budget: 1 << 30,
                 resolution_scale: 1.0,
-                path_trace_batch: 2,
+                path_trace_pixels: 2_200_000,
                 ssr_enabled: true,
                 ao_enabled: true,
             },
             QualityTier::Mobile => QualityProfile {
                 tier,
                 max_texture_size: 1024.min(cap),
+                texture_budget: 256 << 20,
                 resolution_scale: 0.75,
-                path_trace_batch: 1,
+                path_trace_pixels: 1_100_000,
                 ssr_enabled: false,
                 ao_enabled: false,
             },

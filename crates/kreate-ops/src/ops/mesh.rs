@@ -1455,7 +1455,7 @@ impl Operator for RepairManifold {
         }
 
         if holes_filled == 0 && loose_removed == 0 && faces_flipped == 0 {
-            crate::report::say("repair manifold: mesh already clean");
+            crate::report::say("nothing to mend: the mesh is clean");
             return Ok(OpResult::Cancelled);
         }
         let repaired = bm.to_mesh_data();
@@ -1463,7 +1463,8 @@ impl Operator for RepairManifold {
             *m = repaired;
         }
         crate::report::say(format!(
-            "repair manifold: filled {holes_filled} hole(s), removed {loose_removed} loose vert(s), flipped {faces_flipped} face(s)"
+            "holes filled: {holes_filled}, loose vertices removed: {loose_removed}, \
+             faces turned over: {faces_flipped}"
         ));
         Ok(OpResult::Finished)
     }
@@ -2004,6 +2005,170 @@ impl Operator for Subdivide {
         } else {
             OpResult::Cancelled
         })
+    }
+}
+
+// --- triangles and quads -----------------------------------------------------
+
+/// The selected faces, or every face when nothing is selected anywhere:
+/// what an imported mesh is tidied with before anything on it is chosen.
+fn chosen_faces(bm: &BMesh, nothing_selected: bool) -> Vec<kreate_mesh::FaceId> {
+    let faces = bm.selected_faces();
+    if faces.is_empty() && nothing_selected {
+        return bm.face_ids().collect();
+    }
+    faces
+}
+
+/// Selects the faces an operator made beside what stays selected.
+fn select_made(bm: &mut BMesh, made: &[kreate_mesh::FaceId]) -> bool {
+    for f in made {
+        bm.set_face_selected(*f, true);
+    }
+    bm.flush_selection(SelectMode::Face);
+    !made.is_empty()
+}
+
+fn finished_if(changed: Vec<bool>) -> OpResult {
+    if changed.contains(&true) {
+        OpResult::Finished
+    } else {
+        OpResult::Cancelled
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct TriangulateParams {}
+
+/// Cuts the selected faces, or the whole mesh with nothing selected, into
+/// triangles.
+pub struct TriangulateFaces;
+
+impl Operator for TriangulateFaces {
+    type Params = TriangulateParams;
+
+    fn id() -> &'static str {
+        "mesh.triangulate"
+    }
+    fn label() -> &'static str {
+        "Triangulate Faces"
+    }
+    fn poll(ctx: &Context, doc: &Document) -> bool {
+        can_edit(ctx, doc)
+    }
+
+    fn execute(
+        _params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let empty = nothing_selected_anywhere(doc.document());
+        let changed = each_bmesh(doc, |bm| {
+            let faces = chosen_faces(bm, empty);
+            let made =
+                edit::triangulate_faces(bm, &faces).map_err(|e| OpError::Failed(e.to_string()))?;
+            Ok(select_made(bm, &made))
+        })?;
+        Ok(finished_if(changed))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, OpParams)]
+pub struct JoinTrianglesParams {
+    /// How far two triangles may bend across their edge and still be joined.
+    #[param(min = 0.0, max = 3.2, unit = "angle")]
+    pub face_angle: f64,
+    /// How far a corner of the quad may be from a right angle.
+    #[param(min = 0.0, max = 1.57, unit = "angle")]
+    pub shape_angle: f64,
+}
+
+impl Default for JoinTrianglesParams {
+    fn default() -> Self {
+        Self {
+            face_angle: 40f64.to_radians(),
+            shape_angle: 40f64.to_radians(),
+        }
+    }
+}
+
+/// Joins the selected triangles, or all of them with nothing selected, into
+/// quads. Seams, sharp edges, UV cuts and material borders stay.
+pub struct JoinTriangles;
+
+impl Operator for JoinTriangles {
+    type Params = JoinTrianglesParams;
+
+    fn id() -> &'static str {
+        "mesh.tris_to_quads"
+    }
+    fn label() -> &'static str {
+        "Triangles to Quads"
+    }
+    fn poll(ctx: &Context, doc: &Document) -> bool {
+        can_edit(ctx, doc)
+    }
+
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let empty = nothing_selected_anywhere(doc.document());
+        let changed = each_bmesh(doc, |bm| {
+            let faces = chosen_faces(bm, empty);
+            let made = edit::join_triangles(
+                bm,
+                &faces,
+                params.face_angle as f32,
+                params.shape_angle as f32,
+            )
+            .map_err(|e| OpError::Failed(e.to_string()))?;
+            Ok(select_made(bm, &made))
+        })?;
+        Ok(finished_if(changed))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct PokeParams {
+    /// How far the new point stands out of its face; under zero, in.
+    #[param(soft_min = -1.0, soft_max = 1.0, unit = "length")]
+    pub offset: f64,
+}
+
+/// Puts a point in the middle of each selected face and fans the face about
+/// it.
+pub struct PokeFaces;
+
+impl Operator for PokeFaces {
+    type Params = PokeParams;
+
+    fn id() -> &'static str {
+        "mesh.poke"
+    }
+    fn label() -> &'static str {
+        "Poke Faces"
+    }
+    fn poll(ctx: &Context, doc: &Document) -> bool {
+        can_edit(ctx, doc)
+    }
+
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        if !params.offset.is_finite() {
+            return Err(OpError::Failed("the offset is a number".into()));
+        }
+        let changed = each_bmesh(doc, |bm| {
+            let faces = bm.selected_faces();
+            let made = edit::poke_faces(bm, &faces, params.offset as f32)
+                .map_err(|e| OpError::Failed(e.to_string()))?;
+            Ok(select_made(bm, &made))
+        })?;
+        Ok(finished_if(changed))
     }
 }
 
@@ -2691,6 +2856,7 @@ impl Operator for MarkSeam {
 pub struct KnifeParams {
     /// The path the knife was drawn through: points on the active mesh's
     /// surface, in its own space, three numbers each.
+    #[param(unit = "length")]
     pub points: Vec<f64>,
     /// The way the view looked while it was drawn, in the mesh's space: each
     /// stroke cuts what is under it as seen from there.
@@ -2906,7 +3072,8 @@ impl Operator for InsetFaces {
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct BridgeParams {}
 
-/// Joins two open borders with a band of quads.
+/// Joins two open borders with a band of quads, and of triangles where one
+/// has more vertices than the other.
 pub struct BridgeEdgeLoops;
 
 impl Operator for BridgeEdgeLoops {
@@ -3097,7 +3264,7 @@ pub struct SelectSimilarParams {
     pub kind: u32,
     /// How close counts: radians for a direction, a fraction for a size, a
     /// length for a plane's offset.
-    #[param(min = 0.0, soft_max = 1.0)]
+    #[param(min = 0.0, soft_max = 1.0, unit = "measure")]
     pub threshold: f64,
 }
 
@@ -4390,10 +4557,9 @@ impl Operator for SelectNamed {
                 NAMED_ELEMENTS[which as usize]
             )));
         }
-        crate::report::say(format!(
-            "{matched} {} selected",
-            if faces { "faces" } else { "edges" }
-        ));
+        let what = if faces { "face" } else { "edge" };
+        let s = if matched == 1 { "" } else { "s" };
+        crate::report::say(format!("{matched} {what}{s} selected"));
         Ok(OpResult::Finished)
     }
 }
@@ -4439,6 +4605,9 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<SpinFaces>();
     registry.register::<SplitGeometry>();
     registry.register::<Subdivide>();
+    registry.register::<TriangulateFaces>();
+    registry.register::<JoinTriangles>();
+    registry.register::<PokeFaces>();
     registry.register::<TranslateSelection>();
     registry.register::<RotateSelection>();
     registry.register::<ScaleSelection>();
@@ -5720,6 +5889,28 @@ mod tests {
         let after = doc.mesh(mesh).unwrap();
         assert_eq!(after.validate(), Vec::new());
         assert!(after.positions().iter().all(|p| p.is_finite()));
+    }
+
+    #[test]
+    fn a_cube_is_cut_to_triangles_joined_again_and_poked() {
+        let r = registry();
+        let mut h = History::new();
+        let (mut doc, mesh, ctx) = cube_doc();
+        doc.mesh_mut(mesh).unwrap();
+        let mut run = |doc: &mut Document, line: &str| {
+            let call = crate::script::parse_call(&r, line).unwrap();
+            h.dispatch(&r, doc, &ctx, call.op_id, &call.params).unwrap()
+        };
+        run(&mut doc, "kreate.ops.mesh.select(action=\"none\")");
+        run(&mut doc, "kreate.ops.mesh.triangulate()");
+        assert_eq!(doc.mesh(mesh).unwrap().num_faces(), 12);
+        run(&mut doc, "kreate.ops.mesh.tris_to_quads()");
+        assert_eq!(doc.mesh(mesh).unwrap().num_faces(), 6);
+        run(&mut doc, "kreate.ops.mesh.poke(offset=0.1)");
+        assert_eq!(doc.mesh(mesh).unwrap().num_faces(), 24);
+        // With nothing of three corners to join, nothing goes on the stack.
+        run(&mut doc, "kreate.ops.mesh.select(action=\"none\")");
+        assert_eq!(run(&mut doc, "kreate.ops.mesh.poke()"), OpResult::Cancelled);
     }
 
     #[test]

@@ -177,6 +177,15 @@ impl Tile {
         }
     }
 
+    /// A tile of these pixels, or none where they are too few or too many for
+    /// one.
+    pub fn of(format: PixelFormat, pixels: &[u8]) -> Option<Self> {
+        let length = (TILE * TILE) as usize * format.bytes_per_pixel();
+        (pixels.len() == length).then(|| Self {
+            pixels: pixels.to_vec(),
+        })
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.pixels
     }
@@ -338,24 +347,37 @@ impl Image {
         self.tiles.iter().filter(|t| t.is_some()).count()
     }
 
-    /// Heap bytes owned exclusively by this `Image` (`Arc::strong_count == 1`
-    /// tiles plus the tile pointer table).
-    pub fn uniquely_held_bytes(&self) -> usize {
-        let tile_bytes = TILE as usize * TILE as usize * 4;
-        let unique_tiles = self
+    /// Heap bytes of the tiles `other` does not share, and of the table of
+    /// them: what this image keeps alive beside it, for the undo budget. All of
+    /// them where there is no other.
+    pub fn bytes_beside(&self, other: Option<&Image>) -> usize {
+        // Tile by tile is where they are of one size; where not, none of one is
+        // a tile of the other.
+        let theirs = other
+            .filter(|other| other.tile_counts() == self.tile_counts())
+            .map_or(&[][..], |other| &other.tiles);
+        let held: usize = self
             .tiles
             .iter()
-            .filter(|t| t.as_ref().is_some_and(|arc| Arc::strong_count(arc) == 1))
-            .count();
-        self.tiles.capacity() * std::mem::size_of::<Option<Arc<Tile>>>() + unique_tiles * tile_bytes
+            .enumerate()
+            .filter_map(|(i, tile)| Some((i, tile.as_ref()?)))
+            .filter(|(i, tile)| {
+                let their = theirs.get(*i).and_then(Option::as_ref);
+                !their.is_some_and(|their| Arc::ptr_eq(tile, their))
+            })
+            .map(|(_, tile)| tile.bytes().len())
+            .sum();
+        self.tiles.capacity() * std::mem::size_of::<Option<Arc<Tile>>>() + held
     }
 
-    /// Total pixel bytes across all resident tiles (for deduplicated snapshot
-    /// accounting across an undo stack).
-    pub fn total_tile_bytes(&self) -> usize {
-        let tile_bytes = TILE as usize * TILE as usize * 4;
-        self.tiles.capacity() * std::mem::size_of::<Option<Arc<Tile>>>()
-            + self.resident_tiles() * tile_bytes
+    /// Whether the two hold the same pixels, once: not only pixels alike.
+    pub fn shares_pixels(&self, other: &Image) -> bool {
+        let mut tiles = self.tiles.iter().zip(&other.tiles);
+        (self.width, self.height, self.format) == (other.width, other.height, other.format)
+            && tiles.all(|pair| match pair {
+                (Some(own), Some(their)) => Arc::ptr_eq(own, their),
+                (own, their) => own.is_none() && their.is_none(),
+            })
     }
 
     fn index_of(&self, tile_x: u32, tile_y: u32) -> Option<usize> {

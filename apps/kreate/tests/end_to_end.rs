@@ -90,6 +90,7 @@ fn render_as(doc: &Document, camera: &Camera, edit_mode: bool) -> Option<Vec<[u8
             mesh_id,
             GpuMesh::upload(
                 &gpu.device,
+                &gpu.queue,
                 &viewport.layouts,
                 &cpu,
                 Vec4::new(0.75, 0.72, 0.68, 1.0),
@@ -886,8 +887,13 @@ impl MeshCache {
         }
         for arc in &plan.uploads {
             let cpu = RenderMeshCpu::extract(arc);
-            let uploaded =
-                GpuMesh::upload(&gpu.device, layouts, &cpu, Vec4::new(0.75, 0.72, 0.68, 1.0));
+            let uploaded = GpuMesh::upload(
+                &gpu.device,
+                &gpu.queue,
+                layouts,
+                &cpu,
+                Vec4::new(0.75, 0.72, 0.68, 1.0),
+            );
             next.push((arc.clone(), uploaded));
         }
         self.slots = next;

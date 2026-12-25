@@ -261,6 +261,107 @@ fn one_picture_in_two_spaces_is_two_datablocks() {
     assert_eq!(data.color_space, ColorSpace::Raw);
 }
 
+/// A material with nodes: what goes into its surface plainly is what a file
+/// has room for, and goes out. A set of textures used to be left behind.
+#[test]
+fn the_pictures_that_nodes_put_on_a_surface_go_out() {
+    use kreate_scene::shader::ShaderGraph;
+    let mut doc = mapped();
+    let (id, plain) = doc
+        .materials()
+        .map(|(id, m)| (id, m.clone()))
+        .next()
+        .unwrap();
+    *doc.material_mut(id).unwrap() = Material {
+        name: plain.name.clone(),
+        graph: Some(ShaderGraph::for_material(&plain)),
+        uid: plain.uid,
+        ..Default::default()
+    };
+    let (_, notes) = kreate_io::scene_from_document(&doc);
+    assert!(notes.is_empty(), "nothing is left behind: {notes:?}");
+    let (back, _) = read(&write(&doc, true));
+    let (_, m) = back.materials().next().expect("the material arrived");
+    assert_eq!(m.base_color, plain.base_color);
+    assert_eq!((m.metallic, m.roughness), (plain.metallic, plain.roughness));
+    for map in [
+        kreate_scene::MaterialMap::BaseColor,
+        kreate_scene::MaterialMap::MetallicRoughness,
+        kreate_scene::MaterialMap::Normal,
+    ] {
+        assert!(m.map(map).is_some(), "{map:?} is there");
+    }
+    assert!((m.normal_strength - 0.6).abs() < 1e-6);
+}
+
+/// Roughness and metal out of a picture each, as sets of textures come and as
+/// the asset library used to wire them: a file has one for both.
+#[test]
+fn two_grey_pictures_go_out_as_the_one_a_file_has_room_for() {
+    use kreate_scene::shader::{Link, Node, NodeKind, ShaderGraph};
+    let mut doc = Document::new();
+    let grey = |doc: &mut Document, name: &str, size: u32, value: u8| {
+        let pixels = [value, value, value, 255].repeat((size * size) as usize);
+        let raw = ColorSpace::Raw;
+        let image = kreate_io::image_import::image_from_rgba8(name, size, size, &pixels, raw);
+        doc.add_image(image.expect("a small image"))
+    };
+    let rough = grey(&mut doc, "Rough", 2, 90);
+    let metal = grey(&mut doc, "Metal", 4, 200);
+    let mut graph = ShaderGraph::for_material(&Material::default());
+    for (image, socket) in [(rough, 2), (metal, 1)] {
+        let picture = Node::new("Picture", NodeKind::image(Some(image)));
+        let picture = graph.add_node(picture).unwrap();
+        let split = Node::new("Channels", NodeKind::SeparateRgb);
+        let split = graph.add_node(split).unwrap();
+        for (from_node, to_node, to_socket) in [(picture, split, 0), (split, 0, socket)] {
+            let link = Link {
+                from_node,
+                from_socket: 0,
+                to_node,
+                to_socket,
+            };
+            graph.link(link).expect("the sockets agree");
+        }
+    }
+    let material = |name: &str| Material {
+        name: name.into(),
+        graph: Some(graph.clone()),
+        ..Default::default()
+    };
+    // Two of the same: one picture is enough for both.
+    let ids = ["One", "Two"].map(|name| doc.add_material(material(name)));
+    for id in ids {
+        cube_with(&mut doc, "Part", id);
+    }
+    let (scene, notes) = kreate_io::scene_from_document(&doc);
+    assert!(notes.is_empty(), "nothing is left behind: {notes:?}");
+    assert_eq!(scene.images.len(), 1);
+    assert_eq!((scene.images[0].width, scene.images[0].height), (4, 4));
+    let (back, _) = read(&write(&doc, true));
+    let (_, m) = back.materials().next().expect("the material arrived");
+    assert_eq!((m.metallic, m.roughness), (1.0, 1.0));
+    let image = m.metallic_roughness_image.and_then(|i| back.image(i));
+    let image = image.expect("the picture arrived");
+    let texel = kreate_io::image_import::rgba8_at(image, ColorSpace::Raw, 3, 0);
+    assert_eq!(texel, [255, 90, 200, 255]);
+}
+
+/// A pattern of the library is nodes no file has: it goes out as its colour,
+/// and whoever writes the file is told.
+#[test]
+fn what_only_nodes_can_draw_is_said_to_stay() {
+    let mut doc = Document::new();
+    let oak = kreate_scene::material_library::find("oak").expect("oak");
+    let id = doc.add_material(oak.material("Oak"));
+    cube_with(&mut doc, "Table", id);
+    let (scene, notes) = kreate_io::scene_from_document(&doc);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(format!("{:?}", notes[0]).contains("Oak: its nodes draw more"));
+    let colour = doc.material(id).unwrap().base_color;
+    assert_eq!(scene.materials[0].base_color[..3], colour.to_array());
+}
+
 #[test]
 fn a_float_image_goes_out_as_eight_bits_and_says_so() {
     // glTF's core has no float textures. The picture goes out clamped and

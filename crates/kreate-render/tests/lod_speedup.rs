@@ -61,6 +61,7 @@ fn measure(budget: Budget, distance: f64) -> Option<(f64, u32)> {
     let counts = cpu.counts;
     let uploaded = GpuMesh::upload(
         &gpu.device,
+        &gpu.queue,
         &viewport.layouts,
         &cpu,
         Vec4::new(0.45, 0.45, 0.47, 1.0),

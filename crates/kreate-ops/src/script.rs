@@ -14,9 +14,14 @@
 //! a parameter name an error naming the parameter rather than a call that runs
 //! with a default the user did not ask for.
 
+mod apart;
+
+pub(crate) use apart::check_call;
+pub use apart::{fits, object_called, objects_called, take_apart, Apart};
+
 use crate::history::History;
-use crate::operator::{Context, OpError, OpResult, OperatorRegistry};
-use kreate_reflect::{PropertyKind, PropertyMap, PropertyValue};
+use crate::operator::{Context, OpError, OpResult, OperatorInfo, OperatorRegistry};
+use kreate_reflect::{PropertyDesc, PropertyKind, PropertyMap, PropertyValue};
 use kreate_scene::Document;
 
 /// A parsed operator call: the id, as the registry spells it, and its
@@ -43,11 +48,44 @@ pub enum ScriptError {
     #[error("`{name}` wants {wanted}, not `{got}`")]
     WrongType {
         name: String,
-        wanted: &'static str,
+        wanted: String,
         got: String,
     },
     #[error("{0}")]
     Operator(String),
+}
+
+impl ScriptError {
+    /// There is no operator `id`: with the near ones, among them those of
+    /// `also`, which whoever runs the line answers itself.
+    pub(crate) fn unknown_operator<'a>(
+        registry: &'a OperatorRegistry,
+        id: &str,
+        also: impl Iterator<Item = &'a str>,
+    ) -> Self {
+        ScriptError::UnknownOperator {
+            id: id.to_string(),
+            near: did_you_mean(id, registry.iter().map(|i| i.id).chain(also))
+                + "; list_operators(search=\"...\") finds one by what it does",
+        }
+    }
+
+    fn unknown_parameter<'a>(
+        op: &str,
+        name: &str,
+        takes: impl Iterator<Item = &'a str> + Clone,
+    ) -> Self {
+        let near = did_you_mean(name, takes.clone());
+        let takes: Vec<&str> = takes.collect();
+        ScriptError::UnknownParameter {
+            op: op.to_string(),
+            name: name.to_string(),
+            near: match takes.is_empty() {
+                true => "; it takes none".to_string(),
+                false => format!("{near}; it takes {}", takes.join(", ")),
+            },
+        }
+    }
 }
 
 impl From<OpError> for ScriptError {
@@ -80,11 +118,7 @@ pub fn parse_call(registry: &OperatorRegistry, line: &str) -> Result<Call, Scrip
     }
     let info = registry
         .get(id)
-        .ok_or_else(|| ScriptError::UnknownOperator {
-            id: id.to_string(),
-            near: did_you_mean(id, registry.iter().map(|i| i.id))
-                + "; list_operators(search=\"...\") finds one by what it does",
-        })?;
+        .ok_or_else(|| ScriptError::unknown_operator(registry, id, std::iter::empty()))?;
     let args = &body[open + 1..body.len() - 1];
 
     let mut params = PropertyMap::new();
@@ -92,31 +126,38 @@ pub fn parse_call(registry: &OperatorRegistry, line: &str) -> Result<Call, Scrip
         let (name, raw) = arg
             .split_once('=')
             .ok_or_else(|| ScriptError::Syntax(format!("`{arg}` is not `name=value`")))?;
-        let name = name.trim();
-        let desc = info.schema.iter().find(|d| d.name == name).ok_or_else(|| {
-            ScriptError::UnknownParameter {
-                op: id.to_string(),
-                name: name.to_string(),
-                near: {
-                    let names: Vec<&str> = info
-                        .schema
-                        .iter()
-                        .filter(|d| !d.hidden)
-                        .map(|d| d.name)
-                        .collect();
-                    let close = did_you_mean(name, names.iter().copied());
-                    format!("{close}; it takes {}", names.join(", "))
-                },
-            }
-        })?;
-        let value = parse_value(raw.trim())?;
-        let value = with_units(value, desc.unit, desc.name)?;
-        let value = coerce(value, &desc.kind, desc.name)?;
-        params.set(desc.name, value);
+        let desc = parameter(info, name.trim())?;
+        params.set(desc.name, read_value(desc, desc.name, raw.trim())?);
     }
     Ok(Call {
         op_id: info.id,
         params,
+    })
+}
+
+fn parameter<'a>(info: &'a OperatorInfo, name: &str) -> Result<&'a PropertyDesc, ScriptError> {
+    info.schema.iter().find(|d| d.name == name).ok_or_else(|| {
+        let takes = info.schema.iter().filter(|d| !d.hidden).map(|d| d.name);
+        ScriptError::unknown_parameter(info.id, name, takes)
+    })
+}
+
+/// What `raw` is for the parameter it is given to, by the `name` the line has
+/// for it.
+fn read_value(desc: &PropertyDesc, name: &str, raw: &str) -> Result<PropertyValue, ScriptError> {
+    let value = parse_value(raw)
+        .and_then(|value| with_units(value, desc.unit, name))
+        .and_then(|value| coerce(value, &desc.kind, name));
+    value.map_err(|e| match e {
+        // As it was written, and no more of it than says which it is.
+        ScriptError::WrongType { name, wanted, .. } => {
+            let mut got: String = raw.chars().take(60).collect();
+            if got.len() < raw.len() {
+                got.push('…');
+            }
+            ScriptError::WrongType { name, wanted, got }
+        }
+        e => e,
     })
 }
 
@@ -141,23 +182,50 @@ pub fn did_you_mean<'a>(wanted: &str, candidates: impl Iterator<Item = &'a str>)
         }
         row[b.len()]
     }
+    // A letter left out is the commonest slip: `sqt` is sqrt before it is set.
+    fn left_out(short: &str, long: &str) -> bool {
+        let mut long = long.chars();
+        short.chars().all(|c| long.any(|l| l == c))
+    }
+    // The same words in another order: `object.add_modifier`, as another
+    // program has it, for `object.modifier_add`.
+    fn words(s: &str) -> Vec<&str> {
+        let mut words: Vec<&str> = s.split(['.', '_']).collect();
+        words.sort_unstable();
+        words
+    }
     let last = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
     let w = wanted.to_lowercase();
-    let mut scored: Vec<(usize, &str)> = candidates
+    let far = (w.len() / 3).max(2);
+    let mut scored: Vec<(usize, usize, &str)> = candidates
         .map(|c| {
             let lc = c.to_lowercase();
             let whole = distance(&w, &lc);
-            let tail = distance(&last(&w), &last(&lc));
-            let contains = lc.contains(&last(&w)) || last(&w).contains(&last(&lc));
-            let score = whole
-                .min(tail + 2)
-                .min(if contains { 1 } else { usize::MAX });
-            (score, c)
+            let (wanted, there) = (last(&w), last(&lc));
+            let tail = distance(&wanted, &there);
+            // Part of a longer name says which was meant; a short name in a
+            // long wrong one — "add" in "add_primitve" — says little.
+            let part = if there.contains(&wanted) && wanted.len() > 2 {
+                1
+            } else if wanted.contains(&there) {
+                1 + tail / 2
+            } else {
+                usize::MAX
+            };
+            let least = whole.min(tail + 2).min(part);
+            let score = match words(&w) == words(&lc) {
+                true => 0,
+                false => (2 * least).saturating_sub(left_out(&wanted, &there).into()),
+            };
+            (score, whole, c)
         })
-        .filter(|(d, _)| *d <= (w.len() / 3).max(2))
+        .filter(|(score, ..)| score.div_ceil(2) <= far)
         .collect();
     scored.sort();
-    let near: Vec<&str> = scored.iter().take(3).map(|(_, c)| *c).collect();
+    // Beside one that is nearly it, those that are far off only distract.
+    let nearest = scored.first().map_or(0, |(score, ..)| *score);
+    let near = scored.iter().filter(|(score, ..)| *score <= nearest + 2);
+    let near: Vec<&str> = near.take(3).map(|(.., c)| *c).collect();
     if near.is_empty() {
         String::new()
     } else {
@@ -166,68 +234,26 @@ pub fn did_you_mean<'a>(wanted: &str, candidates: impl Iterator<Item = &'a str>)
 }
 
 /// The comma-separated arguments, respecting parentheses, brackets and quotes.
-/// A line's `object="Name"` argument taken off, for the caller to select
-/// that object before the line runs: the line without it, and the name.
-///
-/// Every operator acts on the selection, so a script said `object.select`
-/// before nearly every line; this is that line folded into the one after
-/// it. Left alone when the operator has an `object` parameter of its own
-/// (a sketch on a face names the part that way), when it is not an operator
-/// line, or when it cannot be read — the ordinary parse says why then.
-pub fn take_object_target(registry: &OperatorRegistry, line: &str) -> (String, Option<String>) {
-    let line = crate::program::without_comment(line).trim();
-    let untouched = || (line.to_string(), None);
-    let body = line.strip_prefix(PREFIX).unwrap_or(line);
-    let (Some(open), true) = (body.find('('), body.ends_with(')')) else {
-        return untouched();
-    };
-    let id = body[..open].trim();
-    let Some(info) = registry.get(id) else {
-        return untouched();
-    };
-    if info.schema.iter().any(|d| d.name == "object") {
-        return untouched();
-    }
-    let args = &body[open + 1..body.len() - 1];
-    let Ok(parts) = split_args(args) else {
-        return untouched();
-    };
-    let mut name = None;
-    let mut kept: Vec<&str> = Vec::new();
-    for part in parts {
-        match part.split_once('=') {
-            Some((key, raw)) if key.trim() == "object" => match parse_value(raw.trim()) {
-                Ok(Raw::Text(text)) => name = Some(text),
-                _ => return untouched(),
-            },
-            _ => kept.push(part),
-        }
-    }
-    match name {
-        Some(name) => (format!("{PREFIX}{id}({})", kept.join(", ")), Some(name)),
-        None => untouched(),
-    }
-}
-
 fn split_args(args: &str) -> Result<Vec<&str>, ScriptError> {
     let mut out = Vec::new();
     let mut depth = 0i32;
-    let mut in_string = false;
+    // The quote the text being read ends with.
+    let mut in_string = None;
     let mut escaped = false;
     let mut start = 0;
     for (i, c) in args.char_indices() {
-        if in_string {
+        if in_string.is_some() {
             if escaped {
                 escaped = false;
             } else if c == '\\' {
                 escaped = true;
-            } else if c == '"' {
-                in_string = false;
+            } else if in_string == Some(c) {
+                in_string = None;
             }
             continue;
         }
         match c {
-            '"' => in_string = true,
+            '"' | '\'' => in_string = Some(c),
             '(' | '[' => depth += 1,
             ')' | ']' => depth -= 1,
             ',' if depth == 0 => {
@@ -237,7 +263,7 @@ fn split_args(args: &str) -> Result<Vec<&str>, ScriptError> {
             _ => {}
         }
     }
-    if in_string {
+    if in_string.is_some() {
         return Err(ScriptError::Syntax("unterminated string".into()));
     }
     if depth != 0 {
@@ -284,10 +310,11 @@ fn has_unit(text: &str) -> bool {
 /// take (`90deg` for a length, `20mm` for a count) is an error, not a guess.
 fn with_units(raw: Raw, unit: kreate_reflect::Unit, name: &str) -> Result<Raw, ScriptError> {
     use kreate_reflect::expr::{eval_in, Unit as Field};
-    let field = match unit {
-        kreate_reflect::Unit::Length => Some(Field::Length),
-        kreate_reflect::Unit::Angle => Some(Field::Angle),
-        _ => None,
+    let fields: &[Field] = match unit {
+        kreate_reflect::Unit::Length => &[Field::Length],
+        kreate_reflect::Unit::Angle => &[Field::Angle],
+        kreate_reflect::Unit::Measure => &[Field::Length, Field::Angle],
+        _ => &[],
     };
     let one = |text: &str| -> Result<f64, ScriptError> {
         let text = text.trim().trim_matches('"').trim();
@@ -295,22 +322,15 @@ fn with_units(raw: Raw, unit: kreate_reflect::Unit, name: &str) -> Result<Raw, S
             // A bare number keeps the script's meaning: metres, radians.
             return Ok(v);
         }
-        let Some(field) = field else {
-            return Err(ScriptError::WrongType {
-                name: name.to_string(),
-                wanted: "a plain number: this parameter has no unit",
-                got: text.to_string(),
-            });
-        };
-        eval_in(text, field, kreate_reflect::LengthUnit::Metres).map_err(|_| {
-            ScriptError::WrongType {
-                name: name.to_string(),
-                wanted: match field {
-                    Field::Angle => "an angle: radians, or a number with deg or rad",
-                    _ => "a length: metres, or a number with mm, cm, m, in or ft",
-                },
-                got: text.to_string(),
-            }
+        let read = |field| eval_in(text, field, kreate_reflect::LengthUnit::Metres).ok();
+        fields.iter().find_map(|f| read(*f)).ok_or_else(|| {
+            let wanted = match fields {
+                [Field::Angle] => "an angle: radians, or a number with deg or rad",
+                [Field::Length] => "a length: metres, or a number with mm, cm, m, in or ft",
+                [] => "a plain number: this parameter has no unit",
+                _ => "a length or an angle: metres, radians, or a number with its unit",
+            };
+            wrong(name, wanted)
         })
     };
     Ok(match raw {
@@ -319,9 +339,33 @@ fn with_units(raw: Raw, unit: kreate_reflect::Unit, name: &str) -> Result<Raw, S
         Raw::MeasuredList(parts) => {
             Raw::FloatList(parts.iter().map(|p| one(p)).collect::<Result<_, _>>()?)
         }
-        Raw::Text(t) if field.is_some() && has_unit(&t) => Raw::Float(one(&t)?),
+        Raw::Text(t) if !fields.is_empty() && has_unit(&t) => Raw::Float(one(&t)?),
         other => other,
     })
+}
+
+/// The inside of `raw`, when it is all in one pair of brackets.
+fn in_brackets(raw: &str) -> Option<&str> {
+    let inside = |open, close| raw.strip_prefix(open)?.strip_suffix(close);
+    inside('(', ')').or(inside('[', ']'))
+}
+
+/// The numbers of a bracket in a row, those of the brackets in it among them:
+/// `[(0, 0), (1, 0)]` is the same four as `[0, 0, 1, 0]`, and how points are
+/// written by anybody who writes them.
+fn in_a_row<'a>(inner: &'a str, level: usize, out: &mut Vec<&'a str>) -> Result<(), ScriptError> {
+    if level > 8 {
+        return Err(ScriptError::Syntax(
+            "brackets too deep in one another".into(),
+        ));
+    }
+    for item in split_args(inner)? {
+        match in_brackets(item) {
+            Some(inner) => in_a_row(inner, level + 1, out)?,
+            None => out.push(item),
+        }
+    }
+    Ok(())
 }
 
 fn parse_value(raw: &str) -> Result<Raw, ScriptError> {
@@ -330,59 +374,36 @@ fn parse_value(raw: &str) -> Result<Raw, ScriptError> {
         "False" | "false" => return Ok(Raw::Bool(false)),
         _ => {}
     }
-    if let Some(inner) = raw.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
-        let items: Vec<&str> = inner
-            .split(',')
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .collect();
+    if let Some(inner) = in_brackets(raw) {
+        let list = raw.starts_with('[');
+        let mut items = Vec::new();
+        in_a_row(inner, 0, &mut items)?;
         if items.iter().any(|p| has_unit(p)) {
-            return Ok(Raw::Measured(items.iter().map(|p| p.to_string()).collect()));
+            let items = items.iter().map(|p| p.to_string()).collect();
+            return Ok(match list {
+                true => Raw::MeasuredList(items),
+                false => Raw::Measured(items),
+            });
         }
-        let parts: Result<Vec<f64>, _> = inner
-            .split(',')
-            .map(|p| p.trim())
-            .filter(|p| !p.is_empty())
+        if list {
+            let whole: Option<Vec<i64>> = items.iter().map(|p| p.parse().ok()).collect();
+            if let Some(whole) = whole {
+                return Ok(Raw::List(whole));
+            }
+        }
+        let numbers = items
+            .iter()
             .map(|p| {
                 p.parse::<f64>()
                     .map_err(|_| ScriptError::Syntax(format!("`{p}` is not a number")))
             })
-            .collect();
-        return Ok(Raw::Tuple(parts?));
+            .collect::<Result<_, _>>()?;
+        return Ok(match list {
+            true => Raw::FloatList(numbers),
+            false => Raw::Tuple(numbers),
+        });
     }
-    if let Some(inner) = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
-        let items: Vec<&str> = inner
-            .split(',')
-            .map(|p| p.trim())
-            .filter(|p| !p.is_empty())
-            .collect();
-        if items.iter().any(|p| has_unit(p)) {
-            return Ok(Raw::MeasuredList(
-                items.iter().map(|p| p.to_string()).collect(),
-            ));
-        }
-        if items.iter().any(|p| p.parse::<i64>().is_err())
-            && items.iter().all(|p| p.parse::<f64>().is_ok())
-        {
-            return Ok(Raw::FloatList(
-                items
-                    .iter()
-                    .map(|p| p.parse::<f64>().unwrap_or(0.0))
-                    .collect(),
-            ));
-        }
-        let parts: Result<Vec<i64>, _> = inner
-            .split(',')
-            .map(|p| p.trim())
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                p.parse::<i64>()
-                    .map_err(|_| ScriptError::Syntax(format!("`{p}` is not an integer")))
-            })
-            .collect();
-        return Ok(Raw::List(parts?));
-    }
-    if raw.starts_with('"') {
+    if raw.starts_with(['"', '\'']) {
         return unquote(raw).map(Raw::Text);
     }
     if let Ok(i) = raw.parse::<i64>() {
@@ -397,11 +418,11 @@ fn parse_value(raw: &str) -> Result<Raw, ScriptError> {
     Err(ScriptError::Syntax(format!("`{raw}` is not a value")))
 }
 
-/// The inverse of `{:?}` on a string: double quotes, backslash escapes.
-pub(crate) fn unquote(raw: &str) -> Result<String, ScriptError> {
-    let inner = raw
-        .strip_prefix('"')
-        .and_then(|r| r.strip_suffix('"'))
+/// The inverse of `{:?}` on a string: quotes round it, backslash escapes.
+fn unquote(raw: &str) -> Result<String, ScriptError> {
+    let within = |quote| raw.strip_prefix(quote)?.strip_suffix(quote);
+    let inner = within('"')
+        .or(within('\''))
         .ok_or_else(|| ScriptError::Syntax(format!("`{raw}` is not a string")))?;
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
@@ -440,13 +461,80 @@ pub(crate) fn unquote(raw: &str) -> Result<String, ScriptError> {
     Ok(out)
 }
 
+/// That `name` takes something else. What it was given, [`read_value`] says.
+fn wrong(name: &str, wanted: impl Into<String>) -> ScriptError {
+    ScriptError::WrongType {
+        name: name.to_string(),
+        wanted: wanted.into(),
+        got: String::new(),
+    }
+}
+
+/// A colour written as a page or a picker has it, `#RRGGBB`: its red, green and
+/// blue from zero to one, as a colour parameter takes them.
+fn hex_color(text: &str) -> Option<[f64; 3]> {
+    let digits = text.trim().strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let part = |i: usize| u8::from_str_radix(&digits[i..i + 2], 16).ok();
+    let [r, g, b] = [part(0)?, part(2)?, part(4)?];
+    Some([r, g, b].map(|c| f64::from(c) / 255.0))
+}
+
+/// Which of `variants` a text names: by the name it has here, or by one that it
+/// has in other programs, or in speaking.
+fn chosen(variants: &[&str], said: &str) -> Option<u32> {
+    const ALSO: [(&str, &str); 36] = [
+        ("sphere", "uv_sphere"),
+        ("icosphere", "ico_sphere"),
+        ("box", "cube"),
+        ("subtract", "difference"),
+        ("intersection", "intersect"),
+        ("add", "union"),
+        ("new", "new_body"),
+        ("center", "centre"),
+        ("centre", "center"),
+        ("middle", "center"),
+        ("middle", "centre"),
+        ("vertex", "vert"),
+        ("vertices", "vert"),
+        ("edges", "edge"),
+        ("faces", "face"),
+        ("m", "metres"),
+        ("meters", "metres"),
+        ("cm", "centimetres"),
+        ("centimeters", "centimetres"),
+        ("mm", "millimetres"),
+        ("millimeters", "millimetres"),
+        ("in", "inches"),
+        ("ft", "feet"),
+        ("color", "base_color"),
+        ("albedo", "base_color"),
+        ("diffuse", "base_color"),
+        ("roughness", "metallic_roughness"),
+        ("metallic", "metallic_roughness"),
+        ("bump", "normal"),
+        ("emissive", "emission"),
+        ("directional", "sun"),
+        ("subsurf", "subdivide"),
+        ("subdivision", "subdivide"),
+        ("all", "select"),
+        ("none", "deselect"),
+        ("deselect", "none"),
+    ];
+    let at = |name: &str| variants.iter().position(|v| v.eq_ignore_ascii_case(name));
+    let here = || at(&said.trim().replace([' ', '-'], "_"));
+    let elsewhere = || {
+        let mut all = ALSO.iter().filter(|(a, _)| a.eq_ignore_ascii_case(said));
+        all.find_map(|(_, name)| at(name))
+    };
+    let index = at(said).or_else(here).or_else(elsewhere)?;
+    Some(index as u32)
+}
+
 /// What the schema says the value is for, and whether the text can be that.
 fn coerce(raw: Raw, kind: &PropertyKind, name: &str) -> Result<PropertyValue, ScriptError> {
-    let wrong = |wanted: &'static str, raw: &Raw| ScriptError::WrongType {
-        name: name.to_string(),
-        wanted,
-        got: format!("{raw:?}"),
-    };
     // A whole number written as one that need not be: what arithmetic and a
     // loop's counter come out as.
     let raw = match (kind, raw) {
@@ -455,6 +543,19 @@ fn coerce(raw: Raw, kind: &PropertyKind, name: &str) -> Result<PropertyValue, Sc
             if v.iter().all(|f| *f == f.trunc()) =>
         {
             Raw::List(v.into_iter().map(|f| f as i64).collect())
+        }
+        // A place in square brackets is as good as one in round ones.
+        (PropertyKind::Vec3 | PropertyKind::Color, Raw::List(v)) => {
+            Raw::Tuple(v.into_iter().map(|i| i as f64).collect())
+        }
+        (PropertyKind::Vec3 | PropertyKind::Color, Raw::FloatList(v)) => Raw::Tuple(v),
+        (_, raw) => raw,
+    };
+    let raw = match (kind, raw) {
+        // A solid colour with how solid it is after it, as other programs have
+        // them.
+        (PropertyKind::Color, Raw::Tuple(v)) if v.len() == 4 && v[3] == 1.0 => {
+            Raw::Tuple(v[..3].to_vec())
         }
         (_, raw) => raw,
     };
@@ -466,33 +567,25 @@ fn coerce(raw: Raw, kind: &PropertyKind, name: &str) -> Result<PropertyValue, Sc
         (PropertyKind::Int, Raw::Float(f)) if f == f.trunc() => PropertyValue::Int(f as i64),
         (PropertyKind::Float, Raw::Float(f)) => PropertyValue::Float(f),
         (PropertyKind::Float, Raw::Int(i)) => PropertyValue::Float(i as f64),
-        (PropertyKind::Enum { variants }, Raw::Int(i)) => {
-            if i < 0 || i as usize >= variants.len() {
-                return Err(ScriptError::WrongType {
-                    name: name.to_string(),
-                    wanted: "an index into the variants",
-                    got: i.to_string(),
-                });
-            }
+        (PropertyKind::Enum { variants }, Raw::Int(i))
+            if (0..variants.len() as i64).contains(&i) =>
+        {
             PropertyValue::Enum(i as u32)
         }
         // A variant by name, which is what a person types.
-        (PropertyKind::Enum { variants }, Raw::Text(t)) => {
-            let index =
-                variants
-                    .iter()
-                    .position(|v| *v == t)
-                    .ok_or_else(|| ScriptError::WrongType {
-                        name: name.to_string(),
-                        wanted: "one of the variants",
-                        got: t.clone(),
-                    })?;
-            PropertyValue::Enum(index as u32)
+        (PropertyKind::Enum { variants }, Raw::Text(t)) if chosen(variants, &t).is_some() => {
+            PropertyValue::Enum(chosen(variants, &t).unwrap_or(0))
         }
         (PropertyKind::Vec3 | PropertyKind::Color, Raw::Tuple(v)) if v.len() == 3 => {
             PropertyValue::Vec3([v[0], v[1], v[2]])
         }
+        (PropertyKind::Color, Raw::Text(t)) if hex_color(&t).is_some() => {
+            PropertyValue::Vec3(hex_color(&t).unwrap_or_default())
+        }
         (PropertyKind::Text, Raw::Text(t)) => PropertyValue::Text(t),
+        // An identity as the number it is: `uid=oak`, for what the line that
+        // made the oak was worth.
+        (PropertyKind::Text, Raw::Int(i)) => PropertyValue::Text(i.to_string()),
         // Below zero is a mistake to name: taken as zero, it would act on the
         // first element instead.
         (PropertyKind::Ints, Raw::List(v)) if v.iter().all(|i| u32::try_from(*i).is_ok()) => {
@@ -502,23 +595,48 @@ fn coerce(raw: Raw, kind: &PropertyKind, name: &str) -> Result<PropertyValue, Sc
         (PropertyKind::Floats, Raw::List(v)) => {
             PropertyValue::Floats(v.into_iter().map(|i| i as f64).collect())
         }
-        (kind, raw) => {
-            return Err(wrong(
-                match kind {
-                    PropertyKind::Bool => "True or False",
-                    PropertyKind::Int => "an integer",
-                    PropertyKind::Float => "a number",
-                    PropertyKind::Vec3 => "three numbers in parentheses",
-                    PropertyKind::Color => "three numbers in parentheses",
-                    PropertyKind::Text => "a quoted string",
-                    PropertyKind::Enum { .. } => "a variant index or name",
-                    PropertyKind::Ints => "a list of integers, none below zero",
-                    PropertyKind::Floats => "a list of numbers",
-                },
-                &raw,
-            ))
+        (kind, _) => {
+            let wanted = match kind {
+                PropertyKind::Bool => "True or False",
+                PropertyKind::Int => "an integer",
+                PropertyKind::Float => "a number",
+                PropertyKind::Vec3 => "three numbers in parentheses",
+                PropertyKind::Color => {
+                    "three numbers in parentheses, red, green and blue, or \"#RRGGBB\""
+                }
+                PropertyKind::Text => "a quoted string",
+                PropertyKind::Enum { variants } => {
+                    return Err(wrong(name, format!("one of {}", variants.join(", "))));
+                }
+                PropertyKind::Ints => "a list of integers, none below zero",
+                PropertyKind::Floats => "a list of numbers",
+            };
+            return Err(wrong(name, wanted));
         }
     })
+}
+
+/// What a line left out, as it was meant: what it did not mean to change, and
+/// for one that says where a thing goes, not at the cursor. What it is that
+/// stays as it was.
+fn fill_in(
+    info: &OperatorInfo,
+    ctx: &Context,
+    doc: &Document,
+    params: &mut PropertyMap,
+) -> Vec<&'static str> {
+    let says_where = ["location", "rotation", "origin", "axis"]
+        .iter()
+        .any(|name| params.get(name).is_some());
+    let at_cursor = info.schema.iter().find(|d| d.name == "at_cursor");
+    if let (true, Some(desc), None) = (says_where, at_cursor, params.get("at_cursor")) {
+        params.set(desc.name, PropertyValue::Bool(false));
+    }
+    let names = info.schema.iter().map(|d| d.name);
+    let mut left: Vec<&'static str> = names.filter(|n| params.get(n).is_none()).collect();
+    info.fill_from_current(ctx, doc, params);
+    left.retain(|n| params.get(n).is_some());
+    left
 }
 
 /// What happened to one line of a script.
@@ -554,19 +672,20 @@ impl History {
                 continue;
             }
             let result = parse_call(registry, trimmed).and_then(|mut call| {
-                // What the line left out is what it did not mean to change.
-                if let Some(info) = registry.get(call.op_id) {
-                    info.fill_from_current(ctx, doc, &mut call.params);
-                }
-                self.dispatch_in_session(
+                let info = registry.get(call.op_id);
+                let kept = info.map(|info| fill_in(info, ctx, doc, &mut call.params));
+                let done = self.dispatch_in_session(
                     registry,
                     doc,
                     sessions.as_deref_mut(),
                     ctx,
                     call.op_id,
                     &call.params,
-                )
-                .map_err(ScriptError::from)
+                )?;
+                if done == OpResult::Finished {
+                    self.left_as_it_was(kept.unwrap_or_default());
+                }
+                Ok(done)
             });
             out.push(LineOutcome {
                 line: index + 1,
@@ -604,6 +723,11 @@ mod tests {
     fn an_object_target_is_taken_off_a_line() {
         let mut registry = OperatorRegistry::new();
         crate::register_builtin(&mut registry);
+        let take_object_target = |r: &OperatorRegistry, line: &str| {
+            let apart = take_apart(r, line).unwrap();
+            let name = apart.objects.first().map(|n| n.display());
+            (apart.line, name)
+        };
         let (line, name) = take_object_target(
             &registry,
             "kreate.ops.object.set_transform(object=\"Cube\", location=(1, 2, 3))",
@@ -725,9 +849,9 @@ mod tests {
             call.params.get("name"),
             Some(&PropertyValue::Text("Bolt #1".into()))
         );
-        let (line, name) = take_object_target(&r, "object.set_transform(object=\"Cube\") # moved");
-        assert_eq!(name.as_deref(), Some("Cube"));
-        assert!(line.ends_with("set_transform()"), "{line}");
+        let apart = take_apart(&r, "object.set_transform(object=\"Cube\") # moved").unwrap();
+        assert_eq!(apart.objects[0].display(), "Cube");
+        assert!(apart.line.ends_with("set_transform()"), "{}", apart.line);
     }
 
     use super::*;
@@ -770,16 +894,48 @@ mod tests {
                     PropertyKind::Text => {
                         PropertyValue::Text("a \"quoted\" name\nwith a break".into())
                     }
-                    PropertyKind::Enum { .. } => PropertyValue::Enum(0),
+                    PropertyKind::Enum { variants } => {
+                        PropertyValue::Enum(variants.len() as u32 - 1)
+                    }
                     PropertyKind::Ints => PropertyValue::Ints(vec![0, 7, 42]),
                     PropertyKind::Floats => PropertyValue::Floats(vec![0.5, -1.0, 3.0, 1e-7]),
                 };
                 params.set(desc.name, value);
             }
-            let line = params.to_script_call(info.id);
-            let call = parse_call(&r, &line).unwrap_or_else(|e| panic!("{}: {e}\n{line}", info.id));
-            assert_eq!(call.op_id, info.id);
-            assert_eq!(call.params, params, "{}", info.id);
+            // By a choice's number, as older lines have it, and by its name.
+            for line in [params.to_script_call(info.id), info.script_call(&params)] {
+                let call =
+                    parse_call(&r, &line).unwrap_or_else(|e| panic!("{}: {e}\n{line}", info.id));
+                assert_eq!(call.op_id, info.id);
+                assert_eq!(call.params, params, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_is_written_with_its_choices_by_name_and_a_description_as_it_was() {
+        let r = registry();
+        let (mut history, mut doc) = (History::new(), Document::new());
+        let ctx = Context::default();
+        let line = r#"object.add_primitive(shape="cylinder", size=0.1)"#;
+        let call = parse_call(&r, line).expect("parses");
+        let done = history.dispatch(&r, &mut doc, &ctx, call.op_id, &call.params);
+        assert_eq!(done, Ok(OpResult::Finished));
+        let step = history.last().expect("a step");
+        for line in [step.to_script_call(), step.to_script_preview(80)] {
+            assert!(line.contains(r#"shape="cylinder""#), "{line}");
+        }
+        assert!(step.to_script_preview(80).contains("size=0.1,"));
+        // As the comment says it, not as its source is written.
+        for info in r.iter() {
+            for desc in info.schema {
+                let doc = desc.doc;
+                assert!(
+                    !doc.contains(r"\'") && !doc.contains("  "),
+                    "{}: {doc}",
+                    info.id
+                );
+            }
         }
     }
 

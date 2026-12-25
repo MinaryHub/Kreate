@@ -90,21 +90,47 @@ pub fn poll_reason(id: &str, ctx: &Context, doc: &Document) -> String {
                 "select the elements it acts on first".to_string()
             },
         ),
-        "pose" => (
-            "it works on an armature in pose mode".to_string(),
-            format!(
-                "select the armature with {select}, then kreate.ops.object.mode_set(mode=\"pose\")"
-            ),
+        "pose" | "armature" => {
+            let is_rig =
+                |o: &kreate_scene::document::Object| matches!(o.data, ObjectData::Armature(_));
+            let rig = doc.objects().map(|(_, o)| o).find(|o| is_rig(o));
+            let mode = if family == "pose" { "pose" } else { "edit" };
+            (
+                format!("it works on an armature, in {mode} mode"),
+                match rig {
+                    _ if active.is_some_and(is_rig) => {
+                        format!("kreate.ops.object.mode_set(mode=\"{mode}\")")
+                    }
+                    Some(rig) => format!("name it: object={:?}", rig.name),
+                    None => "make one with object.add_armature, or object.add_humanoid_rig for a \
+                             figure"
+                        .to_string(),
+                },
+            )
+        }
+        "sculpt" | "paint" => (
+            "it works on a mesh".to_string(),
+            "name one: object=\"...\"".to_string(),
         ),
-        "armature" => (
-            "it works on an armature in its edit mode".to_string(),
-            format!("select the armature with {select}, then {edit}"),
+        "anim" => (
+            "it works on what is animated".to_string(),
+            "name what has keyframes: object=\"...\"; anim.keyframe_insert(object=\"...\", \
+             frame=1) makes some"
+                .to_string(),
         ),
-        "sculpt" => (
-            "it works on a mesh in sculpt mode".to_string(),
-            format!(
-                "select a mesh with {select}, then kreate.ops.object.mode_set(mode=\"sculpt\")"
-            ),
+        "material" if !active_mesh => (
+            "it works on what a mesh is made of".to_string(),
+            "name one that has a surface: object=\"...\"".to_string(),
+        ),
+        "material" => (
+            "this object has no material yet".to_string(),
+            "material.new(object=\"...\", name=\"...\", color=\"#...\") makes one for it, and \
+             material.link(object=\"...\", uid=\"oak\") gives it one there is"
+                .to_string(),
+        ),
+        "light" | "camera" => (
+            format!("it works on a {family}"),
+            format!("name one: object=\"...\", or make one with object.add_{family}"),
         ),
         "object" if ctx.mode != Mode::RESTING => (
             "it works in object mode".to_string(),
@@ -162,6 +188,10 @@ pub trait Operator: 'static {
         None
     }
 
+    /// Whether [`Operator::current`] is there, for the listing to say that what
+    /// a line leaves out stays as it is instead of giving a default.
+    const KEEPS: bool = false;
+
     /// Performs the work. Reads only `params` and the document.
     fn execute(
         params: &Self::Params,
@@ -180,6 +210,8 @@ pub struct OperatorInfo {
     pub id: &'static str,
     pub label: &'static str,
     pub schema: &'static [PropertyDesc],
+    /// Whether what a script's line leaves out stays as it is in the document.
+    pub keeps: bool,
     defaults: fn() -> PropertyMap,
     poll: fn(&Context, &Document) -> bool,
     current: fn(&Context, &Document, &PropertyMap) -> Option<PropertyMap>,
@@ -192,6 +224,7 @@ impl OperatorInfo {
             id: O::id(),
             label: O::label(),
             schema: O::Params::schema(),
+            keeps: O::KEEPS,
             defaults: O::Params::defaults_map,
             poll: O::poll,
             current: |ctx, doc, given| O::current(ctx, doc, given).map(|p| p.to_map()),
@@ -210,6 +243,11 @@ impl OperatorInfo {
         (self.defaults)()
     }
 
+    /// The line that runs it with `params`, a choice by its name.
+    pub fn script_call(&self, params: &PropertyMap) -> String {
+        params.to_script_call_named(self.id, self.schema)
+    }
+
     pub fn poll(&self, ctx: &Context, doc: &Document) -> bool {
         (self.poll)(ctx, doc)
     }
@@ -221,6 +259,7 @@ impl OperatorInfo {
         let Some(current) = (self.current)(ctx, doc, given) else {
             return;
         };
+        debug_assert!(self.keeps, "{} is not marked `KEEPS`", self.id);
         for (name, value) in current.iter() {
             if given.get(name).is_none() {
                 given.set(name, value.clone());

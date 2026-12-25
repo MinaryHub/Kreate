@@ -49,6 +49,7 @@ impl Operator for SetFrameRange {
         "Frame Range"
     }
 
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -158,6 +159,7 @@ impl Operator for SetRenderSettings {
         "Render Settings"
     }
 
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,

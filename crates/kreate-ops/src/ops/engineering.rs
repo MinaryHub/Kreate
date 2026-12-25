@@ -48,12 +48,7 @@ impl Operator for SetEngineering {
         let id = if params.uid.is_empty() {
             d.selection.active
         } else {
-            params
-                .uid
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .and_then(|raw| d.object_by_uid(kreate_scene::Uid::from_raw(raw)))
+            Some(super::object_asked(d, &params.uid)?)
         };
         let Some((id, object)) = id.and_then(|id| Some((id, d.object(id)?))) else {
             return Err(OpError::Failed("no object to tag".into()));

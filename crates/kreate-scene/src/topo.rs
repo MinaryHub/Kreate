@@ -264,80 +264,181 @@ pub fn resolve_face_indices(refs: &[FaceRef], sigs: &[FaceSignature]) -> Vec<u32
     out
 }
 
-/// Updates any child sketch/datum attached to a face of `host` via
-/// [`crate::Object::host_face`] after `host`'s evaluated mesh changes (e.g. an
-/// upstream extrude depth or face tilt edit). Tracks both translation and
-/// normal-tilt rotation. Returns how many attachments moved.
-pub fn sync_face_attached_sketches(
-    doc: &mut crate::Document,
-    host: crate::ObjectId,
-    host_mesh: &MeshData,
-) -> usize {
-    let attached: Vec<(crate::ObjectId, FaceRef)> = doc
-        .objects()
-        .filter_map(|(id, o)| (o.parent == Some(host)).then_some((id, o.host_face?)))
-        .collect();
-    if attached.is_empty() {
-        return 0;
-    }
-    let sigs = face_signatures_from_mesh(host_mesh);
-    if sigs.is_empty() {
-        return 0;
-    }
-    let host_world = doc.world_transform(host);
-    let mut moved = 0usize;
-    for (child_id, face_ref) in attached {
-        let Some(resolved) = face_ref.resolve(&sigs) else {
-            continue;
-        };
-        let old_n = DVec3::from_array(face_ref.normal).normalize_or_zero();
-        let new_n = DVec3::from_array(resolved.normal).normalize_or_zero();
-        let old_c = DVec3::from_array(face_ref.center);
-        let new_c = DVec3::from_array(resolved.center);
+/// Where a face has gone.
+#[derive(Clone, Copy, Debug)]
+pub struct Under {
+    /// What of its plane is under the point asked for.
+    pub at: DVec3,
+    pub normal: DVec3,
+    pub area: f64,
+}
 
-        let tilted = old_n != DVec3::ZERO
-            && new_n != DVec3::ZERO
-            && old_n.dot(new_n).clamp(-1.0, 1.0) < 1.0 - 1e-10;
-        let rot_local = if tilted {
-            kreate_math::DQuat::from_rotation_arc(old_n, new_n)
-        } else {
-            kreate_math::DQuat::IDENTITY
-        };
-        // When planar-only (no tilt), shift strictly along the face normal so
-        // sketch X/Y coordinates stay intact; when the host face tilts, follow
-        // the full centroid displacement too.
-        let delta_local = if tilted {
-            new_c - old_c
-        } else {
-            new_n * (new_c - old_c).dot(new_n)
-        };
-        if !tilted && delta_local.length_squared() < 1e-18 {
+/// The face of `mesh` that is under `at`, along the way it was `facing`: the
+/// one that `at` lies on, or where that face has gone.
+///
+/// `any_part` is for a mesh that nothing says the making of. There the plane
+/// is held to as long as any of the mesh lies in it: what is under `at` itself
+/// may have been covered or cut away.
+pub fn face_under(mesh: &MeshData, at: DVec3, facing: DVec3, any_part: bool) -> Option<Under> {
+    /// Turned further from it than this, it is another face: 60°.
+    const ANOTHER: f64 = 0.5;
+    /// What a way along the face counts, against one off it: a face goes up
+    /// and down with what it is made by, and seldom to the side.
+    const ALONG: f64 = 3.0;
+    const OFF: f64 = 0.35;
+    const TURNED: f64 = 2.0;
+    let size = extent(mesh);
+    let point = |v: u32| mesh.positions()[v as usize].as_dvec3();
+    let mut best: Option<(f64, Under)> = None;
+    for f in 0..mesh.num_faces() {
+        let ring = mesh.face_verts(f);
+        if ring.len() < 3 {
             continue;
         }
-        let Some(child) = doc.object_mut(child_id) else {
+        let first = point(ring[0]);
+        let pairs = ring[1..].windows(2);
+        let square = pairs.map(|p| (point(p[0]) - first).cross(point(p[1]) - first));
+        let square: DVec3 = square.sum();
+        let normal = square.normalize_or_zero();
+        let straight = normal.dot(facing);
+        if straight < ANOTHER {
             continue;
+        }
+        // Where the way through `at` meets its plane.
+        let off = (first - at).dot(normal) / straight;
+        let found = Under {
+            at: at + facing * off,
+            normal,
+            area: square.length() * 0.5,
         };
-        // Convert host-local delta/rotation into child's transform space (accounting for parent_inverse).
-        let world_delta = host_world.transform_vector3(delta_local);
-        let child_parent_mat = host_world * child.parent_inverse;
-        let child_parent_inv = child_parent_mat.inverse();
-        let local_delta = child_parent_inv.transform_vector3(world_delta);
-        child.transform.translation += local_delta;
-        if tilted {
-            let (_, host_q, _) = host_world.to_scale_rotation_translation();
-            let (_, cp_q, _) = child_parent_mat.to_scale_rotation_translation();
-            let world_rot = host_q * rot_local * host_q.inverse();
-            let local_rot = (cp_q.inverse() * world_rot * cp_q).normalize();
-            child.transform.rotation = (local_rot * child.transform.rotation).normalize();
+        if any_part && still(size, at, facing, &found) {
+            return Some(found);
         }
-        if let Some(hf) = &mut child.host_face {
-            hf.center = resolved.center;
-            hf.normal = resolved.normal;
-            hf.area = resolved.area;
+        let least = off.abs() * OFF + (1.0 - straight) * size * TURNED;
+        if best.is_some_and(|(b, _)| b <= least) {
+            continue;
         }
-        moved += 1;
+        let along = beside(found.at, normal, ring.iter().map(|v| point(*v)));
+        let score = least + along * ALONG;
+        if best.is_none_or(|(b, _)| score < b) {
+            best = Some((score, found));
+        }
     }
-    moved
+    best.map(|(_, found)| found)
+}
+
+/// From one corner of the box round a mesh to the other.
+fn extent(mesh: &MeshData) -> f64 {
+    let bounds = mesh.bounds();
+    match bounds.is_empty() {
+        true => 0.0,
+        false => (bounds.max - bounds.min).as_dvec3().length(),
+    }
+}
+
+/// Whether a face found is where it was, to what single precision holds of a
+/// thing of this `size`.
+fn still(size: f64, at: DVec3, facing: DVec3, found: &Under) -> bool {
+    at.distance(found.at) <= size * 1e-6 && facing.dot(found.normal) > 1.0 - 1e-9
+}
+
+/// How far a point of a polygon's plane lies beside the polygon: nought in it.
+fn beside(p: DVec3, normal: DVec3, ring: impl Iterator<Item = DVec3> + Clone) -> f64 {
+    // Seen along the axis that it faces most.
+    let (u, v) = match normal.abs().max_position() {
+        0 => (1, 2),
+        1 => (2, 0),
+        _ => (0, 1),
+    };
+    let sides = ring.clone().zip(ring.cycle().skip(1));
+    let mut inside = false;
+    let mut nearest = f64::INFINITY;
+    for (a, b) in sides {
+        if (a[v] > p[v]) != (b[v] > p[v]) {
+            let crossed = a[u] + (p[v] - a[v]) / (b[v] - a[v]) * (b[u] - a[u]);
+            inside ^= p[u] < crossed;
+        }
+        let side = b - a;
+        let way = (p - a).dot(side) / side.length_squared().max(f64::MIN_POSITIVE);
+        nearest = nearest.min(p.distance(a + side * way.clamp(0.0, 1.0)));
+    }
+    match inside {
+        true => 0.0,
+        false => nearest,
+    }
+}
+
+/// A drawing on a face, in the space of what it hangs from: the point of the
+/// face's plane under its origin, the way the plane faces, and how far off the
+/// plane it stands itself.
+fn on_its_face(doc: &crate::Document, id: crate::ObjectId) -> Option<(DVec3, DVec3, f64)> {
+    let o = doc.object(id)?;
+    let face = o.host_face?;
+    let to_host = doc.world_transform(o.parent?).inverse();
+    let origin = to_host.transform_point3(doc.world_transform(id).translation);
+    let facing = DVec3::from_array(face.normal).normalize_or_zero();
+    if facing == DVec3::ZERO || !origin.is_finite() {
+        return None;
+    }
+    let off = (origin - DVec3::from_array(face.center)).dot(facing);
+    Some((origin - facing * off, facing, off))
+}
+
+/// What [`seat`] goes by: a drawing it has put in its place, asked for again
+/// with the same mesh, is there still.
+pub fn seat_of(doc: &crate::Document, id: crate::ObjectId) -> Option<[f64; 6]> {
+    let (at, facing, _) = on_its_face(doc, id)?;
+    Some([at.x, at.y, at.z, facing.x, facing.y, facing.z])
+}
+
+/// Puts a drawing that was made on a face of its parent, [`crate::Object`]'s
+/// `host_face`, back on that face, where `mesh` has it now. Whether it moved.
+///
+/// It goes off the face's old plane or with its turn, and never along it: what
+/// was drawn stays over the same spot of the part. See [`face_under`] for
+/// `any_part`.
+pub fn seat(
+    doc: &mut crate::Document,
+    id: crate::ObjectId,
+    mesh: &MeshData,
+    any_part: bool,
+) -> bool {
+    let Some((at, facing, off)) = on_its_face(doc, id) else {
+        return false;
+    };
+    let size = extent(mesh);
+    let found = face_under(mesh, at, facing, any_part);
+    let Some(found) = found.filter(|f| !still(size, at, facing, f)) else {
+        return false;
+    };
+    let host = doc.object(id).and_then(|o| o.parent);
+    let host = host.map(|h| doc.world_transform(h)).unwrap_or_default();
+    // A way in the host's space, as a plane's normal is one in the world.
+    let upright = host.matrix3.inverse().transpose();
+    let old = (upright * facing).normalize_or_zero();
+    let new = (upright * found.normal).normalize_or_zero();
+    let turned = old.dot(new) < 1.0 - 1e-9;
+    let (_, mut rotation, _) = doc.world_transform(id).to_scale_rotation_translation();
+    if turned {
+        rotation = kreate_math::DQuat::from_rotation_arc(old, new) * rotation;
+    }
+    let place = host.transform_point3(found.at + found.normal * off);
+    let above = doc.above(id);
+    let (_, frame, _) = above.to_scale_rotation_translation();
+    let Some(drawing) = doc.object_mut(id) else {
+        return false;
+    };
+    drawing.transform.translation = above.inverse().transform_point3(place);
+    if turned {
+        drawing.transform.rotation = (frame.inverse() * rotation).normalize();
+        drawing.keep_angles();
+    }
+    if let Some(face) = &mut drawing.host_face {
+        face.center = found.at.to_array();
+        face.normal = if turned { found.normal } else { facing }.to_array();
+        face.area = found.area;
+    }
+    true
 }
 
 #[cfg(test)]
@@ -413,12 +514,127 @@ mod tests {
             p.y *= 0.02;
             p.z = (p.z + 0.5) * 0.025;
         }
-        let moved = sync_face_attached_sketches(&mut doc, host, &mesh_25);
-        assert_eq!(moved, 1);
+        assert!(seat(&mut doc, sketch_id, &mesh_25, false));
+        assert!(!seat(&mut doc, sketch_id, &mesh_25, false), "there");
         let z = doc.world_transform(sketch_id).translation.z;
         assert!(
             (z - 0.025).abs() < 1e-5,
             "top-face sketch did not follow extrude height to 0.025: got {z}"
         );
+    }
+
+    /// A block 4 wide, 2 deep and `high`, its top going up by `rise` from one
+    /// end of X to the other.
+    fn block(high: f32, rise: f32) -> MeshData {
+        let mut mesh = kreate_mesh::primitives::cube(1.0);
+        for p in mesh.positions_mut() {
+            let up = if p.z > 0.0 {
+                high + rise * (p.x + 0.5)
+            } else {
+                0.0
+            };
+            *p = kreate_math::Vec3::new(p.x * 4.0, p.y * 2.0, up);
+        }
+        mesh
+    }
+
+    #[test]
+    fn a_point_beside_a_polygon_is_told_how_far() {
+        let ring = [
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+            [1.0, 3.0],
+            [0.0, 3.0],
+        ];
+        let ring = ring.map(|[x, y]| DVec3::new(x, y, 5.0));
+        for (x, y, far) in [
+            (0.5, 2.0, 0.0),
+            (1.5, 0.5, 0.0),
+            (1.5, 2.0, 0.5),
+            (3.0, 0.5, 1.0),
+            (-3.0, -4.0, 5.0),
+        ] {
+            let p = DVec3::new(x, y, 5.0);
+            let told = beside(p, DVec3::Z, ring.iter().copied());
+            assert!((told - far).abs() < 1e-12, "{p}: {told}");
+        }
+    }
+
+    /// Over the same spot of the part, on a host that is moved, turned and
+    /// sized, and as far off the face as it stood.
+    #[test]
+    fn a_drawing_goes_with_its_face_up_and_round() {
+        let mut doc = crate::Document::new();
+        let host = doc.add_mesh_object("Block", block(1.0, 0.0));
+        let place = &mut doc.object_mut(host).unwrap().transform;
+        place.translation = DVec3::new(3.0, -2.0, 7.0);
+        place.rotation = kreate_math::DQuat::from_rotation_z(0.6);
+        place.scale = DVec3::splat(2.0);
+        let turned = place.rotation;
+        let world = doc.world_transform(host);
+        let mut drawing = crate::Object::new("Drawing", crate::ObjectData::Empty);
+        // A tenth off the face, at x = 1 of it.
+        drawing.transform.translation = world.transform_point3(DVec3::new(1.0, 0.5, 1.1));
+        drawing.transform.rotation = turned;
+        drawing.host_face = Some(FaceRef {
+            feature_order: 0,
+            normal: [0.0, 0.0, 1.0],
+            center: [-1.0, 0.0, 1.0],
+            area: 0.0,
+            surface_kind: 0,
+        });
+        let id = doc.add_object(drawing);
+        doc.set_parent(id, Some(host)).unwrap();
+        let there = |doc: &crate::Document| {
+            let own = doc.world_transform(host).inverse() * doc.world_transform(id);
+            let way = own.transform_vector3(DVec3::Z).normalize();
+            (own.translation, way)
+        };
+        assert!(!seat(&mut doc, id, &block(1.0, 0.0), false), "it is there");
+        assert!(seat(&mut doc, id, &block(3.0, 0.0), false));
+        let (at, way) = there(&doc);
+        assert!(at.distance(DVec3::new(1.0, 0.5, 3.1)) < 1e-6, "{at}");
+        assert!(way.distance(DVec3::Z) < 1e-9, "{way}");
+        // Tilted: three quarters of the way up the slope.
+        assert!(seat(&mut doc, id, &block(3.0, 1.0), false));
+        let (at, way) = there(&doc);
+        let up = DVec3::new(-0.25, 0.0, 1.0).normalize();
+        assert!(way.distance(up) < 1e-6, "{way}");
+        let on = DVec3::new(1.0, 0.5, 3.75) + up * 0.1;
+        assert!(at.distance(on) < 1e-6, "{at} {on}");
+        // And back.
+        assert!(seat(&mut doc, id, &block(1.0, 0.0), false));
+        assert!(!seat(&mut doc, id, &block(1.0, 0.0), false));
+        let (_, way) = there(&doc);
+        assert!(way.distance(DVec3::Z) < 1e-6, "{way}");
+    }
+
+    /// What is under a drawing on a mesh of no making is held to while any of
+    /// the plane is left; a body's own steps say which face it was.
+    #[test]
+    fn a_covered_face_is_still_there() {
+        // The middle of a plate at 1, covered up to 2, and what is left of
+        // the plate beside it.
+        let corner = |x: f32, y: f32, z: f32| kreate_math::Vec3::new(x, y, z);
+        let points = vec![
+            corner(-0.5, -0.5, 2.0),
+            corner(0.5, -0.5, 2.0),
+            corner(0.5, 0.5, 2.0),
+            corner(-0.5, 0.5, 2.0),
+            corner(-2.0, -1.0, 1.0),
+            corner(-0.5, -1.0, 1.0),
+            corner(-0.5, 1.0, 1.0),
+            corner(-2.0, 1.0, 1.0),
+        ];
+        let mesh = MeshData::from_faces(points, &[vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
+        let at = DVec3::new(0.0, 0.0, 1.0);
+        let held = face_under(&mesh, at, DVec3::Z, true).unwrap();
+        assert!(held.at.distance(at) < 1e-9, "{held:?}");
+        let raised = face_under(&mesh, at, DVec3::Z, false).unwrap();
+        assert!((raised.at.z - 2.0).abs() < 1e-6, "{raised:?}");
+        assert!(face_under(&mesh, at, DVec3::NEG_Z, true).is_none());
+        assert!(face_under(&MeshData::empty(), at, DVec3::Z, false).is_none());
     }
 }

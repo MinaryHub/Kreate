@@ -71,7 +71,7 @@ fn a_strokes_undo_record_is_the_size_of_the_brush_and_not_of_the_texture() {
         }
     }
 
-    let cost = payload.bytes();
+    let cost = payload.bytes_beside(&doc);
     assert!(
         cost < 70_000,
         "one dab's record holds {cost} bytes, against {flat} for the image"
@@ -149,9 +149,9 @@ fn a_record_of_a_shared_tile_is_not_charged_twice() {
 
     // Nothing has been written, so the image and the record share the tile.
     assert!(
-        payload.bytes() < 1_000,
+        payload.bytes_beside(&doc) < 1_000,
         "a shared tile was charged {} bytes",
-        payload.bytes()
+        payload.bytes_beside(&doc)
     );
 
     // Writing makes the record's copy its own, and now it is charged.
@@ -162,9 +162,9 @@ fn a_record_of_a_shared_tile_is_not_charged_twice() {
         .bytes_mut()[0] = 1;
     let one_tile = (TILE * TILE) as usize * 4;
     assert!(
-        payload.bytes() >= one_tile,
+        payload.bytes_beside(&doc) >= one_tile,
         "an owned tile was charged {} bytes, not {one_tile}",
-        payload.bytes()
+        payload.bytes_beside(&doc)
     );
 }
 

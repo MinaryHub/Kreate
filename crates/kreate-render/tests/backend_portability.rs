@@ -33,12 +33,15 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 /// cluster path's `@builtin(instance_index)` as un-translatable to Metal, which
 /// was alarming and wrong.
 ///
-/// 2.0 is macOS 10.13, which is also wgpu's own floor, so requiring it costs
-/// nothing. Naming a floor is worth more than picking a high version: anything
-/// needing MSL 2.2 or 2.3 — `primitive_id`, barycentric coordinates — now fails
-/// here, and those are exactly the constructs the plan avoids because the
-/// wireframe and picking designs must not depend on them.
-const MSL_FLOOR: (u8, u8) = (2, 0);
+/// 2.1 is macOS 10.14: the lit view draws the depth before it shades, and only
+/// from there can two passes be told to put a vertex in the very same place
+/// (`invariant`). The application's own floor is macOS 11 — see
+/// `scripts/macos-app.sh` — so requiring it costs nothing. Naming a floor is
+/// worth more than picking a high version: anything needing MSL 2.2 or 2.3 —
+/// `primitive_id`, barycentric coordinates — now fails here, and those are
+/// exactly the constructs the plan avoids because the wireframe and picking
+/// designs must not depend on them.
+const MSL_FLOOR: (u8, u8) = (2, 1);
 
 /// Every shader the renderer ships, by the name its file has.
 ///
@@ -93,16 +96,33 @@ fn shaders() -> Vec<(&'static str, std::borrow::Cow<'static, str>)> {
             "pathtrace",
             kreate_render::pathtrace::shader_source().into(),
         ),
-        // Its walk through the scene's trees, which it is assembled with.
+        // Its walk through the scene's trees and its reading of the pictures,
+        // which it is assembled with.
         (
             "pathtrace_bvh",
+            kreate_render::pathtrace::shader_source().into(),
+        ),
+        (
+            "pathtrace_layers",
             kreate_render::pathtrace::shader_source().into(),
         ),
         (
             "pathtrace_resolve",
             kreate_render::pathtrace::resolve_source().into(),
         ),
+        (
+            "pathtrace_pack",
+            kreate_render::pathtrace::pack_source().into(),
+        ),
+        (
+            "pathtrace_meter",
+            kreate_render::pathtrace::meter_source().into(),
+        ),
         ("denoise", kreate_render::denoise::source().into()),
+        (
+            "picture_levels",
+            kreate_render::pictures::levels_source().into(),
+        ),
         (
             "contact_depth",
             include_str!("../src/shaders/contact_depth.wgsl").into(),
@@ -329,21 +349,33 @@ fn no_shader_needs_a_capability_beyond_the_webgpu_core() {
 
 /// Shaders used only where the device offers a feature beyond the core,
 /// tested by what that feature's backends need: see
-/// `the_ray_query_tracer_translates_to_spirv`.
-const BEYOND_THE_CORE: &[&str] = &["pathtrace_rq"];
+/// `the_tracer_with_what_a_device_may_have_translates_to_spirv`.
+const BEYOND_THE_CORE: &[&str] = &["pathtrace_numbered", "pathtrace_rq"];
 
-/// The path tracer as a device with ray queries runs it — Vulkan's, the one
-/// `wgpu` offers them on — and only there.
+/// The path tracer as a device with ray queries runs it, or one whose shaders
+/// take textures by number, or both — and only there.
 #[test]
-fn the_ray_query_tracer_translates_to_spirv() {
-    let source = kreate_render::pathtrace::shader_source_hardware();
-    let module = naga::front::wgsl::parse_str(&source)
-        .unwrap_or_else(|e| panic!("pathtrace_rq: {}", e.emit_to_string(&source)));
-    let info = Validator::new(ValidationFlags::all(), Capabilities::RAY_QUERY)
-        .validate(&module)
-        .unwrap_or_else(|e| panic!("pathtrace_rq does not validate: {e:?}"));
-    spv::write_vec(&module, &info, &spv::Options::default(), None)
-        .unwrap_or_else(|e| panic!("pathtrace_rq does not translate to SPIR-V: {e:?}"));
+fn the_tracer_with_what_a_device_may_have_translates_to_spirv() {
+    let by_number = Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+        | Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING;
+    for (ray_queries, pictures_by_number, needs) in [
+        (true, false, Capabilities::RAY_QUERY),
+        (false, true, by_number),
+        (true, true, Capabilities::RAY_QUERY | by_number),
+    ] {
+        let means = kreate_render::pathtrace::Means {
+            ray_queries,
+            pictures_by_number,
+        };
+        let source = kreate_render::pathtrace::shader_source_on(means);
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{means:?}: {}", e.emit_to_string(&source)));
+        let info = Validator::new(ValidationFlags::all(), needs)
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{means:?} does not validate: {e:?}"));
+        spv::write_vec(&module, &info, &spv::Options::default(), None)
+            .unwrap_or_else(|e| panic!("{means:?} does not translate to SPIR-V: {e:?}"));
+    }
 }
 
 #[test]

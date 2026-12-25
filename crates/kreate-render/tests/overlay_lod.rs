@@ -124,7 +124,13 @@ fn render(scene: &Scene) -> Option<Vec<[u8; 4]>> {
     viewport.lod_budget = scene.budget;
 
     let cpu = RenderMeshCpu::extract(&scene.mesh);
-    let uploaded = GpuMesh::upload(&gpu.device, &viewport.layouts, &cpu, DARK_SURFACE);
+    let uploaded = GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &cpu,
+        DARK_SURFACE,
+    );
 
     let mut draws = vec![Draw::new(&uploaded, DAffine3::IDENTITY)
         .selected(scene.selected)

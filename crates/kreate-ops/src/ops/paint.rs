@@ -1009,8 +1009,8 @@ pub struct SetWeightsParams {
     /// Which vertices, by index. Empty: those inside `from`..`to` when a box
     /// is given, else the selected ones.
     pub vertices: Vec<u32>,
-    /// A box in the mesh's own coordinates, low corner and high: every vertex
-    /// inside. Unused while the two corners are the same.
+    /// A box in the world, low corner and high: every vertex inside, as the
+    /// mesh stands at rest. Unused while the two corners are the same.
     #[param(unit = "length")]
     pub from: [f64; 3],
     #[param(unit = "length")]
@@ -1081,11 +1081,12 @@ impl Operator for SetWeights {
         } else if params.from != params.to {
             let lo = glam::DVec3::from_array(params.from).min(glam::DVec3::from_array(params.to));
             let hi = glam::DVec3::from_array(params.from).max(glam::DVec3::from_array(params.to));
+            let world = doc.document().world_transform(object);
             m.positions()
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| {
-                    let p = p.as_dvec3();
+                    let p = world.transform_point3(p.as_dvec3());
                     p.cmpge(lo).all() && p.cmple(hi).all()
                 })
                 .map(|(i, _)| i)
@@ -1097,7 +1098,26 @@ impl Operator for SetWeights {
                 .collect()
         };
         if chosen.is_empty() {
-            return Err(OpError::Failed("no vertices chosen".into()));
+            let boxed = params.vertices.is_empty() && params.from != params.to;
+            return Err(OpError::Failed(match boxed {
+                true => {
+                    let world = doc.document().world_transform(object);
+                    let all = m.positions().iter();
+                    let all = all.map(|p| world.transform_point3(p.as_dvec3()));
+                    let (lo, hi) = all.fold((glam::DVec3::MAX, glam::DVec3::MIN), |(lo, hi), p| {
+                        (lo.min(p), hi.max(p))
+                    });
+                    let said = |v: glam::DVec3| {
+                        let [x, y, z] = v.to_array().map(|c| (c * 1000.0).round() / 1000.0 + 0.0);
+                        format!("({x}, {y}, {z})")
+                    };
+                    let (lo, hi) = (said(lo), said(hi));
+                    format!(
+                        "no vertex lies in that box: the mesh is from {lo} to {hi}, in the world"
+                    )
+                }
+                false => "no vertices chosen: give vertices, or a box with from and to".into(),
+            }));
         }
         let weight = params.weight.clamp(0.0, 1.0) as f32;
         let mut mine = weights(doc.document(), mesh, group);
@@ -1406,7 +1426,7 @@ mod tests {
 
     #[test]
     fn weights_are_set_by_number_by_box_and_alone() {
-        let (mut d, _, mesh) = strip_doc();
+        let (mut d, id, mesh) = strip_doc();
         let n = d.mesh(mesh).expect("mesh").num_verts() as usize;
         run::<SetWeights>(
             &mut d,
@@ -1444,6 +1464,30 @@ mod tests {
                 assert_eq!((upper[v], lower[v]), (1.0, 0.0), "vertex {v} at {y}");
             }
         }
+        // A box is the scene's, wherever the mesh stands in it.
+        if let Some(o) = d.object_mut(id) {
+            o.transform.translation.y = 20.0;
+        }
+        let boxed = SetWeightsParams {
+            group: "Tip".into(),
+            from: [-10.0, 20.01, -10.0],
+            to: [10.0, 30.0, 10.0],
+            ..Default::default()
+        };
+        run::<SetWeights>(&mut d, &boxed);
+        for (v, y) in ys.iter().enumerate() {
+            let tip = if *y > 0.01 { 1.0 } else { 0.0 };
+            assert_eq!(weights(&d, mesh, "Tip")[v], tip, "vertex {v} at {y}");
+        }
+        let missed = SetWeightsParams {
+            from: [-10.0, 0.0, -10.0],
+            to: [10.0, 1.0, 10.0],
+            ..boxed
+        };
+        let mut edit = DocMut::new(&mut d);
+        let said = SetWeights::execute(&missed, &mut edit, &Context::default());
+        let said = said.expect_err("nothing there").to_string();
+        assert!(said.contains("the mesh is from"), "{said}");
         // Subtracting half.
         run::<SetWeights>(
             &mut d,

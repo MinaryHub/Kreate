@@ -19,6 +19,8 @@ pub mod edges_sketch;
 pub mod engineering;
 pub mod feature;
 pub mod geo;
+pub mod keys_set;
+pub mod look_at;
 pub mod marker;
 pub mod mech;
 pub mod mesh;
@@ -29,6 +31,7 @@ pub mod origin;
 pub mod paint;
 pub mod physics;
 pub mod pose;
+pub mod pose_copy;
 pub mod render;
 pub mod robot;
 pub mod sculpt;
@@ -37,20 +40,90 @@ pub mod sketch;
 pub mod sketch_draw;
 pub mod sketch_face;
 pub mod sketch_trim;
+pub mod sun;
 pub mod text;
 pub mod texture;
 pub mod uv;
+pub mod walls;
+
+/// The object that `what` names: by its uid in decimal, as the outliner and
+/// the history write it, or by its name, as a script does.
+pub(crate) fn object_asked(
+    doc: &kreate_scene::Document,
+    what: &str,
+) -> Result<kreate_scene::ObjectId, crate::operator::OpError> {
+    let what = what.trim();
+    let by_uid = || doc.object_by_uid(kreate_scene::Uid::from_raw(what.parse().ok()?));
+    let named = || doc.objects().find(|(_, o)| o.name == what);
+    by_uid()
+        .or_else(|| named().map(|(id, _)| id))
+        .ok_or_else(|| nobody("object", what, doc.objects().map(|(_, o)| o.name.as_str())))
+}
+
+/// The image that `what` names, in the same two ways.
+pub(crate) fn image_asked(
+    doc: &kreate_scene::Document,
+    what: &str,
+) -> Result<kreate_scene::document::ImageId, crate::operator::OpError> {
+    let what = what.trim();
+    let by_uid = || doc.image_by_uid(kreate_scene::Uid::from_raw(what.parse().ok()?));
+    let named = || doc.images().find(|(_, i)| i.name == what);
+    by_uid()
+        .or_else(|| named().map(|(id, _)| id))
+        .ok_or_else(|| nobody("image", what, doc.images().map(|(_, i)| i.name.as_str())))
+}
+
+/// The bone that `name` names, whichever way its letters are written.
+pub(crate) fn bone_asked(
+    armature: &kreate_scene::armature::Armature,
+    name: &str,
+) -> Result<usize, crate::operator::OpError> {
+    let name = name.trim();
+    let bones = || armature.bones.iter().map(|b| b.name.as_str());
+    let mut alike = bones().enumerate();
+    let mut alike = alike.by_ref().filter(|(_, b)| b.eq_ignore_ascii_case(name));
+    match (armature.bone_index(name), alike.next(), alike.next()) {
+        (Some(it), ..) | (_, Some((it, _)), None) => Ok(it),
+        _ => {
+            let near = crate::script::did_you_mean(name, bones());
+            let mut there: Vec<&str> = bones().take(60).collect();
+            if armature.bones.len() > there.len() {
+                there.push("...");
+            }
+            Err(crate::operator::OpError::Failed(format!(
+                "no bone called {name:?}{near}; the bones are {}",
+                there.join(", ")
+            )))
+        }
+    }
+}
+
+fn nobody<'a>(
+    kind: &str,
+    what: &str,
+    there: impl Iterator<Item = &'a str>,
+) -> crate::operator::OpError {
+    let near = crate::script::did_you_mean(what, there);
+    crate::operator::OpError::Failed(format!(
+        "no {kind} called {what:?}{near} (a name, or a uid)"
+    ))
+}
 
 /// Registers every built-in operator.
 pub fn register_builtin(registry: &mut crate::operator::OperatorRegistry) {
     anim::register(registry);
     arch::register(registry);
+    pose_copy::register(registry);
+    sun::register(registry);
+    walls::register(registry);
     armature::register(registry);
     bake::register(registry);
     collection::register(registry);
     driver::register(registry);
     engineering::register(registry);
     geo::register(registry);
+    keys_set::register(registry);
+    look_at::register(registry);
     marker::register(registry);
     mech::register(registry);
     mesh::register(registry);

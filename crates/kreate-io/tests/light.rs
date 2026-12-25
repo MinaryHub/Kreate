@@ -299,6 +299,7 @@ fn the_switches_a_lighting_artist_reaches_for_survive() {
     let mut rim = Light::of_kind("Rim", LightKind::PANEL);
     rim.cast_shadow = false;
     rim.affect_diffuse = false;
+    rim.visible_to_camera = false;
     rim.max_bounces = 2;
     let id = doc.add_light(rim);
     doc.add_object(Object::new("Rim", ObjectData::Light(id)));
@@ -308,6 +309,7 @@ fn the_switches_a_lighting_artist_reaches_for_survive() {
     assert!(!light.cast_shadow);
     assert!(!light.affect_diffuse);
     assert!(light.affect_specular);
+    assert!(!light.visible_to_camera);
     assert_eq!(light.max_bounces, 2);
 }
 

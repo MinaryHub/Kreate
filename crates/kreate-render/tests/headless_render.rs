@@ -126,6 +126,7 @@ fn render_scene_flags(
             let cpu = RenderMeshCpu::extract(mesh);
             let gpu_mesh = GpuMesh::upload(
                 &gpu.device,
+                &gpu.queue,
                 &viewport.layouts,
                 &cpu,
                 Vec4::new(0.75, 0.72, 0.68, 1.0),

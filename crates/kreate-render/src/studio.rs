@@ -755,25 +755,6 @@ pub fn pins_key_light(pins: &[StudioPin], yaw_rad: f32) -> Option<(Vec3, [f32; 3
     Some((from, kelvin_to_rgb(best.kelvin), lux))
 }
 
-/// Content fingerprint for caching pinned studio HDRIs on the GPU.
-pub fn pins_fingerprint(base: Option<Preset>, pins: &[StudioPin], yaw_rad: f32) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    base.map(|p| p.name()).hash(&mut h);
-    yaw_rad.to_bits().hash(&mut h);
-    pins.len().hash(&mut h);
-    for p in pins {
-        p.u.to_bits().hash(&mut h);
-        p.v.to_bits().hash(&mut h);
-        p.width.to_bits().hash(&mut h);
-        p.height.to_bits().hash(&mut h);
-        p.intensity.to_bits().hash(&mut h);
-        p.kelvin.to_bits().hash(&mut h);
-        p.falloff.to_bits().hash(&mut h);
-    }
-    h.finish()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,8 +877,5 @@ mod tests {
         );
         let key = pins_key_light(&[pin], 0.0).expect("key light from pin");
         assert!(key.2 > 1.0);
-        let h1 = pins_fingerprint(Some(Preset::Studio), &[pin], 0.0);
-        let h2 = pins_fingerprint(Some(Preset::Studio), &[pin], 0.5);
-        assert_ne!(h1, h2);
     }
 }

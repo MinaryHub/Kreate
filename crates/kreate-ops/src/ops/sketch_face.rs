@@ -1,7 +1,7 @@
 //! Where a sketch on a face goes: the plane of a flat face of a part, its
-//! axes square to the face's longest edge, and the outline of the face — and
-//! of any hole in it — to draw against, as Fusion projects a face's edges
-//! into a sketch made on it.
+//! axes square to the face's longest edge and turned the way the world's are,
+//! and the outline of the face — and of any hole in it — to draw against, as
+//! Fusion projects a face's edges into a sketch made on it.
 //!
 //! "The face" is what a person means by it, not one polygon: a flat top
 //! that a boolean or an import left as many triangles is all of those
@@ -124,8 +124,10 @@ pub fn face_frame(
             "face {face} is part of a curved surface: a sketch goes on a flat face (put the 3D cursor on a curved one and sketch on the cursor's plane)"
         ));
     }
-    // Its rim: the edges of the patch no other face of it shares, chained.
-    let mut next: std::collections::HashMap<u32, u32> = Default::default();
+    // Its rim: the edges of the patch no other face of it shares, chained. In
+    // the mesh's own order: from a map that has none, the drawing came out
+    // another way round each time, and again when it was redone.
+    let mut next: std::collections::BTreeMap<u32, u32> = Default::default();
     for f in (0..mesh.num_faces()).filter(|f| patch[*f as usize]) {
         let r = mesh.face_verts(f);
         for i in 0..r.len() {
@@ -165,16 +167,27 @@ pub fn face_frame(
             .sum::<f64>()
     };
     loops.sort_by(|a, b| length(b).total_cmp(&length(a)));
-    // X along the outline's longest edge, laid in the plane.
+    // Square to the outline's longest edge, laid in the plane, and of the four
+    // ways that leaves, X the one nearest to where a plain work plane has it:
+    // on a floor the world's X, on a wall level, with Y up. A round outline
+    // has no edge to go by.
     let outer = &loops[0];
-    let (mut x, mut longest) = (DVec3::ZERO, 0.0);
+    let (mut longest, mut around) = (DVec3::ZERO, 0.0);
     for i in 0..outer.len() {
         let d = world[outer[(i + 1) % outer.len()] as usize] - world[outer[i] as usize];
         let d = d - normal * d.dot(normal);
-        if d.length() > longest {
-            longest = d.length();
-            x = d / longest;
+        around += d.length();
+        if d.length() > longest.length() {
+            longest = d;
         }
+    }
+    let plain = level(normal);
+    let mut x = plain;
+    if longest.length() * 11.0 > around {
+        let along = longest.normalize_or(plain);
+        let across = normal.cross(along);
+        let nearer = |a: DVec3, b: DVec3| if b.dot(plain) > a.dot(plain) { b } else { a };
+        x = [-along, across, -across].into_iter().fold(along, nearer);
     }
     let y = normal.cross(x);
     let rotation = DQuat::from_mat3(&DMat3::from_cols(x, y, normal)).normalize();
@@ -187,13 +200,19 @@ pub fn face_frame(
         let d = p - origin;
         DVec2::new(d.dot(x), d.dot(y))
     };
+    // Each from its lower left on, so that a rectangle's sides come in the
+    // order they have when one is drawn: bottom, right, top, left.
+    let flat = |l: &Vec<u32>| {
+        let mut l: Vec<DVec2> = l.iter().map(|v| to_plane(world[*v as usize])).collect();
+        let low = |i: &usize| l[*i].x + l[*i].y;
+        let first = (0..l.len()).min_by(|a, b| low(a).total_cmp(&low(b)));
+        l.rotate_left(first.unwrap_or(0));
+        l
+    };
     Ok(FaceFrame {
         origin,
         rotation,
-        loops: loops
-            .iter()
-            .map(|l| l.iter().map(|v| to_plane(world[*v as usize])).collect())
-            .collect(),
+        loops: loops.iter().map(flat).collect(),
     })
 }
 
@@ -211,16 +230,20 @@ pub fn facet_normal(mesh: &MeshData, to_world: DAffine3, face: u32) -> DVec3 {
     n.normalize_or(DVec3::Z)
 }
 
-/// The plane touching a surface at `at`, facing `normal`: its X level where
-/// the normal allows, as a work plane on a wall reads.
+/// The X of a plane facing `normal`: level where the normal allows, as a work
+/// plane on a wall reads, and the world's own on a floor.
+fn level(normal: DVec3) -> DVec3 {
+    let x = DVec3::Z.cross(normal);
+    match x.length() < 1e-6 {
+        true => DVec3::X,
+        false => x.normalize(),
+    }
+}
+
+/// The plane touching a surface at `at`, facing `normal`.
 pub fn tangent_frame(at: DVec3, normal: DVec3) -> FaceFrame {
     let n = normal.normalize_or(DVec3::Z);
-    let x = DVec3::Z.cross(n);
-    let x = if x.length() < 1e-6 {
-        DVec3::X
-    } else {
-        x.normalize()
-    };
+    let x = level(n);
     FaceFrame {
         origin: at,
         rotation: DQuat::from_mat3(&DMat3::from_cols(x, n.cross(x), n)).normalize(),
@@ -304,6 +327,49 @@ mod tests {
             |(lo, hi), p| (lo.min(*p), hi.max(*p)),
         );
         assert!(((hi - lo) - DVec2::splat(2.0)).length() < 1e-9, "{lo} {hi}");
+    }
+
+    /// The same way round every time, and the way a person takes for it: on a
+    /// top the world's X, on a wall level with Y up, on a part that is turned
+    /// along its edge, on a round top the world's again.
+    #[test]
+    fn a_faces_axes_go_the_way_the_worlds_do() {
+        let mut plate = kreate_mesh::primitives::cube(1.0);
+        for p in plate.positions_mut() {
+            *p *= Vec3::new(4.0, 2.0, 1.0);
+        }
+        let round = kreate_mesh::primitives::cylinder(1.0, 1.0, 48);
+        let turn = DQuat::from_rotation_z(0.5);
+        let still = DAffine3::IDENTITY;
+        let turned = DAffine3::from_quat(turn);
+        let (x, y, z) = (DVec3::X, DVec3::Y, DVec3::Z);
+        for (mesh, place, at, axes) in [
+            (&plate, still, z * 0.5, [x, y]),
+            (&plate, still, z * -0.5, [x, -y]),
+            (&plate, still, y * -1.0, [x, z]),
+            (&plate, still, y, [-x, z]),
+            (&plate, still, x * 2.0, [y, z]),
+            (&plate, still, x * -2.0, [-y, z]),
+            (&plate, turned, z * 0.5, [turn * x, turn * y]),
+            (&round, still, z * 0.5, [x, y]),
+            (&round, turned, z * 0.5, [x, y]),
+        ] {
+            // The rim is chained through a map: once is no proof.
+            for _ in 0..8 {
+                let face = face_at(mesh, place, at).expect("a face");
+                let frame = face_frame(mesh, place, face, Some(at)).unwrap();
+                let [u, v] = [x, y].map(|a| frame.rotation * a);
+                let off = u.distance(axes[0]).max(v.distance(axes[1]));
+                assert!(off < 1e-6, "{at}: {u} {v}");
+            }
+        }
+        // A side each, in the order a drawn rectangle has them.
+        let top = face_at(&plate, still, z * 0.5).unwrap();
+        let frame = face_frame(&plate, still, top, Some(z * 0.5)).unwrap();
+        let corners = [(-2.0, -1.0), (2.0, -1.0), (2.0, 1.0), (-2.0, 1.0)];
+        for (p, (x, y)) in frame.loops[0].iter().zip(corners) {
+            assert!(p.distance(DVec2::new(x, y)) < 1e-6, "{:?}", frame.loops);
+        }
     }
 
     /// A plate with a hole through it: the top is its outline and the

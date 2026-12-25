@@ -8,7 +8,7 @@ use winit::window::CursorGrabMode;
 
 impl App {
     pub(super) fn begin_walk(&mut self) {
-        if self.walk.is_some() || self.gesture.is_some() || self.render_job.is_some() {
+        if self.walk.is_some() || self.gesture.is_some() {
             return;
         }
         self.cancel_all_drags();

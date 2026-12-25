@@ -112,10 +112,15 @@ pub const FUNCTIONS: &[(&str, usize)] = &[
 
 /// Parses `text`.
 pub fn parse(text: &str) -> Result<Expr, ExprError> {
+    parse_with(text, None)
+}
+
+fn parse_with(text: &str, metres: Option<f64>) -> Result<Expr, ExprError> {
     let mut p = Parser {
         bytes: text.as_bytes(),
         at: 0,
         depth: 0,
+        metres,
     };
     p.skip_space();
     if p.at >= p.bytes.len() {
@@ -135,6 +140,38 @@ pub fn parse(text: &str) -> Result<Expr, ExprError> {
 /// variable called `e` is the author's, and should win.
 pub fn evaluate(text: &str, name: &dyn Fn(&str) -> Option<f64>) -> Result<f64, ExprError> {
     parse(text)?.evaluate(name)
+}
+
+/// As [`evaluate`], where a plain number is a length in a unit of `metres`, or
+/// an angle in degrees, and one may be written with a unit of its own:
+/// `80mm + 2 * wall`, `1.5rad`.
+///
+/// Nothing that could be read before reads otherwise: a name after a number
+/// was a mistake.
+pub fn evaluate_in(
+    text: &str,
+    metres: f64,
+    name: &dyn Fn(&str) -> Option<f64>,
+) -> Result<f64, ExprError> {
+    parse_with(text, Some(metres))?.evaluate(name)
+}
+
+/// What a number with this unit after it is multiplied by, where a plain one
+/// is in a unit of `metres`, or in degrees.
+fn unit_factor(unit: &str, metres: f64) -> Option<f64> {
+    let length = match unit {
+        "mm" => 0.001,
+        "cm" => 0.01,
+        "m" => 1.0,
+        "km" => 1000.0,
+        "in" => 0.0254,
+        "ft" => 0.3048,
+        "deg" | "\u{b0}" => return Some(1.0),
+        "rad" => return Some(180.0 / std::f64::consts::PI),
+        _ => return None,
+    };
+    // The decimal it is, and not one that ends in ...98: 25.4 mm an inch.
+    format!("{:.14e}", length / metres).parse().ok()
 }
 
 impl Expr {
@@ -255,6 +292,8 @@ struct Parser<'a> {
     bytes: &'a [u8],
     at: usize,
     depth: usize,
+    /// The metres in a plain number, where one may say its own unit.
+    metres: Option<f64>,
 }
 
 impl Parser<'_> {
@@ -441,11 +480,30 @@ impl Parser<'_> {
                 }
             }
         }
-        std::str::from_utf8(&self.bytes[start..self.at])
+        let number = std::str::from_utf8(&self.bytes[start..self.at])
             .ok()
-            .and_then(|t| t.parse().ok())
-            .map(Expr::Number)
-            .ok_or(ExprError::Syntax { at: start })
+            .and_then(|t| t.parse::<f64>().ok())
+            .ok_or(ExprError::Syntax { at: start })?;
+        Ok(Expr::Number(number * self.unit().unwrap_or(1.0)))
+    }
+
+    /// The unit written after a number, if units are read and there is one.
+    fn unit(&mut self) -> Option<f64> {
+        let metres = self.metres?;
+        let before = self.at;
+        self.skip_space();
+        let from = self.at;
+        // A letter, or a byte of the degree sign.
+        let of_it = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || !b.is_ascii();
+        while self.bytes.get(self.at).is_some_and(of_it) {
+            self.at += 1;
+        }
+        let unit = std::str::from_utf8(&self.bytes[from..self.at]).ok();
+        let factor = unit.and_then(|unit| unit_factor(unit, metres));
+        if factor.is_none() {
+            self.at = before;
+        }
+        factor
     }
 }
 
@@ -495,6 +553,31 @@ mod tests {
         assert_eq!(eval("frame > 10"), Ok(1.0));
         assert_eq!(eval("(frame <= 10) * 5"), Ok(0.0));
         assert!((eval("degrees(radians(30))").unwrap() - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_number_may_say_its_unit() {
+        let width = |n: &str| (n == "width" || n == "m").then_some(40.0);
+        let mm = |text: &str| evaluate_in(text, 0.001, &width);
+        assert_eq!(mm("80mm"), Ok(80.0));
+        assert_eq!(mm("8 cm"), Ok(80.0));
+        assert_eq!(mm("1in"), Ok(25.4));
+        assert_eq!(mm("0.5ft"), Ok(152.4));
+        assert_eq!(mm("1.2m - 20"), Ok(1180.0));
+        assert_eq!(mm("width / 2 + 3mm"), Ok(23.0));
+        assert_eq!(mm("1e-3km"), Ok(1000.0));
+        assert_eq!(evaluate_in("80mm", 0.01, &width), Ok(8.0));
+        assert_eq!(evaluate_in("1in", 0.0254, &width), Ok(1.0));
+        assert_eq!(mm("45deg"), Ok(45.0));
+        assert_eq!(mm("45\u{b0} + 1"), Ok(46.0));
+        assert_eq!(mm("sin(radians(90deg))"), Ok(1.0));
+        assert!((mm("1rad").unwrap() - 57.295_779_513_082_32).abs() < 1e-12);
+        // A name is a name wherever it stands by itself.
+        assert_eq!(mm("2 * m"), Ok(80.0));
+        assert_eq!(mm("80 mum"), Err(ExprError::Syntax { at: 3 }));
+        assert_eq!(mm("80mm 2"), Err(ExprError::Syntax { at: 5 }));
+        // Only where they are asked for: a driver is in metres and radians.
+        assert_eq!(eval("80mm"), Err(ExprError::Syntax { at: 2 }));
     }
 
     #[test]

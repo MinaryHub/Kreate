@@ -30,7 +30,7 @@ fn pt_inverse_dir(dir: vec3<f32>) -> vec3<f32> {
     return 1.0 / select(dir, vec3<f32>(1e-12), abs(dir) < vec3<f32>(1e-12));
 }
 
-fn pt_trace(origin: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool, skip: vec2<u32>) -> PtHit {
+fn pt_trace(origin: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool, meets: u32, skip: vec2<u32>) -> PtHit {
     var best = PtHit(-1.0, 0u, 0.0, 0.0, 0u);
     var nearest = limit;
     let near = select(1e-4, -1e-5, skip.x != PT_NONE);
@@ -75,6 +75,9 @@ fn pt_trace(origin: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool, skip: vec2
         for (var k = 0u; k < node.count; k++) {
             let inst = pt_order[node.first + k];
             let placing = pt_instances[inst];
+            if ((placing.marks & meets) == 0u) {
+                continue;
+            }
             let o = pt_point_through(placing.local, origin);
             let d = pt_vector_through(placing.local, dir);
             let inv_d = pt_inverse_dir(d);
@@ -138,7 +141,7 @@ fn pt_trace(origin: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool, skip: vec2
                         continue;
                     }
                     let t = f * dot(e2, q);
-                    if (t <= near || t >= nearest || !pt_admit(index, u, v, any)) {
+                    if (t <= near || t >= nearest || !pt_admit(inst, index, u, v, dir, any)) {
                         continue;
                     }
                     nearest = t;

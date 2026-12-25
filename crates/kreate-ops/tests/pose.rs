@@ -278,17 +278,13 @@ fn shift_click_adds_and_a_second_takes_away() {
     );
     let pose = &doc.object(rig).unwrap().pose;
     assert!(pose.is_selected("Upper") && !pose.is_selected("Lower"));
-    assert!(
-        !run(
-            &registry,
-            &mut history,
-            &mut doc,
-            &ctx,
-            "pose.select_pick",
-            &[("bone", text("Tail"))]
-        ),
-        "a bone that is not there"
-    );
+    // A bone that is not there is told, with those that are.
+    let mut tail = PropertyMap::new();
+    tail.set("bone", text("Tail"));
+    let told = history
+        .dispatch(&registry, &mut doc, &ctx, "pose.select_pick", &tail)
+        .expect_err("a bone that is not there");
+    assert!(told.to_string().contains("Upper, Lower"), "{told}");
 }
 
 #[test]

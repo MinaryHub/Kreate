@@ -54,27 +54,9 @@ pub fn parse_dae_file(path: &Path) -> Result<ImportScene, DaeError> {
     let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     parse_dae(&String::from_utf8_lossy(&text), &|name: &str| {
         let name = name.strip_prefix("file://").unwrap_or(name);
-        let name = percent_decode(name);
+        let name = crate::scene_file::percent_decode(name);
         crate::scene_file::read_beside(&base, &name)
     })
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A document; `file` reads a picture it names.
@@ -122,12 +104,16 @@ pub fn parse_dae(
         file,
         materials: HashMap::new(),
         images: HashMap::new(),
+        unpacked: HashMap::new(),
         meshes: HashMap::new(),
         by_sid: HashMap::new(),
         by_id: HashMap::new(),
         elements: HashMap::new(),
         pending: Vec::new(),
     };
+    if let Some(library) = root.child("library_images") {
+        reader.look_at(library);
+    }
     let scene_url = root
         .child("scene")
         .and_then(|s| s.child("instance_visual_scene"))
@@ -146,6 +132,7 @@ pub fn parse_dae(
     if let Some(library) = root.child("library_animations") {
         reader.animations(library);
     }
+    reader.scene.cut_out_cards();
     Ok(reader.scene)
 }
 
@@ -158,6 +145,8 @@ struct Reader<'a> {
     file: &'a dyn Fn(&str) -> Option<Vec<u8>>,
     materials: HashMap<String, Option<usize>>,
     images: HashMap<String, Option<usize>>,
+    /// The pictures of the document's library, until a material has them.
+    unpacked: HashMap<String, Option<ImportImage>>,
     /// Meshes made, by geometry and the materials bound to it.
     meshes: HashMap<MeshKey, Option<usize>>,
     /// Nodes made, by their scoped id (`sid`, what a skin names its joints
@@ -169,7 +158,34 @@ struct Reader<'a> {
     pending: Vec<(usize, &'a Element)>,
 }
 
+/// The file an `image` names.
+fn picture_of(image: &Element) -> Option<String> {
+    let from = image.child("init_from")?;
+    let named = from.child("ref").map_or(&from.text, |r| &r.text);
+    Some(named.trim().to_string())
+}
+
+/// What a picture is called: its file's name, without what comes after the
+/// dot.
+fn stem_of(path: &str) -> String {
+    let stem = Path::new(path).file_stem();
+    stem.map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 impl<'a> Reader<'a> {
+    /// Reads every picture of the document's library, unpacking them at once.
+    fn look_at(&mut self, library: &Element) {
+        let mut paths: Vec<String> = library.all("image").filter_map(picture_of).collect();
+        paths.sort();
+        paths.dedup();
+        let packed = paths
+            .iter()
+            .map(|path| (stem_of(path), (self.file)(path).unwrap_or_default()));
+        let unpacked = crate::image_import::unpack_all(packed.collect());
+        self.unpacked = paths.into_iter().zip(unpacked).collect();
+    }
+
     fn say(&mut self, what: &str) {
         let note = LossyNote::Unsupported {
             what: what.to_string(),
@@ -1003,29 +1019,19 @@ impl<'a> Reader<'a> {
             }
         }
         let image = self.find(&image_id)?;
-        let path = image.child("init_from").map(|i| {
-            i.child("ref")
-                .map_or(i.text.trim(), |r| r.text.trim())
-                .to_string()
-        })?;
+        let path = picture_of(image)?;
         if let Some(known) = self.images.get(&path) {
             return *known;
         }
-        let read = (self.file)(&path)
-            .and_then(|bytes| image::load_from_memory(&bytes).ok())
-            .map(|decoded| {
-                let rgba = decoded.to_rgba8();
-                self.scene.images.push(ImportImage {
-                    name: Path::new(&path)
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    width: rgba.width(),
-                    height: rgba.height(),
-                    pixels: rgba.into_raw(),
-                });
-                self.scene.images.len() - 1
-            });
+        let unpacked = self.unpacked.remove(&path);
+        let read = unpacked.unwrap_or_else(|| {
+            let bytes = (self.file)(&path)?;
+            crate::image_import::unpack(&stem_of(&path), &bytes)
+        });
+        let read = read.map(|image| {
+            self.scene.images.push(image);
+            self.scene.images.len() - 1
+        });
         if read.is_none() {
             self.say(&format!("the picture `{path}` was not found or not read"));
         }
@@ -1195,6 +1201,27 @@ mod tests {
             [0.0, 0.0, 1.0, 1.0]
         );
         assert_eq!(scene.images[0].width, 2);
+    }
+
+    #[test]
+    fn a_tree_on_a_card_is_cut_out_and_a_stray_opacity_is_not() {
+        let read = |last: [u8; 4]| {
+            let mut png = Vec::new();
+            image::RgbaImage::from_raw(2, 1, [[10, 20, 30, 255], last].concat())
+                .unwrap()
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let scene = parse_dae(DOC, &|_| Some(png.clone())).unwrap();
+            let red = scene.materials.iter().find(|m| m.name == "Red");
+            red.unwrap().alpha_clip
+        };
+        assert_eq!(read([0, 0, 0, 0]), Some(0.5));
+        assert_eq!(read([0, 0, 0, 255]), None);
+        assert_eq!(
+            read([0, 0, 0, 128]),
+            None,
+            "half there all over is not a shape"
+        );
     }
 
     const RIG: &str = r##"<?xml version="1.0"?>

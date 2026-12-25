@@ -50,6 +50,8 @@ fn every_field_of_an_object_is_saved() {
         parent_inverse: DAffine3::from_translation(DVec3::new(0.0, 3.0, 0.0)),
         parent_bone: Some("Hand".into()),
         transform: turned(),
+        // Once round and a half: its rotation is that of a half.
+        euler: DVec3::new(0.0, 0.0, 3.0 * std::f64::consts::PI),
         data: ObjectData::Mesh(mesh),
         visible: false,
         selectable: false,
@@ -59,15 +61,20 @@ fn every_field_of_an_object_is_saved() {
         },
         material_overrides: std::iter::once(Some(material)).collect(),
         uid: Uid::NONE,
-        modifiers: vec![kreate_scene::modifier::ModifierInstance {
-            kind: kreate_scene::modifier::ModifierKind::Subdivide(
-                kreate_mesh::modifiers::SubdivideParams {
-                    levels: 2,
-                    smooth: false,
-                },
+        modifiers: vec![
+            kreate_scene::modifier::ModifierInstance {
+                kind: kreate_scene::modifier::ModifierKind::Subdivide(
+                    kreate_mesh::modifiers::SubdivideParams {
+                        levels: 2,
+                        smooth: false,
+                    },
+                ),
+                enabled: false,
+            },
+            kreate_scene::modifier::ModifierInstance::new(
+                kreate_scene::modifier::ModifierKind::Openings,
             ),
-            enabled: false,
-        }],
+        ],
         geometry_nodes: Some(kreate_scene::geonodes::GeoGraph::passthrough()),
         sketch: vec![kreate_scene::sketch::Constraint::Horizontal { a: 0, b: 1 }],
         sketch_lines: vec![[0, 1]],
@@ -202,6 +209,7 @@ fn every_field_of_an_object_is_saved() {
             offset: 0.25,
             follow: false,
             cyclic: true,
+            front: curve::Front::NegX,
         }),
         mate: Some(Mate {
             target: other,
@@ -247,6 +255,7 @@ fn every_field_of_an_object_is_saved() {
     // The arena hands ids out in order and the file keeps the order, so the
     // two documents' ids agree and the whole of it can be compared.
     assert_eq!(after, &before);
+    assert_eq!(after.angles().z, 3.0 * std::f64::consts::PI);
 }
 
 #[test]
@@ -255,6 +264,8 @@ fn every_design_setting_is_saved() {
     let uid = Uid::from_raw(5);
     doc.design = design::DesignSettings {
         length_unit: design::LengthUnit::ALL[1],
+        // Another than the one it is shown in: the same is not worth saying.
+        parameter_unit: Some(design::LengthUnit::ALL[2]),
         measurements: vec![design::Measurement {
             points: vec![DVec3::X, DVec3::Y],
         }],
@@ -352,6 +363,87 @@ fn every_material_setting_is_saved() {
     assert_eq!(
         format!("{after:#?}"),
         format!("{:#?}", doc.material(id).expect("added"))
+    );
+}
+
+#[test]
+fn every_setting_of_a_camera_a_light_and_a_sky_is_saved() {
+    let mut doc = Document::new();
+    let plain = Camera::default();
+    let camera = doc.add_camera(Camera {
+        name: "Every".into(),
+        linkage: Linkage::Local,
+        uid: Uid::NONE,
+        projection: kreate_scene::Projection::Orthographic,
+        focal_length_mm: 85.0,
+        sensor_width_mm: 24.0,
+        sensor_height_mm: 18.0,
+        sensor_fit: kreate_scene::camera::SensorFit::Vertical,
+        ortho_scale: 3.0,
+        clip_near: 0.25,
+        clip_far: 500.0,
+        auto_exposure: !plain.auto_exposure,
+        meter_picture: !plain.meter_picture,
+        f_stop: Some(1.5),
+        focus_distance: 2.5,
+        shutter: 0.25,
+        iso: 400.0,
+        exposure_compensation: -1.5,
+        shift_x: 0.125,
+        shift_y: -0.25,
+    });
+    let action = doc.add_action(kreate_scene::animation::Action::for_kind(
+        "Dim",
+        kreate_scene::DatablockKind::Light,
+    ));
+    let plain = kreate_scene::Light::default();
+    let light = doc.add_light(kreate_scene::Light {
+        name: "Every".into(),
+        linkage: Linkage::Local,
+        uid: Uid::NONE,
+        kind: kreate_scene::LightKind::Area {
+            shape: kreate_scene::AreaShape::Ellipse {
+                width: 1.5,
+                height: 0.5,
+            },
+            spread: 1.25,
+        },
+        color: SceneRgb::new(0.5, 0.25, 0.125),
+        intensity: 1234.0,
+        exposure: -0.5,
+        cast_shadow: !plain.cast_shadow,
+        affect_diffuse: !plain.affect_diffuse,
+        affect_specular: !plain.affect_specular,
+        visible_to_camera: !plain.visible_to_camera,
+        max_bounces: 3,
+        action: Some(action),
+        profile: Some(kreate_scene::light::LightProfile {
+            name: "lamp.ies".into(),
+            samples: vec![1.0, 0.5, 0.0],
+        }),
+    });
+    let world = doc.add_world(kreate_scene::World {
+        name: "Every".into(),
+        linkage: Linkage::Local,
+        uid: Uid::NONE,
+        background: kreate_scene::Background::Flat(SceneRgb::new(0.5, 0.25, 0.75)),
+        strength: 5000.0,
+        rotation: 1.5,
+    });
+    doc.set_active_world(Some(world));
+    let back = round_trip(&doc);
+    let same = |after: String, before: String| assert_eq!(after, before);
+    same(
+        format!("{:#?}", back.cameras().next().expect("a camera").1),
+        format!("{:#?}", doc.camera(camera).expect("added")),
+    );
+    same(
+        format!("{:#?}", back.lights().next().expect("a light").1),
+        format!("{:#?}", doc.light(light).expect("added")),
+    );
+    same(
+        format!("{:#?}", back.worlds().next().expect("a sky").1),
+        format!("{:#?}", doc.world(world).expect("added")),
     );
 }
 

@@ -79,6 +79,7 @@ fn a_cold_start_is_worth_measuring() {
     let mesh = kreate_mesh::primitives::cube(2.0);
     let uploaded = GpuMesh::upload(
         &gpu.device,
+        &gpu.queue,
         &viewport.layouts,
         &RenderMeshCpu::extract(&mesh),
         Vec4::new(0.45, 0.45, 0.47, 1.0),
@@ -176,6 +177,7 @@ fn warming_up_moves_the_first_use_cost_off_the_first_real_frame() {
         let mesh = kreate_mesh::primitives::cube(2.0);
         let uploaded = GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &RenderMeshCpu::extract(&mesh),
             Vec4::new(0.45, 0.45, 0.47, 1.0),

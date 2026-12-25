@@ -335,6 +335,8 @@ impl Deformer {
 pub struct Deform {
     /// The mesh written into, told when it is.
     stamp: crate::viewport::Stamp,
+    /// Where that mesh is, which stays its own while this can write there.
+    _place: std::sync::Arc<crate::mesh_store::Place>,
     live: wgpu::BindGroup,
     topology: wgpu::BindGroup,
     uniform: wgpu::Buffer,
@@ -383,8 +385,12 @@ impl Deform {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        encoder.copy_buffer_to_buffer(mesh.positions(), 0, &rest_positions, 0, positions_bytes);
-        encoder.copy_buffer_to_buffer(mesh.normals(), 0, &rest_normals, 0, normals_bytes);
+        for (live, rest, bytes) in [
+            (mesh.positions(), &rest_positions, positions_bytes),
+            (mesh.normals(), &rest_normals, normals_bytes),
+        ] {
+            encoder.copy_buffer_to_buffer(live.buffer(), live.offset(), rest, 0, bytes);
+        }
 
         // COPY_DST, unlike the topology tables: the proportional radius is a
         // live control during a drag, so this is the one buffer here that gets
@@ -406,8 +412,8 @@ impl Deform {
             entries: &[
                 bind_entry(0, &rest_positions),
                 bind_entry(1, &rest_normals),
-                bind_entry(2, mesh.positions()),
-                bind_entry(3, mesh.normals()),
+                mesh.positions().entry(2),
+                mesh.normals().entry(3),
                 bind_entry(4, &weights_buffer),
                 bind_entry(5, &uniform),
             ],
@@ -416,6 +422,7 @@ impl Deform {
 
         Some(Self {
             stamp: mesh.stamp.clone(),
+            _place: mesh.arrays.place.clone(),
             live,
             topology,
             uniform,

@@ -3,7 +3,8 @@
 //! and `kreate-mcp` built — so it is run by hand:
 //! `cargo test -p kreate --test ollama_live -- --ignored --nocapture`.
 
-use std::sync::{mpsc, Arc, Mutex};
+use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 
 #[test]
 #[ignore]
@@ -21,22 +22,23 @@ fn a_local_model_looks_at_the_scene_through_the_tools() {
         .parent()
         .unwrap()
         .join("kreate-mcp");
-    let (tx, rx) = mpsc::channel();
+    let prompt = std::env::var("KREATE_OLLAMA_PROMPT").unwrap_or_else(|_| {
+        "Call get_scene, then tell me in one sentence how many objects the scene has.".into()
+    });
+    let events = RefCell::new(Vec::new());
     kreate::ollama::turn(
-        model,
+        kreate::ollama::Asking {
+            model,
+            think: false,
+            system: "You are inside Kreate, a 3D modelling application.".into(),
+            connector,
+        },
         Arc::new(Mutex::new(Vec::new())),
-        std::env::var("KREATE_OLLAMA_PROMPT").unwrap_or_else(|_| {
-            "Call get_scene, then tell me in one sentence how many objects the scene has.".into()
-        }),
-        Vec::new(),
-        false,
-        connector,
-        "You are inside Kreate, a 3D modelling application.",
+        kreate::attach::Said::new(prompt, &[]),
         Arc::default(),
-        tx,
-        Arc::new(|| {}),
+        &|event| events.borrow_mut().push(event),
     );
-    let events: Vec<_> = rx.try_iter().collect();
+    let events = events.into_inner();
     let mut said = String::new();
     for e in &events {
         match e {

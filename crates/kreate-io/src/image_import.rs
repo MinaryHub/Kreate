@@ -32,8 +32,11 @@
 //! every additional decoder is parsing surface for a file somebody was handed,
 //! and this crate's whole job is reading files from elsewhere.
 
+use crate::ir::{ImportImage, ImportMaterial};
 use half::f16;
 use kreate_scene::image::{ColorSpace, Image, PixelFormat, Source, Tile, TILE};
+use rayon::prelude::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -73,18 +76,17 @@ pub fn load_image(bytes: &[u8], name: &str, space: ColorSpace) -> Result<Image, 
     );
 
     if float {
-        let source = decoded.to_rgba32f();
+        let source = decoded.into_rgba32f();
         let (width, height) = source.dimensions();
         let mut out = declare(name, width, height, PixelFormat::Rgba16F)?;
         // Half rather than full float: an environment is sampled, not computed
         // with, and half covers the range a camera can see many times over at
         // half the memory. Sixteen megabytes for a 2K environment instead of
         // thirty-two.
+        let rows = Rows::of(source.as_raw(), width, 4);
         fill(&mut out, width, height, |x, y, into| {
-            let p = source.get_pixel(x, y).0;
-            for (c, channel) in p.iter().enumerate() {
-                let bits = f16::from_f32(*channel).to_bits().to_le_bytes();
-                into[c * 2..c * 2 + 2].copy_from_slice(&bits);
+            for (to, v) in into.as_chunks_mut::<2>().0.iter_mut().zip(rows.from(x, y)) {
+                *to = f16::from_f32(*v).to_bits().to_le_bytes();
             }
         });
         // Not `space`. A float file's numbers are already what a shader should
@@ -93,14 +95,53 @@ pub fn load_image(bytes: &[u8], name: &str, space: ColorSpace) -> Result<Image, 
         return Ok(out);
     }
 
-    let source = decoded.to_rgba8();
-    let (width, height) = source.dimensions();
+    let (width, height) = (decoded.width(), decoded.height());
     let mut out = declare(name, width, height, PixelFormat::Rgba8)?;
-    fill(&mut out, width, height, |x, y, into| {
-        into.copy_from_slice(&source.get_pixel(x, y).0);
-    });
+    match &decoded {
+        // What most textures are, spread out as it is put into the tiles and
+        // not in a copy of its own before.
+        image::DynamicImage::ImageRgb8(source) => {
+            let rows = Rows::of(source.as_raw(), width, 3);
+            fill(&mut out, width, height, |x, y, into| {
+                let from = rows.from(x, y).as_chunks::<3>().0;
+                for (to, [r, g, b]) in into.as_chunks_mut::<4>().0.iter_mut().zip(from) {
+                    *to = [*r, *g, *b, 255];
+                }
+            });
+        }
+        _ => {
+            let source = decoded.into_rgba8();
+            let rows = Rows::of(source.as_raw(), width, 4);
+            fill(&mut out, width, height, |x, y, into| {
+                into.copy_from_slice(&rows.from(x, y)[..into.len()]);
+            });
+        }
+    }
     out.color_space = space;
     Ok(out)
+}
+
+/// Pixels row after row, of so many numbers each.
+struct Rows<'a, T> {
+    all: &'a [T],
+    /// How many numbers a row has, and a pixel.
+    row: usize,
+    pixel: usize,
+}
+
+impl<'a, T> Rows<'a, T> {
+    fn of(all: &'a [T], width: u32, pixel: usize) -> Self {
+        let row = width as usize * pixel;
+        Self { all, row, pixel }
+    }
+
+    /// Row `y` from pixel `x` on: less of it where the pixels end before.
+    fn from(&self, x: u32, y: u32) -> &'a [T] {
+        let start = y as usize * self.row;
+        let end = (start + self.row).min(self.all.len());
+        let from = (start + x as usize * self.pixel).min(end);
+        &self.all[from..end]
+    }
 }
 
 /// The same, remembering where it came from.
@@ -118,6 +159,232 @@ pub fn load_image_file(path: &std::path::Path, space: ColorSpace) -> Result<Imag
     Ok(image)
 }
 
+/// A picture that a model came with, as the importers take it: called `name`,
+/// and known by its bytes whatever its file is called. `None` where it cannot
+/// be read.
+pub(crate) fn unpack(name: &str, bytes: &[u8]) -> Option<ImportImage> {
+    let pixels = image::load_from_memory(bytes).ok()?.into_rgba8();
+    Some(ImportImage {
+        name: name.to_string(),
+        width: pixels.width(),
+        height: pixels.height(),
+        pixels: pixels.into_raw(),
+    })
+}
+
+/// The same for all that a model came with, as many at a time as there are
+/// processors: a furnished room has a hundred, and unpacking those one after
+/// another is most of the wait for it.
+pub(crate) fn unpack_all<B: AsRef<[u8]> + Send>(
+    packed: Vec<(String, B)>,
+) -> Vec<Option<ImportImage>> {
+    packed
+        .into_par_iter()
+        .map(|(name, bytes)| unpack(&name, bytes.as_ref()))
+        .collect()
+}
+
+/// A picture as a PNG. `None` where its pixels are not its size.
+pub(crate) fn png_of(image: &ImportImage) -> Option<Vec<u8>> {
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    let count = image.width as usize * image.height as usize;
+    if count == 0 || image.pixels.len() != count * 4 {
+        return None;
+    }
+    let (w, h) = (image.width, image.height);
+    let mut out = Vec::new();
+    PngEncoder::new(&mut out)
+        .write_image(&image.pixels, w, h, ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(out)
+}
+
+/// The same for those of `images` that `used` names, each at its own place,
+/// as many at a time as there are processors.
+pub(crate) fn pngs_of(
+    images: &[&ImportImage],
+    used: impl IntoIterator<Item = usize>,
+) -> Vec<Option<Vec<u8>>> {
+    let mut wanted = vec![false; images.len()];
+    for i in used {
+        if let Some(slot) = wanted.get_mut(i) {
+            *slot = true;
+        }
+    }
+    images
+        .par_iter()
+        .zip(wanted)
+        .map(|(image, wanted)| wanted.then(|| png_of(image)).flatten())
+        .collect()
+}
+
+/// Whether a picture has no colour in it: a height map, where directions
+/// were asked for. Read as those it would dent the surface at random.
+pub(crate) fn is_grey(image: &ImportImage) -> bool {
+    all_grey(&image.pixels)
+}
+
+fn all_grey(pixels: &[u8]) -> bool {
+    let mut texels = pixels.as_chunks::<4>().0.iter();
+    texels.all(|p| p[0].abs_diff(p[1]) < 4 && p[1].abs_diff(p[2]) < 4)
+}
+
+/// Whether a document's picture has no colour in it: one number a texel, and
+/// not a number in each channel.
+pub fn has_no_colour(image: &Image) -> bool {
+    all_grey(&rgba8_of(image, ColorSpace::Raw))
+}
+
+/// Whether the opacity of a document's picture is a shape to be cut out of
+/// it: a leaf or a person on a card.
+pub fn has_a_shape(image: &Image) -> bool {
+    image.format != PixelFormat::R8 && cuts_a_shape(&rgba8_of(image, ColorSpace::Raw))
+}
+
+/// Whether a picture's opacity cuts a shape out of it, a leaf or a person on
+/// a card, and is not some other number kept there: nearly all of it all or
+/// nothing, and some of each.
+pub(crate) fn is_cut_out(image: &ImportImage) -> bool {
+    cuts_a_shape(&image.pixels)
+}
+
+fn cuts_a_shape(pixels: &[u8]) -> bool {
+    let (mut clear, mut between, mut solid) = (0usize, 0usize, 0usize);
+    for p in pixels.as_chunks::<4>().0 {
+        match p[3] {
+            0..=15 => clear += 1,
+            16..=239 => between += 1,
+            _ => solid += 1,
+        }
+    }
+    let all = clear + between + solid;
+    clear * 100 > all && solid * 100 > all && between * 5 < all
+}
+
+impl ImportMaterial {
+    /// Puts on it pictures of its metal and of its roughness, each in place
+    /// of the number: which of `images`, and which channel of it.
+    pub(crate) fn wear_metal_and_rough(
+        &mut self,
+        metal: Option<(usize, usize)>,
+        rough: Option<(usize, usize)>,
+        images: &mut Vec<ImportImage>,
+    ) {
+        let part = |given: Option<(usize, usize)>| {
+            let (image, channel) = given?;
+            Some((images.get(image)?, channel))
+        };
+        let Some(both) = metal_and_rough(part(metal), part(rough)) else {
+            return;
+        };
+        if metal.is_some() {
+            self.metallic = 1.0;
+        }
+        if rough.is_some() {
+            self.roughness = 1.0;
+        }
+        images.push(both);
+        self.metallic_roughness_texture = Some(images.len() - 1);
+    }
+}
+
+/// How rough a material is, or how much of a metal: the number, and the
+/// picture there is in place of it.
+pub(crate) type Amount = (f32, Option<usize>);
+
+/// The roughness and the metal of each of `materials`, for a format that has
+/// a picture for each and no number beside it: out of the ones that pack the
+/// two, in grey, and times the number that goes with them there. Those
+/// pictures too, whose places come after the ones of `images`.
+///
+/// What is the same all over is a number: a picture of a plaster wall packs a
+/// metal as well, and says in every texel that there is none.
+pub(crate) fn rough_and_metal<'a>(
+    materials: impl Iterator<Item = &'a ImportMaterial>,
+    images: &[ImportImage],
+) -> (Vec<[Amount; 2]>, Vec<ImportImage>) {
+    let mut greys: Vec<ImportImage> = Vec::new();
+    let mut known: HashMap<(usize, usize, u32), Amount> = HashMap::new();
+    let mut amount = |image: Option<usize>, channel: usize, what: &str, by: f32| {
+        let Some((i, image)) = image.and_then(|i| Some((i, images.get(i)?))) else {
+            return (by, None);
+        };
+        let key = (i, channel, by.to_bits());
+        *known.entry(key).or_insert_with(|| {
+            let times = |v: u8| f32::from(v) / 255.0 * by;
+            let texels = image.pixels.as_chunks::<4>().0;
+            let first = texels.first().map_or(255, |p| p[channel]);
+            if texels.iter().all(|p| p[channel] == first) {
+                return (times(first), None);
+            }
+            let to: [u8; 256] = std::array::from_fn(|v| (times(v as u8) * 255.0).round() as u8);
+            let mut grey = image.clone();
+            grey.name = format!("{} {what}", image.name);
+            grey.pixels.par_chunks_mut(1 << 16).for_each(|part| {
+                for texel in part.as_chunks_mut::<4>().0 {
+                    let v = to[usize::from(texel[channel])];
+                    *texel = [v, v, v, 255];
+                }
+            });
+            greys.push(grey);
+            (by, Some(images.len() + greys.len() - 1))
+        })
+    };
+    let amounts = materials
+        .map(|m| {
+            let packed = m.metallic_roughness_texture;
+            [
+                amount(packed, 1, "roughness", m.roughness),
+                amount(packed, 2, "metal", m.metallic),
+            ]
+        })
+        .collect();
+    (amounts, greys)
+}
+
+/// Metal and roughness from pictures of their own, as the one that glTF keeps
+/// both in: roughness in its green and metal in its blue, each from the
+/// channel given. White for the one there is no picture of, so the material's
+/// number stands; the larger of two sizes.
+fn metal_and_rough(
+    metal: Option<(&ImportImage, usize)>,
+    rough: Option<(&ImportImage, usize)>,
+) -> Option<ImportImage> {
+    let given = [rough, metal];
+    let whole = |i: &ImportImage| {
+        let count = i.width as usize * i.height as usize;
+        count > 0 && i.pixels.len() == count * 4
+    };
+    if !given.iter().flatten().all(|(i, _)| whole(i)) {
+        return None;
+    }
+    let sizes = || given.iter().flatten().map(|(i, _)| (i.width, i.height));
+    let (width, height) = sizes().max_by_key(|(w, h)| u64::from(*w) * u64::from(*h))?;
+    let mut pixels = vec![255u8; width as usize * height as usize * 4];
+    let across = width as usize * 4;
+    pixels
+        .par_chunks_mut(across)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for (from, to) in given.iter().zip([1, 2]) {
+                let Some((image, channel)) = from else {
+                    continue;
+                };
+                let (w, h) = (image.width as usize, image.height as usize);
+                let from = &image.pixels[y * h / height as usize * w * 4..][..w * 4];
+                for (x, texel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    texel[to] = from[x * w / width as usize * 4 + (*channel).min(3)];
+                }
+            }
+        });
+    Some(ImportImage {
+        name: "metallicRoughness".into(),
+        width,
+        height,
+        pixels,
+    })
+}
+
 /// An image datablock from eight-bit RGBA rows, as a file carried them.
 ///
 /// For pixels that arrive already decoded from a container — a glTF's embedded
@@ -133,11 +400,12 @@ pub fn image_from_rgba8(
     space: ColorSpace,
 ) -> Result<Image, ImageError> {
     let mut out = declare(name, width, height, PixelFormat::Rgba8)?;
+    let rows = Rows::of(pixels, width, 4);
     fill(&mut out, width, height, |x, y, into| {
-        let at = (y as usize * width as usize + x as usize) * 4;
-        if let Some(p) = pixels.get(at..at + 4) {
-            into.copy_from_slice(p);
-        }
+        let from = rows.from(x, y);
+        // Whole pixels, where they end in the middle of a row.
+        let count = into.len().min(from.len()) / 4 * 4;
+        into[..count].copy_from_slice(&from[..count]);
     });
     out.color_space = space;
     Ok(out)
@@ -151,40 +419,116 @@ pub fn image_from_rgba8(
 /// numbers for data — and loses its range above one, which is the caller's to
 /// note. Tiles that are not resident read as transparent black.
 pub fn rgba8_of(image: &Image, space: ColorSpace) -> Vec<u8> {
-    let width = image.width() as usize;
-    let height = image.height() as usize;
-    let mut out = vec![0u8; width * height * 4];
-    let (across, down) = image.tile_counts();
-    let stride = image.format.bytes_per_pixel();
-    let tile = TILE as usize;
-    for ty in 0..down {
-        for tx in 0..across {
-            let Some(held) = image.tile(tx, ty) else {
+    let row = image.width() as usize * 4;
+    let mut out = vec![0u8; row * image.height() as usize];
+    out.par_chunks_mut((row * TILE as usize).max(1))
+        .enumerate()
+        .for_each(|(down, rows)| {
+            let tile = |across| image.tile(across, down as u32);
+            rgba8_rows(tile, image.format, space, image.width(), rows);
+        });
+    out
+}
+
+/// What a channel of a packed picture is read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reading {
+    /// One channel of the picture.
+    Channel(usize),
+    /// How bright it is: a picture of one thing alone, however it was saved.
+    Brightness,
+}
+
+/// Pictures of numbers put into the red, the green and the blue of one, as
+/// glTF packs occlusion, roughness and metal: a channel nothing is given for is
+/// one throughout. As large as the largest of them, in eight-bit RGBA rows;
+/// `None` of no picture at all.
+pub fn packed(parts: [Option<(&Image, Reading)>; 3]) -> Option<(u32, u32, Vec<u8>)> {
+    let sizes = parts.iter().flatten().map(|(i, _)| (i.width(), i.height()));
+    let (w, h) = sizes.reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))?;
+    // Each read once, however many channels come from it.
+    let mut read: Vec<(&Image, Vec<u8>)> = Vec::new();
+    for (image, _) in parts.iter().flatten() {
+        if !read.iter().any(|(i, _)| std::ptr::eq(*i, *image)) {
+            read.push((image, rgba8_of(image, ColorSpace::Raw)));
+        }
+    }
+    let row = w as usize * 4;
+    let mut out = vec![255u8; row * h as usize];
+    out.par_chunks_mut(row.max(1))
+        .enumerate()
+        .for_each(|(y, to)| {
+            for (channel, part) in parts.iter().enumerate() {
+                let Some((image, reading)) = part else {
+                    continue;
+                };
+                let held = read.iter().find(|(i, _)| std::ptr::eq(*i, *image));
+                let (iw, ih) = (image.width() as usize, image.height() as usize);
+                let Some((_, pixels)) = held.filter(|_| iw > 0 && ih > 0) else {
+                    continue;
+                };
+                let from = &pixels[y * ih / h as usize * iw * 4..][..iw * 4];
+                for (x, to) in to.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let from = &from[x * iw / w as usize * 4..][..4];
+                    to[channel] = match reading {
+                        Reading::Channel(c) => from[*c],
+                        Reading::Brightness => {
+                            let sum: u32 = from[..3].iter().map(|v| *v as u32).sum();
+                            ((sum + 1) / 3) as u8
+                        }
+                    };
+                }
+            }
+        });
+    Some((w, h, out))
+}
+
+/// The rows of one row of an image's tiles, as [`rgba8_of`] has them: as many
+/// as `out` has room for, from the tiles' first down. `tile` gives the tiles
+/// by how far across they are.
+///
+/// For whoever wants an image a part at a time, and holds its tiles and not
+/// the image.
+pub fn rgba8_rows<'a>(
+    tile: impl Fn(u32) -> Option<&'a Tile>,
+    format: PixelFormat,
+    space: ColorSpace,
+    width: u32,
+    out: &mut [u8],
+) {
+    let (width, side) = (width as usize, TILE as usize);
+    let stride = format.bytes_per_pixel();
+    for across in 0..width.div_ceil(side) {
+        let held = tile(across as u32).map(Tile::bytes);
+        let from = across * side;
+        let count = side.min(width - from);
+        for (y, row) in out.chunks_exact_mut(width * 4).take(side).enumerate() {
+            let to = &mut row[from * 4..][..count * 4];
+            let Some(held) = held else {
+                to.fill(0);
                 continue;
             };
-            let bytes = held.bytes();
-            for row in 0..tile {
-                let y = ty as usize * tile + row;
-                if y >= height {
-                    break;
-                }
-                for column in 0..tile {
-                    let x = tx as usize * tile + column;
-                    if x >= width {
-                        break;
-                    }
-                    let at = (row * tile + column) * stride;
-                    let to = (y * width + x) * 4;
-                    out[to..to + 4].copy_from_slice(&texel(
-                        image.format,
-                        space,
-                        &bytes[at..at + stride],
-                    ));
-                }
+            let texels = &held[y * side * stride..][..count * stride];
+            match format {
+                PixelFormat::Rgba8 => to.copy_from_slice(texels),
+                _ => to
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(texels.chunks_exact(stride))
+                    .for_each(|(to, from)| *to = texel(format, space, from)),
             }
         }
     }
-    out
+}
+
+/// One of the pixels [`rgba8_of`] gives, which is to be in the image.
+pub fn rgba8_at(image: &Image, space: ColorSpace, x: u32, y: u32) -> [u8; 4] {
+    let stride = image.format.bytes_per_pixel();
+    let at = (y % TILE * TILE + x % TILE) as usize * stride;
+    image.tile(x / TILE, y / TILE).map_or([0; 4], |t| {
+        texel(image.format, space, &t.bytes()[at..][..stride])
+    })
 }
 
 /// One texel as four bytes. See [`rgba8_of`].
@@ -221,35 +565,33 @@ fn declare(name: &str, width: u32, height: u32, format: PixelFormat) -> Result<I
     Image::try_new(name, width, height, format).ok_or(ImageError::ImplausibleSize { width, height })
 }
 
-/// Walks the image's pixels into tiles.
+/// Puts the image's pixels into tiles: `run(x, y, into)` writes those of row
+/// `y` from `x` on that `into` has room for.
 ///
 /// Tile by tile rather than row by row, so each tile is touched once and
-/// allocated once. The edge tiles keep the blank beyond the image's logical
-/// size: tiles are always square and always full, which is what keeps the
-/// special case out of every sampler (see [`kreate_scene::image`]).
-fn fill(image: &mut Image, width: u32, height: u32, mut pixel: impl FnMut(u32, u32, &mut [u8])) {
+/// allocated once, and as many at a time as there are processors. The edge
+/// tiles keep the blank beyond the image's logical size: tiles are always
+/// square and always full, which is what keeps the special case out of every
+/// sampler (see [`kreate_scene::image`]).
+fn fill(image: &mut Image, width: u32, height: u32, run: impl Fn(u32, u32, &mut [u8]) + Sync) {
     let (across, down) = image.tile_counts();
-    let stride = image.format.bytes_per_pixel();
-    for ty in 0..down {
-        for tx in 0..across {
-            let mut tile = Tile::blank(image.format);
-            let bytes = tile.bytes_mut();
-            for row in 0..TILE {
-                let y = ty * TILE + row;
-                if y >= height {
-                    break;
-                }
-                for column in 0..TILE {
-                    let x = tx * TILE + column;
-                    if x >= width {
-                        break;
-                    }
-                    let at = (row * TILE + column) as usize * stride;
-                    pixel(x, y, &mut bytes[at..at + stride]);
-                }
+    let (format, stride) = (image.format, image.format.bytes_per_pixel());
+    let tiles: Vec<Arc<Tile>> = (0..across as usize * down as usize)
+        .into_par_iter()
+        .map(|i| {
+            let (left, top) = (i as u32 % across * TILE, i as u32 / across * TILE);
+            let count = TILE.min(width - left) as usize * stride;
+            let mut tile = Tile::blank(format);
+            for (y, row) in (top..height.min(top + TILE))
+                .zip(tile.bytes_mut().chunks_exact_mut(TILE as usize * stride))
+            {
+                run(left, y, &mut row[..count]);
             }
-            image.set_tile(tx, ty, Some(Arc::new(tile)));
-        }
+            Arc::new(tile)
+        })
+        .collect();
+    for (i, tile) in (0u32..).zip(tiles) {
+        image.set_tile(i % across, i / across, Some(tile));
     }
 }
 
@@ -308,6 +650,68 @@ mod tests {
         }
     }
 
+    fn picture(name: &str, texels: &[[u8; 4]]) -> ImportImage {
+        ImportImage {
+            name: name.into(),
+            width: texels.len() as u32,
+            height: 1,
+            pixels: texels.concat(),
+        }
+    }
+
+    #[test]
+    fn what_a_packed_picture_says_all_over_is_a_number() {
+        let images = [
+            picture("other", &[[1, 2, 3, 4]]),
+            picture("steel", &[[9, 100, 51, 255], [9, 200, 51, 255]]),
+        ];
+        let steel = ImportMaterial {
+            metallic_roughness_texture: Some(1),
+            roughness: 0.5,
+            metallic: 0.5,
+            ..Default::default()
+        };
+        let plain = ImportMaterial {
+            roughness: 0.3,
+            metallic: 0.7,
+            ..Default::default()
+        };
+        let all = [&steel, &plain, &steel];
+        let (amounts, greys) = rough_and_metal(all.into_iter(), &images);
+        // A fifth all over, and half of that; the roughness a picture, made
+        // once, that comes after the two there are.
+        assert_eq!(amounts[0][1], (0.1, None));
+        assert_eq!(amounts[0][0], (0.5, Some(2)));
+        assert_eq!(amounts[1], [(0.3, None), (0.7, None)]);
+        assert_eq!(amounts[2], amounts[0]);
+        assert_eq!(greys.len(), 1);
+        assert_eq!(greys[0].name, "steel roughness");
+        assert_eq!(greys[0].pixels, [50, 50, 50, 255, 100, 100, 100, 255]);
+    }
+
+    #[test]
+    fn two_pictures_of_two_sizes_make_one_of_the_larger() {
+        let metal = picture("metal", &[[10, 0, 0, 255], [20, 0, 0, 255]]);
+        let rough = picture(
+            "rough",
+            &[
+                [1, 0, 0, 255],
+                [2, 0, 0, 255],
+                [3, 0, 0, 255],
+                [4, 0, 0, 255],
+            ],
+        );
+        let mut images = vec![metal, rough];
+        let mut m = ImportMaterial::default();
+        m.wear_metal_and_rough(Some((0, 0)), Some((1, 0)), &mut images);
+        assert_eq!((m.metallic, m.roughness), (1.0, 1.0));
+        let both = &images[m.metallic_roughness_texture.unwrap()];
+        assert_eq!((both.width, both.height), (4, 1));
+        let texels: Vec<[u8; 4]> = both.pixels.as_chunks::<4>().0.to_vec();
+        assert_eq!(texels[0], [255, 1, 10, 255]);
+        assert_eq!(texels[3], [255, 4, 20, 255]);
+    }
+
     #[test]
     fn a_tile_past_the_edge_keeps_the_blank() {
         // Tiles are always square and always full, and what is beyond the
@@ -324,6 +728,56 @@ mod tests {
         assert_eq!(&tile.bytes()[at..at + 4], &[0, 0, 0, 0]);
         // And the pixel just inside it is the real one.
         assert_eq!(pixel_at(&image, 299, 0), vec![(299 % 256) as u8, 0, 7, 255]);
+    }
+
+    #[test]
+    fn a_picture_without_alpha_is_opaque_and_its_pixels_in_their_places() {
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        let pixels =
+            image::RgbImage::from_fn(300, 200, |x, y| image::Rgb([(x % 256) as u8, y as u8, 9]));
+        image::DynamicImage::ImageRgb8(pixels)
+            .write_to(&mut buffer, image::ImageFormat::Png)
+            .expect("png encodes");
+        let image = load_image(&buffer.into_inner(), "Test", ColorSpace::Srgb).expect("decodes");
+        for (x, y) in [(0u32, 0u32), (127, 127), (128, 128), (299, 0), (299, 199)] {
+            let wanted = [(x % 256) as u8, y as u8, 9, 255];
+            assert_eq!(pixel_at(&image, x, y), wanted, "at {x},{y}");
+            assert_eq!(rgba8_at(&image, ColorSpace::Srgb, x, y), wanted);
+        }
+    }
+
+    #[test]
+    fn rows_come_back_out_of_the_tiles_as_they_went_in() {
+        // Ragged on both sides, and with a tile that is not there.
+        let (width, height) = (300u32, 200u32);
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|i| [(i % 251) as u8, (i / width) as u8, 3, 200])
+            .collect();
+        let mut image =
+            image_from_rgba8("Rows", width, height, &pixels, ColorSpace::Raw).expect("made");
+        assert_eq!(rgba8_of(&image, ColorSpace::Raw), pixels);
+        image.set_tile(1, 0, None);
+        let row = width as usize * 4;
+        // Into a buffer that has been used before: what is not there is
+        // nothing, not what was in it.
+        let mut some = vec![77u8; row * 100];
+        rgba8_rows(
+            |across| image.tile(across, 0),
+            image.format,
+            ColorSpace::Raw,
+            width,
+            &mut some,
+        );
+        assert_eq!(some, rgba8_of(&image, ColorSpace::Raw)[..row * 100]);
+        assert_eq!(some[128 * 4..256 * 4], [0; 128 * 4]);
+        assert_eq!(some[256 * 4..row], pixels[256 * 4..row]);
+        assert_eq!(rgba8_at(&image, ColorSpace::Raw, 130, 5), [0; 4]);
+        // Pixels that end too soon leave the rest empty.
+        let short = &pixels[..row * 3 + 4 * 130 + 2];
+        let image = image_from_rgba8("Short", width, height, short, ColorSpace::Raw).expect("made");
+        let back = rgba8_of(&image, ColorSpace::Raw);
+        assert_eq!(back[..row * 3 + 4 * 130], short[..row * 3 + 4 * 130]);
+        assert!(back[row * 3 + 4 * 130..].iter().all(|v| *v == 0));
     }
 
     #[test]

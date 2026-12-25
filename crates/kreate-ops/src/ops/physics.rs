@@ -17,6 +17,7 @@ use kreate_scene::physics::{
 use kreate_scene::{DocMut, Document, ObjectId};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
+use crate::property::PropertyValue;
 use crate::OpParams;
 
 pub fn register(registry: &mut crate::operator::OperatorRegistry) {
@@ -172,12 +173,17 @@ impl Operator for RigidBodySet {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         !selected_meshes(doc).is_empty()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
         _given: &crate::PropertyMap,
     ) -> Option<Self::Params> {
-        Some(rigid_params(active_physics(doc)?.rigid.as_ref()))
+        Some(RigidBodyParams {
+            // Saying what kind it is says that it is one.
+            enabled: true,
+            ..rigid_params(active_physics(doc)?.rigid.as_ref())
+        })
     }
     fn execute(
         params: &Self::Params,
@@ -261,12 +267,16 @@ impl Operator for CollisionSet {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         !selected_meshes(doc).is_empty()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
         _given: &crate::PropertyMap,
     ) -> Option<Self::Params> {
-        Some(collision_params(active_physics(doc)?.collision.as_ref()))
+        Some(CollisionParams {
+            enabled: true,
+            ..collision_params(active_physics(doc)?.collision.as_ref())
+        })
     }
     fn execute(
         params: &Self::Params,
@@ -373,12 +383,22 @@ impl Operator for SoftSet {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         !selected_meshes(doc).is_empty()
     }
-    fn current(
-        _ctx: &Context,
-        doc: &Document,
-        _given: &crate::PropertyMap,
-    ) -> Option<Self::Params> {
-        Some(soft_params(active_physics(doc)?.soft.as_ref()))
+    const KEEPS: bool = true;
+    fn current(_ctx: &Context, doc: &Document, given: &crate::PropertyMap) -> Option<Self::Params> {
+        let has = active_physics(doc)?.soft.as_ref();
+        let asked = match given.get("kind") {
+            Some(PropertyValue::Enum(1)) => Some(SoftKind::Cloth),
+            Some(PropertyValue::Enum(2)) => Some(SoftKind::Soft),
+            _ => None,
+        };
+        Some(match asked {
+            // What a line leaves out of another kind is that kind's own.
+            Some(kind) if has.is_none_or(|s| s.kind != kind) => soft_params(Some(&SoftBody {
+                pin_group: has.and_then(|s| s.pin_group.clone()),
+                ..SoftBody::new(kind)
+            })),
+            _ => soft_params(has),
+        })
     }
     fn execute(
         params: &Self::Params,
@@ -403,23 +423,33 @@ impl Operator for SoftSet {
             self_collision: params.self_collision,
             self_distance: params.self_distance.max(0.0),
         };
-        Ok(on_selected(doc, params.active_only, |p| {
-            p.soft = match kind {
-                None => None,
+        let done = on_selected(doc, params.active_only, |p| {
+            let was = p.soft.clone().unwrap_or_default();
+            // Whether the kind is all that is asked for: the rest is what it
+            // was, or what the panel shows of a thing that is neither.
+            let as_in = |s: &SoftBody| {
+                let rest = SoftBody {
+                    kind: s.kind,
+                    pin_group: s.pin_group.clone(),
+                    ..given.clone()
+                };
+                rest == *s
+            };
+            let kind_alone = as_in(&was) || as_in(&SoftBody::default());
+            p.soft = kind.map(|k| match p.soft.as_ref().map(|s| s.kind) {
                 // Becoming another kind starts from that kind's own settings:
                 // a cloth's floppiness carried into a soft body is a puddle.
-                Some(k)
-                    if p.soft.as_ref().is_some_and(|s| s.kind != k)
-                        || p.soft.is_none() && given.kind != SoftKind::Cloth =>
-                {
-                    Some(SoftBody {
-                        pin_group: pin.clone(),
-                        ..SoftBody::new(k)
-                    })
-                }
-                Some(_) => Some(given.clone()),
-            }
-        }))
+                was if was != Some(k) && kind_alone => SoftBody {
+                    pin_group: pin.clone(),
+                    ..SoftBody::new(k)
+                },
+                _ => given.clone(),
+            });
+        });
+        if done == OpResult::Cancelled && kind.is_none() {
+            crate::report::say("say which it is: kind=\"cloth\" or \"soft_body\"");
+        }
+        Ok(done)
     }
 }
 
@@ -587,12 +617,30 @@ impl Operator for FluidSet {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         !selected_meshes(doc).is_empty()
     }
-    fn current(
-        _ctx: &Context,
-        doc: &Document,
-        _given: &crate::PropertyMap,
-    ) -> Option<Self::Params> {
-        Some(fluid_params(active_physics(doc)?.fluid.as_ref()))
+    const KEEPS: bool = true;
+    fn current(_ctx: &Context, doc: &Document, given: &crate::PropertyMap) -> Option<Self::Params> {
+        let mut now = fluid_params(active_physics(doc)?.fluid.as_ref());
+        // What only a domain has, or only a flow, says which it is.
+        let as_role = |role: u32| FluidParams {
+            role,
+            ..Default::default()
+        };
+        if now.role == 0 {
+            let says = |role: u32| {
+                let gas = FluidParams {
+                    domain: 1,
+                    substance: 1,
+                    ..as_role(role)
+                };
+                given.iter().any(|(name, _)| {
+                    name != "role"
+                        && (fluid_param_applies(&as_role(role), name)
+                            || fluid_param_applies(&gas, name))
+                })
+            };
+            now.role = [1, 2].into_iter().find(|r| says(*r)).unwrap_or(0);
+        }
+        Some(now)
     }
     fn execute(
         params: &Self::Params,
@@ -641,6 +689,12 @@ impl Operator for FluidSet {
             _ => None,
         };
         let result = on_selected(doc, params.active_only, |p| p.fluid = fluid);
+        if result == OpResult::Cancelled && fluid.is_none() {
+            crate::report::say(
+                "say what it is: role=\"domain\" is the box the simulation runs in, \
+                 role=\"flow\" what gives the liquid or the smoke",
+            );
+        }
         // A liquid's domain is the water you see once it is baked, so one
         // with no material of its own is given water — Blender's Quick
         // Liquid does the same. A material the user chose is left alone.
@@ -898,6 +952,7 @@ impl Operator for ParticlesSet {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         active_physics(doc).is_some_and(|p| !p.particles.is_empty())
     }
+    const KEEPS: bool = true;
     fn current(_ctx: &Context, doc: &Document, given: &crate::PropertyMap) -> Option<Self::Params> {
         let index = match given.get("index") {
             Some(kreate_reflect::PropertyValue::Int(i)) => *i as u32,
@@ -1025,6 +1080,7 @@ impl Operator for WorldSet {
     fn label() -> &'static str {
         "Physics World"
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -1229,33 +1285,16 @@ impl Operator for BakeToKeys {
             let Some(id) = d.object_by_uid(track.object) else {
                 continue;
             };
-            let Some(object) = d.object(id) else { continue };
-            let action = match object.action.filter(|a| d.action(*a).is_some()) {
-                Some(a) => a,
-                None => {
-                    let a = d.add_action(animation::Action::new(format!("{}Action", object.name)));
-                    if let Some(o) = d.object_mut(id) {
-                        o.action = Some(a);
-                    }
-                    a
-                }
-            };
-            let Some(action) = d.action_mut(action) else {
+            let action = super::anim::object_action(d, id);
+            let Some(action) = action.and_then(|a| d.action_mut(a)) else {
                 continue;
             };
-            // Each angle kept within half a turn of the frame before, so a
-            // tumbling body does not spin back round between two keys.
-            let mut last: Option<DVec3> = None;
+            // The angles nearest those of the frame before, so a tumbling body
+            // does not spin back round between two keys.
+            let mut euler = DVec3::ZERO;
             for (k, t) in track.frames.iter().enumerate() {
                 let frame = (cache.start + k as i32) as f64;
-                let mut euler = animation::read_object(t, "rotation_euler").unwrap_or_default();
-                if let Some(prev) = last {
-                    for axis in 0..3 {
-                        let tau = std::f64::consts::TAU;
-                        euler[axis] += ((prev[axis] - euler[axis]) / tau).round() * tau;
-                    }
-                }
-                last = Some(euler);
+                euler = animation::nearest_euler(t.rotation, euler);
                 for axis in 0..3u8 {
                     action.curve_mut("location", axis).insert(
                         frame,

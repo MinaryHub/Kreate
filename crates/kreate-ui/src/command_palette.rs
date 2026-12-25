@@ -328,7 +328,9 @@ pub fn command_palette(
                         scroll = scroll
                             .vertical_scroll_offset((target_y - list_max_height * 0.45).max(0.0));
                     }
-                    ui.set_max_height(list_max_height);
+                    // The room for the list was made at the top of the window.
+                    // Asking for it here again would send the list back up
+                    // there, over the field.
                     scroll.show_rows(ui, row_height, order.len(), |ui, row_range| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         for row in row_range {
@@ -661,6 +663,51 @@ mod tests {
         assert!(
             full_rect.height() > 180.0,
             "restored palette stayed crushed at {full_rect:?}"
+        );
+    }
+
+    #[test]
+    fn the_list_starts_below_the_field() {
+        let ctx = egui::Context::default();
+        let list: Vec<PaletteItem> = (0..10)
+            .map(|i| item(&format!("op{i}"), &format!("Command {i}"), "Object", ""))
+            .collect();
+        let text = PaletteText {
+            placeholder: "Search".into(),
+            nothing: "Nothing matches".into(),
+        };
+        let mut state = PaletteState::default();
+        state.open_with("command");
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            shapes = ctx
+                .run_ui(raw, |ui| {
+                    let _ = command_palette(ui.ctx(), &mut state, &list, &text);
+                })
+                .shapes;
+        }
+        let place = |wanted: &str| {
+            shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == wanted => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{wanted} was not drawn"))
+        };
+        let (field, first) = (place("command"), place("Command 0"));
+        assert!(
+            first.top() >= field.bottom() + 4.0,
+            "the first row, {first:?}, lies over the field, {field:?}"
         );
     }
 }

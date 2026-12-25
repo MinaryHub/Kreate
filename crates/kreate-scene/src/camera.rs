@@ -147,6 +147,13 @@ pub struct Camera {
     /// which is what a shot being matched to a plate needs, and why those
     /// fields are not merely decorative.
     pub auto_exposure: bool,
+    /// Whether the meter also goes by the picture, where there is one that
+    /// says how much light its surfaces stand in: a path-traced one.
+    ///
+    /// The other reading is taken at the subject and knows nothing of walls.
+    /// In a room by day it is the sun outside, and the room comes out black.
+    /// See [`Camera::reading`] for what becomes of the two.
+    pub meter_picture: bool,
     /// The f-number: focal length divided by the aperture diameter.
     ///
     /// `None` is a pinhole — everything in focus, no depth of field, and no
@@ -223,6 +230,7 @@ impl Default for Camera {
             shutter: 0.5,
             iso: 100.0,
             auto_exposure: true,
+            meter_picture: true,
             exposure_compensation: 0.0,
             shift_x: 0.0,
             shift_y: 0.0,
@@ -390,6 +398,38 @@ impl Camera {
         }
     }
 
+    /// What the meter says, in lux, of a picture whose subject stands in
+    /// `at_subject` and whose own surfaces stand in `in_picture`.
+    ///
+    /// The subject's reading, as long as the picture's is anywhere near it. It
+    /// is the steadier of the two — nothing that walks through the shot
+    /// changes it — and a picture taken in the open or in a studio is at most
+    /// a stop or so off, by which side of things it shows. Four stops and more
+    /// is not a matter of sides: there is a wall between the light and what
+    /// the picture is of, or the subject is off in the dark. Then the picture's
+    /// holds, and between the two the one goes over into the other.
+    pub fn reading(&self, at_subject: Option<f64>, in_picture: Option<f64>) -> Option<f64> {
+        /// Stops the two may be apart for the subject's to hold, and from
+        /// which on the picture's does.
+        const NEAR: f64 = 1.5;
+        const FAR: f64 = 4.0;
+        let lit = |lux: &f64| *lux > 0.0 && lux.is_finite();
+        let subject = at_subject.filter(lit);
+        let Some(picture) = in_picture.filter(lit).filter(|_| self.meter_picture) else {
+            return subject;
+        };
+        let Some(subject) = subject else {
+            return Some(picture);
+        };
+        let apart = (picture / subject).log2();
+        let over = (apart.abs() - NEAR) / (FAR - NEAR);
+        Some(if over >= 1.0 {
+            picture
+        } else {
+            subject * (apart * over.max(0.0)).exp2()
+        })
+    }
+
     /// Whether this camera needs depth of field sampled at all.
     pub fn has_depth_of_field(&self) -> bool {
         self.aperture_diameter_m().is_some_and(|d| d > 0.0)
@@ -403,6 +443,48 @@ mod tests {
     /// Degrees, for a comparison a person can check against a lens chart.
     fn deg(radians: f64) -> f64 {
         radians.to_degrees()
+    }
+
+    #[test]
+    fn a_room_is_exposed_for_the_room_and_not_for_the_sun_outside() {
+        let c = Camera::default();
+        // The sun at the subject, a thousandth of it on the walls.
+        assert_eq!(c.reading(Some(60_000.0), Some(900.0)), Some(900.0));
+        // Under the open sky the side in the shade is no other place.
+        assert_eq!(c.reading(Some(60_000.0), Some(25_000.0)), Some(60_000.0));
+        // A subject in the dark beside a picture full of light.
+        assert_eq!(c.reading(Some(2.0), Some(800.0)), Some(800.0));
+        // What there is, where there is only one.
+        assert_eq!(c.reading(Some(500.0), None), Some(500.0));
+        assert_eq!(c.reading(None, Some(500.0)), Some(500.0));
+        assert_eq!(c.reading(None, None), None);
+        assert_eq!(c.reading(Some(0.0), Some(f64::NAN)), None);
+        // And not where nobody wants it.
+        let subject_only = Camera {
+            meter_picture: false,
+            ..Camera::default()
+        };
+        assert_eq!(
+            subject_only.reading(Some(60_000.0), Some(900.0)),
+            Some(60_000.0)
+        );
+    }
+
+    /// No step anywhere: a picture that gets a little darker is never exposed
+    /// for a lighter one, nor for one much darker.
+    #[test]
+    fn one_reading_goes_over_into_the_other() {
+        let c = Camera::default();
+        let mut last = 0.0;
+        for i in -1000..=1000 {
+            let picture = 1000.0 * (f64::from(i) * 0.01).exp2();
+            let read = c.reading(Some(1000.0), Some(picture)).expect("lit");
+            assert!(read >= last, "{picture} lux read as {read}, after {last}");
+            assert!(i == -1000 || read < last * 1.05, "{last} to {read}");
+            // Never outside the two.
+            assert!(read >= picture.min(1000.0) * 0.999 && read <= picture.max(1000.0) * 1.001);
+            last = read;
+        }
     }
 
     #[test]

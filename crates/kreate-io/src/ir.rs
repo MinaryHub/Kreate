@@ -14,7 +14,7 @@
 //! primvars all collapse into one representation instead of four special cases.
 
 use ahash::AHashMap;
-use glam::{Quat, Vec2, Vec3, Vec4};
+use glam::{Affine2, Quat, Vec2, Vec3, Vec4};
 use kreate_math::{AxisConvention, Mat3};
 use kreate_mesh::attribute::{names, AttrData, Domain};
 use kreate_mesh::MeshData;
@@ -1253,7 +1253,92 @@ impl ImportScene {
     }
 }
 
+/// One of a material's pictures: what it is, how it lies and which image it
+/// is, and whether it may lie as the others do.
+pub(crate) type Laid<'a, L> = (&'a str, Option<(L, usize)>, bool);
+
+/// A material's pictures, laid one way.
+///
+/// A surface here has one set of coordinates, so its pictures lie as the first
+/// of them does. One that lies another way is put down with the others where
+/// that only makes its grain another size, and is left out where it would put
+/// light and shade in the wrong places. Said, either way. Returns how they
+/// lie, and the images that are kept.
+pub(crate) fn laid_alike<L: Copy + PartialEq, const N: usize>(
+    material: &str,
+    maps: [Laid<'_, L>; N],
+    notes: &mut Vec<LossyNote>,
+) -> (Option<L>, [Option<usize>; N]) {
+    let lie = maps.iter().find_map(|(_, map, _)| *map).map(|(l, _)| l);
+    let kept = maps.map(|(what, map, anyhow)| {
+        let (own, image) = map?;
+        if Some(own) == lie {
+            return Some(image);
+        }
+        let done = match anyhow {
+            true => "is laid as they are",
+            false => "is left out",
+        };
+        notes.push(LossyNote::Unsupported {
+            what: format!(
+                "{material}: the {what} map lies on the surface another way than the \
+                 other maps, and {done}"
+            ),
+        });
+        anyhow.then_some(image)
+    });
+    (lie, kept)
+}
+
 impl ImportScene {
+    /// Lays each face's pictures where its material has them: `lies` is what
+    /// is done to the coordinates first, by material, in the file's own.
+    ///
+    /// A surface here has one set of coordinates and its pictures lie on it
+    /// as they are, so a cloth that repeats thirty times over a cushion is in
+    /// the cushion's coordinates.
+    pub(crate) fn lay_pictures(&mut self, lies: &[Affine2]) {
+        if lies.iter().all(|l| *l == Affine2::IDENTITY) {
+            return;
+        }
+        for mesh in &mut self.meshes {
+            let (Some(uvs), Some(materials)) = (&mut mesh.corner_uvs, &mesh.face_materials) else {
+                continue;
+            };
+            let mut at = 0;
+            for (face, material) in mesh.faces.iter().zip(materials) {
+                let corners = at..at + face.len();
+                at = corners.end;
+                let lie = usize::try_from(*material).ok().and_then(|m| lies.get(m));
+                let Some(lie) = lie.filter(|l| **l != Affine2::IDENTITY) else {
+                    continue;
+                };
+                for uv in uvs.get_mut(corners).unwrap_or(&mut []) {
+                    *uv = lie.transform_point2(*uv);
+                }
+            }
+        }
+    }
+
+    /// Cuts leaves and people that are drawn on cards out of them, for a
+    /// format that has no word for it: where the opacity in a colour's own
+    /// picture is a shape.
+    pub(crate) fn cut_out_cards(&mut self) {
+        let mut known: Vec<Option<bool>> = vec![None; self.images.len()];
+        for m in &mut self.materials {
+            let open = m.alpha_clip.is_none() && m.transmission <= 0.0;
+            let Some(i) = m.base_color_texture.filter(|_| open) else {
+                continue;
+            };
+            let Some(image) = self.images.get(i) else {
+                continue;
+            };
+            if *known[i].get_or_insert_with(|| crate::image_import::is_cut_out(image)) {
+                m.alpha_clip = Some(0.5);
+            }
+        }
+    }
+
     /// The same scene with its points and placements already in Kreate's
     /// axes and metres, and its UVs from the bottom left — so it can be put
     /// inside another scene whose file said nothing about either, as a robot

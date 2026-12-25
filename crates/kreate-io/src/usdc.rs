@@ -312,6 +312,7 @@ const QUATD: u8 = 16;
 const QUATF: u8 = 17;
 const QUATH: u8 = 18;
 const VEC2D: u8 = 19;
+const VEC2H: u8 = 21;
 const VEC4I: u8 = 30;
 const TOKEN_LIST_OP: u8 = 32;
 const STRING_LIST_OP: u8 = 33;
@@ -454,6 +455,11 @@ impl<'a> Crate<'a> {
                     }
                     V::Nums(m)
                 }
+                // Two halves are four bytes: they stand as they are.
+                VEC2H => V::Nums(vec![
+                    half::f16::from_bits(p as u16).to_f64(),
+                    half::f16::from_bits((p >> 16) as u16).to_f64(),
+                ]),
                 k => match shape(k) {
                     // A vector of small whole numbers, a byte each.
                     Some((n, _, _)) => {

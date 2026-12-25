@@ -104,6 +104,15 @@ SYSTEM_DLLS = {
     "wtsapi32.dll",
 }
 
+# What a graphics card's own driver brings: NVIDIA's CUDA, AMD's HIP, Intel's
+# Level Zero. The modules of Open Image Denoise that want one are loaded only
+# where it is there, and this computer need not have the card.
+DRIVER_DLLS = {
+    "nvcuda.dll",
+    "amdhip64_7.dll",
+    "ze_loader.dll",
+}
+
 
 def _rva_to_offset(rva: int, sections: list[tuple[int, int, int, int]]) -> int | None:
     for vaddr, vsize, raw_ptr, raw_size in sections:
@@ -198,7 +207,9 @@ def parse_pe_imports(path: Path) -> list[str]:
 def is_system_dll(name_lower: str, system_dll_index: dict[str, Path]) -> bool:
     if name_lower in MSVC_RUNTIME_DLLS:
         return False
-    if name_lower in SYSTEM_DLLS or name_lower.startswith(SYSTEM_DLL_PREFIXES):
+    if name_lower in SYSTEM_DLLS or name_lower in DRIVER_DLLS:
+        return True
+    if name_lower.startswith(SYSTEM_DLL_PREFIXES):
         return True
     return name_lower in system_dll_index
 

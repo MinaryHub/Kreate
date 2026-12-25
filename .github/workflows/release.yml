@@ -144,31 +144,43 @@ jobs:
           cargo build --release -p kreate-mcp --target ${{ matrix.target }}
 
       # Open Image Denoise beside the program, which loads it at run time to
-      # denoise finished renders (`kreate_render::oidn`); without it a render
-      # is filtered by the view's own denoiser. The CPU device only — the
-      # GPU ones are most of the download and need their vendors' runtimes —
-      # and Threading Building Blocks, which it runs on. Both Apache-2.0;
-      # their licences go in with them. A missing file is a warning, not a
-      # failed release: the program runs without it.
+      # denoise renders and traced views (`kreate_render::oidn`); without it
+      # they are filtered by the view's own denoiser. For the processor and
+      # for the graphics cards of all three makers, each a small module that
+      # asks for nothing but the card's own driver (some 5 MB of the download
+      # together: most of it is the trained weights all of them share); the
+      # Intel one runs on SYCL's libraries, the processor's on Threading
+      # Building Blocks. Their licences go in with them. A missing file is a
+      # warning, not a failed release: the program runs without it. An
+      # archive that is not the one these sums were taken of is an error.
       - name: Open Image Denoise
         shell: bash
         env:
-          OIDN: 2.3.3
+          OIDN: 2.5.1
         run: |
           mkdir -p dist oidn
           case "${{ matrix.target }}" in
             x86_64-unknown-linux-gnu)
               archive="oidn-$OIDN.x86_64.linux.tar.gz"; dir="oidn-$OIDN.x86_64.linux/lib"
-              files="libOpenImageDenoise.so.2 libOpenImageDenoise_core.so.$OIDN libOpenImageDenoise_device_cpu.so.$OIDN libtbb.so.12" ;;
+              sum=743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404cf37cd6
+              files="libOpenImageDenoise.so.2 libOpenImageDenoise_core.so.$OIDN libOpenImageDenoise_device_cpu.so.$OIDN libtbb.so.12"
+              files="$files libOpenImageDenoise_device_cuda.so.$OIDN libOpenImageDenoise_device_hip.so.$OIDN libOpenImageDenoise_device_sycl.so.$OIDN"
+              files="$files libsycl.so.9 libumf.so.1 libur_loader.so.0 libur_adapter_level_zero.so.0 libur_adapter_level_zero_v2.so.0" ;;
             aarch64-apple-darwin)
               archive="oidn-$OIDN.arm64.macos.tar.gz"; dir="oidn-$OIDN.arm64.macos/lib"
-              files="libOpenImageDenoise.2.dylib libOpenImageDenoise_core.$OIDN.dylib libOpenImageDenoise_device_cpu.$OIDN.dylib libtbb.12.dylib" ;;
+              sum=98e0aca8e7ab69e9f4f0191582a500fd8b0d9085d68662f18ab6469e934a6efd
+              files="libOpenImageDenoise.2.dylib libOpenImageDenoise_core.$OIDN.dylib libOpenImageDenoise_device_cpu.$OIDN.dylib libtbb.12.dylib"
+              files="$files libOpenImageDenoise_device_metal.$OIDN.dylib" ;;
             x86_64-apple-darwin)
               archive="oidn-$OIDN.x86_64.macos.tar.gz"; dir="oidn-$OIDN.x86_64.macos/lib"
+              sum=a4341639005a33ce0d944bd7c771ce34de1465be7eb3189b7c3b5b0064429832
               files="libOpenImageDenoise.2.dylib libOpenImageDenoise_core.$OIDN.dylib libOpenImageDenoise_device_cpu.$OIDN.dylib libtbb.12.dylib" ;;
             x86_64-pc-windows-msvc)
               archive="oidn-$OIDN.x64.windows.zip"; dir="oidn-$OIDN.x64.windows/bin"
-              files="OpenImageDenoise.dll OpenImageDenoise_core.dll OpenImageDenoise_device_cpu.dll tbb12.dll" ;;
+              sum=f11f91bc072a5e3a564515724cb72ab8fcfbc445c84a84c197ff9b16cc01396f
+              files="OpenImageDenoise.dll OpenImageDenoise_core.dll OpenImageDenoise_device_cpu.dll tbb12.dll"
+              files="$files OpenImageDenoise_device_cuda.dll OpenImageDenoise_device_hip.dll OpenImageDenoise_device_sycl.dll"
+              files="$files sycl9.dll ur_loader.dll ur_win_proxy_loader.dll ur_adapter_level_zero.dll ur_adapter_level_zero_v2.dll" ;;
           esac
           url="https://github.com/RenderKit/oidn/releases/download/v$OIDN/$archive"
           if ! curl -fsSL -o "oidn/$archive" "$url"; then
@@ -176,6 +188,16 @@ jobs:
             exit 0
           fi
           cd oidn
+          if command -v sha256sum >/dev/null 2>&1; then
+            got=$(sha256sum "$archive")
+          else
+            got=$(shasum -a 256 "$archive")
+          fi
+          got="${got%% *}"
+          if [ "$got" != "$sum" ]; then
+            echo "::error::$archive is not the one expected: its SHA-256 is $got"
+            exit 1
+          fi
           case "$archive" in
             *.zip)
               extracted=false
@@ -218,18 +240,16 @@ jobs:
                 codesign --force --sign - "../dist/$f" || echo "::warning::codesign $f" ;;
             esac
           done
-          top="${dir%/*}"
-          if [ -f "$top/LICENSE.txt" ]; then
-            cp "$top/LICENSE.txt" ../dist/OpenImageDenoise-LICENSE.txt
-          elif [ -f "$top/doc/LICENSE.txt" ]; then
-            cp "$top/doc/LICENSE.txt" ../dist/OpenImageDenoise-LICENSE.txt
-          fi
-          if [ -f "$top/third-party-programs.txt" ]; then
-            cp "$top/third-party-programs.txt" ../dist/OpenImageDenoise-third-party.txt
-          elif [ -f "$top/doc/third-party-programs.txt" ]; then
-            cp "$top/doc/third-party-programs.txt" ../dist/OpenImageDenoise-third-party.txt
-          fi
-          true
+          doc="${dir%/*}/doc"
+          for pair in LICENSE:LICENSE third-party-programs:third-party \
+                      third-party-programs-oneTBB:third-party-oneTBB \
+                      third-party-programs-DPCPP:third-party-DPCPP; do
+            if [ -f "$doc/${pair%:*}.txt" ]; then
+              cp "$doc/${pair%:*}.txt" "../dist/OpenImageDenoise-${pair#*:}.txt"
+            else
+              echo "::warning::no ${pair%:*}.txt in $archive"
+            fi
+          done
 
       - name: Package
         shell: bash

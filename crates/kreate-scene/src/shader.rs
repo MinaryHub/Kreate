@@ -116,6 +116,18 @@ pub struct NodeGroup {
     pub outputs: Vec<GroupPort>,
 }
 
+/// What an input of the surface is fed by, where that is as plain as a material
+/// without nodes has it: a picture, all of it or one channel, times a colour or
+/// a number — or only that.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlainInput {
+    pub image: Option<ImageId>,
+    /// Which of the picture's channels, for a number.
+    pub channel: Option<usize>,
+    /// What the picture is multiplied by. A number is in all three.
+    pub by: SceneRgb,
+}
+
 /// Most stops a Color Ramp holds.
 pub const RAMP_STOPS: usize = 8;
 
@@ -1814,6 +1826,218 @@ impl ShaderGraph {
         true
     }
 
+    /// Cuts the wire into an input, and takes away the nodes that fed nothing
+    /// else.
+    fn unfeed(&mut self, node: usize, socket: usize) {
+        let Some(fed) = self.incoming(node, socket).copied() else {
+            return;
+        };
+        self.links.retain(|l| *l != fed);
+        // Each that feeds nothing by now, and then what fed it.
+        let mut idle = vec![fed.from_node];
+        while let Some(at) = idle.pop() {
+            let surface = matches!(self.nodes[at].kind, NodeKind::Surface { .. });
+            if surface || self.links.iter().any(|l| l.from_node == at) {
+                continue;
+            }
+            for l in self.links.iter().filter(|l| l.to_node == at) {
+                if !idle.contains(&l.from_node) {
+                    idle.push(l.from_node);
+                }
+            }
+            self.remove_node(at);
+            for i in idle.iter_mut().filter(|i| **i > at) {
+                *i -= 1;
+            }
+        }
+    }
+
+    /// Has the numbers of `other`'s surface, and these inputs fed as they are
+    /// there, or by nothing where nothing does: a colour or a picture put on a
+    /// material that has nodes of its own, which stay as they are otherwise.
+    pub fn take_from(&mut self, other: &ShaderGraph, sockets: &[usize]) {
+        let Some(theirs) = other.output() else {
+            return;
+        };
+        for socket in sockets {
+            if let Some(surface) = self.output() {
+                self.unfeed(surface, *socket);
+            }
+        }
+        let Some(surface) = self.output() else {
+            return;
+        };
+        self.nodes[surface].kind = other.nodes[theirs].kind.clone();
+        let place = |g: &ShaderGraph, node: usize| g.nodes[node].position;
+        let (at, from) = (place(self, surface), place(other, theirs));
+        // Below what is there, and as far from the surface as it was.
+        let low = self.nodes.iter().map(|n| n.position[1]);
+        let low = low.fold(at[1], f32::max) + 140.0;
+        let mut here = std::collections::HashMap::from([(theirs, surface)]);
+        let into = |node: usize| {
+            let wires = other.links.iter().filter(move |l| l.to_node == node);
+            wires.filter(move |l| node != theirs || sockets.contains(&l.to_socket))
+        };
+        let mut next: Vec<usize> = into(theirs).map(|l| l.from_node).collect();
+        while let Some(node) = next.pop() {
+            if here.contains_key(&node) {
+                continue;
+            }
+            let mut copy = other.nodes[node].clone();
+            let [x, y] = copy.position;
+            copy.position = [at[0] + x - from[0], low + y];
+            let Some(made) = self.add_node(copy) else {
+                continue;
+            };
+            here.insert(node, made);
+            next.extend(into(node).map(|l| l.from_node));
+        }
+        for node in 0..other.nodes.len() {
+            for l in into(node) {
+                if let (Some(from_node), Some(to_node)) = (here.get(&l.from_node), here.get(&node))
+                {
+                    let _ = self.link(Link {
+                        from_node: *from_node,
+                        to_node: *to_node,
+                        ..*l
+                    });
+                }
+            }
+        }
+    }
+
+    /// Takes away the nodes the surface has nothing of.
+    pub fn drop_idle(&mut self) {
+        let Some(surface) = self.output() else {
+            return;
+        };
+        let used: Vec<bool> = (0..self.nodes.len())
+            .map(|n| self.reaches(n, surface))
+            .collect();
+        for node in (0..used.len()).rev().filter(|n| !used[*n]) {
+            self.remove_node(node);
+        }
+    }
+
+    /// What feeds an input of the surface, or `None` where nothing does, or
+    /// something a material without nodes cannot have.
+    pub fn plain_input(&self, socket: usize) -> Option<PlainInput> {
+        let wire = self.incoming(self.output()?, socket)?;
+        self.plain(wire.from_node, wire.from_socket, 0)
+    }
+
+    fn plain(&self, node: usize, socket: usize, deep: usize) -> Option<PlainInput> {
+        let at = self.nodes.get(node).filter(|n| !n.muted)?;
+        if deep > self.nodes.len() {
+            return None;
+        }
+        let fed = |input| {
+            let wire = self.incoming(node, input)?;
+            self.plain(wire.from_node, wire.from_socket, deep + 1)
+        };
+        let only = |by| PlainInput {
+            image: None,
+            channel: None,
+            by,
+        };
+        Some(match &at.kind {
+            NodeKind::Color(colour) => only(*colour),
+            NodeKind::Value(v) => only(SceneRgb::new(*v, *v, *v)),
+            NodeKind::Image {
+                image: Some(image),
+                projection: Projection::Flat,
+                ..
+            } if self.incoming(node, 0).is_none() => PlainInput {
+                image: Some(*image),
+                channel: (socket == 1).then_some(3),
+                by: SceneRgb::new(1.0, 1.0, 1.0),
+            },
+            NodeKind::Reroute { .. } => fed(0)?,
+            NodeKind::SeparateRgb => {
+                let whole = fed(0).filter(|f| f.channel.is_none())?;
+                let by = *whole.by.to_array().get(socket)?;
+                PlainInput {
+                    channel: whole.image.map(|_| socket),
+                    by: SceneRgb::new(by, by, by),
+                    ..whole
+                }
+            }
+            NodeKind::Multiply | NodeKind::MultiplyValue => {
+                let (a, b) = (fed(0)?, fed(1)?);
+                let (picture, times) = match a.image {
+                    Some(_) => (a, b),
+                    None => (b, a),
+                };
+                if times.image.is_some() {
+                    return None;
+                }
+                let (p, t) = (picture.by, times.by);
+                PlainInput {
+                    by: SceneRgb::new(p.r * t.r, p.g * t.g, p.b * t.b),
+                    ..picture
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// The node of the normal map that tilts the surface, if one does.
+    fn normal_map(&self) -> Option<usize> {
+        let wire = self.incoming(self.output()?, 3)?;
+        let node = self.nodes.get(wire.from_node).filter(|n| !n.muted)?;
+        matches!(node.kind, NodeKind::NormalMap { .. }).then_some(wire.from_node)
+    }
+
+    /// The picture of the surface's normals, and how strong.
+    pub fn plain_normal(&self) -> Option<(ImageId, f32)> {
+        let at = self.normal_map()?;
+        let wire = self.incoming(at, 0)?;
+        let from = self.plain(wire.from_node, wire.from_socket, 0)?;
+        let as_it_is = from.channel.is_none() && from.by == SceneRgb::new(1.0, 1.0, 1.0);
+        match self.nodes[at].kind {
+            NodeKind::NormalMap { strength } if as_it_is => Some((from.image?, strength)),
+            _ => None,
+        }
+    }
+
+    /// The picture whose red is the surface's occlusion, and how strong: as
+    /// [`ShaderGraph::for_material`] lays it, or straight in.
+    pub fn plain_occlusion(&self) -> Option<(ImageId, f32)> {
+        let red = |f: PlainInput| match f.channel {
+            Some(0) if f.by.r == 1.0 => f.image,
+            _ => None,
+        };
+        if let Some(from) = self.plain_input(6) {
+            return Some((red(from)?, 1.0));
+        }
+        let wire = self.incoming(self.output()?, 6)?;
+        let number = |node: usize, is: MathOp| {
+            let at = self.nodes.get(node).filter(|n| !n.muted)?;
+            match at.kind {
+                NodeKind::Math { op, b, .. } if op == is && self.incoming(node, 1).is_none() => {
+                    Some((b, *self.incoming(node, 0)?))
+                }
+                _ => None,
+            }
+        };
+        let (rest, scaled) = number(wire.from_node, MathOp::Add)?;
+        let (strength, from) = number(scaled.from_node, MathOp::Multiply)?;
+        if (rest + strength - 1.0).abs() > 1e-5 {
+            return None;
+        }
+        let from = self.plain(from.from_node, from.from_socket, 0)?;
+        Some((red(from)?, strength))
+    }
+
+    /// Whether it draws just what `other` does: the same nodes wired the same,
+    /// whatever they are called and wherever they lie.
+    pub fn draws_as(&self, other: &ShaderGraph) -> bool {
+        let same = |(a, b): (&Node, &Node)| a.kind == b.kind && a.muted == b.muted;
+        self.nodes.len() == other.nodes.len()
+            && self.links == other.links
+            && self.nodes.iter().zip(&other.nodes).all(same)
+    }
+
     /// Every image the graph samples, in node order.
     ///
     /// What a renderer has to have uploaded before it can draw this material,
@@ -2616,6 +2840,88 @@ mod tests {
                 "socket {socket} is unwired"
             );
         }
+    }
+
+    /// What `for_material` lays out, `flat` reads: whoever has no nodes to show
+    /// is told of a material with them what it was made from.
+    #[test]
+    fn a_graph_made_of_a_material_reads_back_as_that_material() {
+        let mut doc = crate::Document::new();
+        let mut plain = crate::Material {
+            base_color: SceneRgb::new(0.1, 0.2, 0.3),
+            metallic: 0.25,
+            roughness: 0.75,
+            alpha: 0.5,
+            normal_strength: 0.6,
+            emission: SceneRgb::new(1.0, 0.5, 0.25),
+            emission_strength: 40.0,
+            transmission: 0.3,
+            ior: 1.7,
+            occlusion_strength: 0.7,
+            alpha_clip: Some(0.4),
+            layers: SurfaceLayers {
+                coat: 0.9,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let flat = |plain: &crate::Material| {
+            let with_nodes = crate::Material {
+                graph: Some(ShaderGraph::for_material(plain)),
+                // Its own numbers have nothing to do with it by now.
+                ..Default::default()
+            };
+            let flat = with_nodes.flat();
+            assert_eq!(flat.beyond, Vec::<usize>::new());
+            flat.material
+        };
+        let told = |m: &crate::Material| {
+            let maps = crate::MaterialMap::ALL.map(|map| m.map(map));
+            let glow = m.emitted();
+            (
+                (m.base_color, m.metallic, m.roughness, m.alpha),
+                (glow, m.transmission, m.ior, m.alpha_clip),
+                (maps, m.layers),
+            )
+        };
+        assert_eq!(told(&flat(&plain)), told(&plain));
+        for map in crate::MaterialMap::ALL {
+            let image = an_image(&mut doc);
+            *plain.map_mut(map) = Some(image);
+            let flat = flat(&plain);
+            assert_eq!(told(&flat), told(&plain), "with {map:?}");
+        }
+        let all = flat(&plain);
+        assert_eq!(all.normal_strength, 0.6);
+        assert!((all.occlusion_strength - 0.7).abs() < 1e-6);
+        // Occlusion in the red of the metal and roughness picture.
+        plain.occlusion_image = plain.metallic_roughness_image;
+        assert_eq!(told(&flat(&plain)), told(&plain));
+    }
+
+    /// An input fed by something a plain material cannot have is told apart,
+    /// and the number the material was given stands for it.
+    #[test]
+    fn what_only_nodes_can_draw_is_told_apart() {
+        let mut material = crate::Material {
+            base_color: SceneRgb::new(0.1, 0.2, 0.3),
+            ..Default::default()
+        };
+        let mut graph = ShaderGraph::for_material(&material);
+        let noise = NodeKind::new_of("noise").expect("a noise");
+        let noise = graph.add_node(Node::new("Noise", noise)).expect("added");
+        let from = |to_socket, from_socket| Link {
+            from_node: noise,
+            from_socket,
+            to_node: 0,
+            to_socket,
+        };
+        graph.link(from(0, 1)).expect("a colour into a colour");
+        graph.link(from(2, 0)).expect("a number into a number");
+        material.graph = Some(graph);
+        let flat = material.flat();
+        assert_eq!(flat.beyond, vec![0, 2]);
+        assert_eq!(flat.material.base_color, material.base_color);
     }
 
     #[test]

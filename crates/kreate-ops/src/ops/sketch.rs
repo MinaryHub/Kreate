@@ -72,6 +72,7 @@ pub struct ConstraintAddParams {
     ))]
     pub kind: u32,
     /// The dimension, for a distance or an angle; zero takes it as it is now.
+    #[param(unit = "measure")]
     pub value: f64,
 }
 
@@ -183,6 +184,7 @@ pub struct ConstraintSetParams {
     /// Which, in the order they were added.
     pub index: u32,
     /// Its new dimension: a length, or an angle in radians.
+    #[param(unit = "measure")]
     pub value: f64,
 }
 

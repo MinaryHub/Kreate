@@ -44,7 +44,7 @@ macro_rules! gpu_or_skip {
     };
 }
 
-fn read_back(gpu: &Gpu, buffer: &wgpu::Buffer, size: u64) -> Vec<u8> {
+fn read_back(gpu: &Gpu, array: &kreate_render::mesh_store::Part, size: u64) -> Vec<u8> {
     let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("skin readback"),
         size,
@@ -54,7 +54,7 @@ fn read_back(gpu: &Gpu, buffer: &wgpu::Buffer, size: u64) -> Vec<u8> {
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, size);
+    encoder.copy_buffer_to_buffer(array.buffer(), array.offset(), &staging, 0, size);
     gpu.queue.submit([encoder.finish()]);
     staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
     gpu.device
@@ -135,8 +135,13 @@ fn on_gpu_with(
     let cpu = RenderMeshCpu::extract(mesh);
     let viewport =
         kreate_render::Viewport::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64);
-    let gpu_mesh =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let gpu_mesh = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &cpu,
+        glam::Vec4::ONE,
+    );
     let deformer = Deformer::new(&gpu.device);
     let (offsets, bones, weights) = influences(mesh, a).expect("weighted");
     let table = Influences {
@@ -314,8 +319,13 @@ fn a_pose_of_the_wrong_size_is_refused() {
     let cpu = RenderMeshCpu::extract(&m);
     let viewport =
         kreate_render::Viewport::new(&gpu.device, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64);
-    let gpu_mesh =
-        kreate_render::GpuMesh::upload(&gpu.device, &viewport.layouts, &cpu, glam::Vec4::ONE);
+    let gpu_mesh = kreate_render::GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &cpu,
+        glam::Vec4::ONE,
+    );
     let deformer = Deformer::new(&gpu.device);
     let (offsets, bones, weights) = influences(&m, &a).unwrap();
     let skinner = Skin::new(

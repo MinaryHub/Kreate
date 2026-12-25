@@ -1,15 +1,22 @@
 //! The images the studio and flat modes show: Blender's solid-mode Texture
 //! colour.
 //!
-//! Not the rendered mode's material atlas, on purpose. Those modes compile no
-//! materials — that is what keeps them light — and all they want of an image
-//! is its colour across the surface's UVs. So this is one small array of its
-//! own, one layer per base-colour image, every image resampled to one square
-//! size, with its mip chain so a distant brick wall does not shimmer. A slot
-//! names its layer in the object's uniform (`slot_layers`), and the solid
-//! shader reads it there.
+//! Not the rendered mode's pictures at their full size, on purpose. Those
+//! modes compile no materials — that is what keeps them light — and all they
+//! want of an image is its colour across the surface's UVs. So this is one
+//! small array of its own, one layer per base-colour image, every image
+//! resampled to one square size, with its mip chain so a distant brick wall
+//! does not shimmer. A slot names its layer in the object's uniform
+//! (`slot_layers`), and the solid shader reads it there.
+//!
+//! Making a small one of a large image is work, so it is done beside the
+//! window's ([`crate::aside`]), once for all the views that show it; until it
+//! is there its layer is the image's mean colour.
 
-use crate::material::{mip_chain, TextureKind};
+use std::sync::{Arc, Mutex, Weak};
+
+use crate::aside::{lock, run_for, Lane, Slot};
+use crate::pictures::{halved, mip_levels, Picture, TextureKind};
 
 /// The largest a layer is: four layers of this cost four megabytes each with
 /// their mips, which is what a modelling view can spend on a preview.
@@ -17,20 +24,79 @@ pub const MAX_SIZE: u32 = 512;
 /// How many images can be shown at once; slots past these show their colour.
 pub const MAX_LAYERS: usize = 16;
 
-/// One image's colour bytes, sRGB-encoded, four to a pixel.
-#[derive(Clone, Copy, Debug)]
-pub struct SolidImage<'a> {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: &'a [u8],
-}
-
 pub struct SolidTextures {
     pub layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     pub bind: wgpu::BindGroup,
-    _texture: wgpu::Texture,
-    layers: usize,
+    texture: wgpu::Texture,
+    layers: Vec<Layer>,
+    /// Counts what has been written, for those who made something of it.
+    changes: u64,
+}
+
+struct Layer {
+    of: Arc<Small>,
+    /// Whether the device has it, or no more than its mean colour.
+    sent: bool,
+}
+
+/// An image made small: every level of a square one, the largest first.
+struct Small {
+    picture: Arc<Picture>,
+    size: u32,
+    there: Slot<Arc<Vec<Vec<u8>>>>,
+}
+
+/// Every one a view still shows.
+static SMALL: Mutex<Vec<Weak<Small>>> = Mutex::new(Vec::new());
+static LANE: Lane = Lane::new("solid images", 2);
+
+impl Small {
+    /// Of `picture`, `size` on a side: the one there is, or a new one on its
+    /// way.
+    fn of(picture: &Arc<Picture>, size: u32) -> Arc<Self> {
+        let mut all = lock(&SMALL);
+        all.retain(|s| s.strong_count() > 0);
+        let found = all
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|s| s.size == size && s.picture.serial() == picture.serial());
+        if let Some(found) = found {
+            return found;
+        }
+        let made = Arc::new(Self {
+            picture: picture.clone(),
+            size,
+            there: Slot::new(),
+        });
+        all.push(Arc::downgrade(&made));
+        drop(all);
+        let its = made.clone();
+        LANE.put(move || {
+            run_for(&its.there, || {
+                if Arc::strong_count(&its) == 1 {
+                    return Err("it was no longer wanted".into());
+                }
+                // To about the size first, in light: a resample alone reads
+                // four texels of the hundreds that come to one.
+                let (width, height, pixels) = its.picture.reduced(its.size * 2);
+                Ok(Arc::new(levels_of(resample(
+                    &pixels, width, height, its.size,
+                ))))
+            });
+        });
+        made
+    }
+
+    /// What is shown until it is there.
+    fn mean(&self) -> Vec<Vec<u8>> {
+        (0..mip_levels(self.size, self.size))
+            .map(|level| {
+                let side = (self.size >> level).max(1) as usize;
+                self.picture.mean().repeat(side * side)
+            })
+            .collect()
+    }
 }
 
 /// `pixels` (`width` × `height`) resampled to `size` square, bilinear in the
@@ -62,6 +128,19 @@ fn resample(pixels: &[u8], width: u32, height: u32, size: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+/// A square image and every smaller level of it.
+fn levels_of(level0: Vec<u8>) -> Vec<Vec<u8>> {
+    let mut side = (level0.len() / 4).isqrt() as u32;
+    let mut levels = vec![level0];
+    while side > 1 {
+        let above = &levels[levels.len() - 1];
+        let (next, _, level) = halved(above, side, side, TextureKind::Color);
+        side = next;
+        levels.push(level);
+    }
+    levels
 }
 
 impl SolidTextures {
@@ -102,53 +181,139 @@ impl SolidTextures {
             anisotropy_clamp: 8,
             ..Default::default()
         });
-        let (texture, bind) = Self::upload(device, None, &layout, &sampler, &[]);
+        let (texture, bind) = Self::array(device, &layout, &sampler, 1, 1);
         Self {
             layout,
             sampler,
             bind,
-            _texture: texture,
-            layers: 0,
+            texture,
+            layers: Vec::new(),
+            changes: 0,
         }
     }
 
     /// How many images it holds now.
     pub fn len(&self) -> usize {
-        self.layers
+        self.layers.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.layers == 0
+        self.layers.is_empty()
     }
 
-    /// Replaces what it holds with `images`, one layer each, the first
-    /// [`MAX_LAYERS`] of them.
-    pub fn set(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, images: &[SolidImage<'_>]) {
-        let images = &images[..images.len().min(MAX_LAYERS)];
-        let (texture, bind) =
-            Self::upload(device, Some(queue), &self.layout, &self.sampler, images);
-        self._texture = texture;
-        self.bind = bind;
-        self.layers = images.len();
-    }
-
-    fn upload(
+    /// Replaces what it holds with `pictures`, one layer each, the first
+    /// [`MAX_LAYERS`] of them: before this returns, or `aside`, and then the
+    /// caller has [`SolidTextures::take_up`] them.
+    pub fn set(
+        &mut self,
         device: &wgpu::Device,
-        queue: Option<&wgpu::Queue>,
-        layout: &wgpu::BindGroupLayout,
-        sampler: &wgpu::Sampler,
-        images: &[SolidImage<'_>],
-    ) -> (wgpu::Texture, wgpu::BindGroup) {
+        queue: &wgpu::Queue,
+        pictures: &[Arc<Picture>],
+        aside: bool,
+    ) {
+        let pictures = &pictures[..pictures.len().min(MAX_LAYERS)];
         // As large as the largest image needs, a power of two, no more than
         // the cap.
-        let largest = images
+        let largest = pictures.iter().map(|p| p.width().max(p.height())).max();
+        let size = largest
+            .unwrap_or(1)
+            .clamp(1, MAX_SIZE)
+            .next_power_of_two()
+            .min(MAX_SIZE);
+        let layers: Vec<Arc<Small>> = pictures.iter().map(|p| Small::of(p, size)).collect();
+        let same = |(held, of): (&Layer, &Arc<Small>)| Arc::ptr_eq(&held.of, of);
+        if layers.len() != self.layers.len() || !self.layers.iter().zip(&layers).all(same) {
+            (self.texture, self.bind) = Self::array(
+                device,
+                &self.layout,
+                &self.sampler,
+                size,
+                layers.len().max(1) as u32,
+            );
+            self.layers = layers
+                .into_iter()
+                .map(|of| Layer { of, sent: false })
+                .collect();
+            self.changes += 1;
+            if aside {
+                for (i, layer) in self.layers.iter().enumerate() {
+                    if layer.of.there.ready().is_none() {
+                        self.write(queue, i as u32, &layer.of.mean());
+                    }
+                }
+            }
+        }
+        if !aside {
+            for layer in &self.layers {
+                let _ = layer.of.there.wait();
+            }
+        }
+        self.take_up(queue);
+    }
+
+    /// Whether one of them is still on its way.
+    pub fn waiting(&self) -> bool {
+        self.layers.iter().any(|l| !l.sent && l.of.there.making())
+    }
+
+    /// Sends the device those that have come since. Whether there were any.
+    pub fn take_up(&mut self, queue: &wgpu::Queue) -> bool {
+        let come: Vec<_> = self
+            .layers
             .iter()
-            .map(|i| i.width.max(i.height))
-            .max()
-            .unwrap_or(1);
-        let size = largest.next_power_of_two().clamp(1, MAX_SIZE);
-        let levels = 32 - size.leading_zeros();
-        let layers = images.len().max(1) as u32;
+            .enumerate()
+            .filter(|(_, l)| !l.sent)
+            .filter_map(|(i, l)| Some((i, l.of.there.ready()?)))
+            .collect();
+        for (i, levels) in &come {
+            self.write(queue, *i as u32, levels);
+            self.layers[*i].sent = true;
+        }
+        self.changes += come.len() as u64;
+        !come.is_empty()
+    }
+
+    /// Another number when what it holds is another.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    fn write(&self, queue: &wgpu::Queue, layer: u32, levels: &[Vec<u8>]) {
+        for (level, bytes) in levels.iter().enumerate() {
+            let side = (self.texture.width() >> level).max(1);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(side * 4),
+                    rows_per_image: Some(side),
+                },
+                wgpu::Extent3d {
+                    width: side,
+                    height: side,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
+    fn array(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        size: u32,
+        layers: u32,
+    ) -> (wgpu::Texture, wgpu::BindGroup) {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("solid textures"),
             size: wgpu::Extent3d {
@@ -156,52 +321,13 @@ impl SolidTextures {
                 height: size,
                 depth_or_array_layers: layers,
             },
-            mip_level_count: levels,
+            mip_level_count: mip_levels(size, size),
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let white = vec![255u8; (size * size * 4) as usize];
-        for layer in (0..layers).filter(|_| queue.is_some()) {
-            let Some(queue) = queue else { break };
-            let level0 = images
-                .get(layer as usize)
-                .map(|i| resample(i.pixels, i.width, i.height, size))
-                .unwrap_or_else(|| white.clone());
-            for (level, (bytes, w, h)) in mip_chain(&level0, size, size, TextureKind::Color)
-                .into_iter()
-                .enumerate()
-            {
-                if level as u32 >= levels {
-                    break;
-                }
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: level as u32,
-                        origin: wgpu::Origin3d {
-                            x: 0,
-                            y: 0,
-                            z: layer,
-                        },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &bytes,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(w * 4),
-                        rows_per_image: Some(h),
-                    },
-                    wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-        }
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
@@ -239,5 +365,28 @@ mod tests {
         let out = resample(&half, 2, 1, 4);
         assert_eq!(&out[0..4], &[0, 0, 0, 255]);
         assert_eq!(&out[12..16], &[255, 255, 255, 255]);
+    }
+
+    /// A small one is made once for however many views show it, has every
+    /// level down to one texel, and stands as its mean colour till then.
+    #[test]
+    fn an_image_is_made_small_once_with_every_level() {
+        let picture = Arc::new(Picture::of_pixels(
+            1000,
+            500,
+            TextureKind::Color,
+            [90, 120, 30, 255].repeat(1000 * 500),
+        ));
+        let small = Small::of(&picture, 256);
+        assert!(Arc::ptr_eq(&small, &Small::of(&picture, 256)));
+        assert!(!Arc::ptr_eq(&small, &Small::of(&picture, 128)));
+        let crate::aside::Made::Ready(levels) = small.there.wait() else {
+            panic!("it was made");
+        };
+        assert_eq!(levels.len() as u32, mip_levels(256, 256));
+        for (own, mean) in levels.iter().zip(small.mean()) {
+            assert_eq!(own.len(), mean.len());
+            assert_eq!(own, &mean, "a flat colour is its own mean");
+        }
     }
 }

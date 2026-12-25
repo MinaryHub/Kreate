@@ -378,28 +378,72 @@ pub fn check_in_background(wake: impl FnOnce() + Send + 'static) -> Arc<Mutex<Op
     ready
 }
 
-/// Deletes what earlier updates renamed aside, now that nothing runs it.
-/// Whether anything was.
-fn remove_old(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
+/// The file, beside the staging, that names what updates have put aside, a
+/// path to a line, until it is deleted.
+const ASIDE: &str = "aside.txt";
+
+/// The denoiser's libraries as releases up to 0.28 brought them, where a
+/// library is named for its version: nothing replaces them and nothing loads
+/// them any more, and they are fifty megabytes.
+const LEFT_BEHIND: [&str; 4] = [
+    "libOpenImageDenoise_core.so.2.3.3",
+    "libOpenImageDenoise_device_cpu.so.2.3.3",
+    "libOpenImageDenoise_core.2.3.3.dylib",
+    "libOpenImageDenoise_device_cpu.2.3.3.dylib",
+];
+
+/// Deletes from `dir` what earlier updates renamed aside, now that nothing
+/// runs it, and what they left behind. Whether anything was.
+fn remove_old(dir: &Path, root: &Path) -> bool {
     let mut removed = false;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        // Ours: the programs, and the denoiser's libraries beside them.
-        let ours = [
-            "kreate",
-            "libOpenImageDenoise",
-            "OpenImageDenoise",
-            "libtbb",
-            "tbb12",
-        ]
-        .iter()
-        .any(|p| name.starts_with(p));
-        if ours && name.contains(".old") {
-            removed |= std::fs::remove_file(entry.path()).is_ok();
+    let list = root.join(ASIDE);
+    if let Ok(text) = std::fs::read_to_string(&list) {
+        let mut kept = String::new();
+        for line in text.lines() {
+            let path = Path::new(line);
+            let here = path.parent() == Some(dir) && line.contains(".old");
+            if here && std::fs::remove_file(path).is_ok() {
+                removed = true;
+            } else if path.exists() {
+                // Another copy's of the program, or still running.
+                kept.push_str(line);
+                kept.push('\n');
+            }
         }
+        let _ = match kept.is_empty() {
+            true => std::fs::remove_file(&list),
+            false => std::fs::write(&list, kept),
+        };
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return removed;
+    };
+    let names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    // Put aside by a release that kept no list: the programs, and the
+    // denoiser's libraries beside them.
+    let ours = [
+        "kreate",
+        "libOpenImageDenoise",
+        "OpenImageDenoise",
+        "libtbb",
+        "tbb12",
+    ];
+    let aside = names
+        .iter()
+        .filter(|name| name.contains(".old") && ours.iter().any(|p| name.starts_with(p)));
+    // Only beside the one that took its place.
+    let left = names.iter().filter(|name| {
+        LEFT_BEHIND.contains(&name.as_str())
+            && names.iter().any(|other| {
+                let (stem, _) = name.split_once("2.3.3").unwrap_or((name, ""));
+                other != *name && other.starts_with(stem) && !other.contains(".old")
+            })
+    });
+    for name in aside.chain(left) {
+        removed |= std::fs::remove_file(dir.join(name)).is_ok();
     }
     removed
 }
@@ -450,8 +494,9 @@ fn reseal(bundle: &Path, version: Option<&str>) {
 }
 
 /// Puts every file of `files` into `dir`, the ones it replaces renamed aside
-/// first; on any failure, every rename is undone.
-pub fn install(files: &Path, dir: &Path) -> Result<(), String> {
+/// first; on any failure, every rename is undone. What was put aside, to be
+/// deleted once nothing runs it.
+pub fn install(files: &Path, dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(files)
         .map_err(|e| e.to_string())?
         .flatten()
@@ -494,7 +539,20 @@ pub fn install(files: &Path, dir: &Path) -> Result<(), String> {
             let _ = std::fs::rename(aside, target);
         }
     }
-    result
+    result.map(|()| moved.into_iter().map(|(_, aside)| aside).collect())
+}
+
+/// Adds what an update put aside to the list the next start clears it by.
+fn note_aside(root: &Path, aside: &[PathBuf]) {
+    let list = root.join(ASIDE);
+    let mut text = std::fs::read_to_string(&list).unwrap_or_default();
+    for path in aside {
+        text.push_str(&path.to_string_lossy());
+        text.push('\n');
+    }
+    if let Err(e) = std::fs::write(&list, text) {
+        tracing::warn!(error = %e, "what the update put aside was not noted");
+    }
 }
 
 /// At start, before anything else: puts a staged update in place and starts
@@ -532,7 +590,7 @@ pub fn apply_staged_in(
         return false;
     };
     let bundle = bundle_of(dir);
-    if remove_old(dir) {
+    if remove_old(dir, root) {
         if let Some(bundle) = bundle {
             reseal(bundle, None);
         }
@@ -548,7 +606,8 @@ pub fn apply_staged_in(
         return false;
     }
     match install(&files, dir) {
-        Ok(()) => {
+        Ok(aside) => {
+            note_aside(root, &aside);
             let _ = std::fs::remove_dir_all(root.join(&version));
             if let Some(bundle) = bundle {
                 reseal(bundle, Some(&version));
@@ -764,6 +823,11 @@ mod tests {
         let exe = app.join(exe_file_name());
         std::fs::write(&exe, "old").unwrap();
         stage(&root, "9.9.9", "new");
+        // A library comes with it, and the user has a file named like one
+        // put aside.
+        std::fs::write(root.join("9.9.9").join("files").join("sycl9.dll"), "new").unwrap();
+        std::fs::write(app.join("sycl9.dll"), "old").unwrap();
+        std::fs::write(app.join("plan.txt.old"), "mine").unwrap();
         let args = vec!["model.kreate".to_string()];
 
         let mut launched = None;
@@ -775,6 +839,7 @@ mod tests {
         assert_eq!(launched, Some((exe.clone(), args)));
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
         assert!(app.join(format!("{}.old", exe_file_name())).exists());
+        assert!(app.join("sycl9.dll.old").exists());
         assert!(!root.join("staged.txt").exists(), "the staging is spent");
         assert!(!root.join("9.9.9").exists(), "and its files are gone");
 
@@ -783,6 +848,64 @@ mod tests {
         let again = apply_staged_in(&exe, &root, "9.9.9", &[], |_, _| panic!("nothing to start"));
         assert!(!again);
         assert!(!app.join(format!("{}.old", exe_file_name())).exists());
+        assert!(!app.join("sycl9.dll.old").exists());
+        assert!(app.join("plan.txt.old").exists(), "that one is the user's");
+        assert!(!root.join(ASIDE).exists(), "nothing is waiting to go");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A library named for its version is not replaced by the next one, which
+    /// has a name of its own: the old one goes once the new one is there, and
+    /// not before.
+    #[test]
+    fn a_library_no_version_loads_any_more_goes() {
+        let scratch = scratch("left-behind");
+        let (app, root) = (scratch.join("app"), scratch.join("update"));
+        std::fs::create_dir_all(&app).unwrap();
+        let put = |name: &str| std::fs::write(app.join(name), "x").unwrap();
+        put("libOpenImageDenoise_core.so.2.3.3");
+        put("libOpenImageDenoise_device_cpu.2.3.3.dylib");
+        assert!(!remove_old(&app, &root), "all there is to denoise with");
+        put("libOpenImageDenoise_core.so.2.5.1");
+        put("libOpenImageDenoise_device_cpu.2.5.1.dylib");
+        assert!(remove_old(&app, &root));
+        let mut left: Vec<String> = std::fs::read_dir(&app)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "libOpenImageDenoise_core.so.2.5.1",
+                "libOpenImageDenoise_device_cpu.2.5.1.dylib"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// What another copy of the program put aside is that copy's to delete.
+    #[test]
+    fn a_list_is_shared_by_every_copy() {
+        let scratch = scratch("copies");
+        let (one, other, root) = (
+            scratch.join("one"),
+            scratch.join("other"),
+            scratch.join("update"),
+        );
+        for dir in [&one, &other, &root] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let files = [one.join("ur_loader.dll.old"), other.join("tk.dll.old.1")];
+        for file in &files {
+            std::fs::write(file, "x").unwrap();
+        }
+        note_aside(&root, &files);
+        assert!(remove_old(&one, &root));
+        assert!(!files[0].exists() && files[1].exists());
+        assert!(remove_old(&other, &root));
+        assert!(!files[1].exists() && !root.join(ASIDE).exists());
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
@@ -845,7 +968,8 @@ mod tests {
         std::fs::write(app.join("kreate.exe"), "old").unwrap();
         std::fs::write(app.join("notes.txt"), "mine").unwrap();
 
-        install(&files, &app).unwrap();
+        let aside = install(&files, &app).unwrap();
+        assert_eq!(aside, [app.join("kreate.exe.old")]);
         assert_eq!(
             std::fs::read_to_string(app.join("kreate.exe")).unwrap(),
             "new"
@@ -863,7 +987,8 @@ mod tests {
             "mine"
         );
 
-        assert!(remove_old(&app));
+        // Even by a release that kept no list of it.
+        assert!(remove_old(&app, &root));
         assert!(!app.join("kreate.exe.old").exists());
         assert!(app.join("notes.txt").exists());
         let _ = std::fs::remove_dir_all(&root);

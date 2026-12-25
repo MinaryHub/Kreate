@@ -83,6 +83,31 @@ impl Pieces {
         }
     }
 
+    /// A prism: the polygon `xy` (in the XY plane) run up from `z0` to `z1`.
+    /// Either winding is taken.
+    pub fn prism_z(&mut self, xy: &[Vec2], z0: f32, z1: f32, slot: i32) {
+        if xy.len() < 3 || z1 <= z0 {
+            return;
+        }
+        let mut p = xy.to_vec();
+        if signed_area(&p) < 0.0 {
+            p.reverse();
+        }
+        let n = p.len() as u32;
+        let s = self.positions.len() as u32;
+        for z in [z0, z1] {
+            self.positions
+                .extend(p.iter().map(|q| Vec3::new(q.x, q.y, z)));
+        }
+        self.faces.push((0..n).rev().map(|i| s + i).collect());
+        self.faces.push((0..n).map(|i| s + n + i).collect());
+        for i in 0..n {
+            let j = (i + 1) % n;
+            self.faces.push(vec![s + i, s + j, s + n + j, s + n + i]);
+        }
+        self.slots.extend(vec![slot; n as usize + 2]);
+    }
+
     /// Another mesh's faces, moved by `offset`.
     pub fn mesh(&mut self, m: &MeshData, offset: Vec3, slot: i32) {
         let s = self.positions.len() as u32;
@@ -129,6 +154,104 @@ pub fn wall(length: f32, height: f32, thickness: f32) -> MeshData {
     let (l, t) = (length * 0.5, thickness * 0.5);
     p.cuboid(v(-l, -t, 0.0), v(l, t, height), 0);
     p.finish()
+}
+
+/// A polygon's area, above zero when it runs anticlockwise.
+pub fn signed_area(p: &[Vec2]) -> f32 {
+    (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum::<f32>()
+        * 0.5
+}
+
+/// A closed outline moved `by` outwards, its corners mitred: a room's inside
+/// to its outside. Anticlockwise, whichever way it came; `None` for one that
+/// has no inside, or a corner folded back on itself.
+pub fn offset_outline(outline: &[Vec2], by: f32) -> Option<(Vec<Vec2>, Vec<Vec2>)> {
+    let mut inner = outline.to_vec();
+    inner.dedup_by(|a, b| a.distance(*b) < 1e-4);
+    if inner.len() > 1 && inner[0].distance(inner[inner.len() - 1]) < 1e-4 {
+        inner.pop();
+    }
+    let area = signed_area(&inner);
+    if inner.len() < 3 || !area.is_finite() || area.abs() < 1e-4 {
+        return None;
+    }
+    if area < 0.0 {
+        inner.reverse();
+    }
+    let n = inner.len();
+    let mut outer = Vec::with_capacity(n);
+    for i in 0..n {
+        let before = (inner[i] - inner[(i + n - 1) % n]).normalize();
+        let after = (inner[(i + 1) % n] - inner[i]).normalize();
+        let out = |d: Vec2| Vec2::new(d.y, -d.x);
+        let (a, b) = (out(before), out(after));
+        // The corner lies `by` off both walls.
+        let along = 1.0 + a.dot(b);
+        if along < 0.05 {
+            return None;
+        }
+        outer.push(inner[i] + (a + b) * (by / along));
+    }
+    Some((inner, outer))
+}
+
+/// Slots of a room's walls: 0 the inside, 1 the outside.
+pub const ROOM_SLOTS: [&str; 2] = ["Wall", "Outside Wall"];
+
+/// The walls round a room, one closed ring with mitred corners: `outline` is
+/// the inside of the room, which is what is measured in one.
+pub fn room(outline: &[Vec2], height: f32, thickness: f32) -> Option<MeshData> {
+    let (inner, outer) = offset_outline(outline, thickness)?;
+    let mut p = Pieces::default();
+    let n = inner.len() as u32;
+    for z in [0.0, height] {
+        for ring in [&inner, &outer] {
+            p.positions
+                .extend(ring.iter().map(|q| Vec3::new(q.x, q.y, z)));
+        }
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        // Each ring's first vertex: inside and outside, below and above.
+        let (ib, ob, it, ot) = (0, n, 2 * n, 3 * n);
+        for (face, slot) in [
+            ([ib + j, ib + i, it + i, it + j], 0),
+            ([ob + i, ob + j, ot + j, ot + i], 1),
+            ([it + i, ot + i, ot + j, it + j], 0),
+            ([ib + i, ib + j, ob + j, ob + i], 0),
+        ] {
+            p.faces.push(face.to_vec());
+            p.slots.push(slot);
+        }
+    }
+    Some(p.finish())
+}
+
+/// The hole a door or a window needs in its wall, in its own space: the box
+/// round its frame, without the sill or the handles that stand out of it.
+///
+/// Read off the mesh, so one stretched or edited by hand has the hole it
+/// shows: the frame's head is the highest thing in it, and its first jamb
+/// goes down as far as the hole does.
+pub fn opening(mesh: &MeshData) -> Option<(Vec3, Vec3)> {
+    const NEAR: f32 = 1e-4;
+    let points = mesh.positions();
+    let top = points.iter().map(|p| p.z).reduce(f32::max)?;
+    let head = || points.iter().filter(|p| top - p.z < NEAR);
+    let lo = head().copied().reduce(Vec3::min)?;
+    let hi = head().copied().reduce(Vec3::max)?;
+    let bottom = points
+        .iter()
+        .filter(|p| (p.x - lo.x).abs() < NEAR)
+        .map(|p| p.z)
+        .reduce(f32::min)?;
+    let (lo, hi) = (Vec3::new(lo.x, lo.y, bottom), hi);
+    ((hi - lo).min_element() > NEAR).then_some((lo, hi))
 }
 
 /// Slots of a door: 0 the leaf, 1 the frame, 2 the handles.
@@ -490,6 +613,13 @@ pub fn slab(width: f32, length: f32, thickness: f32) -> MeshData {
         v(width * 0.5, length * 0.5, 0.0),
         0,
     );
+    p.finish()
+}
+
+/// A floor slab of any outline, its top at the origin.
+pub fn slab_of(outline: &[Vec2], thickness: f32) -> MeshData {
+    let mut p = Pieces::default();
+    p.prism_z(outline, -thickness, 0.0, 0);
     p.finish()
 }
 

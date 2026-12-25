@@ -3,15 +3,19 @@
 //! Most of a script is operator calls, which the history runs. A few things a
 //! script needs are not operators, because they are not edits of the
 //! document: which mode the window is in, and reading an image file off the
-//! disk. Without them a script cannot reach any `mesh.*` or `uv.*` operator,
-//! which all work in edit mode, and cannot give a material a texture.
+//! disk, or a folder of them as a material. Without them a script cannot
+//! reach any `mesh.*` or `uv.*` operator, which all work in edit mode, and
+//! cannot give a material a texture.
 //!
 //! They are written like operator calls so a script reads as one language:
 //!
 //! ```text
 //! kreate.ops.object.mode_set(mode="edit")
 //! kreate.ops.image.open(path="/textures/oak.jpg", color=True)
+//! kreate.ops.material.open(path="/textures/oak", object="Table")
 //! ```
+
+use kreate_ops::program::Listed;
 
 /// One line the application runs.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,17 +26,13 @@ pub enum AppCall {
     /// Read an image file into the document. `color` is false for numbers
     /// that are not colour: a normal map, a roughness.
     OpenImage { path: String, color: bool },
+    /// Make a material of a folder of texture files. Empty: named after it.
+    OpenMaterial { path: String, name: String },
 }
 
-/// One listed call: its id, what it does, and its parameters with theirs.
-pub type Listed = (
-    &'static str,
-    &'static str,
-    &'static [(&'static str, &'static str)],
-);
-
-/// What [`AppCall`]s look like, for the operator listing.
-pub const LISTING: [Listed; 2] = [
+/// What [`AppCall`]s look like, for the operator listing and for the look over
+/// a script before it runs.
+pub const LISTING: [Listed; 3] = [
     (
         "object.mode_set",
         "Switch the editing mode. mesh.* and uv.* operators need edit mode; leave it with mode=\"object\".",
@@ -46,6 +46,14 @@ pub const LISTING: [Listed; 2] = [
             ("color", "True for colour (albedo, emission, sky); False for data (normal, roughness)"),
         ],
     ),
+    (
+        "material.open",
+        "Make a material of a folder of texture files, by what their names say they are: wood_color.jpg, wood_roughness.jpg, wood_metallic.jpg, wood_normal.jpg. The result is its uid; object= or objects= puts it on them. Unwrap or project UVs too.",
+        &[
+            ("path", "the folder, absolute, or one of the files in it"),
+            ("name", "the material's name; the folder's when left out"),
+        ],
+    ),
 ];
 
 /// The call on `line`, if it is one of these; `Some(Err)` if it is one but
@@ -55,7 +63,7 @@ pub fn parse(line: &str) -> Option<Result<AppCall, String>> {
     let call = line.strip_prefix("kreate.ops.").unwrap_or(line);
     let (name, rest) = call.split_once('(')?;
     let name = name.trim();
-    if !matches!(name, "object.mode_set" | "image.open") {
+    if !LISTING.iter().any(|(listed, ..)| *listed == name) {
         return None;
     }
     Some(read(name, rest))
@@ -70,6 +78,7 @@ fn read(name: &str, rest: &str) -> Result<AppCall, String> {
     let get = |key: &str| args.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
     for (key, _) in &args {
         let known = match name {
+            "material.open" => key == "path" || key == "name",
             "object.mode_set" => key == "mode",
             _ => key == "path" || key == "color",
         };
@@ -81,6 +90,13 @@ fn read(name: &str, rest: &str) -> Result<AppCall, String> {
         "object.mode_set" => {
             let mode = get("mode").ok_or("object.mode_set: `mode` is required")?;
             Ok(AppCall::ModeSet(mode.to_string()))
+        }
+        "material.open" => {
+            let path = get("path").ok_or("material.open: `path` is required")?;
+            Ok(AppCall::OpenMaterial {
+                path: path.to_string(),
+                name: get("name").unwrap_or_default().to_string(),
+            })
         }
         _ => {
             let path = get("path").ok_or("image.open: `path` is required")?;
@@ -175,6 +191,19 @@ mod tests {
                 color: true
             }))
         );
+    }
+
+    #[test]
+    fn material_lines_are_read() {
+        assert_eq!(
+            parse(r#"kreate.ops.material.open(path="C:/tex/oak", name="Oak floor")"#),
+            Some(Ok(AppCall::OpenMaterial {
+                path: "C:/tex/oak".into(),
+                name: "Oak floor".into(),
+            }))
+        );
+        assert!(matches!(parse("material.open(name=\"Oak\")"), Some(Err(_))));
+        assert_eq!(parse("material.new(name=\"Oak\")"), None);
     }
 
     #[test]

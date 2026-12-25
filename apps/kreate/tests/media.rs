@@ -113,7 +113,7 @@ impl MediaRig {
             &vp_sampled,
             wgpu::FilterMode::Linear,
         );
-        let material_preview = MaterialPreview::new(&gpu.device, &mut egui_renderer);
+        let material_preview = MaterialPreview::new(&gpu.device, &gpu.queue, &mut egui_renderer);
 
         let viewport = Viewport::new(&gpu.device, FORMAT, w, h);
         let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -355,35 +355,7 @@ impl MediaRig {
             self.viewport
                 .set_lights(&self.gpu.device, &self.gpu.queue, camera.eye(), &lights);
 
-            let transmissive: Vec<f32> = materials
-                .compiled
-                .iter()
-                .map(|c| c.transmission())
-                .collect();
-            self.viewport.set_transmissive(&transmissive);
-
-            let tex_pixels: Vec<Vec<kreate::materials::TextureImage>> = materials
-                .compiled
-                .iter()
-                .map(|c| kreate::materials::pixels_for(spec.doc, c))
-                .collect();
-            let tex_images: Vec<Vec<kreate_render::material::SourceImage<'_>>> = tex_pixels
-                .iter()
-                .map(|set| set.iter().map(|i| i.source()).collect())
-                .collect();
-            let mat_sources: Vec<kreate_render::viewport::MaterialSource<'_>> = materials
-                .compiled
-                .iter()
-                .zip(&tex_images)
-                .map(|(c, imgs)| kreate_render::viewport::MaterialSource {
-                    wgsl: &c.wgsl,
-                    constants: &c.constants,
-                    image_slots: &c.image_slots,
-                    images: imgs,
-                })
-                .collect();
-            self.viewport
-                .set_materials(&self.gpu.device, &self.gpu.queue, &mat_sources);
+            materials.hand_to(&mut [&mut self.viewport], &self.gpu.device, &self.gpu.queue);
             let (w_rot, w_str) = spec
                 .doc
                 .active_world()
@@ -426,6 +398,7 @@ impl MediaRig {
                     id,
                     kreate_render::GpuMesh::upload(
                         &self.gpu.device,
+                        &self.gpu.queue,
                         &self.viewport.layouts,
                         &cpu,
                         tint,
@@ -439,7 +412,6 @@ impl MediaRig {
         // Upload full BVH & shader graph scene to the GPU compute path tracer when requested.
         if spec.path_trace && spec.shading == ShadingMode::Rendered {
             let traced_materials = materials.for_tracer(spec.doc);
-            let images = &traced_materials.images;
             let surfaces = traced_materials.surfaces.clone();
 
             type Shape = (
@@ -493,16 +465,8 @@ impl MediaRig {
                         transform: *transform,
                         surface: *surface,
                         runs,
+                        serial: 0,
                     }
-                })
-                .collect();
-            let pt_images: Vec<kreate_render::pathtrace::PtImage<'_>> = images
-                .iter()
-                .map(|i| kreate_render::pathtrace::PtImage {
-                    width: i.width,
-                    height: i.height,
-                    pixels: &i.pixels,
-                    color: i.kind == kreate_render::material::TextureKind::Color,
                 })
                 .collect();
 
@@ -512,7 +476,7 @@ impl MediaRig {
                 &self.gpu.queue,
                 &pt_meshes,
                 &surfaces,
-                &pt_images,
+                &traced_materials.pictures,
                 &traced_materials.materials(),
             );
         } else {

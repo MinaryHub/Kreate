@@ -11,6 +11,10 @@
 //! [`Command::ChatNew`] — and [`Command::ChatAttach`] and
 //! [`Command::ChatDetach`] for what goes with the next message, which the
 //! application holds too: it reads the files, and the clipboard.
+//!
+//! The box takes words at any time, also in the middle of an answer. Whether
+//! the assistant can hear them then is the application's to know; what has to
+//! wait is shown over the box until it goes.
 
 use egui::Ui;
 
@@ -72,6 +76,71 @@ pub struct ChatAttachment {
     pub detail: String,
 }
 
+/// What an assistant is at, as far as it says.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ChatDoing {
+    /// What the conversation's last line says.
+    #[default]
+    Working,
+    /// Thinking: what it has said of it so far.
+    Thinking(String),
+    /// Writing a call of this tool.
+    Calling(String),
+}
+
+/// An answer being written, as the panel shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatWork {
+    pub doing: ChatDoing,
+    /// What was said meanwhile and goes when the answer has ended.
+    pub waiting: Option<String>,
+}
+
+impl ChatWork {
+    /// More of what the assistant is thinking.
+    pub fn thinks(&mut self, words: &str) {
+        let ChatDoing::Thinking(thought) = &mut self.doing else {
+            self.doing = ChatDoing::Thinking(words.to_string());
+            return;
+        };
+        thought.push_str(words);
+        // One sentence of it is shown.
+        if thought.len() > 8192 {
+            let tail = thought.ceil_char_boundary(thought.len() - 2048);
+            thought.drain(..tail);
+        }
+    }
+}
+
+/// The sentence a thought has come to: the one being written, once there is
+/// something of it to read, and until then the one before.
+fn latest_thought(thought: &str) -> String {
+    let marks = ['*', '`', '#'];
+    let plain: Vec<char> = thought.chars().filter(|c| !marks.contains(c)).collect();
+    let (mut last, mut start) = (String::new(), 0);
+    let words = |chars: &[char]| {
+        let text: String = chars.iter().collect();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    for (i, c) in plain.iter().enumerate() {
+        let stop = matches!(c, '.' | '?' | '!' | ':')
+            && plain.get(i + 1).is_none_or(|next| next.is_whitespace());
+        if stop || matches!(c, '\n' | '。') {
+            let sentence = words(&plain[start..=i]);
+            if !sentence.is_empty() {
+                last = sentence;
+            }
+            start = i + 1;
+        }
+    }
+    let begun = words(&plain[start..]);
+    if last.is_empty() || begun.chars().count() >= 24 {
+        begun
+    } else {
+        last
+    }
+}
+
 /// The panel's translated strings.
 pub struct ChatText {
     /// The button that picks files to attach, and what hovering it says.
@@ -82,8 +151,13 @@ pub struct ChatText {
     pub attach_selection_hint: String,
     /// What hovering an attachment's remove button says.
     pub remove: String,
-    /// Shown in the empty input box.
+    /// Shown in the empty input box, and while an answer is being written.
     pub placeholder: String,
+    pub placeholder_working: String,
+    /// Before what waits for the answer to end, and what hovering the button
+    /// says that takes it back.
+    pub waiting: String,
+    pub take_back: String,
     /// Shown when nothing has been said yet.
     pub empty: String,
     pub send: String,
@@ -156,8 +230,6 @@ pub struct ChatKey {
     pub key_only: bool,
 }
 
-/// Draws the panel. `input` is what is being typed; Enter sends it and
-/// Shift+Enter starts a new line. `busy` is whether Claude is answering.
 /// Which assistants the panel can talk to, and which it is talking to.
 pub struct ChatProviders<'a> {
     pub names: &'a [&'a str],
@@ -178,9 +250,11 @@ pub struct ChatProviders<'a> {
     pub leaves: bool,
 }
 
-/// The panel itself. `attachments` go with the next message. Returns whether the input box has
-/// the keyboard, which is when the application takes Ctrl+V for a picture or
-/// files on the clipboard — egui pastes only text.
+/// The panel itself. `input` is what is being typed; Enter sends it and
+/// Shift+Enter starts a new line. `attachments` go with the next message;
+/// `work` is the answer being written, if one is. Returns whether the input
+/// box has the keyboard, which is when the application takes Ctrl+V for a
+/// picture or files on the clipboard — egui pastes only text.
 #[allow(clippy::too_many_arguments)]
 pub fn chat(
     ui: &mut Ui,
@@ -192,10 +266,11 @@ pub fn chat(
     attachments: &[ChatAttachment],
     input: &mut String,
     code: &mut String,
-    busy: bool,
+    work: Option<&ChatWork>,
     queue: &mut CommandQueue,
 ) -> bool {
     let theme = crate::theme::from_ui(ui);
+    let busy = work.is_some();
     let input_id = egui::Id::new("kreate-chat-input");
     let keys_open_id = ui.id().with("chat-keys-open");
     // Auto-open the API keys drawer once when switching to a key-only provider
@@ -234,6 +309,11 @@ pub fn chat(
         // Which assistant, first: changing it starts a new conversation, so not
         // while one is answering or signing in.
         let settled = !busy && !matches!(account, ChatAccount::SigningIn { .. });
+        let shown = |name: &str| match name {
+            "" => text.model_default.clone(),
+            name => name.to_string(),
+        };
+        let one_of = |names: &[String], at: usize| names.get(at).cloned().unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(settled, |ui| {
                 let current = providers
@@ -241,8 +321,31 @@ pub fn chat(
                     .get(providers.current)
                     .copied()
                     .unwrap_or("");
+                let model = shown(&one_of(providers.models, providers.model));
+                let effort = one_of(providers.efforts, providers.effort);
+                let effort = format!("{}: {effort}", text.effort);
+                let pickers = [
+                    (current, 110.0),
+                    (
+                        &model,
+                        if providers.models.is_empty() {
+                            0.0
+                        } else {
+                            140.0
+                        },
+                    ),
+                    (
+                        &effort,
+                        if providers.efforts.is_empty() {
+                            0.0
+                        } else {
+                            124.0
+                        },
+                    ),
+                ];
+                let widths = picker_widths(ui, &pickers);
                 egui::ComboBox::from_id_salt("chat-provider")
-                    .width(110.0)
+                    .width(widths[0])
                     // i18n-exempt: an assistant's name
                     .selected_text(current)
                     .show_ui(ui, |ui| {
@@ -263,28 +366,15 @@ pub fn chat(
                         }
                     });
                 if !providers.models.is_empty() {
-                    let shown = |name: &str| {
-                        if name.is_empty() {
-                            text.model_default.clone()
-                        } else {
-                            name.to_string()
-                        }
-                    };
-                    let current = shown(
-                        providers
-                            .models
-                            .get(providers.model)
-                            .map(String::as_str)
-                            .unwrap_or(""),
-                    );
                     let other_id = ui.id().with("chat-model-other");
+                    row_for(ui, widths[1]);
                     egui::ComboBox::from_id_salt("chat-model")
-                        .width(140.0)
+                        .width(widths[1])
                         // Open until a click outside: closing on any click, it
                         // closed on the click into the box for another name.
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         // i18n-exempt: a model's name
-                        .selected_text(current)
+                        .selected_text(&model)
                         .show_ui(ui, |ui| {
                             crate::context_menu::style_menu_popup(ui, false);
                             for (index, name) in providers.models.iter().enumerate() {
@@ -330,14 +420,10 @@ pub fn chat(
                 }
                 // How hard it thinks: beside the model, which it goes with.
                 if !providers.efforts.is_empty() {
-                    let current = providers
-                        .efforts
-                        .get(providers.effort)
-                        .map(String::as_str)
-                        .unwrap_or("");
+                    row_for(ui, widths[2]);
                     egui::ComboBox::from_id_salt("chat-effort")
-                        .width(124.0)
-                        .selected_text(format!("{}: {current}", text.effort))
+                        .width(widths[2])
+                        .selected_text(&effort)
                         .show_ui(ui, |ui| {
                             crate::context_menu::style_menu_popup(ui, false);
                             for (index, name) in providers.efforts.iter().enumerate() {
@@ -396,17 +482,10 @@ pub fn chat(
             // As wide as their words, measured, not guessed: a fixed figure was
             // outgrown when API keys joined them, and the buttons were drawn over
             // the model's name.
-            let font = egui::TextStyle::Button.resolve(ui.style());
             let pad = ui.spacing().button_padding.x * 2.0 + ui.spacing().item_spacing.x;
             let needed: f32 = [&text.new_chat, &text.export, &text.history, &text.keys]
                 .iter()
-                .map(|label| {
-                    ui.fonts_mut(|f| {
-                        f.layout_no_wrap((*label).clone(), font.clone(), egui::Color32::WHITE)
-                    })
-                    .size()
-                    .x + pad
-                })
+                .map(|label| label_width(ui, label) + pad)
                 .sum();
             // What is left of the row after the pickers: a wrapping row reports
             // its whole width as available.
@@ -461,6 +540,10 @@ pub fn chat(
         .resizable(false)
         .show_separator_line(false)
         .show(ui, |ui| {
+            // What was said and has yet to go.
+            if let Some(waiting) = work.and_then(|w| w.waiting.as_deref()) {
+                draw_waiting(ui, &theme, text, waiting, queue);
+            }
             // What goes with the next message.
             if !attachments.is_empty() {
                 ui.add_space(4.0);
@@ -530,7 +613,11 @@ pub fn chat(
                                     .margin(egui::Margin::ZERO)
                                     .desired_rows(desired_rows)
                                     .desired_width(f32::INFINITY)
-                                    .hint_text(&text.placeholder)
+                                    .hint_text(if busy {
+                                        &text.placeholder_working
+                                    } else {
+                                        &text.placeholder
+                                    })
                                     // Enter sends; Shift+Enter is the new line.
                                     .return_key(egui::KeyboardShortcut::new(
                                         egui::Modifiers::SHIFT,
@@ -574,40 +661,26 @@ pub fn chat(
                             queue.push(Command::ChatAttachSelection);
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let send = if busy {
-                                if ui
-                                    .add(
-                                        egui::Button::new(&text.stop)
-                                            .min_size(egui::vec2(64.0, 0.0)),
-                                    )
-                                    .clicked()
-                                {
+                            // Send stays where it is while there is a Stop:
+                            // neither is ever under a hand that meant the other.
+                            let room = ui.available_width() - ui.spacing().item_spacing.x;
+                            let wide = if busy { room / 2.0 } else { room };
+                            let least = egui::vec2(wide.clamp(0.0, 64.0), 0.0);
+                            let (ink, fill) = if something {
+                                (theme.base, theme.accent)
+                            } else {
+                                (theme.text_faint, theme.sunken)
+                            };
+                            let label = egui::RichText::new(&text.send).color(ink);
+                            let send = egui::Button::new(label).fill(fill).min_size(least);
+                            let clicked = ui.add_enabled(something, send).clicked();
+                            if busy {
+                                let stop = egui::Button::new(&text.stop).min_size(least);
+                                if ui.add(stop).clicked() {
                                     queue.push(Command::ChatStop);
                                 }
-                                false
-                            } else {
-                                let ink = if something {
-                                    theme.base
-                                } else {
-                                    theme.text_faint
-                                };
-                                let clicked = ui
-                                    .add_enabled(
-                                        something,
-                                        egui::Button::new(
-                                            egui::RichText::new(&text.send).color(ink),
-                                        )
-                                        .fill(if something {
-                                            theme.accent
-                                        } else {
-                                            theme.sunken
-                                        })
-                                        .min_size(egui::vec2(64.0, 0.0)),
-                                    )
-                                    .clicked();
-                                clicked || entered
-                            };
-                            if send && something {
+                            }
+                            if (clicked || entered) && something {
                                 queue.push(Command::ChatSend {
                                     text: std::mem::take(input).trim().to_string(),
                                 });
@@ -648,29 +721,9 @@ pub fn chat(
                 draw_message(ui, &theme, text, &messages[index], queue);
                 index += 1;
             }
-            if busy {
+            if let Some(work) = work {
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(egui::RichText::new(&text.working).color(theme.text_dim));
-                    // How long, and the tool it is waiting on, when it is.
-                    let clock = if waited >= 60 {
-                        format!("{}:{:02}", waited / 60, waited % 60)
-                    } else {
-                        format!("{waited} s")
-                    };
-                    let doing = messages
-                        .last()
-                        .filter(|m| m.role == ChatRole::Tool)
-                        .map(|m| m.text.split(':').next().unwrap_or("").trim().to_string())
-                        .filter(|name| !name.is_empty());
-                    let said = match doing {
-                        Some(name) => format!("{clock} · {name}"),
-                        None => clock,
-                    };
-                    // i18n-exempt: a time and a tool's name
-                    ui.label(egui::RichText::new(said).small().color(theme.text_faint));
-                });
+                draw_work(ui, &theme, text, work, messages.last(), waited);
                 // The clock moves while nothing else does.
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(500));
@@ -679,6 +732,124 @@ pub fn chat(
         });
 
     focused
+}
+
+/// How wide a button's words are.
+fn label_width(ui: &Ui, words: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    ui.fonts_mut(|f| f.layout_no_wrap(words.to_string(), font, egui::Color32::WHITE))
+        .size()
+        .x
+}
+
+/// How wide the pickers of the top row are, each given by its words and the
+/// width it likes to have (none: it is not there): that, or as wide as what
+/// it says where the row has no room for all of them so.
+fn picker_widths(ui: &Ui, pickers: &[(&str, f32); 3]) -> [f32; 3] {
+    let spacing = ui.spacing();
+    let around = spacing.icon_spacing + spacing.icon_width + 2.0 * spacing.button_padding.x;
+    let gap = spacing.item_spacing.x;
+    let least = pickers.map(|(words, likes)| match likes > 0.0 {
+        true => label_width(ui, words) + around,
+        false => 0.0,
+    });
+    let mut widths = least;
+    for (width, (_, likes)) in widths.iter_mut().zip(pickers) {
+        *width = width.max(*likes);
+    }
+    let there = widths.iter().filter(|width| **width > 0.0).count();
+    let row = widths.iter().sum::<f32>() + gap * there.saturating_sub(1) as f32;
+    match row <= ui.max_rect().width() {
+        true => widths,
+        false => least,
+    }
+}
+
+/// Goes to the next row when there is no room in this one for a picker of
+/// this width. A wrapping row takes one wherever it begins, past the panel's
+/// edge, and then everything under it is laid out as wide and cut off there.
+fn row_for(ui: &mut Ui, width: f32) {
+    let row = ui.max_rect();
+    let at = ui.cursor().min.x;
+    if at > row.min.x && at + width > row.max.x {
+        ui.end_row();
+    }
+}
+
+/// Under the conversation while an answer is being written: how long it has
+/// been, the tool being called or waited on, and what the assistant thinks.
+fn draw_work(
+    ui: &mut Ui,
+    theme: &crate::Theme,
+    text: &ChatText,
+    work: &ChatWork,
+    last: Option<&ChatMessage>,
+    waited: u64,
+) {
+    let tool = match &work.doing {
+        ChatDoing::Working => last
+            .filter(|m| m.role == ChatRole::Tool)
+            .and_then(|m| m.text.split(':').next())
+            .unwrap_or(""),
+        ChatDoing::Thinking(_) => "",
+        ChatDoing::Calling(tool) => tool,
+    };
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.label(egui::RichText::new(&text.working).color(theme.text_dim));
+        let mut said = if waited >= 60 {
+            format!("{}:{:02}", waited / 60, waited % 60)
+        } else {
+            format!("{waited} s")
+        };
+        if !tool.trim().is_empty() {
+            said = format!("{said} · {}", tool.trim());
+        }
+        // i18n-exempt: a time and a tool's name
+        ui.label(egui::RichText::new(said).small().color(theme.text_faint));
+    });
+    if let ChatDoing::Thinking(thought) = &work.doing {
+        let thought = egui::RichText::new(latest_thought(thought))
+            .small()
+            .italics()
+            .color(theme.text_faint);
+        // i18n-exempt: the assistant's own words
+        ui.add(egui::Label::new(thought).truncate());
+    }
+}
+
+/// Over the box: what was said in the middle of an answer and goes when it
+/// has ended, with a button that puts it back in the box.
+fn draw_waiting(
+    ui: &mut Ui,
+    theme: &crate::Theme,
+    text: &ChatText,
+    waiting: &str,
+    queue: &mut CommandQueue,
+) {
+    ui.add_space(4.0);
+    egui::Frame::new()
+        .fill(theme.sunken)
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // i18n-exempt: a close mark
+                    let back = ui.small_button("×").on_hover_text(&text.take_back);
+                    if back.clicked() {
+                        queue.push(Command::ChatTakeBack);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(&text.waiting).color(theme.text_faint));
+                        let words = waiting.split_whitespace().collect::<Vec<_>>().join(" ");
+                        // i18n-exempt: the user's own words
+                        let words = egui::RichText::new(words).color(theme.text_dim);
+                        ui.add(egui::Label::new(words).truncate());
+                    });
+                });
+            });
+        });
 }
 
 /// What the panel says before anything has been said, and a few things to
@@ -1173,6 +1344,9 @@ mod tests {
         ChatText {
             empty: "empty".into(),
             placeholder: "ask".into(),
+            placeholder_working: "say more".into(),
+            waiting: "Next:".into(),
+            take_back: "Take back".into(),
             send: "Send".into(),
             stop: "Stop".into(),
             new_chat: "New".into(),
@@ -1268,7 +1442,7 @@ mod tests {
                 &[],
                 &mut input,
                 &mut code,
-                false,
+                None,
                 &mut queue,
             );
         });
@@ -1289,10 +1463,241 @@ mod tests {
                 &[],
                 &mut input,
                 &mut code,
-                false,
+                None,
                 &mut queue,
             );
         });
         assert!(!ctx.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false)));
+    }
+
+    /// A panel of its own, which keeps what is typed from frame to frame.
+    #[derive(Default)]
+    struct Panel {
+        ctx: egui::Context,
+        input: String,
+        work: Option<ChatWork>,
+        /// 320 points if none is given.
+        width: Option<f32>,
+        queue: CommandQueue,
+        clock: f64,
+    }
+
+    impl Panel {
+        /// A frame of it with `events`: the words on it, and where each
+        /// stands.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+            let size = egui::vec2(self.width.unwrap_or(320.0), 480.0);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            self.clock += 0.1;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(self.clock),
+                events,
+                ..Default::default()
+            };
+            let (text, mut code) = (sample_text(), String::new());
+            let providers = ChatProviders {
+                names: &["Claude"],
+                current: 0,
+                models: &["claude-opus-5-5".into()],
+                model: 0,
+                efforts: &["Extra high".into()],
+                effort: 0,
+                leaves: false,
+                other: false,
+            };
+            let account = ChatAccount::SignedIn {
+                email: "someone".into(),
+                detail: String::new(),
+            };
+            let said = [ChatMessage {
+                role: ChatRole::User,
+                text: "a cup".into(),
+            }];
+            let out = self.ctx.clone().run_ui(raw, |ui| {
+                chat(
+                    ui,
+                    &text,
+                    &providers,
+                    &[],
+                    &account,
+                    &said,
+                    &[],
+                    &mut self.input,
+                    &mut code,
+                    self.work.as_ref(),
+                    &mut self.queue,
+                );
+            });
+            let mut words = Vec::new();
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    words.push((t.galley.text().to_string(), t.visual_bounding_rect()));
+                }
+            }
+            words
+        }
+
+        /// Clicks what says `word`, once the panel has found its size.
+        fn click(&mut self, word: &str) {
+            for _ in 0..3 {
+                self.frame(Vec::new());
+            }
+            let words = self.frame(Vec::new());
+            let there = words.iter().find(|(said, _)| said == word);
+            let pos = there
+                .unwrap_or_else(|| panic!("no {word}: {words:?}"))
+                .1
+                .center();
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+
+        fn commands(&mut self) -> Vec<Command> {
+            self.queue.drain().into_iter().collect()
+        }
+    }
+
+    /// However narrow the panel is, what stands in it stands inside: the
+    /// pickers go under each other, and nothing else is as wide as they were
+    /// beside each other.
+    #[test]
+    fn a_narrow_panel_cuts_nothing_off() {
+        for width in [230.0, 280.0, 320.0, 360.0, 400.0, 520.0, 800.0] {
+            let mut panel = Panel {
+                work: Some(ChatWork::default()),
+                width: Some(width),
+                ..Default::default()
+            };
+            for _ in 0..3 {
+                panel.frame(Vec::new());
+            }
+            let words = panel.frame(Vec::new());
+            for word in [
+                "Claude",
+                "claude-opus-5-5",
+                "Effort: Extra high",
+                "Send",
+                "Stop",
+            ] {
+                assert!(
+                    words.iter().any(|w| w.0 == word),
+                    "{width}: no {word}: {words:?}"
+                );
+            }
+            for (word, at) in words.iter().filter(|(word, _)| !word.is_empty()) {
+                assert!(at.max.x <= width, "{width}: {word:?} ends at {}", at.max.x);
+            }
+            let top = |word: &str| words.iter().find(|w| w.0 == word).unwrap().1.min.y;
+            let beside = (top("Claude") - top("Effort: Extra high")).abs() < 4.0;
+            assert!(beside || width < 500.0, "{width}: there is room: {words:?}");
+        }
+    }
+
+    /// While an answer is being written the box still takes words and sends
+    /// them, with the button and with Enter, and Stop is there beside it.
+    #[test]
+    fn more_can_be_said_while_it_answers() {
+        let mut panel = Panel::default();
+        let says = |words: &[(String, egui::Rect)], word: &str| words.iter().any(|w| w.0 == word);
+        let at_rest = panel.frame(Vec::new());
+        assert!(says(&at_rest, "ask") && !says(&at_rest, "Stop"));
+        let send = |words: &[(String, egui::Rect)]| words.iter().find(|w| w.0 == "Send").unwrap().1;
+
+        panel.work = Some(ChatWork::default());
+        let working = panel.frame(Vec::new());
+        assert!(says(&working, "say more") && says(&working, "Stop"));
+        assert_eq!(send(&working), send(&at_rest), "it has not moved");
+        panel.click("Send");
+        assert!(panel.commands().is_empty(), "nothing to say yet");
+
+        panel.input = "in red".into();
+        panel.click("Send");
+        let sent = panel.commands();
+        assert!(matches!(&sent[..], [Command::ChatSend { text }] if text == "in red"));
+        assert!(panel.input.is_empty());
+
+        // The box has the keyboard after that.
+        panel.input = "and bigger".into();
+        panel.frame(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let sent = panel.commands();
+        assert!(matches!(&sent[..], [Command::ChatSend { text }] if text == "and bigger"));
+
+        panel.click("Stop");
+        assert!(matches!(&panel.commands()[..], [Command::ChatStop]));
+    }
+
+    /// What has to wait stands over the box, on one line however long it is,
+    /// and can be had back.
+    #[test]
+    fn what_waits_is_shown_and_can_be_taken_back() {
+        let mut panel = Panel {
+            work: Some(ChatWork {
+                doing: ChatDoing::Calling("run_script".into()),
+                waiting: Some("then a saucer\nunder it, ".repeat(9)),
+            }),
+            ..Default::default()
+        };
+        let words = panel.frame(Vec::new());
+        let waiting = words
+            .iter()
+            .find(|w| w.0.starts_with("then a saucer under it,"));
+        let waiting = waiting.unwrap_or_else(|| panic!("{words:?}"));
+        assert!(
+            waiting.1.height() < 24.0 && waiting.1.max.x < 320.0,
+            "{waiting:?}"
+        );
+        assert!(
+            words.iter().any(|w| w.0.ends_with(" s · run_script")),
+            "{words:?}"
+        );
+        panel.click("×");
+        let sent = panel.commands();
+        assert!(matches!(&sent[..], [Command::ChatTakeBack]), "{sent:?}");
+    }
+
+    #[test]
+    fn a_thought_is_told_by_its_latest_sentence() {
+        let mut work = ChatWork::default();
+        work.thinks("**Planning the cup**\n\nIt is 8.5 cm high. ");
+        let thought = |work: &ChatWork| match &work.doing {
+            ChatDoing::Thinking(thought) => latest_thought(thought),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(thought(&work), "It is 8.5 cm high.");
+        work.thinks("So a");
+        assert_eq!(
+            thought(&work),
+            "It is 8.5 cm high.",
+            "two words say nothing"
+        );
+        work.thinks(" lathe of six points will do");
+        assert_eq!(thought(&work), "So a lathe of six points will do");
+        assert_eq!(latest_thought("Hm"), "Hm");
+        assert_eq!(latest_thought("**Planning the cup**"), "Planning the cup");
+        assert_eq!(latest_thought(""), "");
+        // A long one is kept by its end, wherever a letter begins there.
+        for _ in 0..2000 {
+            work.thinks("손잡이를 ");
+        }
+        work.thinks("붙인다. 끝.");
+        let ChatDoing::Thinking(kept) = &work.doing else {
+            unreachable!()
+        };
+        assert!(kept.len() <= 8192, "{}", kept.len());
+        assert_eq!(thought(&work), "끝.");
     }
 }

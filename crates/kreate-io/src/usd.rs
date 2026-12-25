@@ -52,7 +52,10 @@ pub struct UsdPackage<T = String> {
 /// text stage, read and written again in the binary form — one writer, two
 /// encodings, so the two cannot say different things.
 pub fn write_usd_binary(scene: &ExportScene<'_>) -> UsdPackage<Vec<u8>> {
-    let package = write_usd(scene);
+    binary(write_usd(scene))
+}
+
+fn binary(package: UsdPackage) -> UsdPackage<Vec<u8>> {
     match crate::usda::parse_usda(&package.text) {
         Ok(layer) => UsdPackage {
             text: crate::usdc_write::write_usdc(&layer),
@@ -76,10 +79,11 @@ pub fn write_usd_binary(scene: &ExportScene<'_>) -> UsdPackage<Vec<u8>> {
 
 /// The stage as one `.usdz`: the stage (binary, as Apple's viewers expect)
 /// first, then its pictures, each stored as it is and on a 64-byte
-/// boundary, as the format asks.
+/// boundary, as the format asks. Y is up in it, which those viewers want
+/// too: a chair with Z up lies on its back on the floor.
 pub fn write_usdz(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
     use std::io::Write;
-    let package = write_usd_binary(scene);
+    let package = binary(stage(scene, true));
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored)
@@ -111,8 +115,20 @@ pub fn write_usdz(scene: &ExportScene<'_>) -> (Vec<u8>, Vec<LossyNote>) {
     (bytes, notes)
 }
 
+/// What stands a scene that has Z up on its feet where Y is: a quarter turn
+/// about X, row by row as USD writes a matrix.
+pub(crate) const UPRIGHT: [f64; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
 /// The stage, and the pictures its materials name.
 pub fn write_usd(scene: &ExportScene<'_>) -> UsdPackage {
+    stage(scene, false)
+}
+
+/// The same with Y up when asked: everything in it is as it was, and the
+/// stage's root turns it upright.
+fn stage(scene: &ExportScene<'_>, y_up: bool) -> UsdPackage {
     let mut notes = Vec::new();
     // Each picture a material uses, as a PNG beside the stage.
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -132,25 +148,15 @@ pub fn write_usd(scene: &ExportScene<'_>) -> UsdPackage {
         .flatten()
         .collect();
     let image_names = unique(scene.images.iter().map(|i| i.name.as_str()));
+    let images: Vec<&crate::ir::ImportImage> = scene.images.iter().collect();
+    let mut pngs = crate::image_import::pngs_of(&images, used.iter().copied());
     for i in used {
-        if texture_paths.get(i).is_none_or(Option::is_some) {
-            continue;
-        }
-        let image = &scene.images[i];
-        let Some(rgba) =
-            image::RgbaImage::from_raw(image.width, image.height, image.pixels.clone())
-        else {
+        let Some(png) = pngs.get_mut(i).and_then(Option::take) else {
             continue;
         };
-        let mut png = Vec::new();
-        if rgba
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .is_ok()
-        {
-            let path = format!("textures/{}.png", image_names[i]);
-            files.push((path.clone(), png));
-            texture_paths[i] = Some(path);
-        }
+        let path = format!("textures/{}.png", image_names[i]);
+        files.push((path.clone(), png));
+        texture_paths[i] = Some(path);
     }
     // The hierarchy, its prims' names and paths, and its rigs: worked out
     // first, because a rig makes the stage's root a skeleton root.
@@ -161,7 +167,7 @@ pub fn write_usd(scene: &ExportScene<'_>) -> UsdPackage {
     let _ = writeln!(out, "(");
     let _ = writeln!(out, "    defaultPrim = \"World\"");
     let _ = writeln!(out, "    metersPerUnit = 1");
-    let _ = writeln!(out, "    upAxis = \"Z\"");
+    let _ = writeln!(out, "    upAxis = \"{}\"", if y_up { "Y" } else { "Z" });
     let _ = writeln!(out, "    doc = \"Written by Kreate\"");
     // The range time samples cover, when anything moves.
     let last = scene
@@ -189,6 +195,16 @@ pub fn write_usd(scene: &ExportScene<'_>) -> UsdPackage {
     let root_type = if rigs.any() { "SkelRoot" } else { "Xform" };
     let _ = writeln!(out, "def {root_type} \"World\"");
     let _ = writeln!(out, "{{");
+    if y_up {
+        let rows = UPRIGHT.as_chunks::<4>().0.iter();
+        let rows = rows.map(|[a, b, c, d]| format!("({a}, {b}, {c}, {d})"));
+        let rows = rows.collect::<Vec<_>>().join(", ");
+        let _ = writeln!(out, "    matrix4d xformOp:transform = ( {rows} )");
+        let _ = writeln!(
+            out,
+            "    uniform token[] xformOpOrder = [\"xformOp:transform\"]"
+        );
+    }
 
     // Materials first, under one scope, so a mesh binds one by path.
     let material_names = unique(scene.materials.iter().map(|m| m.name.as_str()));

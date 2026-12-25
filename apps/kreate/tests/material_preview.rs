@@ -35,7 +35,7 @@ fn shot_material_preview() {
         PreviewOf::Physical("gold"),
         PreviewOf::Physical("glass_frosted"),
     ];
-    let mut preview = MaterialPreview::new(&gpu.device, &mut renderer);
+    let mut preview = MaterialPreview::new(&gpu.device, &gpu.queue, &mut renderer);
     let across = 4;
     let mut sheet = image::RgbaImage::new(SIZE * across, SIZE * 2);
     for (i, of) in shown.into_iter().enumerate() {

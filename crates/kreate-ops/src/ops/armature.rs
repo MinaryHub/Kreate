@@ -21,6 +21,7 @@ use kreate_scene::document::ObjectId;
 use kreate_scene::{DocMut, Document};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
+use crate::property::PropertyValue;
 
 pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<SelectPick>();
@@ -183,12 +184,14 @@ impl Operator for SelectPick {
             2 => Part::Tail,
             _ => Part::Body,
         };
-        let name = params.bone.clone();
         let extend = params.extend;
+        let d = doc.document();
+        let Some((_, armature)) = edited_object(d).and_then(|o| d.armature_of(o)) else {
+            return Ok(OpResult::Cancelled);
+        };
+        let i = super::bone_asked(armature, &params.bone)?;
+        let name = armature.bones[i].name.clone();
         edit_armature(doc, move |a, _| {
-            let Some(i) = a.bone_index(&name) else {
-                return false;
-            };
             let before = a.clone();
             let is_on = match part {
                 Part::Body => a.bone_selected(i),
@@ -217,7 +220,7 @@ impl Operator for SelectPick {
             if *result == OpResult::Finished {
                 if let Some(object) = edited_object(doc.document()) {
                     if let Some(o) = doc.document_mut().object_mut(object) {
-                        o.pose.active = Some(params.bone.clone());
+                        o.pose.active = Some(name);
                     }
                 }
             }
@@ -480,14 +483,45 @@ impl Operator for Delete {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+#[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct AddBoneParams {
-    /// Where its head goes, in the armature's space.
+    /// Where its head goes, a place in the world. Left out, it begins where
+    /// its parent ends, as one that is connected always does.
     #[param(unit = "length")]
     pub head: [f64; 3],
+    /// Where its tail goes, in the world. Left out: a unit above its head.
+    #[param(unit = "length")]
+    pub tail: [f64; 3],
+    /// What it is called. Empty: Bone, with a number.
+    pub name: String,
+    /// The bone it hangs from. Empty: none.
+    pub parent: String,
+    /// Its head is held on its parent's tail.
+    pub connected: bool,
+    /// Whether it moves the skin. Not the goal of an arm's or a leg's IK, nor
+    /// what only holds other bones.
+    pub deform: bool,
+    /// How far it is turned about its own length.
+    #[param(unit = "angle")]
+    pub roll: f64,
 }
 
-/// Adds a free bone a unit long, standing up — Blender's Shift+A.
+impl Default for AddBoneParams {
+    fn default() -> Self {
+        Self {
+            head: [0.0; 3],
+            tail: [0.0; 3],
+            name: String::new(),
+            parent: String::new(),
+            connected: false,
+            deform: true,
+            roll: 0.0,
+        }
+    }
+}
+
+/// Adds a free bone a unit long, standing up — Blender's Shift+A — or one
+/// with a name, an end and a parent.
 pub struct AddBone;
 
 impl Operator for AddBone {
@@ -506,23 +540,67 @@ impl Operator for AddBone {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let head = DVec3::from_array(params.head);
-        if !head.is_finite() {
+        let (head, tail) = (
+            DVec3::from_array(params.head),
+            DVec3::from_array(params.tail),
+        );
+        if !head.is_finite() || !tail.is_finite() || !params.roll.is_finite() {
             return Ok(OpResult::Cancelled);
+        }
+        let d = doc.document();
+        let rig = edited_object(d);
+        let armature = rig.and_then(|o| Some((d.world_transform(o), d.armature_of(o)?.1)));
+        let Some((world, armature)) = armature else {
+            return Ok(OpResult::Cancelled);
+        };
+        let parent = match params.parent.trim() {
+            "" => None,
+            name => Some(super::bone_asked(armature, name)?),
+        };
+        let name = params.name.trim();
+        if armature.bone_index(name).is_some() {
+            return Err(OpError::Failed(format!(
+                "there is a bone called {name:?} already; armature.bone_set changes it"
+            )));
+        }
+        // Said of nothing, it stands on the armature's own origin.
+        let own = world.inverse();
+        let placed = |place: DVec3| match place == DVec3::ZERO && head == tail {
+            true => place,
+            false => own.transform_point3(place),
+        };
+        let connected = params.connected && parent.is_some();
+        let (above, end) = (head == tail, placed(tail));
+        let head = match parent {
+            Some(p) if connected || head == DVec3::ZERO => armature.bones[p].tail,
+            _ => placed(head),
+        };
+        let tail = match above {
+            true => head + DVec3::Z,
+            false => end,
+        };
+        if (tail - head).length() < 1e-9 {
+            return Err(OpError::Failed("the bone has no length".into()));
         }
         edit_armature(doc, |a, _| {
             for b in &mut a.bones {
                 b.select_head = false;
                 b.select_tail = false;
             }
-            let name = a.unique_name("Bone");
+            let name = match name {
+                "" => a.unique_name("Bone"),
+                name => name.to_string(),
+            };
             a.add_bone(Bone {
                 name,
+                parent,
                 head,
-                tail: head + DVec3::Z,
+                tail,
+                roll: params.roll,
+                connected,
+                deform: params.deform,
                 select_head: true,
                 select_tail: true,
-                ..Bone::default()
             });
             true
         })
@@ -569,6 +647,7 @@ impl Operator for SetDisplay {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         active_armature(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -617,12 +696,18 @@ pub struct SetBoneParams {
     pub connected: bool,
     /// Whether this bone deforms bound meshes and exports as a skin joint.
     pub deform: bool,
+    /// Where its head is, a place in the world.
     #[param(unit = "length")]
     pub head: [f64; 3],
+    /// Where its tail is, in the world.
     #[param(unit = "length")]
     pub tail: [f64; 3],
     #[param(unit = "angle")]
     pub roll: f64,
+    /// Its head and tail are in the armature's own space instead: as the Bone
+    /// tab shows them.
+    #[param(hidden)]
+    pub own_space: bool,
 }
 
 /// What the Bone tab shows for `bone`, as the operator's parameters.
@@ -640,6 +725,7 @@ pub fn bone_params(armature: &Armature, bone: usize) -> Option<SetBoneParams> {
         head: b.head.to_array(),
         tail: b.tail.to_array(),
         roll: b.roll,
+        own_space: true,
     })
 }
 
@@ -661,46 +747,76 @@ impl Operator for SetBone {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         active_armature(doc).is_some()
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
         given: &crate::property::PropertyMap,
     ) -> Option<Self::Params> {
-        let (_, id) = active_armature(doc)?;
+        let (object, id) = active_armature(doc)?;
         let armature = doc.armature(id)?;
-        let bone = armature.bone_index(given.get("bone")?.as_text()?)?;
-        bone_params(armature, bone)
+        let bone = super::bone_asked(armature, given.get("bone")?.as_text()?).ok()?;
+        let mut now = bone_params(armature, bone)?;
+        if given.get("own_space") != Some(&PropertyValue::Bool(true)) {
+            let world = doc.world_transform(object);
+            for place in [&mut now.head, &mut now.tail] {
+                *place = world.transform_point3(DVec3::from_array(*place)).to_array();
+            }
+            now.own_space = false;
+        }
+        Some(now)
     }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let Some((_, id)) = active_armature(doc.document()) else {
+        let Some((object, id)) = active_armature(doc.document()) else {
             return Ok(OpResult::Cancelled);
         };
         let Some(original) = doc.document().armature(id).cloned() else {
             return Ok(OpResult::Cancelled);
         };
-        let Some(i) = original.bone_index(&params.bone) else {
-            return Ok(OpResult::Cancelled);
+        let own = match params.own_space {
+            true => DAffine3::IDENTITY,
+            false => doc.document().world_transform(object).inverse(),
         };
-        let renaming = params.name != params.bone;
-        if renaming
-            && (params.name.trim().is_empty() || original.bone_index(&params.name).is_some())
-        {
-            return Ok(OpResult::Cancelled);
+        let i = super::bone_asked(&original, &params.bone)?;
+        let was = original.bones[i].name.clone();
+        let renaming = params.name != was;
+        if renaming && params.name.trim().is_empty() {
+            return Err(OpError::Failed(format!("{was} needs a name")));
         }
-        let parent = match params.parent.as_str() {
+        if renaming && original.bone_index(&params.name).is_some() {
+            return Err(OpError::Failed(format!(
+                "there is a bone called {:?} already",
+                params.name
+            )));
+        }
+        let parent = match params.parent.trim() {
             "" => None,
-            name => match original.bone_index(name) {
-                Some(p) if !kreate_scene::armature::is_ancestor(&original, i, p) => Some(p),
-                _ => return Ok(OpResult::Cancelled),
-            },
+            name => {
+                let p = super::bone_asked(&original, name)?;
+                if kreate_scene::armature::is_ancestor(&original, i, p) {
+                    return Err(OpError::Failed(format!(
+                        "{name} hangs from {was} itself, and cannot be its parent"
+                    )));
+                }
+                Some(p)
+            }
+        };
+        // An end that is only as good as where it was, there and back, is not
+        // moved by that.
+        let placed = |place: [f64; 3], was: DVec3| {
+            let place = own.transform_point3(DVec3::from_array(place));
+            match place.distance(was) < 1e-12 {
+                true => was,
+                false => place,
+            }
         };
         let (head, tail) = (
-            DVec3::from_array(params.head),
-            DVec3::from_array(params.tail),
+            placed(params.head, original.bones[i].head),
+            placed(params.tail, original.bones[i].tail),
         );
         if !head.is_finite() || !tail.is_finite() || !params.roll.is_finite() {
             return Ok(OpResult::Cancelled);
@@ -727,7 +843,7 @@ impl Operator for SetBone {
             *a = edited;
         }
         if renaming {
-            d.rename_bone(id, &params.bone, &params.name);
+            d.rename_bone(id, &was, &params.name);
         }
         Ok(OpResult::Finished)
     }
@@ -868,14 +984,14 @@ impl Operator for Bind {
         "Parent with Armature Deform"
     }
     fn poll(_ctx: &Context, doc: &Document) -> bool {
-        active_armature(doc).is_some() && !meshes_to_bind(doc).is_empty()
+        rig_to_bind(doc).is_some() && !meshes_to_bind(doc).is_empty()
     }
     fn execute(
         params: &Self::Params,
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let Some((rig, armature_id)) = active_armature(doc.document()) else {
+        let Some((rig, armature_id)) = rig_to_bind(doc.document()) else {
             return Ok(OpResult::Cancelled);
         };
         let meshes = meshes_to_bind(doc.document());
@@ -931,15 +1047,19 @@ impl Operator for Bind {
     }
 }
 
-/// The selected mesh objects other than the active one.
+/// The armature meshes are bound to: the active object, or the only one there
+/// is among the selected, whichever was picked last.
+fn rig_to_bind(doc: &Document) -> Option<(ObjectId, kreate_scene::ArmatureId)> {
+    let rigs = doc.selection.objects.iter();
+    let mut rigs = rigs.filter_map(|id| doc.armature_of(*id).map(|(a, _)| (*id, a)));
+    active_armature(doc).or_else(|| rigs.next().filter(|_| rigs.next().is_none()))
+}
+
+/// The selected mesh objects.
 fn meshes_to_bind(doc: &Document) -> Vec<ObjectId> {
-    doc.selection
-        .objects
-        .iter()
-        .copied()
-        .filter(|id| {
-            Some(*id) != doc.selection.active && doc.object(*id).is_some_and(|o| o.mesh().is_some())
-        })
+    let chosen = doc.selection.objects.iter().copied();
+    chosen
+        .filter(|id| doc.object(*id).is_some_and(|o| o.mesh().is_some()))
         .collect()
 }
 

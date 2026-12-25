@@ -69,7 +69,7 @@ pub fn download_agent() -> &'static Agent {
     })
 }
 
-/// Shared agent for long-running streaming responses (Ollama chat, Gradio SSE).
+/// Agent for long-running streaming responses (Gradio SSE).
 pub fn stream_agent(connect_timeout: Duration, recv_timeout: Duration) -> Agent {
     Agent::config_builder()
         .tls_config(tls_config())
@@ -177,51 +177,53 @@ pub fn post_text_with_status(
     Ok((code, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
-/// Sends a POST request with JSON/bytes and returns a streaming buffered reader over the response body.
-pub fn post_stream(
-    url: &str,
-    headers: &[(&str, &str)],
-    body: &[u8],
-    connect_timeout: Duration,
-    read_timeout: Duration,
-) -> Result<BufReader<Box<dyn Read + Send + Sync>>, String> {
-    let agent = stream_agent(connect_timeout, read_timeout);
-    let mut req = agent.post(url);
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let resp = req.send(body).map_err(|e| format_error(url, e))?;
-    let (_, body) = resp.into_parts();
-    Ok(BufReader::new(Box::new(body.into_reader())))
+/// A service's answer, to be read as it is written.
+pub struct Reply {
+    pub status: u16,
+    /// How many seconds a busy service asks to be left alone for.
+    pub retry_after: Option<u64>,
+    pub body: Box<dyn Read + Send + Sync>,
 }
 
-/// Sends a POST request returning `(status_code, reader)` even on 4xx/5xx so
-/// streaming API clients can read JSON error details when a call fails.
-pub fn post_stream_with_status(
+/// Puts a question to a service that writes its answer as it goes. Whatever
+/// its status: an error comes with a body that says what is wrong.
+///
+/// The connection is kept for the next question, which in a task of many
+/// steps comes seconds later: a new one costs three trips there and back.
+pub fn post_for_stream(
     url: &str,
-    headers: &[(&str, &str)],
+    headers: &[(&'static str, String)],
     body: &[u8],
-    connect_timeout: Duration,
-    read_timeout: Duration,
-) -> Result<(u16, BufReader<Box<dyn Read + Send + Sync>>), String> {
-    let agent: Agent = Agent::config_builder()
-        .tls_config(tls_config())
-        .user_agent(user_agent())
-        .timeout_connect(Some(connect_timeout))
-        // Between reads, not for the whole: a long answer is written for
-        // longer than any one wait should be.
-        .timeout_per_read(Some(read_timeout))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut req = agent.post(url);
+) -> Result<Reply, String> {
+    static AGENT: OnceLock<Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        Agent::config_builder()
+            .tls_config(tls_config())
+            .user_agent(user_agent())
+            .http_status_as_error(false)
+            .max_idle_age(Duration::from_secs(60))
+            .timeout_connect(Some(Duration::from_secs(20)))
+            // Between reads, not for the whole: a long answer is written for
+            // longer than any one wait should be, and one thought over can be
+            // silent for minutes.
+            .timeout_per_read(Some(Duration::from_secs(600)))
+            .build()
+            .into()
+    });
+    let mut req = agent.post(url).header("Content-Type", "application/json");
     for (k, v) in headers {
-        req = req.header(*k, *v);
+        req = req.header(*k, v);
     }
     let resp = req.send(body).map_err(|e| format_error(url, e))?;
-    let code = resp.status().as_u16();
+    let status = resp.status().as_u16();
+    let retry_after = resp.headers().get("retry-after");
+    let retry_after = retry_after.and_then(|v| v.to_str().ok()?.trim().parse().ok());
     let (_, body) = resp.into_parts();
-    Ok((code, BufReader::new(Box::new(body.into_reader()))))
+    Ok(Reply {
+        status,
+        retry_after,
+        body: Box::new(body.into_reader()),
+    })
 }
 
 /// Sends a GET request and returns a streaming buffered reader over the response body.

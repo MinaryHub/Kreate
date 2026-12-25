@@ -1532,6 +1532,7 @@ dependencies = [
  "kreate-input",
  "kreate-io",
  "kreate-math",
+ "kreate-mcp",
  "kreate-mesh",
  "kreate-occt",
  "kreate-ops",
@@ -1545,6 +1546,7 @@ dependencies = [
  "mp4",
  "openh264",
  "pollster",
+ "rayon",
  "rfd",
  "serde_json",
  "tracing",
@@ -1653,6 +1655,7 @@ version = "0.28.0"
 dependencies = [
  "ahash",
  "bytemuck",
+ "crc32fast",
  "flate2",
  "glam",
  "gltf",

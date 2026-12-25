@@ -330,10 +330,11 @@ fn set_bone(
     change(&mut p);
     let map = kreate_reflect::OpParams::to_map(&p);
     let depth = history.entries().len();
-    history
-        .dispatch(registry, doc, &edit_ctx(), "armature.bone_set", &map)
-        .expect("ran");
-    history.entries().len() > depth
+    // What cannot be is refused with a reason, and leaves no step.
+    let ran = history.dispatch(registry, doc, &edit_ctx(), "armature.bone_set", &map);
+    let set = ran == Ok(kreate_ops::operator::OpResult::Finished);
+    assert_eq!(set, history.entries().len() > depth, "{ran:?}");
+    set
 }
 
 #[test]

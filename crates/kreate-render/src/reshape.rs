@@ -70,6 +70,8 @@ fn update_dirty_chunks(
 pub struct Reshape {
     /// The mesh written into, told when it is.
     stamp: crate::viewport::Stamp,
+    /// Where that mesh is, which stays its own while this can write there.
+    _place: std::sync::Arc<crate::mesh_store::Place>,
     live: wgpu::BindGroup,
     topology: wgpu::BindGroup,
     render_to_vert: Vec<u32>,
@@ -127,14 +129,15 @@ impl Reshape {
             entries: &[
                 bind_entry(0, &unused),
                 bind_entry(1, &rest_normals),
-                bind_entry(2, mesh.positions()),
-                bind_entry(3, mesh.normals()),
+                mesh.positions().entry(2),
+                mesh.normals().entry(3),
                 bind_entry(4, &ones),
                 bind_entry(5, &gesture),
             ],
         });
         Some(Self {
             stamp: mesh.stamp.clone(),
+            _place: mesh.arrays.place.clone(),
             live,
             topology: topology_group(device, deformer, cpu),
             mesh_verts: cpu
@@ -160,7 +163,12 @@ impl Reshape {
     /// them, uploading only dirty 1,024-vertex chunks. Refused, and nothing
     /// written, when there are too few.
     #[must_use]
-    pub fn write(&mut self, queue: &wgpu::Queue, mesh: &GpuMesh, positions: &[glam::Vec3]) -> bool {
+    pub fn write(
+        &mut self,
+        queue: &wgpu::Queue,
+        mesh: &mut GpuMesh,
+        positions: &[glam::Vec3],
+    ) -> bool {
         if positions.len() < self.mesh_verts {
             return false;
         }
@@ -170,10 +178,12 @@ impl Reshape {
         for range in ranges {
             let offset = (range.start * stride) as u64;
             let bytes: &[u8] = bytemuck::cast_slice(&self.resident[range]);
-            queue.write_buffer(mesh.positions(), offset, bytes);
+            mesh.positions().write(queue, offset, bytes);
             uploaded += bytes.len();
         }
         self.last_bytes = uploaded;
+        // Whether it is in the picture is asked of its box.
+        mesh.bounds = kreate_math::Aabb::from_points(positions.iter().copied());
         true
     }
 

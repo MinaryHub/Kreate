@@ -97,6 +97,7 @@ fn a_still_view_starts_again_when_a_mesh_changes_and_only_then() {
     let upload = |mesh: &kreate_mesh::MeshData| {
         GpuMesh::upload(
             &gpu.device,
+            &gpu.queue,
             &viewport.layouts,
             &RenderMeshCpu::extract(mesh),
             Vec4::ONE,
@@ -163,7 +164,13 @@ fn moved_vertices_that_split_another_way_are_refused() {
     let (before, after) = (strip(1), strip(3));
     assert_eq!(before.render_verts(), after.render_verts());
     assert_ne!(before.corner_render, after.corner_render);
-    let mut mesh = GpuMesh::upload(&gpu.device, &viewport.layouts, &before, Vec4::ONE);
+    let mut mesh = GpuMesh::upload(
+        &gpu.device,
+        &gpu.queue,
+        &viewport.layouts,
+        &before,
+        Vec4::ONE,
+    );
     assert!(!mesh.update_positions(&gpu.queue, &after));
     assert!(mesh.update_positions(&gpu.queue, &before));
 }
@@ -202,6 +209,7 @@ fn a_second_viewport_draws_the_first_ones_meshes_through_its_own_camera() {
     // Uploaded against the first one's layouts, as the application does.
     let mesh = GpuMesh::upload(
         &gpu.device,
+        &gpu.queue,
         &first.layouts,
         &cpu,
         Vec4::new(0.8, 0.8, 0.8, 1.0),

@@ -450,13 +450,30 @@ fn radical_inverse(mut bits: u32) -> f32 {
     bits as f32 * 2.328_306_4e-10
 }
 
+/// Works out the rows of a table side by side: they know nothing of each
+/// other, and every start of the program waits for them.
+fn by_rows<T: Send>(rows: &mut [T], work: impl Fn(usize, &mut T) + Sync) {
+    let at_once = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let share = rows.len().div_ceil(at_once.min(8)).max(1);
+    let work = &work;
+    std::thread::scope(|scope| {
+        for (nth, some) in rows.chunks_mut(share).enumerate() {
+            scope.spawn(move || {
+                for (i, row) in some.iter_mut().enumerate() {
+                    work(nth * share + i, row);
+                }
+            });
+        }
+    });
+}
+
 impl AlbedoTable {
     /// Integrates the table. Half a million samples, once.
     pub fn compute() -> Self {
         const SAMPLES: u32 = 512;
         let mut entries = [[[0.0f32; 2]; ALBEDO_LUT]; ALBEDO_LUT];
 
-        for (ri, row) in entries.iter_mut().enumerate() {
+        by_rows(&mut entries, |ri, row| {
             // Cell centres, so no entry sits exactly on roughness zero — where
             // the lobe is a delta function and the estimator has nothing to
             // average.
@@ -513,7 +530,7 @@ impl AlbedoTable {
                 let scale = if total > 1.0 { 1.0 / total } else { 1.0 };
                 *cell = [a * scale, b * scale];
             }
-        }
+        });
 
         // The cosine-weighted average of each row. `∫ cos dω = π` over the
         // hemisphere, and the cells are evenly spaced in `NoV = cosθ`, so a
@@ -1082,7 +1099,7 @@ impl SheenTable {
         const THETA: usize = 48;
         const PHI: usize = 64;
         let mut entries = [[0.0f32; ALBEDO_LUT]; ALBEDO_LUT];
-        for (ri, row) in entries.iter_mut().enumerate() {
+        by_rows(&mut entries, |ri, row| {
             let roughness = (ri as f32 + 0.5) / ALBEDO_LUT as f32;
             let alpha = sheen_alpha(roughness);
             for (vi, cell) in row.iter_mut().enumerate() {
@@ -1105,7 +1122,7 @@ impl SheenTable {
                 let d_omega = std::f32::consts::TAU / (THETA * PHI) as f32;
                 *cell = (sum * d_omega).clamp(0.0, 1.0);
             }
-        }
+        });
         let mut average = [0.0f32; ALBEDO_LUT];
         for (ri, row) in entries.iter().enumerate() {
             average[ri] = row

@@ -34,7 +34,7 @@ pub struct UnitDisplay {
 impl UnitDisplay {
     pub fn of(unit: Unit) -> Self {
         match unit {
-            Unit::None | Unit::Font => Self {
+            Unit::None | Unit::Font | Unit::Measure => Self {
                 to_display: 1.0,
                 suffix: "",
                 default_step: 0.01,
@@ -979,6 +979,10 @@ fn parse_display_float(text: &str, unit: Unit, to_display: f64) -> Option<f64> {
             let body = trimmed.trim_end_matches('%').trim();
             expr::eval(body, ExprUnit::Factor).ok()
         }
+        // As it is stored, unless it says what it is.
+        Unit::Measure => [ExprUnit::Factor, ExprUnit::Length, ExprUnit::Angle]
+            .into_iter()
+            .find_map(|unit| expr::eval(trimmed, unit).ok()),
         Unit::None | Unit::Font | Unit::Count => expr::eval(trimmed, ExprUnit::Factor).ok(),
     }
 }

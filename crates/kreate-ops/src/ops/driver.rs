@@ -29,12 +29,17 @@ pub fn driver_target(object_uid: u64, property: &str, index: u8) -> String {
 }
 
 /// Where a target's driver is: the object, and the driver's place on it —
-/// `None` for a component nothing drives yet.
+/// `None` for a component nothing drives yet. A script may name the object in
+/// it instead: `Door/rotation/z`.
 fn find(
     doc: &Document,
     target: &str,
 ) -> Option<(kreate_scene::ObjectId, String, u8, Option<usize>)> {
-    let (uid, property, index) = super::anim::parse_curve(target)?;
+    let (object, property, index) = super::anim::parse_target(target)?;
+    let property = match property.as_str() {
+        "rotation" => "rotation_euler".to_string(),
+        _ => property,
+    };
     let is_shape = property
         .strip_prefix("shape:")
         .is_some_and(|n| !n.is_empty());
@@ -45,13 +50,115 @@ fn find(
     } else if !DRIVABLE.contains(&property.as_str()) || index > 2 {
         return None;
     }
-    let object = doc.object_by_uid(Uid::from_raw(uid)).filter(|_| uid != 0)?;
+    let object = super::object_asked(doc, &object).ok()?;
     let at = doc
         .object(object)?
         .drivers
         .iter()
         .position(|d| d.property.as_ref() == property && d.index == index);
     Some((object, property, index, at))
+}
+
+/// What a variable reads, as a line says it: `Dial/rotation/y` like a driver's
+/// own target, `Face/shape:Smile`, or a bone of a rig, `Rig/Arm/rotation/x`.
+fn read_from(doc: &Document, from: &str) -> Result<(Uid, String, u8), OpError> {
+    let how = || {
+        OpError::Failed(format!(
+            "a variable reads an object, \"Dial/rotation/z\" (location, rotation or scale), a \
+             shape key, \"Face/shape:Smile\", or a bone, \"Rig/Arm/rotation/x\": not {from:?}"
+        ))
+    };
+    let parts: Vec<String> = from
+        .split('/')
+        .map(|part| super::anim::unescape(part.trim()))
+        .collect();
+    let (name, rest) = parts.split_first().ok_or_else(how)?;
+    let object = super::object_asked(doc, name)?;
+    let uid = doc.object_uid(object).unwrap_or(Uid::NONE);
+    let transform = |property: &str| {
+        let property = match property {
+            "rotation" => "rotation_euler",
+            property => property,
+        };
+        DRIVABLE.into_iter().find(|p| *p == property)
+    };
+    let of_bone = |bone: &str, property: &str| -> Result<String, OpError> {
+        let (_, armature) = doc.armature_of(object).ok_or_else(how)?;
+        let bone = &armature.bones[super::bone_asked(armature, bone)?].name;
+        let property = transform(property).ok_or_else(how)?;
+        Ok(format!("bone:{bone}.{property}"))
+    };
+    if let [shape, ..] = rest {
+        let keys = doc.object(object).map(|o| o.shape_keys.as_slice());
+        let shape = shape.strip_prefix("shape:").unwrap_or(shape);
+        if let Some(key) = keys.unwrap_or(&[]).iter().find(|k| k.name == shape) {
+            return Ok((uid, format!("shape:{}", key.name), 0));
+        }
+    }
+    let (property, axis) = match rest {
+        [bone, property, axis] => (of_bone(bone, property)?, axis),
+        [property, axis] => {
+            let bone = property.strip_prefix("bone:");
+            match bone.and_then(|b| b.rsplit_once('.')) {
+                Some((bone, property)) => (of_bone(bone, property)?, axis),
+                None => (transform(property).ok_or_else(how)?.to_string(), axis),
+            }
+        }
+        _ => return Err(how()),
+    };
+    let axis = super::anim::axis(axis).ok_or_else(how)?;
+    Ok((uid, property, axis))
+}
+
+/// A driver's variables as one text: `turn = Dial/rotation/y, up = Lift/location/z`.
+fn variables(doc: &Document, text: &str) -> Result<Vec<DriverVariable>, OpError> {
+    // A piece that names none belongs to the one before it: there are commas in
+    // the names of things too.
+    let mut each: Vec<String> = Vec::new();
+    for part in text.split([',', ';', '\n']) {
+        match each.last_mut() {
+            Some(before) if !part.contains('=') && !part.trim().is_empty() => {
+                before.push(',');
+                before.push_str(part);
+            }
+            _ => each.push(part.to_string()),
+        }
+    }
+    each.iter()
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (name, from) = part.split_once('=').ok_or_else(|| {
+                OpError::Failed(format!(
+                    "`variables` names each and says what it reads, \"turn = Dial/rotation/z\": \
+                     not {part:?}"
+                ))
+            })?;
+            let name = name.trim();
+            if !kreate_scene::driver::is_name(name) || name == "frame" {
+                return Err(OpError::Failed(format!(
+                    "{name:?} cannot be a variable's name: letters, digits and _, and no \
+                     function's name nor `frame`"
+                )));
+            }
+            let (target, property, index) = read_from(doc, from.trim())?;
+            Ok(DriverVariable {
+                name: name.to_string(),
+                target,
+                property: property.into(),
+                index,
+            })
+        })
+        .collect()
+}
+
+/// Says why a driver gives nothing, when it does.
+fn say_what_is_wrong(doc: &Document, target: &str) {
+    if let Some((object, _, _, Some(at))) = find(doc, target) {
+        if let Err(why) = doc.evaluate_driver(object, at) {
+            crate::report::say(format!("it gives no value yet: {why}"));
+        }
+    }
 }
 
 /// The driver a target names, to change.
@@ -76,9 +183,13 @@ pub struct AddDriverParams {
     pub target: String,
     /// Empty for the property's value now, so adding a driver moves nothing.
     pub expression: String,
+    /// What the names in the expression read: "turn = Dial/rotation/z,
+    /// up = Lift/location/z", or of a rig's bone "bend = Rig/Arm/rotation/x".
+    pub variables: String,
 }
 
-/// Puts a driver on one component of an object's transform or a shape key.
+/// Puts a driver on one component of an object's transform or a shape key. One
+/// that is there already gives way to what the line says.
 pub struct AddDriver;
 
 impl Operator for AddDriver {
@@ -97,10 +208,22 @@ impl Operator for AddDriver {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let Some((object, property, index, None)) = find(doc.document(), &params.target) else {
-            return Ok(OpResult::Cancelled);
+        let said = !params.expression.trim().is_empty();
+        let (object, property, index, there) = match find(doc.document(), &params.target) {
+            Some((_, _, _, Some(_))) if !said => {
+                crate::report::say("it has a driver: `expression` says what it is to do instead");
+                return Ok(OpResult::Cancelled);
+            }
+            Some(found) => found,
+            None => {
+                return Err(OpError::Failed(format!(
+                    "`target` is an object, a property and an axis, \"Door/rotation/z\" (location, \
+                     rotation or scale), or a shape key, \"Face/shape:Smile\": not {:?}",
+                    params.target
+                )))
+            }
         };
-        let expression = if params.expression.trim().is_empty() {
+        let expression = if !said {
             // The value now, written so that it reads back as the same number:
             // `{}` on an f64 is the shortest text that parses to it exactly.
             let now = if let Some(shape_name) = property.strip_prefix("shape:") {
@@ -112,7 +235,7 @@ impl Operator for AddDriver {
             } else {
                 doc.document()
                     .object(object)
-                    .and_then(|o| kreate_scene::animation::read_object(&o.transform, &property))
+                    .and_then(|o| o.channel(&property))
                     .map(|v| v[index as usize])
                     .unwrap_or(0.0)
             };
@@ -120,10 +243,16 @@ impl Operator for AddDriver {
         } else {
             params.expression.clone()
         };
+        let mut driver = Driver::new(&property, index, expression);
+        driver.variables = variables(doc.document(), &params.variables)?;
         let Some(o) = doc.document_mut().object_mut(object) else {
             return Ok(OpResult::Cancelled);
         };
-        o.drivers.push(Driver::new(&property, index, expression));
+        match there.and_then(|at| o.drivers.get_mut(at)) {
+            Some(before) => *before = driver,
+            None => o.drivers.push(driver),
+        }
+        say_what_is_wrong(doc.document(), &params.target);
         Ok(OpResult::Finished)
     }
 }
@@ -197,6 +326,7 @@ impl Operator for SetDriverExpression {
             return Ok(OpResult::Cancelled);
         };
         d.expression = params.expression.clone();
+        say_what_is_wrong(doc.document(), &params.target);
         Ok(OpResult::Finished)
     }
 }
@@ -240,7 +370,7 @@ pub struct VariableParams {
     #[param(min = 0, unit = "count")]
     pub variable: u32,
     pub name: String,
-    /// The object it reads, by identity; empty for none.
+    /// The object it reads, by its name or its uid; empty for none.
     pub object: String,
     #[param(variants("location", "rotation_euler", "scale"))]
     pub property: u32,
@@ -269,6 +399,7 @@ impl Operator for SetDriverVariable {
     fn poll(_ctx: &Context, doc: &Document) -> bool {
         any_object(doc)
     }
+    const KEEPS: bool = true;
     fn current(
         _ctx: &Context,
         doc: &Document,
@@ -310,10 +441,10 @@ impl Operator for SetDriverVariable {
     ) -> Result<OpResult, OpError> {
         let target = match params.object.trim() {
             "" => Uid::NONE,
-            text => match text.parse::<u64>() {
-                Ok(raw) => Uid::from_raw(raw),
-                Err(_) => return Ok(OpResult::Cancelled),
-            },
+            object => {
+                let object = super::object_asked(doc.document(), object)?;
+                doc.document().object_uid(object).unwrap_or(Uid::NONE)
+            }
         };
         let property = if !params.path.trim().is_empty() {
             params.path.trim().into()

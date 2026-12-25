@@ -121,9 +121,10 @@ fn parse_fields(body: &[TokenTree]) -> Result<Vec<Field>, String> {
             let inner: Vec<TokenTree> = g.stream().into_iter().collect();
             match inner.first() {
                 Some(TokenTree::Ident(id)) if id.to_string() == "doc" => {
-                    if let Some(text) = inner.iter().find_map(literal_string) {
-                        docs.push(text.trim().to_string());
-                    }
+                    let text = inner.iter().find_map(literal_string);
+                    let text = text.map(|t| t.trim().to_string());
+                    // An empty line only parts two paragraphs.
+                    docs.extend(text.filter(|t| !t.is_empty()));
                 }
                 Some(TokenTree::Ident(id)) if id.to_string() == "param" => {
                     if let Some(TokenTree::Group(args)) = inner.get(1) {
@@ -194,10 +195,34 @@ fn literal_string(t: &TokenTree) -> Option<String> {
         TokenTree::Literal(l) => {
             let s = l.to_string();
             let s = s.strip_prefix('"')?.strip_suffix('"')?;
-            Some(s.to_string())
+            Some(unescaped(s))
         }
         _ => None,
     }
+}
+
+/// What a string literal says, by what stands between its quotes: a comment
+/// comes as one, with `\'` for every apostrophe in it, and so a tooltip said
+/// "the wall\'s thickness".
+fn unescaped(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some(c @ ('\'' | '"' | '\\')) => out.push(c),
+            // Not one a comment has: as it stands.
+            Some(other) => out.extend(['\\', other]),
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Parses `#[param(min = 0.0, unit = "length", variants("a", "b"))]`.
@@ -379,9 +404,11 @@ fn unit_expr(field: &Field) -> Result<String, String> {
         "factor" => "Unit::Factor",
         "count" => "Unit::Count",
         "font" => "Unit::Font",
+        "measure" => "Unit::Measure",
         other => {
             return Err(format!(
-            "unknown unit {other:?} on `{}`; expected none, length, angle, factor, count or font",
+            "unknown unit {other:?} on `{}`; expected none, length, angle, factor, count, font or \
+             measure",
             field.name
         ))
         }

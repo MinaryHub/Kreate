@@ -730,6 +730,21 @@ fn common() -> Vec<Binding> {
             Action::new("pose.rotate"),
         ),
         key("pose.scale", "S", Context::Pose, Action::new("pose.scale")),
+        // The pose copied, pasted, and pasted on the other side.
+        key("pose.copy", "C", Context::Pose, Action::new("edit.copy"))
+            .with_modifiers(Modifiers::ctrl()),
+        key("pose.paste", "V", Context::Pose, Action::new("edit.paste"))
+            .with_modifiers(Modifiers::ctrl()),
+        key(
+            "pose.paste_mirrored",
+            "V",
+            Context::Pose,
+            Action::new("edit.paste").with("mirrored", PropertyValue::Bool(true)),
+        )
+        .with_modifiers(Modifiers {
+            shift: true,
+            ..Modifiers::ctrl()
+        }),
         // Blender's: `A` all, `Alt+A` none, `Ctrl+I` the others; and
         // `Alt+G/R/S` put what was moved, turned or scaled back at rest.
         // Keys on the same keys as in object mode; the operators know which
@@ -1377,6 +1392,21 @@ fn common() -> Vec<Binding> {
             Context::EditMesh,
             Action::new("mesh.bridge"),
         ),
+        // Blender's keys for the two.
+        key(
+            "mesh.triangulate",
+            "T",
+            Context::EditMesh,
+            Action::new("mesh.triangulate"),
+        )
+        .with_modifiers(Modifiers::ctrl()),
+        key(
+            "mesh.tris_to_quads",
+            "J",
+            Context::EditMesh,
+            Action::new("mesh.tris_to_quads"),
+        )
+        .with_modifiers(Modifiers::alt()),
         key(
             "mesh.subdivide",
             "S",

@@ -240,7 +240,52 @@ pub struct Detail {
     pub point_alpha: f32,
 }
 
+/// The planes a picture's frame is cut by, to ask what can be in it.
+///
+/// Made from the matrix the picture is drawn with, a camera's or a light's,
+/// and so in the space that takes: eye-relative metres.
+#[derive(Clone, Copy, Debug)]
+pub struct Frustum([glam::Vec4; 6]);
+
+impl Frustum {
+    pub fn of(view_proj: &glam::Mat4) -> Self {
+        Self::with_margin(view_proj, 0.0)
+    }
+
+    /// The same, `margin` of the frame's half width wider on every side: for
+    /// what reaches past its box in the picture, as an outline does.
+    pub fn with_margin(view_proj: &glam::Mat4, margin: f32) -> Self {
+        let [x, y, z, w] = [0, 1, 2, 3].map(|i| view_proj.row(i));
+        let wide = w * (1.0 + margin);
+        Self([wide + x, wide - x, wide + y, wide - y, z, w - z])
+    }
+
+    /// Whether any of `box_` can be in the picture. `false` is certain: the
+    /// whole box is on the far side of one of the planes, by more than the
+    /// rounding of its place. A box that says nothing — an empty one, or one
+    /// with no number in it — may be.
+    pub fn may_hold(&self, box_: &Aabb) -> bool {
+        const ROUNDING: f32 = 4e-6;
+        if box_.is_empty() {
+            return true;
+        }
+        let centre = box_.center().extend(1.0);
+        let half = (box_.size() * 0.5).extend(0.0);
+        !self.0.iter().any(|plane| {
+            let size = plane.abs();
+            plane.dot(centre) + size.dot(half) < -ROUNDING * size.dot(centre.abs())
+        })
+    }
+}
+
 impl Detail {
+    /// Nothing at all: it is not in the picture.
+    pub const HIDDEN: Self = Self {
+        draw: false,
+        wire_alpha: 0.0,
+        point_alpha: 0.0,
+    };
+
     /// Everything at full strength.
     pub const FULL: Self = Self {
         draw: true,
@@ -355,6 +400,72 @@ mod tests {
             distance,
             ..Camera::default()
         }
+    }
+
+    /// What a box's points say is in the picture is never said not to be, in
+    /// either projection, and most of what is not is found out.
+    #[test]
+    fn nothing_that_is_in_the_picture_is_said_not_to_be() {
+        // A generator of its own, so that a failure is the same one again.
+        let mut state = 0x2545_f491u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as f32 / u32::MAX as f32
+        };
+        for projection in [Projection::Perspective, Projection::Orthographic] {
+            let camera = Camera {
+                projection,
+                ..camera_at(10.0)
+            };
+            let view_proj = camera.view_projection(1.6);
+            let frame = Frustum::of(&view_proj);
+            let (mut out, mut unseen) = (0, 0);
+            for _ in 0..4000 {
+                let mut vec = |by: f32| Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5) * by;
+                let centre = vec(60.0);
+                let half = vec(8.0).abs();
+                let box_ = Aabb::new(centre - half, centre + half);
+                let mut seen = false;
+                for _ in 0..64 {
+                    let clip = view_proj * (centre + vec(2.0) * half).extend(1.0);
+                    seen |= clip.x.abs() <= clip.w
+                        && clip.y.abs() <= clip.w
+                        && (0.0..=clip.w).contains(&clip.z);
+                }
+                let held = frame.may_hold(&box_);
+                assert!(held || !seen, "{projection:?}: {box_:?} is in the picture");
+                unseen += u32::from(!seen);
+                out += u32::from(!held);
+            }
+            assert!(
+                out * 10 > unseen * 8,
+                "{projection:?}: {out} found out of {unseen} not seen"
+            );
+        }
+    }
+
+    #[test]
+    fn a_margin_takes_in_what_lies_just_beside_the_picture() {
+        let camera = camera_at(10.0);
+        let view_proj = camera.view_projection(1.0);
+        // Half the picture's width, ten metres away.
+        let half = 10.0 * (camera.fov_y * 0.5).tan();
+        let beside = |by: f64| {
+            let at = (camera.forward() * 10.0 + camera.right() * half * by).as_vec3();
+            Aabb::new(at - Vec3::splat(1e-3), at + Vec3::splat(1e-3))
+        };
+        let bare = Frustum::of(&view_proj);
+        let wide = Frustum::with_margin(&view_proj, 0.02);
+        for side in [-1.0, 1.0] {
+            assert!(bare.may_hold(&beside(side * 0.99)));
+            assert!(!bare.may_hold(&beside(side * 1.01)));
+            assert!(wide.may_hold(&beside(side * 1.01)));
+            assert!(!wide.may_hold(&beside(side * 1.03)));
+        }
+        // Nothing is known of an empty box, and so it is not left out.
+        assert!(bare.may_hold(&Aabb::EMPTY));
     }
 
     #[test]
