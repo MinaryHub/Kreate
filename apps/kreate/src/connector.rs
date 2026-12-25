@@ -2500,55 +2500,6 @@ impl App {
         }
         Some(v)
     }
-
-    /// Whether the viewport shows a proposal rather than the document.
-    pub(super) fn ai_preview_shown(&self) -> bool {
-        self.ai_preview_docs.as_ref().is_some_and(|d| d.2)
-    }
-
-    /// Puts the document back if a proposal is being shown in its place.
-    ///
-    /// Called before anything that edits, saves or answers for the document:
-    /// an edit made to the picture went into the history as a step of a
-    /// document that never was, and was lost when the preview ended.
-    pub(super) fn leave_ai_preview(&mut self) {
-        let Some((before, _, shown)) = &mut self.ai_preview_docs else {
-            return;
-        };
-        if !std::mem::take(shown) {
-            return;
-        }
-        // Adopted, not assigned: a version that goes back leaves the caches
-        // showing the proposal.
-        self.doc.adopt(before.clone());
-        *before = self.doc.clone();
-        self.edit.clear();
-        if let Some(pending) = &mut self.ui.ai_pending {
-            pending.previewing = false;
-        }
-        self.redraw.set(RedrawReason::SCENE_CHANGED);
-    }
-
-    /// Shows the proposal in the viewport, tried again first if the document
-    /// or what is selected in it is not what it was tried on.
-    pub(super) fn show_ai_preview(&mut self) {
-        let tried_on = self.ai_preview_docs.as_ref().map(|(before, _, _)| before);
-        let still = tried_on.is_some_and(|before| {
-            before.version() == self.doc.version() && before.selection == self.doc.selection
-        });
-        if !still && !self.try_ai_pending() {
-            if let Some(pending) = &mut self.ui.ai_pending {
-                pending.previewing = false;
-            }
-            return;
-        }
-        if let Some((_, after, shown)) = &mut self.ai_preview_docs {
-            *shown = true;
-            self.doc.adopt(after.clone());
-            self.edit.clear();
-            self.redraw.set(RedrawReason::SCENE_CHANGED);
-        }
-    }
 }
 
 /// How many steps an `undo` or a `redo` call means.

@@ -369,8 +369,7 @@ impl History {
         self.cursor.checked_sub(1).and_then(|i| self.entries.get(i))
     }
 
-    /// Detaches any undone entries above [`History::cursor`] so a speculative
-    /// dry-run can execute and roll back without destroying the user's Redo stack.
+    /// Takes the undone steps off, that nobody is to do again.
     pub fn take_redo_tail(&mut self) -> Vec<HistoryEntry> {
         if self.cursor < self.entries.len() {
             self.entries.split_off(self.cursor)
@@ -379,13 +378,18 @@ impl History {
         }
     }
 
-    /// Discards speculative entries above `cursor` and restores a previously
-    /// saved redo tail.
-    pub fn restore_redo_tail(&mut self, cursor: usize, tail: Vec<HistoryEntry>) {
-        let keep = cursor.min(self.entries.len());
-        self.entries.truncate(keep);
-        self.cursor = keep;
-        self.entries.extend(tail);
+    /// Goes on with the steps of `later`, a history of its own that was begun
+    /// where this one stands: for one who has the document as they left it.
+    pub fn go_on_with(&mut self, later: History) {
+        // The oldest are forgotten first, and all of these are older.
+        if later.evicted > 0 {
+            self.evicted += self.cursor + later.evicted;
+            self.entries.clear();
+            self.cursor = 0;
+        }
+        for step in later.entries.into_iter().take(later.cursor) {
+            self.push(step);
+        }
     }
 
     /// Moves over `steps` entries, back if it is negative, without undoing or
@@ -1601,6 +1605,55 @@ mod tests {
         step(&mut h, &mut doc, 1.0);
         assert!(!h.reaches(then), "the steps back are forgotten");
         assert!(!h.undo_to(&mut doc, then));
+    }
+
+    /// Steps that were taken in a history of their own go on top of the one
+    /// they began at, and are undone from there. Nothing that could be done
+    /// again is lost to them if there are none.
+    #[test]
+    fn a_history_goes_on_with_the_steps_of_another() {
+        let r = registry();
+        let step = |h: &mut History, doc: &mut Document, by: f64| {
+            let ctx = Context::default();
+            h.dispatch(&r, doc, &ctx, "mesh.move_selected", &params(by))
+                .unwrap();
+        };
+        let mut doc = doc_with_selection();
+        let mut h = History::new();
+        step(&mut h, &mut doc, 1.0);
+        step(&mut h, &mut doc, 2.0);
+        h.undo(&mut doc);
+        let (then, was) = (h.state(), z_of(&doc, 0));
+        h.go_on_with(History::new());
+        assert!(h.can_redo() && h.state() == then);
+
+        let mut later = History::new();
+        step(&mut later, &mut doc, 3.0);
+        step(&mut later, &mut doc, 4.0);
+        let far = z_of(&doc, 0);
+        h.go_on_with(later);
+        assert_eq!((h.cursor(), h.since(then).len()), (3, 2));
+        assert!(!h.can_redo());
+        let serials: Vec<u64> = h.entries().iter().map(|e| e.serial()).collect();
+        assert!(serials.is_sorted_by(|a, b| a < b), "{serials:?}");
+        assert!(h.undo_to(&mut doc, then));
+        assert_eq!(z_of(&doc, 0), was);
+        for _ in 0..2 {
+            h.redo(&r, &mut doc, &Context::default()).unwrap();
+        }
+        assert_eq!(z_of(&doc, 0), far);
+
+        // The older ones are forgotten before the later ones are.
+        let then = h.state();
+        let mut later = History::with_budget(0);
+        for _ in 0..3 {
+            step(&mut later, &mut doc, 1.0);
+        }
+        assert_eq!((later.evicted(), later.cursor()), (2, 1));
+        h.go_on_with(later);
+        assert_eq!((h.cursor(), h.entries().len()), (1, 1));
+        assert!(!h.reaches(then));
+        assert_eq!(h.state().steps, then.steps + 3);
     }
 
     #[test]

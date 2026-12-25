@@ -7,10 +7,12 @@
 //! card over the chat, and is done in the order it was asked for when Apply is
 //! pressed.
 //!
-//! What is done then is what was shown, though the person has gone on working:
-//! no file is written over that the card did not tell of, no step is undone but
-//! the ones it named, and a script that comes to something else by now is
-//! undone and shown again as it is.
+//! What is done then is what was shown, though the person has gone on working.
+//! What came of a script when it was tried is kept, and put in as it is. Only
+//! if something has been done to the document since do its lines run again, and
+//! if they come to something else by now, that is undone and shown in its turn.
+//! No file is written over that the card did not tell of, and no step is undone
+//! but the ones it named.
 //!
 //! What only reads, or moves nothing but the view and the clock, is not asked
 //! about.
@@ -18,13 +20,13 @@
 use super::*;
 use kreate::assets::Kind;
 use kreate::generate::Request as Wanted;
-use kreate::shell::{AiCall, AiPending, Outcome};
+use kreate::shell::{AiCall, AiPending};
 use kreate_ops::program::Value as Called;
 use kreate_ops::script::objects_called;
-use kreate_ops::{HistoryEntry, HistoryState};
+use kreate_ops::{EditSessions, HistoryEntry, HistoryState};
 use kreate_reflect::DatablockKind;
 use kreate_scene::{Object, ObjectData};
-use scripting::{Ran, Stay};
+use scripting::{AsItWas, Before, Ran, Stay};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -52,6 +54,80 @@ impl Left {
             at: file.modified().ok(),
         })
     }
+}
+
+/// What lines of a script came to, by name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Outcome {
+    /// Objects, and the materials and pictures that were made or read.
+    added: Vec<String>,
+    /// Objects.
+    removed: Vec<String>,
+    /// The objects that are otherwise than before in whatever they are made
+    /// of: a place, a shape, a colour, a lamp's strength, a key.
+    changed: Vec<String>,
+    /// The kinds of steps that were taken, and the mode they ended in if that
+    /// is another.
+    steps: Vec<String>,
+}
+
+/// What came of lines that were tried, kept whole until the person has
+/// decided: a yes is to this, and not to what the lines would do by then.
+pub(super) struct Tried {
+    outcome: Outcome,
+    /// The steps they took, in a history of their own.
+    steps: History,
+    /// The document as they found it, and as they left it.
+    on: Document,
+    after: Document,
+    /// And the mode.
+    modes: (OpMode, OpMode),
+    /// The document that is open, as it was when they had been undone.
+    before: Document,
+    /// Whether the viewport shows `after` in its place, and what was open in
+    /// it for its mode meanwhile.
+    shown: bool,
+    edit: EditSessions,
+}
+
+impl Tried {
+    pub fn new(
+        outcome: Outcome,
+        steps: History,
+        [on, after]: [Document; 2],
+        modes: (OpMode, OpMode),
+        before: Document,
+    ) -> Self {
+        Self {
+            outcome,
+            steps,
+            on,
+            after,
+            modes,
+            before,
+            shown: false,
+            edit: EditSessions::default(),
+        }
+    }
+
+    /// Whether the same lines, run on `was` by now, did the same again: what
+    /// they came to by name, and all that they left in `now`.
+    pub fn is_what_came(&self, outcome: &Outcome, was: &Document, now: &Document) -> bool {
+        *outcome == self.outcome && Document::same_edit([was, now], [&self.on, &self.after])
+    }
+
+    /// Whether nothing has been done to the document since, so that this is
+    /// what would come of the lines still.
+    fn is_still(&self, app: &App) -> bool {
+        app.op_ctx.mode == self.modes.0 && app.doc.is_still(&self.before)
+    }
+}
+
+/// The document that is open: `shown` is, unless that is a proposal on show in
+/// its place.
+pub(super) fn what_is_open<'a>(shown: &'a Document, tried: Option<&'a Tried>) -> &'a Document {
+    let over = tried.filter(|tried| tried.shown);
+    over.map_or(shown, |tried| &tried.before)
 }
 
 impl App {
@@ -241,10 +317,9 @@ impl App {
         }
         // It only looked: there is nothing to say yes to, and nothing was
         // undone.
-        let Some(left) = ran.left else {
+        let Some(tried) = ran.tried else {
             return Ok(said);
         };
-        self.ai_preview_docs = Some((self.doc.clone(), left, false));
         let mut told = "the person asked to approve each change: these lines were tried and undone, and are shown to them with Apply and Discard. Nothing is made until they apply it. Say briefly what you proposed and wait for them.".to_string();
         if instead {
             told.push_str(
@@ -253,12 +328,12 @@ impl App {
         }
         self.ui.ai_pending = Some(AiPending {
             script,
-            summary: self.in_words(&ran.outcome),
-            outcome: ran.outcome,
+            summary: self.in_words(&tried.outcome),
             previewing: false,
             before_script: calls.len(),
             calls,
         });
+        self.ai_tried = Some(tried);
         said["pending_approval"] = json!(told);
         Ok(said)
     }
@@ -267,7 +342,10 @@ impl App {
     /// them, are done: after the steps back or forward among those. All of it
     /// is put back.
     fn try_lines(&mut self, script: &str, calls: &[AiCall]) -> Ran {
-        let (was, stood) = (self.doc.clone(), self.history.cursor() as isize);
+        if calls.iter().all(|call| call.steps.is_empty()) {
+            return self.run_lines(script, Stay::No);
+        }
+        let (was, stood) = (self.as_it_is(), self.history.cursor() as isize);
         for call in calls {
             for _ in &call.steps {
                 match call.method.as_str() {
@@ -277,20 +355,22 @@ impl App {
             }
         }
         let moved = self.history.cursor() as isize - stood;
-        let ran = self.run_lines(script, Stay::No);
-        if moved != 0 {
-            self.history.skip(-moved);
-            self.doc.adopt(was);
-            if let Some(stopped) = &mut self.ai_stopped {
-                stopped.starts_at(self.history.state());
-            }
+        let mut ran = self.run_lines(script, Stay::No);
+        self.history.skip(-moved);
+        self.put_back(was);
+        if let Some(stopped) = &mut self.ai_stopped {
+            stopped.starts_at(self.history.state());
+        }
+        if let Some(tried) = &mut ran.tried {
+            tried.before = self.doc.clone();
         }
         ran
     }
 
     /// Tries the lines that wait again, on the document as it is by now, for
-    /// the words and the picture they are shown by. Says whether they run.
-    pub(super) fn try_ai_pending(&mut self) -> bool {
+    /// the words and the picture they are shown by. Says whether there is
+    /// anything to show.
+    fn try_ai_pending(&mut self) -> bool {
         let Some(waits) = self.ui.ai_pending.clone() else {
             return false;
         };
@@ -298,24 +378,69 @@ impl App {
             return false;
         }
         let ran = self.try_lines(&waits.script, waits.split().0);
-        let (None, Some(left)) = (ran.failed, ran.left) else {
+        let Some(tried) = ran.tried else {
             return false;
         };
-        self.ai_preview_docs = Some((self.doc.clone(), left, false));
         self.ui.ai_pending = Some(AiPending {
-            summary: self.in_words(&ran.outcome),
-            outcome: ran.outcome,
+            summary: self.in_words(&tried.outcome),
             ..waits
         });
+        self.ai_tried = Some(tried);
         true
     }
 
-    /// What lines did, by name, since the document was as in `was` and the
+    /// Whether the viewport shows a proposal rather than the document.
+    pub(super) fn ai_preview_shown(&self) -> bool {
+        self.ai_tried.as_ref().is_some_and(|tried| tried.shown)
+    }
+
+    /// Puts the document back if a proposal is being shown in its place.
+    ///
+    /// Called before anything that edits, saves or answers for the document:
+    /// an edit made to the picture went into the history as a step of a
+    /// document that never was, and was lost when the preview ended.
+    pub(super) fn leave_ai_preview(&mut self) {
+        let Some(tried) = self.ai_tried.as_mut().filter(|tried| tried.shown) else {
+            return;
+        };
+        tried.shown = false;
+        let saved = !self.file.is_modified(&tried.before);
+        self.doc.put_back(tried.before.clone());
+        tried.before = self.doc.clone();
+        self.edit = std::mem::take(&mut tried.edit);
+        if saved {
+            self.file.still_saved(&self.doc);
+        }
+        if let Some(pending) = &mut self.ui.ai_pending {
+            pending.previewing = false;
+        }
+        self.redraw.set(RedrawReason::SCENE_CHANGED);
+    }
+
+    /// Shows the proposal in the viewport, tried again first if anything has
+    /// been done to the document since.
+    fn show_ai_preview(&mut self) {
+        let still = self.ai_tried.as_ref().is_some_and(|t| t.is_still(self));
+        if !still && !self.try_ai_pending() {
+            if let Some(pending) = &mut self.ui.ai_pending {
+                pending.previewing = false;
+            }
+            return;
+        }
+        if let Some(tried) = &mut self.ai_tried {
+            tried.shown = true;
+            tried.edit = std::mem::take(&mut self.edit);
+            self.doc.adopt(tried.after.clone());
+            self.redraw.set(RedrawReason::SCENE_CHANGED);
+        }
+    }
+
+    /// What lines did, by name, since everything was as in `was` and the
     /// history stood at `then`. `changes` is what the assistant hears of it:
     /// the objects' places and shapes.
     pub(super) fn outcome_since(
         &self,
-        was: &Document,
+        was: &AsItWas,
         then: HistoryState,
         changes: &Value,
     ) -> Outcome {
@@ -324,10 +449,13 @@ impl App {
             let names = list.filter_map(|v| v.as_str().or_else(|| v["name"].as_str()));
             names.map(str::to_string).collect()
         };
-        let (added, mut changed) = (names("added"), names("changed"));
+        let (mut added, mut changed) = (names("added"), names("changed"));
         let known: HashSet<String> = added.iter().chain(&changed).cloned().collect();
-        let others = self.touched_since(was).into_iter();
+        let others = self.touched_since(&was.doc).into_iter();
         changed.extend(others.filter(|name| !known.contains(name)));
+        // One that is read from a file is in no step.
+        let [_, materials, images] = Before::of(&was.doc).made(&self.doc);
+        added.extend(materials.into_iter().chain(images).map(|(name, _)| name));
         // What was selected on the way to something is not worth a word.
         let selects = |step: &&HistoryEntry| {
             let name = step.op_id.split_once('.').map_or("", |(_, name)| name);
@@ -342,6 +470,11 @@ impl App {
             if !steps.contains(&step.label) {
                 steps.push(step.label.clone());
             }
+        }
+        // Nor is the mode they leave the person in.
+        let mode = self.op_ctx.mode;
+        if mode != was.mode {
+            steps.push(self.ui.catalog.get(mode.label_key()));
         }
         Outcome {
             added,
@@ -507,6 +640,12 @@ impl App {
     /// The assistant's change waiting in the chat: syncs live 3D Before/After
     /// viewport preview, and applies or discards the proposal when decided.
     pub(super) fn settle_ai_pending(&mut self) {
+        // Not in the middle of a gesture, as nothing from outside is: see
+        // `App::serve_arrivals`. Nor while a joint shows how it moves, and is
+        // put back where it was after it.
+        if self.mid_gesture() || self.joint_anim.is_some() {
+            return;
+        }
         if self.ui.ai_pending_decision.is_none() {
             let want = self.ui.ai_pending.as_ref().is_some_and(|p| p.previewing);
             if want != self.ai_preview_shown() {
@@ -522,11 +661,11 @@ impl App {
             return;
         };
         self.leave_ai_preview();
-        self.ai_preview_docs = None;
+        let tried = self.ai_tried.take();
         let Some(pending) = self.ui.ai_pending.take() else {
             return;
         };
-        let (text, told) = match apply.then(|| self.done_as_approved(&pending)) {
+        let (text, told) = match apply.then(|| self.done_as_approved(&pending, tried)) {
             Some(Ok(None)) => (
                 self.ui.catalog.get("chat-applied"),
                 "applied by the person".to_string(),
@@ -559,7 +698,11 @@ impl App {
     /// it that fails, and says why. Lines that come to something else by now
     /// than was shown are not done, nor what follows them: they are given back
     /// as they are now, to be shown to the person once more.
-    fn done_as_approved(&mut self, pending: &AiPending) -> Result<Option<AiPending>, String> {
+    fn done_as_approved(
+        &mut self,
+        pending: &AiPending,
+        tried: Option<Tried>,
+    ) -> Result<Option<AiPending>, String> {
         self.steps_are_as_shown(pending)?;
         // What this writes it may write again: two stages in one folder have
         // the same pictures beside them.
@@ -569,25 +712,16 @@ impl App {
             self.call_approved(call, &mut written)?;
         }
         if pending.has_script() {
-            let ran = self.run_lines(&pending.script, Stay::IfThis(&pending.outcome));
-            if let Some(why) = ran.failed {
-                return Err(self.ui.catalog.format(
-                    "chat-script-failed",
-                    kreate_i18n::TextKind::Ui,
-                    &[("why", &why)],
-                ));
-            }
-            if !ran.stays {
+            if let Some(tried) = self.lines_approved(&pending.script, tried)? {
                 let mut calls = Vec::new();
                 for call in after {
                     calls.extend(self.asked_first(&call.method, &call.params)?);
                 }
-                let here = self.doc.clone();
-                self.ai_preview_docs = ran.left.map(|left| (here, left, false));
+                let summary = self.in_words(&tried.outcome);
+                self.ai_tried = Some(tried);
                 return Ok(Some(AiPending {
                     script: pending.script.clone(),
-                    summary: self.in_words(&ran.outcome),
-                    outcome: ran.outcome,
+                    summary,
                     calls,
                     ..Default::default()
                 }));
@@ -597,6 +731,53 @@ impl App {
             self.call_approved(call, &mut written)?;
         }
         Ok(None)
+    }
+
+    /// Does what lines came to when they were tried, and the person was
+    /// shown. Not by running them again: a picture's file may be another by
+    /// now. They run again if something has been done to the document since,
+    /// and what they do is kept if it is the same. If it is not, it is given
+    /// back.
+    fn lines_approved(
+        &mut self,
+        script: &str,
+        tried: Option<Tried>,
+    ) -> Result<Option<Tried>, String> {
+        let ends_in = tried.as_ref().map(|tried| tried.modes.1);
+        if self.op_ctx.mode == OpMode::Sketch && ends_in != Some(OpMode::Sketch) {
+            // What is being drawn there is the person's, and done first.
+            self.finish_sketch_stroke();
+        }
+        let tried = match tried {
+            Some(tried) if tried.is_still(self) && !self.collab_others_inside() => {
+                self.take_on(tried);
+                return Ok(None);
+            }
+            tried => tried,
+        };
+        let stay = tried.as_ref().map_or(Stay::No, Stay::IfThis);
+        let ran = self.run_lines(script, stay);
+        if let Some(why) = ran.failed {
+            return Err(self.ui.catalog.format(
+                "chat-script-failed",
+                kreate_i18n::TextKind::Ui,
+                &[("why", &why)],
+            ));
+        }
+        if ran.tried.is_some() {
+            // With the clock running they may come to something else with
+            // every picture.
+            self.playing = None;
+        }
+        Ok(ran.tried)
+    }
+
+    /// Goes on from what lines came to, on the document they were tried on.
+    fn take_on(&mut self, tried: Tried) {
+        self.forget_sketch_picks();
+        self.history.go_on_with(tried.steps);
+        self.doc.adopt(tried.after);
+        self.stand_in(tried.modes.1);
     }
 
     /// Whether what waits to be undone and done again is what it was when it

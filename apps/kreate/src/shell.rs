@@ -11958,27 +11958,14 @@ fn draw_assets(ui: &mut Ui, state: &mut ShellState) {
     }
 }
 
-/// What lines of a script came to, by name.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Outcome {
-    pub added: Vec<String>,
-    pub removed: Vec<String>,
-    /// The objects that are otherwise than before in whatever they are made
-    /// of: a place, a shape, a colour, a lamp's strength, a key.
-    pub changed: Vec<String>,
-    /// The kinds of steps that were taken.
-    pub steps: Vec<String>,
-}
-
 /// What the assistant asked to do while its changes wait for a yes: the lines
 /// of a script with what trying them came to, and calls that are no script.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AiPending {
     /// Empty when there is none.
     pub script: String,
-    /// What the lines came to when they were tried: a yes is to this.
-    pub outcome: Outcome,
-    /// The same in a line or a few, in the person's language.
+    /// What the lines came to when they were tried, in a line or a few, in
+    /// the person's language.
     pub summary: String,
     /// Whether the 3D viewport is currently showing the proposed After state.
     pub previewing: bool,

@@ -5,6 +5,7 @@
 use super::*;
 
 use kreate_collab::{Presence, Session, SessionEvent};
+use kreate_reflect::Uid;
 use kreate_render::OverlayLine;
 
 /// The modes that edit the inside of an object, which one person at a time
@@ -244,46 +245,49 @@ impl App {
         }
     }
 
+    /// The identities of the objects whose inside `mode` edits: the active
+    /// one and, in edit mode, the selected meshes with it.
+    fn collab_goes_into(&self, mode: OpMode) -> Vec<Uid> {
+        if !edits_inside(mode) {
+            return Vec::new();
+        }
+        let mut into: Vec<ObjectId> = self.doc.selection.active.into_iter().collect();
+        if mode.acts_on() == kreate_ops::mode::ActsOn::MeshElements {
+            into.extend(self.doc.selection.objects.iter().copied());
+        }
+        into.dedup();
+        into.iter()
+            .filter_map(|id| self.doc.object_uid(*id))
+            .collect()
+    }
+
+    /// Who keeps this participant out of `mode`, as they are told it: another
+    /// one is inside an object it would go into.
+    pub(super) fn collab_kept_out(&self, mode: OpMode) -> Option<String> {
+        let session = self.session.as_ref()?;
+        self.collab_goes_into(mode).into_iter().find_map(|uid| {
+            let peer = session.held_by_other(uid.raw())?;
+            let object = self.doc.object(self.doc.object_by_uid(uid)?)?;
+            let args = [("name", &*peer.name), ("object", &*object.name)];
+            Some(self.ui.catalog.get_args("collab-locked", &args))
+        })
+    }
+
     /// Whether the session lets this participant into `mode`; takes the locks
     /// when it does and lets go of them on the way out.
-    ///
-    /// The objects whose inside a mode edits are the active one and, in edit
-    /// mode, the selected meshes with it.
     pub(super) fn collab_may_enter(&mut self, mode: OpMode) -> bool {
+        if let Some(message) = self.collab_kept_out(mode) {
+            self.status(&message);
+            return false;
+        }
+        let uids: Vec<u64> = self
+            .collab_goes_into(mode)
+            .iter()
+            .map(|uid| uid.raw())
+            .collect();
         let Some(session) = &mut self.session else {
             return true;
         };
-        if !edits_inside(mode) {
-            for uid in self.collab_locks.drain(..) {
-                session.unlock(uid);
-            }
-            return true;
-        }
-        let mut wanted: Vec<ObjectId> = self.doc.selection.active.into_iter().collect();
-        if mode.acts_on() == kreate_ops::mode::ActsOn::MeshElements {
-            wanted.extend(self.doc.selection.objects.iter().copied());
-        }
-        wanted.dedup();
-        let uids: Vec<u64> = wanted
-            .iter()
-            .filter_map(|id| self.doc.object_uid(*id))
-            .map(|u| u.raw())
-            .collect();
-        for (id, uid) in wanted.iter().zip(&uids) {
-            if let Some(peer) = session.held_by_other(*uid) {
-                let object = self
-                    .doc
-                    .object(*id)
-                    .map(|o| o.name.clone())
-                    .unwrap_or_default();
-                let message = self.ui.catalog.get_args(
-                    "collab-locked",
-                    &[("name", &peer.name), ("object", &object)],
-                );
-                self.status(&message);
-                return false;
-            }
-        }
         for uid in self.collab_locks.drain(..) {
             if !uids.contains(&uid) {
                 session.unlock(uid);
@@ -294,6 +298,15 @@ impl App {
         }
         self.collab_locks = uids;
         true
+    }
+
+    /// Whether somebody else is inside an object at the moment: where nobody
+    /// may go in, nothing that was done there before is to be put in either.
+    pub(super) fn collab_others_inside(&self) -> bool {
+        self.session.as_ref().is_some_and(|session| {
+            let mut uids = self.doc.objects().map(|(id, _)| self.doc.object_uid(id));
+            uids.any(|uid| uid.is_some_and(|uid| session.held_by_other(uid.raw()).is_some()))
+        })
     }
 }
 

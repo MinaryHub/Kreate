@@ -944,10 +944,10 @@ struct App {
     /// Its last script, if it stopped on a mistake, to be mended and run
     /// again. See `App::bridge_run`.
     ai_stopped: Option<scripting::StoppedScript>,
-    /// `(before, after, currently_showing_after)` for live Before/After AI 3D
-    /// preview. While it is showing, `doc` is a picture and not the document:
+    /// What came of the lines that wait for the person's yes, when they were
+    /// tried. While it is on show, `doc` is a picture and not the document:
     /// see `leave_ai_preview`.
-    ai_preview_docs: Option<(Document, Document, bool)>,
+    ai_tried: Option<approval::Tried>,
     /// The release the update check downloaded, once it has; said in the
     /// status bar, then forgotten. See `kreate::update`.
     update_ready: Option<Arc<std::sync::Mutex<Option<String>>>>,
@@ -1482,7 +1482,7 @@ impl App {
             bridge: None,
             ai_mark: None,
             ai_stopped: None,
-            ai_preview_docs: None,
+            ai_tried: None,
             update_ready: None,
             update_check: None,
             chat: None,
@@ -2100,6 +2100,30 @@ impl App {
                 .is_some_and(|d| !d.projections.is_empty())
         {
             self.run_op_with("draft.project_update", &[]);
+        }
+        self.refresh_command_info();
+        self.redraw.set(RedrawReason::SCENE_CHANGED);
+    }
+
+    /// Is in `mode` with a document that was left in it: what going into it
+    /// does to a document has been done to this one, and is not done to it
+    /// again, as steps of its own.
+    fn stand_in(&mut self, mode: OpMode) {
+        let mode = match self.collab_may_enter(mode) {
+            true => mode,
+            false => OpMode::RESTING,
+        };
+        let entered = std::mem::replace(&mut self.op_ctx.mode, mode) != mode;
+        self.edit.clear();
+        if mode.edits_elements() {
+            let targets = kreate_ops::ops::mesh::edit_targets(&self.doc);
+            let meshes: Vec<_> = targets.into_iter().map(|t| t.mesh).collect();
+            self.edit.open_for(&self.doc, &meshes);
+        }
+        if entered && mode.acts_on() == kreate_ops::mode::ActsOn::Texture {
+            if let Some(gfx) = self.gfx.as_mut() {
+                gfx.viewport.shading = kreate_render::ShadingMode::Rendered;
+            }
         }
         self.refresh_command_info();
         self.redraw.set(RedrawReason::SCENE_CHANGED);
@@ -12900,6 +12924,9 @@ impl App {
     /// on regardless destroys something the user cannot get back, and a
     /// non-blocking notification they can miss is not consent.
     fn confirm_discarding_changes(&mut self, what: &str) -> bool {
+        // Asked of the document. A proposal to delete everything has nothing
+        // in it to lose, and what it was shown over went without a word.
+        self.leave_ai_preview();
         if !self.file.is_modified(&self.doc) {
             return true;
         }
@@ -12994,7 +13021,7 @@ impl App {
         // And what an assistant proposed or did there: its steps count in a
         // history that is going, and Revert took back that many of the new
         // document's.
-        self.ai_preview_docs = None;
+        self.ai_tried = None;
         self.ai_stopped = None;
         if self.ui.ai_pending.take().is_some() {
             self.ai_arrived.push(serde_json::json!({
@@ -13076,7 +13103,8 @@ impl App {
             self.ui.autosave_error = Some(err.clone());
             self.status(&format!("autosave failed: {err}"));
         }
-        let title = self.file.title(&self.doc);
+        let open = approval::what_is_open(&self.doc, self.ai_tried.as_ref());
+        let title = self.file.title(open);
         if title != self.shown_title {
             self.ui.document_title = title.trim_end_matches(" — Kreate").to_string();
             if let Some(window) = &self.window {
@@ -16011,6 +16039,9 @@ impl App {
                 }
                 self.set_mode(mode);
                 if self.op_ctx.mode != mode {
+                    if let Some(why) = self.collab_kept_out(mode) {
+                        return Err(format!("cannot enter {} mode: {why}", mode.tag()));
+                    }
                     let active = self
                         .doc
                         .selection
@@ -19415,12 +19446,13 @@ impl Drop for App {
         if !std::thread::panicking() {
             return;
         }
-        if !self.file.is_modified(&self.doc) {
+        let open = approval::what_is_open(&self.doc, self.ai_tried.as_ref());
+        if !self.file.is_modified(open) {
             // Nothing to rescue, and writing anyway would leave a recovery offer
             // for work that is already on disk.
             return;
         }
-        match self.file.emergency_save(&self.doc) {
+        match self.file.emergency_save(open) {
             Some(path) => eprintln!("unsaved work written to {}", path.display()),
             None => eprintln!("unsaved work could not be written"),
         }
@@ -23320,7 +23352,7 @@ kreate.ops.object.set_transform(location=(1, 0, 0))",
         });
         app.ai_mark = Some((7, app.scene_snapshot()));
         app.adopt(Document::new());
-        assert!(app.ui.ai_pending.is_none() && app.ai_preview_docs.is_none());
+        assert!(app.ui.ai_pending.is_none() && app.ai_tried.is_none());
         let news = app.news_for_assistant().expect("it is told").to_string();
         assert!(news.contains("another document was opened"), "{news}");
         assert!(app.chat_turns.is_empty());

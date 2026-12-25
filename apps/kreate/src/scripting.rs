@@ -8,8 +8,8 @@
 //! needs entered for it; a question is answered from what is on the screen.
 
 use super::*;
+use approval::Tried;
 use glam::{DAffine3, DVec3};
-use kreate::shell::Outcome;
 use kreate_ops::mode::ActsOn;
 use kreate_ops::program::{Host, Mistake, Program, Stop, Stopped, Value};
 use kreate_ops::script::{did_you_mean, fits, object_called, objects_called, take_apart};
@@ -110,7 +110,7 @@ impl StoppedScript {
 }
 
 /// Whether what an assistant's lines do is kept.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 pub(super) enum Stay<'a> {
     /// Up to a line that fails.
     Yes,
@@ -118,8 +118,9 @@ pub(super) enum Stay<'a> {
     IfAll,
     /// They are run to see what comes of it.
     No,
-    /// If none of them fails and they come to this: the person said yes to it.
-    IfThis(&'a Outcome),
+    /// If none of them fails and this comes of it, which the person said yes
+    /// to.
+    IfThis(&'a Tried),
 }
 
 /// What running an assistant's lines came to.
@@ -128,23 +129,31 @@ pub(super) struct Ran {
     pub said: serde_json::Value,
     /// Why the first line that failed did.
     pub failed: Option<String>,
-    /// Whether what they did was kept.
-    pub stays: bool,
-    /// Of lines the person is asked about: what they did, and the document as
-    /// they left it, if they did anything.
-    pub outcome: Outcome,
-    pub left: Option<Document>,
+    /// What came of them, if it was not kept and is anything at all.
+    pub tried: Option<Tried>,
+}
+
+/// What an assistant's lines may write to, as it was before them.
+pub(super) struct AsItWas {
+    pub doc: Document,
+    pub mode: OpMode,
+    /// What is open in the document for that mode, and what is being drawn.
+    edit: kreate_ops::EditSessions,
+    sketching: kreate::sketching::SketchUi,
+    shading: Option<ShadingMode>,
+    /// Whether the file has it as it is.
+    saved: bool,
 }
 
 /// The last identities handed out before a line, to find what it made by.
-struct Before {
+pub(super) struct Before {
     object: Uid,
     material: Uid,
     image: Uid,
 }
 
 impl Before {
-    fn of(doc: &Document) -> Self {
+    pub fn of(doc: &Document) -> Self {
         Self {
             object: doc.last_uid(DatablockKind::Object),
             material: doc.last_uid(DatablockKind::Material),
@@ -154,7 +163,7 @@ impl Before {
 
     /// The name and the uid of each object, material and image made since, in
     /// the order they were made.
-    fn made(&self, doc: &Document) -> [Vec<(String, u64)>; 3] {
+    pub fn made(&self, doc: &Document) -> [Vec<(String, u64)>; 3] {
         /// Looked for only when an identity was handed out: a line that makes
         /// nothing costs nothing in a scene of any size.
         fn since<'a>(
@@ -692,21 +701,34 @@ impl App {
             (false, true) => Stay::IfAll,
             (false, false) => Stay::Yes,
         };
-        if self.ui.chat_approve && stay != Stay::No {
+        if self.ui.chat_approve && !matches!(stay, Stay::No) {
             return self.propose(script);
         }
         Ok(self.run_lines(&script, stay).said)
     }
 
-    /// Runs an assistant's lines, and keeps what they did or undoes it.
+    /// Runs an assistant's lines, and keeps what they did or puts everything
+    /// back.
     pub(super) fn run_lines(&mut self, script: &str, stay: Stay) -> Ran {
-        // Where the history and the mode stand, to come back to; and what the
-        // scene is, to say afterwards what the lines changed.
+        // Where the history stands and what the scene is, to say afterwards
+        // what the lines did, and to come back to.
         let start = self.history.state();
-        let saved_redo = self.history.take_redo_tail();
-        let mode = self.op_ctx.mode;
         self.evaluate_scene();
-        let untouched = self.doc.clone();
+        let was = self.as_it_is();
+        let mode = was.mode;
+        // Lines that may not stay take their steps in a history of their own.
+        // The person's loses nothing to them then: what can be redone in it,
+        // nor its oldest steps, which a long script would push out.
+        let persons = match stay {
+            Stay::Yes => None,
+            _ => Some(std::mem::replace(&mut self.history, History::new())),
+        };
+        if let Stay::No = stay {
+            // What the person is in the middle of drawing is not finished
+            // for them either, on the way out of the sketch.
+            self.sketching.clicks.clear();
+        }
+        let first = self.history.state();
         let before = self.scene_snapshot();
         // Said, so a person reading the console knows whose lines these are.
         let whose = self.ui.catalog.get("console-from-assistant");
@@ -732,39 +754,46 @@ impl App {
         if failed.is_none() {
             warnings.extend(self.materials_on_nothing(&lines));
         }
-        let (outcome, left) = match stay {
-            Stay::Yes | Stay::IfAll => Default::default(),
-            Stay::No | Stay::IfThis(_) => {
-                let stepped = self.history.state() != start || self.op_ctx.mode != mode;
-                let outcome = self.outcome_since(&untouched, start, &changes);
-                (outcome, stepped.then(|| self.doc.clone()))
-            }
+        // Of lines the person is asked about: what they did, if it is
+        // anything. Not all of it is in a step: a picture that is opened is
+        // in none.
+        let asked = failed.is_none() && matches!(stay, Stay::No | Stay::IfThis(_));
+        let did = |app: &Self| {
+            app.history.state() != first
+                || app.op_ctx.mode != mode
+                || !app.doc.unchanged_since(&was.doc)
         };
+        let outcome = (asked && did(self)).then(|| self.outcome_since(&was, first, &changes));
         let stays = match stay {
             Stay::Yes => true,
             Stay::IfAll => failed.is_none(),
             Stay::No => false,
-            Stay::IfThis(shown) => failed.is_none() && outcome == *shown,
+            Stay::IfThis(shown) => outcome
+                .as_ref()
+                .is_some_and(|now| shown.is_what_came(now, &was.doc, &self.doc)),
         };
         let mut said = json!({
             "lines": lines.iter().map(ScriptLine::json).collect::<Vec<_>>(),
             "active": self.active_name(),
             "changes": changes,
         });
-        if !stays {
-            // Every step these lines took is undone, and the mode and the redo
-            // tail are put back.
-            self.back_to(start, mode, Some(untouched));
-            let here = self.history.cursor();
-            self.history.restore_redo_tail(here, saved_redo);
-            said["rolled_back"] = json!(match stay {
-                Stay::No => "dry run: the changes above were made and then undone; nothing stays",
-                _ => "a line failed, so every line of this call was undone",
-            });
-        } else if self.history.state() == start {
-            // It took no step: whoever had undone something can still redo it.
-            let here = self.history.cursor();
-            self.history.restore_redo_tail(here, saved_redo);
+        let mut tried = None;
+        if let Some(persons) = persons {
+            let steps = std::mem::replace(&mut self.history, persons);
+            if stays {
+                self.history.go_on_with(steps);
+            } else {
+                let docs = [was.doc.clone(), self.doc.clone()];
+                let modes = (mode, self.op_ctx.mode);
+                self.put_back(was);
+                let here = self.doc.clone();
+                tried = outcome.map(|outcome| Tried::new(outcome, steps, docs, modes, here));
+                said["rolled_back"] = json!(match stay {
+                    Stay::No =>
+                        "dry run: the changes above were made and then undone; nothing stays",
+                    _ => "a line failed, so every line of this call was undone",
+                });
+            }
         }
         said["mode"] = json!(self.op_ctx.mode.tag());
         if !warnings.is_empty() {
@@ -785,26 +814,40 @@ impl App {
         Ran {
             said,
             failed,
-            stays,
-            outcome,
-            left,
+            tried,
         }
     }
 
-    /// Undoes what was done since the history stood at `then`, and goes back
-    /// into the mode of that time. By the document as it was, if the steps
-    /// back were more than there was room to keep.
-    fn back_to(&mut self, then: HistoryState, mode: OpMode, was: Option<Document>) {
-        self.forget_sketch_picks();
-        if !self.history.undo_to(&mut self.doc, then) {
-            if let Some(was) = was {
-                self.doc.adopt(was);
-            }
+    /// All that lines may write to, as it is, for [`App::put_back`].
+    pub(super) fn as_it_is(&self) -> AsItWas {
+        AsItWas {
+            doc: self.doc.clone(),
+            mode: self.op_ctx.mode,
+            edit: self.edit.clone(),
+            sketching: self.sketching.clone(),
+            shading: self.gfx.as_ref().map(|gfx| gfx.viewport.shading),
+            saved: !self.file.is_modified(&self.doc),
         }
-        self.collab_after_undo();
-        if self.op_ctx.mode != mode {
-            self.set_mode(mode);
+    }
+
+    /// Puts everything back as it was before something was only tried: not by
+    /// undoing its steps, for not all that lines do is in one, and leaving a
+    /// mode is a step itself.
+    pub(super) fn put_back(&mut self, was: AsItWas) {
+        self.doc.put_back(was.doc);
+        if was.saved {
+            self.file.still_saved(&self.doc);
         }
+        (self.edit, self.sketching) = (was.edit, was.sketching);
+        if let (Some(gfx), Some(shading)) = (&mut self.gfx, was.shading) {
+            gfx.viewport.shading = shading;
+        }
+        if self.op_ctx.mode != was.mode {
+            self.op_ctx.mode = was.mode;
+            self.refresh_command_info();
+        }
+        // What the others of a shared session see locked.
+        self.collab_may_enter(was.mode);
         self.redraw.set(RedrawReason::SCENE_CHANGED);
     }
 
@@ -839,7 +882,10 @@ impl App {
         }
         let (before, mode) = (stopped.before, stopped.mode);
         if stopped.after.is_past(before) {
-            self.back_to(before, mode, None);
+            self.forget_sketch_picks();
+            self.history.undo_to(&mut self.doc, before);
+            self.collab_after_undo();
+            self.stand_in(mode);
             // Its own steps, undone: nobody is to redo them.
             drop(self.history.take_redo_tail());
         }

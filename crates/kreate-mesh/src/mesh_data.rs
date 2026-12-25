@@ -106,6 +106,18 @@ pub struct MeshData {
     attributes: AttributeStore,
 }
 
+/// The same to the last bit: the connectivity, the positions and every layer,
+/// the selection's too. By what is in them, where
+/// [`MeshData::only_positions_differ`] and its like go by pointer: for two
+/// that were made apart, by doing the same thing twice.
+impl PartialEq for MeshData {
+    fn eq(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        other.share_unchanged_from(self);
+        self.only_these_layers_differ(&other, |_| false)
+    }
+}
+
 impl MeshData {
     /// An empty mesh that still has the mandatory `position` layer.
     pub fn empty() -> Self {
@@ -1333,6 +1345,29 @@ mod tests {
         let mesh = selectable_cube();
         let copy = mesh.clone();
         assert!(mesh.only_selection_differs(&copy));
+    }
+
+    /// Two that were made apart, by doing the same thing twice, are the same;
+    /// with a layer more, a vertex off by the last bit or a face selected they
+    /// are not.
+    #[test]
+    fn meshes_are_the_same_by_what_is_in_them() {
+        let (a, b) = (selectable_cube(), selectable_cube());
+        assert!(!a.only_selection_differs(&b), "not by pointer");
+        assert!(a == b && a == a.clone());
+        assert!(MeshData::empty() == MeshData::empty() && a != MeshData::empty());
+        assert!(a != crate::primitives::cube(2.0), "without the layers");
+        let mut moved = b.clone();
+        let x = &mut moved.positions_mut()[3].x;
+        *x = f32::from_bits(x.to_bits() + 1);
+        assert!(a != moved && moved != a);
+        let mut chosen = b;
+        let mut faces = vec![false; chosen.domain_len(Domain::Face)];
+        faces[2] = true;
+        let faces = AttrData::Bool(std::sync::Arc::new(faces));
+        let layers = chosen.attributes_mut();
+        layers.insert(names::SELECT_FACE, Domain::Face, faces);
+        assert!(a != chosen && chosen != a);
     }
 
     #[test]

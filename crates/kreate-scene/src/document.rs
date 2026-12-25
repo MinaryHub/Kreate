@@ -1264,24 +1264,34 @@ impl Document {
     /// that would carry the snapshot's older version along with it — see
     /// [`Document::version`].
     pub fn adopt(&mut self, other: Document) {
-        let next = self.version.max(other.version) + 1;
+        // In a session the counters never go back. The identities handed out
+        // since the snapshot have been sent to the others; handing one out
+        // again names a different object with an identity a peer already
+        // holds, and last writer wins would merge the two.
+        let counters = (self.site != 0).then(|| (self.uids.clone(), self.site_uids.clone()));
+        self.put_back(other);
+        if let Some((uids, site_uids)) = counters {
+            self.uids.max_with(&uids);
+            self.site_uids.max_with(&site_uids);
+        }
+    }
+
+    /// Puts back `was`, an earlier copy of this document, as if nothing had
+    /// been done to it since: the identities handed out meanwhile are handed
+    /// out again.
+    ///
+    /// For what was only tried here. In a shared session what was sent to the
+    /// others has its identities for good: see [`Document::adopt`].
+    pub fn put_back(&mut self, was: Document) {
+        let next = self.version.max(was.version) + 1;
         // Which participant this copy is belongs to the session, not to the
         // content: an undo to a step from before the session started must not
         // end it here, nor one from during it put a copy that has left back in.
         let site = self.site;
-        // And in a session the counters never go back. The identities handed
-        // out since the snapshot have been sent to the others; handing one out
-        // again names a different object with an identity a peer already
-        // holds, and last writer wins would merge the two.
-        let counters = (site != 0).then(|| (self.uids.clone(), self.site_uids.clone()));
-        *self = other;
+        *self = was;
         self.version = next;
         if self.site != site {
             self.set_uid_site(site);
-        }
-        if let Some((uids, site_uids)) = counters {
-            self.uids.max_with(&uids);
-            self.site_uids.max_with(&site_uids);
         }
     }
 
@@ -3642,6 +3652,24 @@ mod tests {
         d.adopt(snapshot);
         let again = d.add_mesh_object("A", kreate_mesh::primitives::cube(1.0));
         assert_eq!(d.object_uid(again).unwrap(), first);
+    }
+
+    #[test]
+    fn what_was_only_tried_leaves_no_identity_behind() {
+        for site in [0, 2] {
+            let (mut d, _) = doc_with_cube();
+            d.set_uid_site(site);
+            let was = d.clone();
+            let add = |d: &mut Document| {
+                let id = d.add_mesh_object("Tried", kreate_mesh::primitives::cube(1.0));
+                d.object_uid(id).unwrap()
+            };
+            let (first, version) = (add(&mut d), d.version());
+            d.put_back(was.clone());
+            assert!(d.version() > version, "no cache may take it for the other");
+            assert!(d.unchanged_since(&was) && d.uid_site() == site);
+            assert_eq!(add(&mut d), first, "site {site}");
+        }
     }
 
     #[test]

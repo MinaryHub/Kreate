@@ -523,6 +523,13 @@ pub mod arboard {
 mod tests {
     use super::*;
 
+    /// Held by a test that sets the picker: there is one for the whole
+    /// program, and tests beside one another took it from each other.
+    fn picker_to_itself() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Open brings in the newest file of a kind asked for; Save keeps
     /// only the suggested name, in the folder.
     #[test]
@@ -547,6 +554,7 @@ mod tests {
     /// the file saved to it.
     #[test]
     fn the_picker_is_asked_and_its_file_given_on_the_next_open() {
+        let _turn = picker_to_itself();
         let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
         let woken = std::sync::Arc::new(Mutex::new(0));
         {
@@ -595,6 +603,7 @@ mod tests {
 
     #[test]
     fn clipboard_and_ime_hooks_round_trip() {
+        let _turn = picker_to_itself();
         *PICKER.lock().unwrap() = None;
         // Fallback buffer works before JNI hooks are registered.
         let mut cb = arboard::Clipboard::new().expect("clipboard available");

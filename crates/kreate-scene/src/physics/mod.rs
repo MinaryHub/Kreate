@@ -460,7 +460,7 @@ pub struct RigidTrack {
 }
 
 /// A cloth or soft body's baked vertices, in the object's own space.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SoftTrack {
     pub object: Uid,
     pub frames: Vec<Arc<[Vec3]>>,
@@ -481,7 +481,7 @@ pub struct Particle {
 
 /// A particle system's baked frames: the particles alive at each, or for hair
 /// every strand's points end to end.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParticleTrack {
     pub object: Uid,
     pub system: usize,
@@ -490,14 +490,14 @@ pub struct ParticleTrack {
 
 /// A liquid domain's baked surface: a mesh a frame, in the domain object's
 /// own space, which is what the domain shows in place of its box.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FluidTrack {
     pub object: Uid,
     pub frames: Vec<Arc<kreate_mesh::MeshData>>,
 }
 
 /// One frame of a baked gas: a byte a cell, X fastest.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GasFrame {
     pub smoke: Arc<[u8]>,
     pub flame: Arc<[u8]>,
@@ -505,7 +505,7 @@ pub struct GasFrame {
 
 /// A gas domain's baked frames, and the box of cells they fill in the
 /// world.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GasTrack {
     pub object: Uid,
     pub cells: [usize; 3],
@@ -514,7 +514,7 @@ pub struct GasTrack {
 }
 
 /// The baked result: see the module notes.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PhysicsCache {
     /// The frame the first entry of every track is.
     pub start: i32,

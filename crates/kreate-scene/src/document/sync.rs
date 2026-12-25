@@ -191,6 +191,117 @@ impl Document {
         changes
     }
 
+    /// Whether nothing at all has been written to it since `was`, an earlier
+    /// copy of it.
+    pub fn is_still(&self, was: &Document) -> bool {
+        self.version == was.version
+            && self.site == was.site
+            && self.playback == was.playback
+            && self.unchanged_since(was)
+    }
+
+    /// Whether everything in it is as in `was`, an earlier copy of it, but for
+    /// the frame it is on. What was written since and came to the same does
+    /// not count.
+    pub fn unchanged_since(&self, was: &Document) -> bool {
+        self.changes_since(was).is_empty()
+            && self.gone_since(was).is_empty()
+            && Arc::ptr_eq(&self.physics_cache, &was.physics_cache)
+            && self.rest() == was.rest()
+    }
+
+    /// Whether what was made of `was` in `now` is what was made of `then` in
+    /// `shown`: the same added, altered and gone, and each of them the same
+    /// now, to the last bit. `was` and `then` are one document with something
+    /// else done to it in between, and the question is whether an edit made
+    /// again came out as it did the first time.
+    ///
+    /// On the safe side of it: another edit is never taken for the same, and
+    /// the same one may be taken for another when what it is about was
+    /// touched in between.
+    pub fn same_edit([was, now]: [&Document; 2], [then, shown]: [&Document; 2]) -> bool {
+        use DatablockKind as K;
+        let changes = now.changes_since(was);
+        if changes != shown.changes_since(then)
+            || now.gone_since(was) != shown.gone_since(then)
+            || (changes.settings && now.settings_text() != shown.settings_text())
+        {
+            return false;
+        }
+        // What it keeps beside its datablocks came out the same, or was left
+        // alone both times.
+        let [a, b, c, d] = [was, now, then, shown].map(Document::rest);
+        let kept = (0..a.len()).all(|i| b[i] == d[i] || (a[i] == b[i] && c[i] == d[i]));
+        let [a, b, c, d] = [was, now, then, shown].map(|doc| &doc.physics_cache);
+        let baked = (Arc::ptr_eq(a, b) && Arc::ptr_eq(c, d)) || b == d;
+        if !kept || !baked {
+            return false;
+        }
+        // The datablocks each in a document of their own, put together in one
+        // order: what is the same is at the same place in both, and what it
+        // points at too.
+        let (mine, theirs) = (now.patch(&changes), shown.patch(&changes));
+        fn alike<T: std::fmt::Debug>(a: &T, b: &T) -> bool {
+            format!("{a:?}") == format!("{b:?}")
+        }
+        macro_rules! same {
+            ($kind:ident, $arena:ident, $alike:expr) => {
+                mine.$arena.len() == theirs.$arena.len()
+                    && mine
+                        .$arena
+                        .iter()
+                        .zip(theirs.$arena.iter())
+                        .all(|((i, a), (j, b))| {
+                            // One that is only pointed at is itself, whatever
+                            // it is like by now.
+                            i == j
+                                && a.uid == b.uid
+                                && (!changes.has(K::$kind, a.uid) || $alike(a, b))
+                        })
+            };
+        }
+        same!(Object, objects, alike)
+            && same!(Material, materials, alike)
+            && same!(Camera, cameras, alike)
+            && same!(Light, lights, alike)
+            && same!(World, worlds, alike)
+            && same!(Action, actions, alike)
+            && same!(Armature, armatures, alike)
+            && same!(Image, images, |a: &Arc<Image>, b: &Arc<Image>| a == b)
+            && same!(Mesh, meshes, |a: &MeshEntry, b: &MeshEntry| {
+                a.slots == b.slots && a.data == b.data
+            })
+    }
+
+    /// The datablocks of `was` that are not there any more. [`Changes`] tells
+    /// of the objects among them alone.
+    fn gone_since(&self, was: &Document) -> BTreeSet<BlockKey> {
+        let here: BTreeSet<BlockKey> = self.all_keys().into_iter().collect();
+        let mut gone: BTreeSet<BlockKey> = was.all_keys().into_iter().collect();
+        gone.retain(|key| !here.contains(key));
+        gone
+    }
+
+    /// What it keeps beside its datablocks and the settings that [`Changes`]
+    /// tells of, each as text to compare: the 3D cursor, the camera the scene
+    /// is seen through, the markers, the collections, and what is selected.
+    fn rest(&self) -> [String; 5] {
+        let uid = |id: &ObjectId| self.object_uid(*id);
+        let uids = |ids: &[ObjectId]| ids.iter().map(uid).collect::<Vec<_>>();
+        let markers = self.markers.iter();
+        let markers = markers.map(|m| (m.frame, &m.name, m.camera.as_ref().map(uid)));
+        let collections = self.collections.values();
+        let collections = collections.map(|c| (&c.name, uids(&c.objects), c.hide));
+        let active = self.selection.active.as_ref().map(uid);
+        [
+            format!("{:?} {:?}", self.cursor, self.cursor_rotation),
+            format!("{:?}", self.scene_camera.as_ref().map(uid)),
+            format!("{:?}", markers.collect::<Vec<_>>()),
+            format!("{:?}", collections.collect::<Vec<_>>()),
+            format!("{:?} {active:?}", uids(&self.selection.objects)),
+        ]
+    }
+
     fn same_shared_settings(&self, other: &Document) -> bool {
         let (mut pa, mut pb) = (self.playback, other.playback);
         pa.frame = 0.0;
@@ -930,6 +1041,143 @@ mod tests {
         let parent = b.object(child_b.1.parent.expect("parented")).unwrap();
         assert_eq!(parent.name, "Cube");
         assert!(!b.roots().contains(&child_b.0));
+    }
+
+    type Edit = fn(&mut Document);
+
+    /// Every kind of thing a document holds, by an edit of it.
+    fn edits() -> Vec<(&'static str, Edit)> {
+        fn cube(d: &mut Document) -> &mut Object {
+            let id = d.objects().next().unwrap().0;
+            d.object_mut(id).unwrap()
+        }
+        fn first_mesh(d: &mut Document) -> &mut MeshData {
+            let id = d.meshes().next().unwrap().0;
+            d.mesh_mut(id).unwrap()
+        }
+        vec![
+            ("a place", |d| cube(d).transform.translation.z += 1.0),
+            ("a name", |d| cube(d).name = "Other".into()),
+            ("a vertex", |d| first_mesh(d).positions_mut()[0].x += 1.0),
+            ("a slot", |d| {
+                let id = d.meshes().next().unwrap().0;
+                d.set_mesh_slots(id, vec![None]);
+            }),
+            ("a colour", |d| {
+                let id = d.materials().next().unwrap().0;
+                d.material_mut(id).unwrap().name = "Blue".into();
+            }),
+            ("a picture that nothing uses", |d| {
+                d.add_image(Image::new("Oak", 4, 4, PixelFormat::Rgba8));
+            }),
+            ("a mesh that nothing uses", |d| {
+                d.add_mesh(kreate_mesh::primitives::cube(1.0));
+            }),
+            ("a material gone", |d| {
+                let id = d.meshes().next().unwrap().0;
+                d.set_mesh_slots(id, Vec::new());
+                assert_eq!(d.purge_unused().materials, 1);
+            }),
+            ("the object gone", |d| {
+                let id = d.objects().next().unwrap().0;
+                d.remove_object(id);
+            }),
+            ("the frames a second", |d| d.playback.fps += 1.0),
+            ("the cursor", |d| d.cursor = DVec3::X),
+            ("the camera", |d| {
+                let id = d.objects().next().unwrap().0;
+                d.scene_camera = Some(id);
+            }),
+            ("a marker", |d| {
+                d.markers.push(crate::animation::Marker {
+                    frame: 3,
+                    name: "Here".into(),
+                    camera: None,
+                });
+            }),
+            ("a collection", |d| {
+                d.add_collection(Default::default());
+            }),
+            ("what is selected", |d| {
+                let id = d.objects().next().unwrap().0;
+                d.selection.add(id);
+            }),
+        ]
+    }
+
+    /// Whatever is written to a document, it is changed: a picture that is
+    /// read is in no step of the history. What came to the same is no change.
+    #[test]
+    fn a_document_is_unchanged_with_nothing_in_it_changed() {
+        let (mut a, _) = shared();
+        let was = a.clone();
+        assert!(a.is_still(&was) && a.unchanged_since(&was));
+        a.put_back(was.clone());
+        assert!(a.unchanged_since(&was) && !a.is_still(&was));
+        for (what, edit) in edits() {
+            let mut edited = was.clone();
+            edit(&mut edited);
+            assert!(!edited.unchanged_since(&was), "{what}");
+            assert!(!edited.is_still(&was), "{what}");
+        }
+        // The clock is none, but another document to run a script on.
+        let mut later = was.clone();
+        later.playback.frame += 1.0;
+        assert!(later.unchanged_since(&was) && !later.is_still(&was));
+    }
+
+    /// An edit made again is the same if it comes to the same, whatever else
+    /// was edited in between, and is not if it comes to anything else.
+    #[test]
+    fn an_edit_made_again_is_the_same_by_what_it_comes_to() {
+        let (then, _) = shared();
+        let made = |base: &Document, edit: Edit| {
+            let mut edited = base.clone();
+            edit(&mut edited);
+            edited
+        };
+        for (what, edit) in edits() {
+            let shown = made(&then, edit);
+            let is_same = |was: &Document, again: Edit| {
+                Document::same_edit([was, &made(was, again)], [&then, &shown])
+            };
+            assert!(is_same(&then, edit), "{what}");
+            assert!(!is_same(&then, |_| ()), "{what}, and nothing");
+            for (other, another) in edits() {
+                if other != what {
+                    assert!(!is_same(&then, another), "{what}, and {other}");
+                }
+            }
+            // Something that has nothing to do with it.
+            let was = made(&then, |d| {
+                let light = d.add_light(crate::light::Light::default());
+                d.add_object(Object::new("Lamp", ObjectData::Light(light)));
+            });
+            assert!(is_same(&was, edit), "{what}, with a lamp in between");
+        }
+        // The same in other places, and another of the same name.
+        let up: Edit = |d| {
+            let id = d.objects().next().unwrap().0;
+            d.object_mut(id).unwrap().transform.translation.z += 1.0;
+        };
+        let (was, shown) = (made(&then, up), made(&then, up));
+        assert!(!Document::same_edit(
+            [&was, &made(&was, up)],
+            [&then, &shown]
+        ));
+        let picture = |shade: u8| {
+            let mut edited = then.clone();
+            let mut picture = Image::new("Oak", 4, 4, PixelFormat::Rgba8);
+            picture.tile_mut(0, 0).unwrap().bytes_mut()[0] = shade;
+            edited.add_image(picture);
+            edited
+        };
+        let shown = picture(200);
+        assert!(Document::same_edit([&then, &picture(200)], [&then, &shown]));
+        assert!(!Document::same_edit(
+            [&then, &picture(201)],
+            [&then, &shown]
+        ));
     }
 
     #[test]
