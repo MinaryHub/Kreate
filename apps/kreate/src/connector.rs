@@ -563,22 +563,27 @@ impl App {
             .filter(|s| !s.is_empty())
             .ok_or("`out_path` is required")?;
         let out_path = std::path::PathBuf::from(out_path_str);
+        // As the file is called, where that names a format: whoever opens it
+        // goes by that. And where it does not, as it is asked for.
+        let ending = out_path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase());
+        let asked = params.get("format").and_then(|v| v.as_str());
+        let asked = asked
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let known = |ending: &str| kreate::formats::exported(ending).is_ok();
+        let format = match (ending, asked) {
+            (Some(ending), asked) if asked.is_none() || known(&ending) => ending,
+            (_, Some(asked)) => asked,
+            _ => "step".to_string(),
+        };
+        kreate::formats::exported(&format)?;
         self.may_write(&out_path)?;
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
         }
-        let format = params
-            .get("format")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                out_path
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_else(|| "step".to_string())
-            });
         let object_uid_query: Option<String> = match params.get("object_uid") {
             Some(serde_json::Value::Number(n)) => Some(n.to_string()),
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
@@ -621,12 +626,19 @@ impl App {
                             .file_stem()
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| object_name.clone());
-                        let parts = [(object_name.clone(), &*mesh, world)];
-                        let step_text = kreate_io::step::write_step(
-                            &stem,
-                            &parts,
-                            self.doc.design.length_unit.metres(),
-                        );
+                        let unit = self.doc.design.length_unit.metres();
+                        // A part of a CAD file is as that file had it.
+                        let shown = [(id, mesh.clone())];
+                        let made =
+                            kreate_io::step_scene::write(&self.doc, &shown, true, &stem, unit);
+                        exact_brep = made.is_some();
+                        let step_text = match made {
+                            Some(made) => made.text,
+                            None => {
+                                let parts = [(object_name.clone(), &*mesh, world)];
+                                kreate_io::step::write_step(&stem, &parts, unit)
+                            }
+                        };
                         std::fs::write(&out_path, step_text)
                             .map_err(|e| format!("cannot write {}: {e}", out_path.display()))?;
                     }
@@ -638,7 +650,7 @@ impl App {
                     self.doc.selection.clear();
                     self.doc.selection.add(id);
                     self.doc.selection.active = Some(id);
-                    let res = self.export_unasked(&out_path, true);
+                    let res = self.export_unasked(&format, &out_path, true);
                     self.doc.selection = saved_sel;
                     res?;
                 }
@@ -653,7 +665,7 @@ impl App {
             metrics.insert("faces".into(), json!(mesh.num_faces()));
             metrics.insert("exact_brep".into(), json!(exact_brep));
         } else {
-            self.export_unasked(&out_path, false)?;
+            self.export_unasked(&format, &out_path, false)?;
             metrics.insert("object_count".into(), json!(self.doc.object_count()));
         }
 
@@ -2656,6 +2668,9 @@ fn features_json(doc: &Document, id: kreate_scene::ObjectId, body: &str) -> serd
                     v["second"] = json!(more.second);
                     v["offset"] = json!(more.offset);
                     v["taper"] = json!(more.taper);
+                    if more.old_lean {
+                        v["taper_is"] = json!("as before 0.30, when this was made: positive narrows it along the sketch's normal, but for an outline with ellipses or splines");
+                    }
                     v["through"] = json!(more.through);
                 }
                 Shape::Round { chamfer, edges, distance2, .. } => {

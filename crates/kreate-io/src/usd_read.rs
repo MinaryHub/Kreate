@@ -1687,6 +1687,7 @@ impl<'a> Reader<'a> {
             corner_colors: colors,
             face_materials,
             smoothing_groups: None,
+            cad_source: None,
         });
         Some(self.scene.meshes.len() - 1)
     }

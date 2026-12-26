@@ -66,6 +66,10 @@ pub struct ExtrudeMore {
     /// Through all of the body in its way, however thick that is or
     /// becomes: the distance says only which way.
     pub through: bool,
+    /// It leans as it did up to 0.29, for a body in a document from then:
+    /// where the CAD kernel makes it, a positive taper narrows it along the
+    /// sketch's normal, from the end that is lowest along that.
+    pub old_lean: bool,
 }
 
 impl ExtrudeMore {
@@ -588,9 +592,10 @@ pub fn solid_reaching(doc: &Document, feature: &Feature, reach: Option<f64>) -> 
         } => Some(
             doc.object_by_uid(*path)
                 .and_then(|p| shapes::object_path(doc, p))
-                .and_then(|(points, closed)| {
-                    let profiles = shapes::picked_regions(doc, sketch, &feature.seeds);
-                    shapes::sweep_world(&points, closed, &profiles, *scale_end, *caps).ok()
+                .and_then(|(path, closed)| {
+                    let regions = shapes::picked_regions(doc, sketch, &feature.seeds);
+                    let out = shapes::set_out(doc, sketch, &regions, path, closed)?;
+                    shapes::sweep_world(&out.path, closed, &out.profiles, *scale_end, *caps).ok()
                 }),
         ),
         Shape::Loft { sections } => Some({
@@ -598,7 +603,7 @@ pub fn solid_reaching(doc: &Document, feature: &Feature, reach: Option<f64>) -> 
                 .chain(sections.iter().filter_map(|u| doc.object_by_uid(*u)))
                 .filter_map(|id| shapes::section_world(doc, id))
                 .collect();
-            shapes::loft_world(all).ok()
+            shapes::loft_world(&all).ok()
         }),
         _ => None,
     };
@@ -1101,6 +1106,18 @@ pub fn body(doc: &Document, features: &[Feature], body_world: DAffine3) -> MeshD
     body_with_status(doc, features, body_world).0
 }
 
+/// The body an object is, as it is now, in its own space. `None` for one that
+/// is no body.
+///
+/// Where the kernel is not there, or gives up on it, a part of a CAD file goes
+/// on from the triangles the object holds of it.
+pub fn body_of(doc: &Document, id: crate::document::ObjectId) -> Option<MeshData> {
+    let object = doc.object(id).filter(|o| !o.features.is_empty())?;
+    let held = object.mesh().and_then(|m| doc.mesh(m));
+    let place = doc.world_transform(id);
+    Some(body_with_status_base(doc, &object.features, place, held).0)
+}
+
 /// The features a body is built from: `features` without what is suppressed,
 /// what is past the rollback marker, and what repeats either. The one rule
 /// for the screen, an export and anything that asks the kernel for the body,
@@ -1214,20 +1231,24 @@ pub fn body_with_status_base(
                 ref edge_refs,
             } => {
                 if out.num_faces() > 0 && radius > 0.0 {
-                    let resolved = if !edge_refs.is_empty() {
-                        let sigs = crate::topo::edge_signatures_from_mesh(&out);
-                        crate::topo::resolve_edge_points(edge_refs, edges, &sigs)
-                    } else {
+                    let resolved = if edge_refs.is_empty() {
                         edges.clone()
+                    } else {
+                        let now = crate::topo::Edges::of_mesh(&out);
+                        edge_refs.iter().filter_map(|r| now.find(r)).collect()
                     };
                     let points: Vec<kreate_math::Vec3> = resolved
                         .iter()
                         .map(|p| kreate_math::DVec3::from_array(*p).as_vec3())
                         .collect();
-                    if !points.is_empty()
+                    let named = !edges.is_empty() || !edge_refs.is_empty();
+                    if named
                         && kreate_mesh::modifiers::bevel::chosen_edges(&out, &points).is_empty()
                     {
+                        // The body stays as it is: with no points below, every
+                        // edge of it would be rounded.
                         fail("feature-failed-edges");
+                        continue;
                     }
                     let eff_radius = if chamfer && distance2 > 1e-9 {
                         ((radius + distance2) * 0.5) as f32

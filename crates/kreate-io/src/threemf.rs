@@ -377,6 +377,7 @@ fn read_part(
                         corner_colors: None,
                         face_materials: None,
                         smoothing_groups: None,
+                        cad_source: None,
                     });
                 }
             }

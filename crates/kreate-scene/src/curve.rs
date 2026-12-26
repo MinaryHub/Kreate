@@ -12,6 +12,7 @@
 //! moves its handles with it only when the mover says so.
 
 use kreate_math::{DVec3, Vec3};
+use kreate_mesh::along::Along;
 use kreate_mesh::MeshData;
 
 /// How a spline passes its points.
@@ -507,20 +508,31 @@ impl Curve {
         faces: &mut Vec<Vec<u32>>,
     ) {
         let profile = self.profile();
-        let frames = frames(pts, closed);
+        let path: Vec<DVec3> = pts.iter().map(|p| p.position).collect();
+        let far = |v: f64, w: f64| v.max(w);
+        let reach = profile.iter().map(|(x, y)| x.hypot(*y)).fold(0.0, far)
+            * pts.iter().map(|p| p.radius).fold(0.0, far);
+        // A ribbon on the ground lies flat: across the path as near the
+        // world's up as it can be.
+        let up = |first: DVec3| {
+            if first.z.abs() > 0.99 {
+                DVec3::Y
+            } else {
+                DVec3::Z
+            }
+        };
+        let Some(along) = Along::new(&path, closed, reach, up) else {
+            return;
+        };
         let base = positions.len() as u32;
         let ring = profile.len() as u32;
-        for (i, (p, (t, n, b))) in pts.iter().zip(&frames).enumerate() {
-            let _ = i;
+        for (p, [across, over]) in pts.iter().zip(along.axes()) {
             let (s, c) = p.tilt.sin_cos();
-            // The frame turned by the tilt about the tangent.
-            let n2 = *n * c + *b * s;
-            let b2 = *b * c - *n * s;
-            let _ = t;
+            let r = p.radius.max(0.0);
             for (x, y) in &profile {
-                let r = p.radius.max(0.0);
-                let at = p.position + n2 * (x * r) + b2 * (y * r);
-                positions.push(at.as_vec3());
+                // Turned by the tilt about the path.
+                let (x, y) = ((x * c - y * s) * r, (x * s + y * c) * r);
+                positions.push((p.position + across * x + over * y).as_vec3());
             }
         }
         let count = pts.len() as u32;
@@ -654,84 +666,6 @@ impl Curve {
     }
 }
 
-/// A frame at each point: tangent, normal, binormal — carried along the
-/// curve so the profile does not twist on its own (parallel transport), and
-/// for a closed curve the twist it gathers spread back out so the ends meet.
-fn frames(pts: &[Sampled], closed: bool) -> Vec<(DVec3, DVec3, DVec3)> {
-    let n = pts.len();
-    let tangent = |i: usize| -> DVec3 {
-        let prev = if i > 0 {
-            pts[i - 1].position
-        } else if closed {
-            pts[n - 1].position
-        } else {
-            pts[i].position
-        };
-        let next = if i + 1 < n {
-            pts[i + 1].position
-        } else if closed {
-            pts[0].position
-        } else {
-            pts[i].position
-        };
-        (next - prev).normalize_or(DVec3::Z)
-    };
-    let mut out = Vec::with_capacity(n);
-    let t0 = tangent(0);
-    let mut normal = t0.any_orthonormal_vector();
-    // The first frame's normal as near the world's up as it can be: a
-    // ribbon on the ground lies flat.
-    let up = if t0.z.abs() > 0.99 {
-        DVec3::Y
-    } else {
-        DVec3::Z
-    };
-    let flat = (up - t0 * up.dot(t0)).normalize_or(normal);
-    normal = flat;
-    let mut prev_t = t0;
-    for i in 0..n {
-        let t = tangent(i);
-        // Rotate the normal as the tangent turned.
-        let axis = prev_t.cross(t);
-        let s = axis.length();
-        let c = prev_t.dot(t).clamp(-1.0, 1.0);
-        if s > 1e-12 {
-            let axis = axis / s;
-            let angle = s.atan2(c);
-            normal = rotate(normal, axis, angle);
-        }
-        normal = (normal - t * normal.dot(t)).normalize_or(t.any_orthonormal_vector());
-        out.push((t, normal, t.cross(normal)));
-        prev_t = t;
-    }
-    if closed && n > 2 {
-        // The twist left between the last frame and the first, undone a
-        // little more at each point.
-        let (t_end, n_end, _) = out[n - 1];
-        let t_first = out[0].0;
-        let axis = t_end.cross(t_first);
-        let s = axis.length();
-        let mut carried = n_end;
-        if s > 1e-12 {
-            carried = rotate(n_end, axis / s, s.atan2(t_end.dot(t_first)));
-        }
-        carried = (carried - t_first * carried.dot(t_first)).normalize_or(out[0].1);
-        let n0 = out[0].1;
-        let twist = carried.cross(n0).dot(t_first).atan2(carried.dot(n0));
-        for (i, (t, nn, bb)) in out.iter_mut().enumerate() {
-            let a = twist * i as f64 / n as f64;
-            *nn = rotate(*nn, *t, a);
-            *bb = t.cross(*nn);
-        }
-    }
-    out
-}
-
-fn rotate(v: DVec3, axis: DVec3, angle: f64) -> DVec3 {
-    let (s, c) = angle.sin_cos();
-    v * c + axis.cross(v) * s + axis * (axis.dot(v) * (1.0 - c))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,6 +715,20 @@ mod tests {
         assert!(closed(&m), "capped");
         let want = std::f64::consts::PI * 0.25 * 4.0;
         assert!((volume(&m) - want).abs() < want * 0.01, "{}", volume(&m));
+    }
+
+    /// As thick past a corner as before it, open or closed.
+    #[test]
+    fn a_bevelled_corner_is_no_thinner() {
+        let bend = [DVec3::ZERO, DVec3::X * 4.0, DVec3::new(4.0, 3.0, 0.0)];
+        for (round, long) in [(false, 7.0), (true, 12.0)] {
+            let mut c = Curve::poly(&bend, round);
+            (c.bevel_depth, c.bevel_resolution) = (0.25, 64);
+            let m = c.to_mesh();
+            assert!(closed(&m));
+            let want = std::f64::consts::PI * 0.0625 * long;
+            assert!((volume(&m) - want).abs() < want * 0.01, "{}", volume(&m));
+        }
     }
 
     #[test]

@@ -11,7 +11,9 @@
 //! One change: earcut drops a point that lies on the straight line between
 //! its neighbours, and here every boundary point is a vertex the face shares
 //! with the next one, so a dropped point would leave a crack. Each is noted
-//! and put back afterwards, on the edge it was dropped from.
+//! and put back afterwards, on the edge it was dropped from. One that sticks
+//! out along that line, or lies where the next one does, has nowhere to go
+//! back to: it gets a triangle of its own, of no area.
 
 use std::collections::HashMap;
 
@@ -38,6 +40,11 @@ struct Earcut {
 /// — earcut's own convention.
 fn area(p: DVec2, q: DVec2, r: DVec2) -> f64 {
     (q.y - p.y) * (r.x - q.x) - (q.x - p.x) * (r.y - q.y)
+}
+
+/// Whether `b` lies between `a` and `c`, as far along the line as they do.
+fn between(a: DVec2, b: DVec2, c: DVec2) -> bool {
+    b != a && b != c && (b - a).dot(c - a) > 0.0 && (b - c).dot(a - c) > 0.0
 }
 
 fn point_in_triangle(a: DVec2, b: DVec2, c: DVec2, p: DVec2) -> bool {
@@ -148,6 +155,54 @@ impl Earcut {
         Some(last)
     }
 
+    /// A triangle that only joins up sides, if it has three corners.
+    fn corner(&mut self, a: usize, b: usize, c: usize) {
+        if a != b && b != c && a != c {
+            self.out.push([a, b, c]);
+        }
+    }
+
+    /// Fills in four points in a row whose first side crosses or runs along
+    /// the last. Of the two ways to cut them up it is the one that covers less
+    /// ground: a run out and back takes in what lies beside it otherwise.
+    fn undo(&mut self, a: usize, b: usize, c: usize, d: usize) {
+        let over = |p: usize, q: usize, r: usize| area(self.p(p), self.p(q), self.p(r)).abs();
+        let across = over(a, b, c) + over(a, c, d) < over(a, b, d) + over(b, c, d);
+        let [a, b, c, d] = [a, b, c, d].map(|k| self.n(k).i);
+        if across {
+            self.corner(a, b, c);
+            self.corner(a, c, d);
+        } else {
+            self.corner(a, b, d);
+            self.corner(b, c, d);
+        }
+    }
+
+    /// Drops the points of a ring of `n` that are on a straight run but for
+    /// the last figures of their coordinates, noting each so it can go back.
+    /// Cut off as ears they would leave triangles of no width beside it.
+    fn ease(&mut self, start: usize, mut n: usize) -> usize {
+        let mut p = start;
+        let mut left = n;
+        while left > 0 && n > 3 {
+            let node = self.n(p);
+            let (a, c) = (self.p(node.prev), self.p(node.next));
+            let long = (node.p - a).length_squared() + (c - node.p).length_squared();
+            if between(a, node.p, c) && area(a, node.p, c).abs() <= 1e-10 * long {
+                self.dropped
+                    .push((self.n(node.prev).i, node.i, self.n(node.next).i));
+                self.remove(p);
+                n -= 1;
+                // The one before may be on a straight run now.
+                p = node.prev;
+            } else {
+                p = node.next;
+                left -= 1;
+            }
+        }
+        p
+    }
+
     /// Drops repeated points and points on a straight run, noting each one
     /// that lay between its neighbours so it can go back.
     fn filter(&mut self, start: usize, end: Option<usize>) -> usize {
@@ -158,13 +213,11 @@ impl Earcut {
             let node = self.n(p);
             let (a, c) = (self.p(node.prev), self.p(node.next));
             if !node.steiner && (node.p == c || area(a, node.p, c) == 0.0) {
-                if node.p != c
-                    && node.p != a
-                    && (node.p - a).dot(c - a) > 0.0
-                    && (node.p - c).dot(a - c) > 0.0
-                {
-                    self.dropped
-                        .push((self.n(node.prev).i, node.i, self.n(node.next).i));
+                let (before, after) = (self.n(node.prev).i, self.n(node.next).i);
+                if between(a, node.p, c) {
+                    self.dropped.push((before, node.i, after));
+                } else {
+                    self.corner(before, node.i, after);
                 }
                 self.remove(p);
                 p = node.prev;
@@ -252,7 +305,7 @@ impl Earcut {
                 && self.locally_inside(a, b)
                 && self.locally_inside(b, a)
             {
-                self.out.push([self.n(a).i, self.n(p).i, self.n(b).i]);
+                self.undo(a, p, pn, b);
                 self.remove(p);
                 self.remove(pn);
                 p = b;
@@ -505,6 +558,7 @@ pub fn triangulate(rings: &[Vec<DVec2>]) -> Vec<[usize; 3]> {
     if e.next(outer) == e.prev(outer) {
         return Vec::new();
     }
+    outer = e.ease(outer, first.len());
     let mut base = first.len();
     let mut holes = Vec::new();
     for r in &rings[1..] {
@@ -513,7 +567,7 @@ pub fn triangulate(rings: &[Vec<DVec2>]) -> Vec<[usize; 3]> {
                 if h == e.next(h) {
                     e.nodes[h].steiner = true;
                 }
-                holes.push(h);
+                holes.push(e.ease(h, r.len()));
             }
         }
         base += r.len();
@@ -564,6 +618,208 @@ mod tests {
         tris.iter()
             .map(|t| (pts[t[1]] - pts[t[0]]).perp_dot(pts[t[2]] - pts[t[0]]) * 0.5)
             .sum()
+    }
+
+    /// That the triangles meet each other along every side and the outline
+    /// along each of its edges, once and running the same way: or there is a
+    /// crack to the face on the other side of it.
+    #[track_caller]
+    fn joined(rings: &[Vec<DVec2>], tris: &[[usize; 3]]) {
+        let mut sides: HashMap<(usize, usize), i32> = HashMap::new();
+        for [a, b, c] in tris {
+            for side in [(*a, *b), (*b, *c), (*c, *a)] {
+                *sides.entry(side).or_default() += 1;
+            }
+        }
+        let mut base = 0;
+        for ring in rings {
+            // An outline runs anticlockwise and a hole clockwise.
+            let twice: f64 = (0..ring.len())
+                .map(|i| ring[i].perp_dot(ring[(i + 1) % ring.len()]))
+                .sum();
+            let ahead = (twice > 0.0) == (base == 0);
+            for i in 0..ring.len() {
+                let (a, b) = (base + i, base + (i + 1) % ring.len());
+                let side = if ahead { (a, b) } else { (b, a) };
+                *sides.entry(side).or_default() -= 1;
+            }
+            base += ring.len();
+        }
+        for ((a, b), n) in &sides {
+            let back = sides.get(&(*b, *a)).copied().unwrap_or(0);
+            assert_eq!(*n, back, "from {a} to {b}");
+        }
+    }
+
+    /// The least height a triangle has that has any area at all.
+    fn thinnest(rings: &[Vec<DVec2>], tris: &[[usize; 3]]) -> f64 {
+        let pts: Vec<DVec2> = rings.iter().flatten().copied().collect();
+        tris.iter()
+            .map(|t| t.map(|i| pts[i]))
+            .map(|[a, b, c]| {
+                let long = a.distance(b).max(b.distance(c)).max(c.distance(a));
+                (b - a).perp_dot(c - a).abs() / long
+            })
+            .filter(|high| *high > 0.0)
+            .fold(f64::MAX, f64::min)
+    }
+
+    /// Points that are on a straight line but for the last figures of their
+    /// coordinates are on it: cut off one by one they would leave triangles of
+    /// no width to speak of.
+    #[test]
+    fn points_nearly_on_a_line_leave_no_slivers() {
+        // Along a line that no number is exact on.
+        let along = DVec2::new(3.0, 1.0) / 7.0;
+        let up = DVec2::new(-1.0, 3.0) / 7.0;
+        for order in [1usize, 5, 7] {
+            let mut outer: Vec<DVec2> = (0..=12).map(|i| along * (i * order % 13) as f64).collect();
+            outer.sort_by(|a, b| a.x.total_cmp(&b.x));
+            outer.extend([along * 12.0 + up * 4.0, up * 4.0]);
+            let hole: Vec<DVec2> = (0..8)
+                .map(|i| match i {
+                    0..=3 => along * (4 + i) as f64 + up,
+                    _ => along * (11 - i) as f64 + up * 2.0,
+                })
+                .collect();
+            let rings = [outer, hole];
+            let tris = triangulate(&rings);
+            joined(&rings, &tris);
+            assert!(thinnest(&rings, &tris) > 0.05);
+            let unit = along.length() * up.length();
+            assert!((area_of(&rings, &tris) - (48.0 - 3.0) * unit).abs() < 1e-9);
+        }
+    }
+
+    /// An outline that runs out along a line and back again has points there
+    /// that are the face on the other side's too.
+    #[test]
+    fn a_spike_is_kept_with_no_area() {
+        let at = |points: &[(f64, f64)]| -> Vec<DVec2> {
+            points.iter().map(|(x, y)| DVec2::new(*x, *y)).collect()
+        };
+        for outer in [
+            // On past a corner, and back.
+            at(&[
+                (0.0, 0.0),
+                (4.0, 0.0),
+                (6.0, 0.0),
+                (4.0, 0.0),
+                (4.0, 4.0),
+                (0.0, 4.0),
+            ]),
+            // The same with a stop on the way.
+            at(&[
+                (0.0, 0.0),
+                (4.0, 0.0),
+                (5.0, 0.0),
+                (6.0, 0.0),
+                (5.0, 0.0),
+                (4.0, 0.0),
+                (4.0, 4.0),
+                (0.0, 4.0),
+            ]),
+            // Into the face.
+            at(&[
+                (0.0, 0.0),
+                (2.0, 0.0),
+                (2.0, 2.0),
+                (2.0, 0.0),
+                (4.0, 0.0),
+                (4.0, 4.0),
+                (0.0, 4.0),
+            ]),
+            // The same corner twice.
+            at(&[(0.0, 0.0), (4.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)]),
+        ] {
+            let rings = [outer];
+            let tris = triangulate(&rings);
+            joined(&rings, &tris);
+            assert!((area_of(&rings, &tris) - 16.0).abs() < 1e-9);
+        }
+    }
+
+    /// Plates with holes in rows, where most of what there is to join up lies
+    /// on a few lines, and turned, where it does so only just.
+    #[test]
+    fn holes_in_rows_meet_the_plate_everywhere() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut any = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % n
+        };
+        // Four sides, each in some steps.
+        let sides = |corners: [DVec2; 4], mut steps: Box<dyn FnMut() -> u64 + '_>| {
+            let mut ring = Vec::new();
+            for k in 0..4 {
+                let (from, to) = (corners[k], corners[(k + 1) % 4]);
+                let n = steps();
+                ring.extend((0..n).map(|i| from.lerp(to, i as f64 / n as f64)));
+            }
+            ring
+        };
+        for plate in 0..4000 {
+            let (across, down) = (1 + any(5), 1 + any(3));
+            let (w, h) = (across as f64 * 10.0, down as f64 * 10.0);
+            let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(DVec2::from);
+            let mut rings = vec![sides(corners, Box::new(|| 1 + any(4)))];
+            for cell in 0..across * down {
+                let (x, y) = ((cell % across) as f64, (cell / across) as f64);
+                let middle = DVec2::new(x * 10.0 + 5.0, y * 10.0 + 5.0);
+                let mut hole = match any(4) {
+                    0 => continue,
+                    1 => {
+                        let n = [4, 6, 8, 12, 16, 24, 36][any(7) as usize];
+                        let turn = std::f64::consts::TAU / n as f64;
+                        (0..n)
+                            .map(|i| middle + DVec2::from_angle(i as f64 * turn) * 3.0)
+                            .collect()
+                    }
+                    2 => {
+                        let n = 1 + any(3);
+                        let square = [(-3.0, -3.0), (3.0, -3.0), (3.0, 3.0), (-3.0, 3.0)];
+                        sides(square.map(|c| middle + DVec2::from(c)), Box::new(move || n))
+                    }
+                    _ => (0..18)
+                        .map(|i| {
+                            let end = DVec2::new(if i < 9 { 2.0 } else { -2.0 }, 0.0);
+                            let turn = (i - i / 9) as f64 / 8.0 - 0.5;
+                            let round = DVec2::from_angle(turn * std::f64::consts::PI);
+                            middle + end + round * 1.5
+                        })
+                        .collect(),
+                };
+                if any(2) == 0 {
+                    hole.reverse();
+                }
+                rings.push(hole);
+            }
+            let turned = DVec2::from_angle(match plate % 3 {
+                0 => 0.0,
+                1 => std::f64::consts::FRAC_PI_2,
+                _ => any(1000) as f64 / 159.0,
+            });
+            for p in rings.iter_mut().flatten() {
+                *p = turned.rotate(*p);
+            }
+            let tris = triangulate(&rings);
+            joined(&rings, &tris);
+            let size = |ring: &[DVec2]| {
+                let next = ring.iter().cycle().skip(1);
+                let twice: f64 = ring.iter().zip(next).map(|(a, b)| a.perp_dot(*b)).sum();
+                twice.abs() / 2.0
+            };
+            let exact = size(&rings[0]) - rings[1..].iter().map(|r| size(r)).sum::<f64>();
+            // No part of it twice either, once forwards and once back.
+            let pts: Vec<DVec2> = rings.concat();
+            let covered: f64 = tris
+                .iter()
+                .map(|[a, b, c]| (pts[*b] - pts[*a]).perp_dot(pts[*c] - pts[*a]).abs() / 2.0)
+                .sum();
+            assert!((covered - exact).abs() < 1e-9 * exact, "plate {plate}");
+        }
     }
 
     #[test]

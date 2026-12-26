@@ -195,9 +195,11 @@ fn the_sketches_of_format_one_four_still_read_as_they_did() {
                 (Some(a), Some(b)) => {
                     assert!((a - b).abs() <= b.abs() * 3e-3, "{g}\nagainst\n{w}");
                     let strip = |l: &str| {
+                        let bounds = l.split(" bounds ").nth(1).unwrap_or("");
+                        // A hair below nought is nought.
                         l.split(" volume ").next().unwrap().to_string()
                             + " "
-                            + l.split(" bounds ").nth(1).unwrap_or("")
+                            + &bounds.replace("-0.0000", "0.0000")
                     };
                     assert_eq!(strip(g), strip(w));
                 }

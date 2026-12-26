@@ -244,6 +244,7 @@ impl App {
                 if path.is_empty() {
                     return Err("`path` is required".into());
                 }
+                kreate::formats::exported(&kreate::formats::ending_of(Path::new(path)))?;
                 call.over = self.export_goes_over(Path::new(path));
                 let key = match call.over.as_slice() {
                     [] => "chat-call-export",
@@ -631,15 +632,17 @@ impl App {
         left.is_some() && left == Left::of(path).as_ref()
     }
 
-    /// An export that is answered at once: see [`App::may_write`]. The files
-    /// that go beside it are written over no more than it is.
+    /// An export that is answered at once, in the format files with this
+    /// ending are in: see [`App::may_write`]. The files that go beside it are
+    /// written over no more than it is.
     pub(super) fn export_unasked(
         &mut self,
+        ending: &str,
         path: &Path,
         selected_only: bool,
     ) -> Result<String, String> {
         let metres = self.doc.design.length_unit.metres();
-        let made = self.make_export(path, selected_only, metres);
+        let made = self.make_export_as(ending, path, selected_only, metres);
         let files = made.as_ref().map_or(Vec::new(), |made| made.files(path));
         for file in &files {
             self.may_write(file)?;

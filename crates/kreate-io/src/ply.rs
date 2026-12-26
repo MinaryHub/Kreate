@@ -430,6 +430,7 @@ pub fn parse_ply_with(
         corner_colors,
         face_materials: None,
         smoothing_groups: None,
+        cad_source: None,
     });
     Ok(scene)
 }

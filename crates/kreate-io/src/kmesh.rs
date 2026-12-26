@@ -60,9 +60,9 @@
 //! the header states is now checked against data the file actually contains.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{Vec2, Vec3, Vec4};
+use glam::{DAffine3, Vec2, Vec3, Vec4};
 use kreate_mesh::attribute::{names, AttrData, AttrType, Domain};
-use kreate_mesh::MeshData;
+use kreate_mesh::{CadSolid, CadSource, MeshData};
 use std::sync::Arc;
 
 /// File magic. Eight bytes so the header stays 16-byte aligned throughout.
@@ -77,7 +77,8 @@ pub const VERSION_MINOR: u32 = 0;
 /// type.
 const ALIGN: usize = 16;
 
-/// Reserved buffer names for the topology arrays.
+/// Reserved buffer names for the topology arrays, and for the solid a mesh was
+/// cut from, which only a mesh that has one has.
 ///
 /// Prefixed so they cannot collide with a user attribute, and stored as ordinary
 /// buffers rather than as header fields so that a reader which does not know one
@@ -86,6 +87,7 @@ pub mod buffers {
     pub const FACE_OFFSETS: &str = "$face_offsets";
     pub const CORNER_VERTS: &str = "$corner_verts";
     pub const EDGES: &str = "$edges";
+    pub const CAD_SOURCE: &str = "$cad_source";
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -183,6 +185,8 @@ mod raw {
     pub const U32: u32 = 1000;
     /// Pairs of `u32`, for edges.
     pub const U32X2: u32 = 1001;
+    /// Bytes that are laid out inside, see [`super::source_bytes`].
+    pub const BYTES: u32 = 1002;
 }
 
 fn type_code(ty: AttrType) -> u32 {
@@ -241,6 +245,7 @@ fn stride(kind: u32) -> usize {
         6 => 4,  // U8x4
         raw::U32 => 4,
         raw::U32X2 => 8,
+        raw::BYTES => 1,
         // An unknown buffer is carried through as opaque bytes, so its element
         // size is one and its count is its length.
         _ => 1,
@@ -329,6 +334,18 @@ pub fn write(mesh: &MeshData, unknown: &[UnknownBuffer]) -> Vec<u8> {
             kind: type_code(layer.data.ty()),
             count: layer.data.len() as u64,
             bytes: attr_bytes(&layer.data),
+        });
+    }
+
+    // What it was cut from, while it has the shape it was cut in.
+    if let Some(source) = mesh.cad_source() {
+        let bytes = source_bytes(source);
+        pending.push(Pending {
+            name: buffers::CAD_SOURCE.to_string(),
+            domain: u32::MAX,
+            kind: raw::BYTES,
+            count: bytes.len() as u64,
+            bytes,
         });
     }
 
@@ -463,6 +480,7 @@ pub fn read(bytes: &[u8]) -> Result<Loaded, KmeshError> {
     let mut face_offsets: Option<Vec<u32>> = None;
     let mut corner_verts: Option<Vec<u32>> = None;
     let mut edges: Option<Vec<[u32; 2]>> = None;
+    let mut source: Option<CadSource> = None;
     let mut attributes: Vec<(String, Domain, AttrData)> = Vec::new();
     let mut unknown = Vec::new();
 
@@ -512,6 +530,9 @@ pub fn read(bytes: &[u8]) -> Result<Loaded, KmeshError> {
             }
             (buffers::EDGES, raw::U32X2) => {
                 edges = Some(read_u32(data).as_chunks::<2>().0.to_vec());
+            }
+            (buffers::CAD_SOURCE, raw::BYTES) if data.starts_with(&SOURCE_VERSION) => {
+                source = read_source(data);
             }
             _ => match (domain_from_code(entry.domain), type_from_code(entry.kind)) {
                 (Some(domain), Some(ty)) => {
@@ -596,11 +617,56 @@ pub fn read(bytes: &[u8]) -> Result<Loaded, KmeshError> {
         }
         mesh.attributes_mut().insert(&name, domain, data);
     }
+    mesh.keep_cad_source(source);
 
     Ok(Loaded {
         mesh,
         unknown,
         version_minor: header.version_minor,
+    })
+}
+
+/// How the solid a mesh was cut from is laid out, by the first eight bytes of
+/// it. Another layout is another version, which this build would carry along as
+/// it does a buffer it has never heard of.
+const SOURCE_VERSION: [u8; 8] = 1u64.to_le_bytes();
+
+/// The version, the shape the mesh had, where the solid is in it — the three
+/// axes and the origin, each as three `f64` — how many faces the solid has,
+/// how many of the mesh's each of them is, as `u32`, and the solid's file.
+fn source_bytes(source: &CadSource) -> Vec<u8> {
+    let CadSolid { file, faces } = &source.solid;
+    let mut out = Vec::with_capacity(SOURCE_HEAD + faces.len() * 4 + file.len());
+    out.extend_from_slice(&SOURCE_VERSION);
+    out.extend_from_slice(&source.shape.to_le_bytes());
+    for v in source.place.to_cols_array() {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&(faces.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytemuck::cast_slice(faces));
+    out.extend_from_slice(file);
+    out
+}
+
+/// What comes before the faces in it.
+const SOURCE_HEAD: usize = 8 + 8 + 12 * 8 + 8;
+
+/// `None` for one that is damaged: the mesh is whole without it.
+fn read_source(bytes: &[u8]) -> Option<CadSource> {
+    let (head, rest) = bytes.split_at_checked(SOURCE_HEAD)?;
+    let (words, _) = head.as_chunks::<8>();
+    let numbers: [f64; 12] = std::array::from_fn(|i| f64::from_le_bytes(words[2 + i]));
+    let place = DAffine3::from_cols_array(&numbers);
+    let faces = usize::try_from(u64::from_le_bytes(words[14])).ok()?;
+    let (faces, file) = rest.split_at_checked(faces.checked_mul(4)?)?;
+    let turns = place.matrix3.determinant();
+    (place.is_finite() && turns.is_normal() && !file.is_empty()).then(|| CadSource {
+        solid: CadSolid {
+            file: file.into(),
+            faces: read_u32(faces).into(),
+        },
+        place,
+        shape: u64::from_le_bytes(words[1]),
     })
 }
 

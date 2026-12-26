@@ -139,6 +139,7 @@ pub fn parse_off(text: &str, name: &str) -> Result<ImportScene, OffError> {
         corner_colors: None,
         face_materials: None,
         smoothing_groups: None,
+        cad_source: None,
     });
     Ok(scene)
 }

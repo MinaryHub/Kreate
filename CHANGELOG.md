@@ -10,6 +10,34 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **Features on the parts of a STEP file**: Fillet, Chamfer, Shell, Hole, Rib and whatever is drawn on a face of the part go into its true surfaces, each a step in its timeline, as on a body drawn in Kreate. With the first of them the part becomes a body, in the one material most of it had.
+
+### Changed
+
+- **Documents** keep what a STEP file said of its parts, beside their triangles, and more of the edges that a fillet is on. An older Kreate opens them as before, and leaves that out when it saves.
+
+### Fixed
+
+- **A STEP file that was exported as STEP again came out in flat faces**, many of them where there had been one round hole. Its parts go out with the surfaces they came in with: a hole is a hole in the next CAD program, and a fillet a fillet. Names, colours, assemblies and places are as they are in Kreate, bodies made here and plain meshes go out beside them, and a part that is there many times is written once. Moving, turning, scaling, mirroring, copying and painting a part, or saving it in a document, takes nothing away. One whose mesh was edited goes out in flat faces, and the export says how many did.
+- **STEP files of more CAD programs come in right**: a flat face lost most of itself where the file names a hole in it first, as NX and CATIA do; balls with a flat, rings, pipes with windows and screw threads had the wrong side of a surface, or all of it; splines that NX closes on themselves were torn; a solid that had been measured in CATIA or Creo was there twice; and parts in inches among parts in millimetres had the wrong size.
+- **Fillet and Chamfer go on the edge that was clicked**: near the end of a long edge they took the one that goes down beside it, and a round edge came out in flat pieces when it was clicked on one side of it. The edge that lights up is the one that is rounded now, and a round one is round all the way, also in the documents where it was not.
+- **A fillet stays on its edge** when a size before it changes. Round the top of a part, it went to the bottom when the part was made more than twice as high. One that finds no edge like its own any more rounds nothing and says so on the timeline, where it took another one, or all of them.
+- **A round bevel of a single edge** left a bulge on the flat faces that the edge ends at.
+- **Flat faces with many holes**, in STEP files and in drawings, could have triangles that lay over one another.
+- **Shell with no open side** left the core of a body and took its walls away. The body is hollow now.
+- **A taper on an extrude leaned the wrong way** in the desktop app: a positive one narrowed. It widens as it goes, as its hint and its preview say, from the size that is drawn. A body in a document from before keeps the shape it had, until its taper is taken away.
+- **Sweep** made a thin, flat or empty body along most paths that bend or lie level, and left it where the section was drawn. It is as wide as its section all the way, corners too, hollow where the section has a hole, and closed along a closed path. A section drawn across an end of the path stays as it is drawn; any other goes on the path by its sketch's origin.
+- **Loft** filled the holes of its sections, and folded back on itself when they were picked out of order.
+- **Fillets and chamfers where round faces meet, and thin shells**, failed on small parts, and the body they were on went over to flat faces.
+- **A hole or a cut that could not be made** turned every later one on that body into flat faces too, until Kreate was started again.
+- **Pipes, frames, springs and curves with a thickness** were thinner at their corners than they were asked to be, a square frame seven tenths as wide all round.
+- **Round holes seen aslant** in a drawing of a small part had corners.
+- **An export to a file type Kreate does not write**, `.ply` for one, was a glTF file under that name, and said to be done. It is refused, with the types there are.
+- **A second kreate.exe stayed behind** after Kreate was closed when the computer had been busy as it started.
+- **Convert Body to Mesh** on one of several copies changed the others as well.
+
 ## [0.29.2] - 2026-12-26
 
 ### Fixed

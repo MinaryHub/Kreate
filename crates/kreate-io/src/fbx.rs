@@ -1280,6 +1280,7 @@ pub fn parse_fbx(
             // scene's once the model is known.
             face_materials: (!materials.is_empty()).then_some(materials),
             smoothing_groups: None,
+            cad_source: None,
         });
         mesh_of.entry(id).or_insert(scene.meshes.len() - 1);
     }

@@ -344,7 +344,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "import_file",
-            "description": "Adds a file to the open document, as one step, and answers with what came: glTF (.gltf, .glb), FBX, OBJ, STL, PLY, 3MF, OFF, USD (.usd, .usda, .usdc, .usdz), COLLADA (.dae), STEP (as meshes), DXF (as a drawing), URDF, .kreate.",
+            "description": "Adds a file to the open document, as one step, and answers with what came: glTF (.gltf, .glb), FBX, OBJ, STL, PLY, 3MF, OFF, USD (.usd, .usda, .usdc, .usdz), COLLADA (.dae), STEP (parts that keep their exact surfaces until their mesh is edited), DXF (as a drawing), URDF, .kreate.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -379,7 +379,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "export_file",
-            "description": "Writes the scene in the format the ending names: .glb or .gltf (materials, lights, cameras, animation), .usdz, .usda or .usdc, .fbx, .step, .3mf, .obj, .stl (the shape only), .urdf (a robot), .dxf (the selected drawing), .csv (a list of the parts). The document keeps its own file.",
+            "description": "Writes the scene in the format the ending names: .glb or .gltf (materials, lights, cameras, animation), .usdz, .usda or .usdc, .fbx, .step (bodies and parts of STEP files exactly, other meshes as flat faces), .3mf, .obj, .stl (the shape only), .urdf (a robot), .dxf (the selected drawing), .csv (a list of the parts). The document keeps its own file.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string", "description": "An absolute path." } },
@@ -401,7 +401,7 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "format": { "type": "string", "default": "step", "description": "Output format (default: \"step\")." },
+                    "format": { "type": "string", "default": "step", "description": "Output format, for an out_path whose ending names none (default: \"step\")." },
                     "out_path": { "type": "string", "description": "Absolute destination file path." },
                     "object_uid": {
                         "type": ["integer", "string"],

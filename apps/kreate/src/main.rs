@@ -903,7 +903,11 @@ struct FilletTool {
     tangent_chain: bool,
     /// The edge under the pointer: a point on it, in the world.
     hover: Option<DVec3>,
+    /// The mesh the body shows and its sharp edges, once they are looked for.
+    sharp: Option<SharpEdges>,
 }
+
+type SharpEdges = (Arc<MeshData>, Arc<Vec<[u32; 2]>>);
 
 struct MeasureTool {
     world: kreate::snap::SnapWorld,
@@ -5810,33 +5814,32 @@ impl App {
         self.status(&said);
     }
 
-    /// The body's sharp edges, in the world, with the body's mesh as it
-    /// shows and its place.
-    fn fillet_edges_of(
-        &self,
-        body: ObjectId,
-    ) -> Option<(Arc<kreate_mesh::MeshData>, kreate_math::DAffine3)> {
-        let mesh = self.evaluated.iter().find(|(id, _)| *id == body)?.1.clone();
-        Some((mesh, self.doc.world_transform(body)))
+    /// The mesh the Fillet tool's body shows, its sharp edges, and its place.
+    /// The pointer asks with every move, and a part of a CAD file can be a
+    /// hundred thousand triangles: they are looked for once for each mesh.
+    fn fillet_edges(&mut self) -> Option<(SharpEdges, kreate_math::DAffine3)> {
+        let tool = self.fillet_tool.as_mut()?;
+        let mesh = &self.evaluated.iter().find(|(id, _)| *id == tool.body)?.1;
+        let known = tool.sharp.take().filter(|(of, _)| Arc::ptr_eq(of, mesh));
+        let sharp = known.unwrap_or_else(|| {
+            let edges = kreate_mesh::modifiers::bevel::sharp_edges(mesh);
+            (mesh.clone(), Arc::new(edges))
+        });
+        tool.sharp = Some(sharp.clone());
+        Some((sharp, self.doc.world_transform(tool.body)))
     }
 
     /// The edge of the body under the pointer, and the chain it runs on in.
     fn update_fillet_hover(&mut self) {
-        let Some(body) = self.fillet_tool.as_ref().map(|t| t.body) else {
-            return;
-        };
-        let (Some((mesh, world)), Some(projector), Some(cursor)) = (
-            self.fillet_edges_of(body),
-            self.ui.projector,
-            self.sketch_cursor(),
-        ) else {
+        let (Some(((mesh, edges), world)), Some(projector), Some(cursor)) =
+            (self.fillet_edges(), self.ui.projector, self.sketch_cursor())
+        else {
             return;
         };
         let cursor = egui::pos2(cursor.x as f32, cursor.y as f32);
-        let edges = kreate_mesh::modifiers::bevel::sharp_edges(&mesh);
         let p = mesh.positions();
         let mut best: Option<(f32, DVec3)> = None;
-        for [a, b] in &edges {
+        for [a, b] in edges.iter() {
             let (wa, wb) = (
                 world.transform_point3(p[*a as usize].as_dvec3()),
                 world.transform_point3(p[*b as usize].as_dvec3()),
@@ -5848,7 +5851,8 @@ impl App {
             let t = ((cursor - sa).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
             let d = (sa + ab * t).distance(cursor);
             if d <= 10.0 && best.is_none_or(|(b, _)| d < b) {
-                best = Some((d, wa.lerp(wb, t as f64)));
+                // Not at an end of it, where others are as near.
+                best = Some((d, wa.lerp(wb, t.clamp(0.1, 0.9) as f64)));
             }
         }
         let hover = best.map(|(_, at)| at);
@@ -5858,7 +5862,7 @@ impl App {
                 .iter()
                 .map(|q| to_body.transform_point3(*q).as_vec3())
                 .collect();
-            kreate_mesh::modifiers::bevel::chosen_edges(&mesh, &local)
+            kreate_mesh::modifiers::bevel::chosen_among(&mesh, &edges, &local)
                 .into_iter()
                 .map(|[a, b]| {
                     [
@@ -5886,6 +5890,7 @@ impl App {
     fn fillet_click(&mut self) {
         self.update_fillet_hover();
         let hovered = self.ui.edges_hover.clone();
+        let sharp = self.fillet_edges();
         let Some(tool) = self.fillet_tool.as_mut() else {
             return;
         };
@@ -5899,33 +5904,24 @@ impl App {
             })
         });
         if picked_here {
-            let (mesh_world, points) = (
-                self.evaluated
-                    .iter()
-                    .find(|(id, _)| *id == tool.body)
-                    .map(|(_, m)| (m.clone(), self.doc.world_transform(tool.body))),
-                tool.points.clone(),
-            );
-            if let Some((mesh, world)) = mesh_world {
+            if let Some(((mesh, edges), world)) = sharp {
                 let to_body = world.inverse();
                 // Keep each picked point whose chain is not this one.
-                tool.points = points
-                    .into_iter()
-                    .filter(|q| {
-                        let local = to_body.transform_point3(*q).as_vec3();
-                        let theirs = kreate_mesh::modifiers::bevel::chosen_edges(&mesh, &[local]);
-                        !theirs.iter().any(|[c, d]| {
-                            hovered.iter().any(|[a, b]| {
-                                let (c, d) = (
-                                    world.transform_point3(c.as_dvec3()),
-                                    world.transform_point3(d.as_dvec3()),
-                                );
-                                (a.distance(c) + b.distance(d)).min(a.distance(d) + b.distance(c))
-                                    < 1e-9
-                            })
+                tool.points.retain(|q| {
+                    let local = to_body.transform_point3(*q).as_vec3();
+                    let theirs =
+                        kreate_mesh::modifiers::bevel::chosen_among(&mesh, &edges, &[local]);
+                    !theirs.iter().any(|[c, d]| {
+                        hovered.iter().any(|[a, b]| {
+                            let (c, d) = (
+                                world.transform_point3(c.as_dvec3()),
+                                world.transform_point3(d.as_dvec3()),
+                            );
+                            (a.distance(c) + b.distance(d)).min(a.distance(d) + b.distance(c))
+                                < 1e-9
                         })
                     })
-                    .collect();
+                });
             }
         } else {
             tool.points.push(at);
@@ -11894,6 +11890,20 @@ impl App {
         selected_only: bool,
         metres_per_unit: f64,
     ) -> Result<Exported, String> {
+        let ending = kreate::formats::ending_of(path);
+        self.make_export_as(&ending, path, selected_only, metres_per_unit)
+    }
+
+    /// [`Self::make_export`] in the format files with this ending are in,
+    /// whatever `path` ends in.
+    fn make_export_as(
+        &mut self,
+        ending: &str,
+        path: &std::path::Path,
+        selected_only: bool,
+        metres_per_unit: f64,
+    ) -> Result<Exported, String> {
+        kreate::formats::exported(ending)?;
         if selected_only && self.doc.selection.is_empty() {
             return Err("cannot export: nothing selected".to_string());
         }
@@ -11907,191 +11917,46 @@ impl App {
         // What goes beside the file: the pictures of a stage, where it names
         // them, the meshes of a robot.
         let mut beside = Vec::new();
-        let lower = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_else(|| "glb".to_string());
-        let written = match lower.as_str() {
-            // For printing: every shown part as it stands — modifiers applied,
-            // placed in the world — in the scene's unit.
-            // For CAD: each part an exact B-Rep solid when available, or a faceted solid.
+        let written = match ending {
+            // For CAD: every shown part where it stands, as exactly as it is
+            // known. A body goes as its solid, a part of a CAD file as that
+            // file had it, and the rest as flat faces, in the scene's unit.
             "step" | "stp" => {
-                let parts = self.printable_parts_filtered(selected_only);
-                let selected = self.doc.selection.lookup();
-                let target_ids: Vec<ObjectId> = self
-                    .evaluated
-                    .iter()
-                    .filter(|(id, m)| {
-                        !m.is_empty()
-                            && if selected_only {
-                                selected.contains(id)
-                            } else {
-                                self.doc.is_shown(*id)
-                            }
-                    })
-                    .map(|(id, _)| *id)
-                    .collect();
-                type StepSolidEntry = (ObjectId, String, kreate_occt::Shape, Option<[f32; 3]>);
-                let exact_solids: Option<Vec<StepSolidEntry>> = if !target_ids.is_empty()
-                    && kreate_scene::feature::exact::enabled()
-                {
-                    let mut solids = Vec::with_capacity(target_ids.len());
-                    let mut has_exact = false;
-                    for id in &target_ids {
-                        let name = self
-                            .doc
-                            .object(*id)
-                            .map(|o| o.name.clone())
-                            .unwrap_or_else(|| "Part".into());
-                        let color = self
-                            .doc
-                            .object(*id)
-                            .and_then(|o| o.mesh())
-                            .and_then(|m| self.doc.mesh_slots(m).iter().flatten().next().copied())
-                            .and_then(|mat_id| self.doc.material(mat_id))
-                            .map(|mat| {
-                                let c = mat.base_color;
-                                [
-                                    kreate_math::linear_to_srgb(c.r).clamp(0.0, 1.0),
-                                    kreate_math::linear_to_srgb(c.g).clamp(0.0, 1.0),
-                                    kreate_math::linear_to_srgb(c.b).clamp(0.0, 1.0),
-                                ]
-                            });
-                        if let Some(s) = kreate_scene::feature::exact::world_solid(&self.doc, *id) {
-                            solids.push((*id, name, s, color));
-                            has_exact = true;
-                        } else if let Some((_, mesh)) =
-                            self.evaluated.iter().find(|(eid, _)| eid == id)
-                        {
-                            let world = self.doc.world_transform(*id);
-                            if let Some(s) = mesh_to_occt_shape(mesh, world) {
-                                solids.push((*id, name, s, color));
-                            }
-                        }
-                    }
-                    (has_exact && solids.len() == target_ids.len()).then_some(solids)
-                } else {
-                    None
+                let shown = self.shown_meshes(selected_only);
+                let name = |part: Option<&std::ffi::OsStr>| {
+                    part.map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
                 };
-                if let Some(solids) = exact_solids {
-                    // Build a topologically ordered XDE assembly tree (parents before children)
-                    // so sub-assemblies, UTF-8 names, and part RGB colors round-trip via STEPCAFControl.
-                    struct OwnedXdeNode {
-                        name: String,
-                        shape_idx: Option<usize>,
-                        parent: Option<usize>,
-                        color: Option<[f32; 3]>,
-                    }
-                    let solid_index: std::collections::HashMap<ObjectId, usize> = solids
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (id, _, _, _))| (*id, i))
-                        .collect();
-                    let mut id_to_node: std::collections::HashMap<ObjectId, usize> =
-                        std::collections::HashMap::new();
-                    let mut owned_nodes: Vec<OwnedXdeNode> = Vec::with_capacity(solids.len());
-                    fn ensure_xde_node(
-                        id: ObjectId,
-                        doc: &Document,
-                        solids: &[StepSolidEntry],
-                        solid_index: &std::collections::HashMap<ObjectId, usize>,
-                        id_to_node: &mut std::collections::HashMap<ObjectId, usize>,
-                        owned_nodes: &mut Vec<OwnedXdeNode>,
-                        depth: usize,
-                    ) -> Option<usize> {
-                        if let Some(&idx) = id_to_node.get(&id) {
-                            return Some(idx);
-                        }
-                        if depth > 64 {
-                            return None;
-                        }
-                        let obj = doc.object(id)?;
-                        let parent = obj.parent.and_then(|pid| {
-                            ensure_xde_node(
-                                pid,
-                                doc,
-                                solids,
-                                solid_index,
-                                id_to_node,
-                                owned_nodes,
-                                depth + 1,
-                            )
+                if shown.is_empty() {
+                    Err("there is no geometry to write".to_string())
+                } else if let Some(bytes) = bodies_as_step(&self.doc, &shown, metres_per_unit) {
+                    Ok(bytes)
+                } else if let Some(made) = kreate_io::step_scene::write(
+                    &self.doc,
+                    &shown,
+                    selected_only,
+                    &name(path.file_stem()),
+                    metres_per_unit,
+                ) {
+                    if made.faceted > 0 {
+                        notes.push(kreate_io::LossyNote::Unsupported {
+                            what: format!(
+                                "{} object(s) have no exact surfaces and went as flat faces",
+                                made.faceted
+                            ),
                         });
-                        let shape_idx = solid_index.get(&id).copied();
-                        let color = shape_idx.and_then(|si| solids[si].3);
-                        let idx = owned_nodes.len();
-                        owned_nodes.push(OwnedXdeNode {
-                            name: obj.name.clone(),
-                            shape_idx,
-                            parent,
-                            color,
-                        });
-                        id_to_node.insert(id, idx);
-                        Some(idx)
                     }
-                    for (id, _, _, _) in &solids {
-                        let _ = ensure_xde_node(
-                            *id,
-                            &self.doc,
-                            &solids,
-                            &solid_index,
-                            &mut id_to_node,
-                            &mut owned_nodes,
-                            0,
-                        );
-                    }
-                    let xde_nodes: Vec<kreate_occt::XdeWriteNode<'_>> = owned_nodes
+                    Ok(made.text.into_bytes())
+                } else {
+                    let parts: Vec<(String, &MeshData, glam::DAffine3)> = shown
                         .iter()
-                        .map(|n| kreate_occt::XdeWriteNode {
-                            shape: n.shape_idx.map(|i| &solids[i].2),
-                            name: &n.name,
-                            parent: n.parent,
-                            color: n.color,
+                        .filter_map(|(id, mesh)| {
+                            let name = self.doc.object(*id)?.name.clone();
+                            Some((name, &**mesh, self.doc.world_transform(*id)))
                         })
                         .collect();
-                    let millimetres = (metres_per_unit - 0.001).abs() < 1e-6;
-                    let tmp = std::env::temp_dir().join(format!(
-                        "kreate-step-{}-{}.step",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0)
-                    ));
-                    let wrote = kreate_occt::write_step_xde(&xde_nodes, &tmp, millimetres, true)
-                        || {
-                            let refs: Vec<(&str, &kreate_occt::Shape)> =
-                                solids.iter().map(|(_, n, s, _)| (n.as_str(), s)).collect();
-                            kreate_occt::write_step_named(&refs, &tmp, millimetres, true)
-                        };
-                    if wrote {
-                        let res = std::fs::read(&tmp).map_err(|e| e.to_string());
-                        let _ = std::fs::remove_file(&tmp);
-                        res
-                    } else {
-                        let _ = std::fs::remove_file(&tmp);
-                        let refs: Vec<(String, &MeshData, glam::DAffine3)> = parts
-                            .iter()
-                            .map(|(name, mesh, world)| (name.clone(), &**mesh, *world))
-                            .collect();
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        Ok(kreate_io::step::write_step(&name, &refs, metres_per_unit).into_bytes())
-                    }
-                } else if parts.is_empty() {
-                    Err("there is no geometry to write".to_string())
-                } else {
-                    let refs: Vec<(String, &MeshData, glam::DAffine3)> = parts
-                        .iter()
-                        .map(|(name, mesh, world)| (name.clone(), &**mesh, *world))
-                        .collect();
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    Ok(kreate_io::step::write_step(&name, &refs, metres_per_unit).into_bytes())
+                    let name = name(path.file_name());
+                    Ok(kreate_io::step::write_step(&name, &parts, metres_per_unit).into_bytes())
                 }
             }
             "csv" => Ok(self.parts_list().into_bytes()),
@@ -12217,17 +12082,18 @@ impl App {
                     Ok(package.text.into_bytes())
                 }
             }
-            _ => {
+            "glb" | "gltf" => {
                 let options = kreate_io::GltfExportOptions {
                     // A `.glb` full of JSON is a file no viewer opens, so the
                     // extension decides rather than a setting.
-                    binary: !lower.eq_ignore_ascii_case("gltf"),
+                    binary: ending == "glb",
                     ..kreate_io::GltfExportOptions::default()
                 };
                 let (bytes, more) = kreate_io::write_gltf_scene(&scene, &options);
                 notes.extend(more);
                 Ok(bytes)
             }
+            other => Err(format!("there is no writer for .{other}")),
         };
         Ok(Exported {
             beside,
@@ -18802,7 +18668,7 @@ impl App {
                     .doc
                     .selection
                     .active
-                    .filter(|id| self.doc.object(*id).is_some_and(|o| !o.features.is_empty()));
+                    .filter(|id| kreate_ops::ops::feature::takes_features(&self.doc, *id));
                 match body {
                     Some(body) => {
                         self.end_loop_cut_hover();
@@ -18814,6 +18680,7 @@ impl App {
                             distance2_typed: String::new(),
                             tangent_chain: false,
                             hover: None,
+                            sharp: None,
                         });
                         self.say_fillet();
                     }
@@ -21811,9 +21678,73 @@ fn save_render_image(
     }
 }
 
+/// The STEP file of objects that are all bodies the CAD kernel builds, as it
+/// writes them: assemblies, names and each part's colour with them. `None`
+/// where one is anything else, or without the kernel.
+fn bodies_as_step(
+    doc: &Document,
+    shown: &[(ObjectId, Arc<MeshData>)],
+    metres_per_unit: f64,
+) -> Option<Vec<u8>> {
+    let solids: Vec<kreate_occt::Shape> = shown
+        .iter()
+        .map(|(id, _)| kreate_scene::feature::exact::world_solid(doc, *id))
+        .collect::<Option<_>>()?;
+    let solid_of: std::collections::HashMap<ObjectId, usize> =
+        shown.iter().map(|(id, _)| *id).zip(0..).collect();
+    let colour = |id: ObjectId| {
+        let mesh = doc.object(id)?.mesh()?;
+        let material = *doc.mesh_slots(mesh).iter().flatten().next()?;
+        let c = doc.material(material)?.base_color;
+        Some([c.r, c.g, c.b].map(|v| kreate_math::linear_to_srgb(v).clamp(0.0, 1.0)))
+    };
+    // Every object after what it hangs from.
+    let mut nodes: Vec<kreate_occt::XdeWriteNode<'_>> = Vec::with_capacity(shown.len());
+    let mut node_of: std::collections::HashMap<ObjectId, usize> = Default::default();
+    for (id, _) in shown {
+        let mut chain = Vec::new();
+        let mut next = Some(*id);
+        while let Some(id) = next.filter(|id| !node_of.contains_key(id) && !chain.contains(id)) {
+            chain.push(id);
+            next = doc.object(id).and_then(|o| o.parent);
+        }
+        for id in chain.into_iter().rev() {
+            let object = doc.object(id)?;
+            let solid = solid_of.get(&id).copied();
+            nodes.push(kreate_occt::XdeWriteNode {
+                shape: solid.map(|i| &solids[i]),
+                name: &object.name,
+                parent: object.parent.and_then(|p| node_of.get(&p).copied()),
+                color: solid.and_then(|_| colour(id)),
+            });
+            node_of.insert(id, nodes.len() - 1);
+        }
+    }
+    let millimetres = (metres_per_unit - 0.001).abs() < 1e-6;
+    let file = std::env::temp_dir().join(format!(
+        "kreate-step-{}-{}.step",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let wrote = kreate_occt::write_step_xde(&nodes, &file, millimetres, true) || {
+        let named: Vec<(&str, &kreate_occt::Shape)> = shown
+            .iter()
+            .zip(&solids)
+            .filter_map(|((id, _), solid)| Some((doc.object(*id)?.name.as_str(), solid)))
+            .collect();
+        kreate_occt::write_step_named(&named, &file, millimetres, true)
+    };
+    let bytes = wrote.then(|| std::fs::read(&file).ok()).flatten();
+    let _ = std::fs::remove_file(&file);
+    bytes
+}
+
 /// Converts a tessellated `MeshData` placed by `world` into a faceted OCCT
-/// `Shape` so mesh-only parts can be combined with exact analytical B-rep
-/// parts during mixed-assembly STEP export and assembly-wide HLR projection.
+/// `Shape`, so that parts that are only meshes hide and are hidden by exact
+/// ones where a drawing projects an assembly.
 fn mesh_to_occt_shape(mesh: &MeshData, world: glam::DAffine3) -> Option<kreate_occt::Shape> {
     if !kreate_occt::available() || mesh.num_faces() == 0 {
         return None;
@@ -24173,6 +24104,181 @@ kreate.ops.object.add_primitive(size=2.0)" }),
         ));
     }
 
+    /// Adds a file to the scene, as File > Import does, and waits for it.
+    fn import(app: &mut App, path: &std::path::Path) -> ObjectId {
+        let before = app.doc.objects().count();
+        app.import_into(path);
+        let start = std::time::Instant::now();
+        while app.doc.objects().count() == before && start.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.serve_imports();
+        }
+        app.evaluate_scene();
+        app.doc.selection.active.expect("what came in")
+    }
+
+    /// A STEP file of a round bar, 20 mm across and as high, in a folder of
+    /// its own.
+    fn bar_file(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("kreate-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("made");
+        let file = dir.join("bar.step");
+        let bar = include_str!("../../../crates/kreate-io/tests/assets/bar.step");
+        std::fs::write(&file, bar).expect("written");
+        (dir, file)
+    }
+
+    /// The Fillet tool on a part of a STEP file: the pointer finds the edge
+    /// on its triangles, and the part is a body from there on, with its true
+    /// surfaces under the fillet.
+    #[test]
+    fn a_cad_part_is_filleted_by_the_pointer() {
+        let (dir, file) = bar_file("fillet-bar");
+        let mut app = app();
+        let part = import(&mut app, &file);
+        let mut p = PropertyMap::new();
+        p.set("length", PropertyValue::Enum(2));
+        app.run_op("scene.units_set", p);
+        // From above, where its top is a ring of 55 points round the middle
+        // and its foot one of 50.
+        app.ui.projector = Some(kreate_ui::object_glyph::Projector {
+            eye: DVec3::new(0.0, 0.0, 0.2),
+            rotation: glam::DQuat::IDENTITY,
+            projection: glam::DMat4::perspective_rh(2.0 * 0.5f64.atan(), 1.0, 0.01, 10.0),
+            rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0)),
+        });
+        app.dispatch(&Action::new("app.fillet_edges"));
+        let _ = std::fs::remove_dir_all(&dir);
+        if !kreate_scene::feature::exact::enabled() {
+            assert!(app.fillet_tool.is_none(), "its triangles are not rounded");
+            return;
+        }
+        let long = |edges: &[[DVec3; 2]]| edges.iter().map(|[a, b]| a.distance(*b)).sum::<f64>();
+        app.input.cursor = Some((557.0, 500.0));
+        app.fillet_click();
+        let rim = std::f64::consts::TAU * 0.01;
+        assert!((long(&app.ui.edges_picked) - rim).abs() < rim * 0.01);
+        assert!(app
+            .ui
+            .edges_picked
+            .iter()
+            .all(|[a, _]| (a.z - 0.02).abs() < 1e-6));
+        // Another click lets it go, and one more takes it again.
+        app.fillet_click();
+        assert_eq!(long(&app.ui.edges_picked), 0.0);
+        app.fillet_click();
+        assert!(app.fillet_key(KeyCode::Digit2) && app.fillet_key(KeyCode::Enter));
+        assert_eq!(app.doc.object(part).expect("there").features.len(), 2);
+        let solid = kreate_scene::feature::exact::world_solid(&app.doc, part).expect("exact");
+        let whole = std::f64::consts::PI * 1e-4 * 0.02;
+        let cut = 1.0 - solid.volume() / whole;
+        assert!((0.005..0.05).contains(&cut), "{cut} of it is cut away");
+    }
+
+    /// The edge that lights up under the pointer is the one that is rounded,
+    /// at a corner too, where three of them are as near.
+    #[test]
+    fn the_edge_that_lit_up_is_the_one_that_is_rounded() {
+        use kreate_scene::feature::Shape;
+        let mut taken = std::collections::BTreeSet::new();
+        for (x, y) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+            for (by_x, by_y) in [(3.0, 3.0), (3.0, 0.0), (0.0, 3.0), (-60.0, 3.0)] {
+                let mut app = app();
+                let mut p = PropertyMap::new();
+                p.set("length", PropertyValue::Enum(2));
+                app.run_op("scene.units_set", p);
+                app.run_op_with("draft.new", &[]);
+                let corner = |x, y| PropertyValue::Vec3([x, y, 0.0]);
+                let ends = [("a", corner(-0.02, -0.01)), ("b", corner(0.02, 0.01))];
+                app.run_op_with("draft.rectangle", &ends);
+                let high = PropertyValue::Float(0.01);
+                app.run_op_with("feature.extrude", &[("distance", high)]);
+                app.set_mode(OpMode::Object);
+                let body = app.doc.objects().find(|(_, o)| !o.features.is_empty());
+                let body = body.expect("a body").0;
+                app.doc.selection.clear();
+                app.doc.selection.add(body);
+                app.doc.selection.active = Some(body);
+                app.evaluate_scene();
+                // From above, with its walls seen on the slant inside its top.
+                let eye = kreate_ui::object_glyph::Projector {
+                    eye: DVec3::new(0.0, 0.0, 0.06),
+                    rotation: glam::DQuat::IDENTITY,
+                    projection: glam::DMat4::perspective_rh(1.0, 1.0, 0.001, 1.0),
+                    rect: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 1000.0)),
+                };
+                app.ui.projector = Some(eye);
+                let at = eye.project(DVec3::new(0.02 * x, 0.01 * y, 0.01));
+                let at = at.expect("on the screen");
+                app.input.cursor = Some((at.x as f64 + by_x * x, at.y as f64 - by_y * y));
+                app.dispatch(&Action::new("app.fillet_edges"));
+                app.fillet_click();
+                let [lit] = app.ui.edges_picked[..] else {
+                    panic!("{:?}", app.ui.edges_picked)
+                };
+                assert!(app.fillet_key(KeyCode::Digit2) && app.fillet_key(KeyCode::Enter));
+                let steps = &app.doc.object(body).expect("there").features;
+                let Some(Shape::Round { edge_refs, .. }) = steps.last().map(|f| &f.shape) else {
+                    panic!("no fillet")
+                };
+                let [edge] = &edge_refs[..] else {
+                    panic!("{edge_refs:?}")
+                };
+                let ends = [edge.start, edge.end].map(DVec3::from_array);
+                let same = |a: DVec3, b: DVec3| a.distance(b) < 1e-6;
+                assert!(
+                    (same(ends[0], lit[0]) && same(ends[1], lit[1]))
+                        || (same(ends[0], lit[1]) && same(ends[1], lit[0])),
+                    "{ends:?} is not {lit:?}"
+                );
+                let middle = (lit[0] + lit[1]) * 500.0;
+                taken.insert(middle.to_array().map(|v| v.round() as i32));
+            }
+        }
+        // Along the front and the back of its top at least, as was pointed at.
+        assert!(taken.contains(&[0, 10, 10]) && taken.contains(&[0, -10, 10]));
+    }
+
+    /// A part that came out of a STEP file goes into one as it came, among
+    /// parts that are only meshes: a cylinder and its two ends, not the
+    /// triangles it is drawn with.
+    #[test]
+    fn a_cad_part_is_exported_as_it_was_imported() {
+        let (dir, came) = bar_file("step-again");
+        let went = dir.join("again.step");
+        let mut app = app();
+        let part = import(&mut app, &came);
+        app.run_op("object.add_primitive", two_metre_cube());
+        app.evaluate_scene();
+        let count = |app: &mut App, selected: bool| {
+            let made = app.export_to_opts(&went, selected, 1e-3).expect("written");
+            let text = std::fs::read_to_string(&went).expect("there");
+            let of = |what: &str| text.matches(&format!("={what}(")).count();
+            let kinds = ["CYLINDRICAL_SURFACE", "FACETED_BREP", "PRODUCT"].map(of);
+            (kinds, made.contains("notes)"))
+        };
+        // The cube has nothing but flat faces to go as, which is said.
+        assert_eq!(count(&mut app, false), ([1, 1, 3], true));
+        app.doc.selection.clear();
+        app.doc.selection.add(part);
+        assert_eq!(count(&mut app, true), ([1, 0, 1], false));
+
+        // And what went is what came.
+        let size = |app: &App, id: ObjectId| {
+            let mesh = app.doc.mesh(app.doc.object(id)?.mesh()?)?;
+            let size = mesh.bounds().max - mesh.bounds().min;
+            Some((
+                mesh.num_faces(),
+                size,
+                app.doc.material_at(id, 0)?.base_color,
+            ))
+        };
+        let again = import(&mut app, &went);
+        assert_ne!(again, part);
+        assert_eq!(size(&app, again), size(&app, part));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// File > Export to .3mf writes each shown part where it stands, in the
     /// scene's unit — a 2 m cube in a millimetre scene is 2000 across.
     #[test]
@@ -24196,6 +24302,22 @@ kreate.ops.object.add_primitive(size=2.0)" }),
             model.contains("x=\"1000\"") && model.contains("x=\"-1000\""),
             "{model}"
         );
+    }
+
+    /// An ending no writer has was a glTF binary under that name, and said to
+    /// be exported.
+    #[test]
+    fn an_export_no_one_can_read_is_not_written() {
+        let mut app = app();
+        app.run_op("object.add_primitive", two_metre_cube());
+        app.evaluate_scene();
+        for ending in ["ply", "kreate"] {
+            let name = format!("kreate-test-ending-{}.{ending}", std::process::id());
+            let path = std::env::temp_dir().join(name);
+            let why = app.export_to(&path).unwrap_err();
+            assert!(why.starts_with("cannot export: "), "{why}");
+            assert!(!path.exists(), "{ending} was written");
+        }
     }
 
     /// The section view cuts what is drawn and picked, half a cube for a

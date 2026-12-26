@@ -357,13 +357,21 @@ pub fn nearest_edge(
 /// The edges a fillet on `points` takes: each point's nearest sharp edge
 /// and the chain it runs on in, as segments. Nothing for a point on none.
 pub fn chosen_edges(mesh: &MeshData, points: &[Vec3]) -> Vec<[Vec3; 2]> {
-    let edges = sharp_edges(mesh);
+    chosen_among(mesh, &sharp_edges(mesh), points)
+}
+
+/// [`chosen_edges`] of a mesh whose [`sharp_edges`] are known already, for
+/// who asks with every move of the pointer.
+pub fn chosen_among(mesh: &MeshData, edges: &[[u32; 2]], points: &[Vec3]) -> Vec<[Vec3; 2]> {
+    if points.is_empty() {
+        return Vec::new();
+    }
     let p = mesh.positions();
     let size = mesh.bounds().size().length().max(1e-9);
     let mut taken: std::collections::BTreeSet<usize> = Default::default();
     for point in points {
-        if let Some(start) = nearest_edge(mesh, &edges, *point, size * 1e-3) {
-            taken.extend(tangent_chain(mesh, &edges, start));
+        if let Some(start) = nearest_edge(mesh, edges, *point, size * 1e-3) {
+            taken.extend(tangent_chain(mesh, edges, start));
         }
     }
     taken

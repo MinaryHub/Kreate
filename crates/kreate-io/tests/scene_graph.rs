@@ -217,6 +217,7 @@ fn a_format_with_no_hierarchy_still_places_its_meshes() {
         corner_colors: None,
         face_materials: None,
         smoothing_groups: None,
+        cad_source: None,
     });
     assert!(scene.nodes.is_empty());
 

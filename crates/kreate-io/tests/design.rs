@@ -169,6 +169,7 @@ fn sketch_lines_and_a_bodys_features_are_saved() {
                     offset: 0.002,
                     taper: 0.05,
                     through: true,
+                    ..Default::default()
                 },
             },
             sketch: uid,
@@ -205,6 +206,79 @@ fn sketch_lines_and_a_bodys_features_are_saved() {
         .evaluated(&back, b, &kreate_scene::modifier::EvalCtx::still())
         .unwrap();
     assert!(built.num_faces() > 0);
+}
+
+/// A body with a taper leans as it did in the version it was made in, up to
+/// 0.29: there the kernel took a positive one to narrow it, going up from its
+/// lowest end. This is a document that 0.29.2 wrote.
+#[test]
+fn a_taper_of_an_older_document_leans_as_it_did() {
+    use kreate_scene::feature::{body, exact, Feature, Shape};
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/assets/golden-0.29.2-tapers.kreate"
+    );
+    let bytes = std::fs::read(path).expect("the committed file");
+    let doc = container::read(Cursor::new(bytes)).expect("opens").document;
+    // How far along X a body reaches at its foot and at its top, in
+    // millimetres: from the middle of an outline that is 40 long.
+    let reach = |doc: &Document, features: &[Feature]| {
+        let mesh = body(doc, features, kreate_math::DAffine3::IDENTITY);
+        let bounds = mesh.bounds();
+        [bounds.min.z, bounds.max.z].map(|z| {
+            let there = mesh.positions().iter().filter(|p| (p.z - z).abs() < 1e-6);
+            f64::from(there.map(|p| p.x).fold(0.0, f32::max)) * 1e3
+        })
+    };
+    let is = |what: &str, made: [f64; 2], want: [f64; 2]| {
+        let off = (made[0] - want[0]).abs().max((made[1] - want[1]).abs());
+        assert!(off < 1e-3, "{what}: {made:?} is not {want:?}");
+    };
+    // What they are called, their tapers, how high they are, and which goes
+    // down from its sketch.
+    let bodies = [
+        ("Forward", 10.0, 10.0, false),
+        ("Two sides", -5.0, 15.0, false),
+        ("Half each way", 10.0, 10.0, false),
+        ("Back", 10.0, 10.0, true),
+        ("Straight", 0.0, 10.0, false),
+    ];
+    let back = round_trip(&doc);
+    for (name, taper, high, down) in bodies {
+        let called = |doc: &Document| -> Vec<Feature> {
+            let (_, body) = doc.objects().find(|(_, o)| o.name == name).expect(name);
+            body.features.clone()
+        };
+        let mut features = called(&doc);
+        assert_eq!(called(&back), features, "{name}, saved and opened again");
+        let grow = high * f64::to_radians(taper).tan();
+        // Without the kernel a taper was what it is now.
+        let now = if down {
+            [20.0 + grow, 20.0]
+        } else {
+            [20.0, 20.0 + grow]
+        };
+        let then = if exact::enabled() {
+            [20.0, 20.0 - grow]
+        } else {
+            now
+        };
+        is(name, reach(&doc, &features), then);
+
+        // The same made now: it widens as it goes, here and when the document
+        // is opened again.
+        let Shape::Extrude { more, .. } = &mut features[0].shape else {
+            panic!("{name}")
+        };
+        assert!((more.taper.to_degrees() - taper).abs() < 1e-9, "{more:?}");
+        assert_eq!(more.old_lean, taper != 0.0, "{name}");
+        more.old_lean = false;
+        is(name, reach(&doc, &features), now);
+        let mut doc = doc.clone();
+        let id = doc.objects().find(|(_, o)| o.name == name).expect(name).0;
+        doc.object_mut(id).expect(name).features = features.clone();
+        assert_eq!(called(&round_trip(&doc)), features, "{name}, made now");
+    }
 }
 
 /// A path array — the path by its identity, every setting off its default —
@@ -249,6 +323,54 @@ fn a_path_array_is_saved_with_its_path_and_settings() {
         .evaluated(&back, p, &kreate_scene::modifier::EvalCtx::still())
         .unwrap();
     assert_eq!(built.num_faces(), 24, "four posts");
+}
+
+/// The edges of a fillet come back as they were taken, and one that a file of
+/// Kreate up to 0.29 has comes back as it was there.
+#[test]
+fn a_fillets_edges_are_saved() {
+    use kreate_scene::document::{Object, ObjectData};
+    use kreate_scene::feature::{Feature, Operation, Shape};
+    use kreate_scene::topo::{EdgeRef, Sides, Stood};
+    let edge = EdgeRef {
+        feature_order: 3,
+        start: [0.1, 0.2, 0.3],
+        mid: [0.1, 0.25, 0.3],
+        end: [0.1, 0.3, 0.3],
+        length: 0.1,
+        curve_kind: 1,
+        stood: None,
+    };
+    let stood = |inside| {
+        let out = [[0.0, 0.6, 0.8], [-1.0, 0.0, 0.0]];
+        let sides = Sides { out, inside };
+        let place = [0.0, 0.5, 0.75];
+        Some(Stood { sides, place })
+    };
+    let refs = [None, stood(false), stood(true)].map(|stood| EdgeRef { stood, ..edge });
+    let mut doc = Document::new();
+    let mesh = doc.add_mesh(kreate_mesh::MeshData::empty());
+    let mut body = Object::new("Body", ObjectData::Mesh(mesh));
+    body.features = vec![Feature {
+        shape: Shape::Round {
+            radius: 0.002,
+            chamfer: false,
+            distance2: 0.0,
+            edges: vec![[0.1, 0.22, 0.3]; 3],
+            edge_refs: refs.to_vec(),
+        },
+        sketch: kreate_scene::Uid::NONE,
+        seeds: Vec::new(),
+        operation: Operation::Join,
+        order: 4,
+        suppressed: false,
+        name: String::new(),
+    }];
+    let original = body.features.clone();
+    doc.add_object(body);
+    let back = round_trip(&doc);
+    let (_, o) = back.objects().find(|(_, o)| o.name == "Body").unwrap();
+    assert_eq!(o.features, original);
 }
 
 /// A feature a newer build made — a kind this one has never heard of, with

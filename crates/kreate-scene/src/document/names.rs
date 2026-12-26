@@ -12,7 +12,7 @@ use kreate_mesh::arena::Arena;
 use super::{Object, ObjectId};
 
 /// `name` without the `.NNN` that made it one of several.
-pub(super) fn stem(name: &str) -> &str {
+pub fn stem(name: &str) -> &str {
     match name.rsplit_once('.') {
         Some((stem, digits)) if digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()) => {
             stem

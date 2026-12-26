@@ -13,12 +13,14 @@
 //!   loading is a cast, which is exactly the shape that turns a bad file into an
 //!   out-of-bounds read.
 
+use glam::{dvec3, DAffine3, DMat3};
 use kreate_io::kmesh::{self, UnknownBuffer};
 use kreate_mesh::attribute::{names, AttrData, AttrType, Domain};
-use kreate_mesh::MeshData;
+use kreate_mesh::{CadSolid, CadSource, MeshData};
 use std::sync::Arc;
 
-/// A mesh with something in every attribute domain and every element type.
+/// A mesh with something in every attribute domain and every element type, and
+/// the CAD solid it was cut from.
 ///
 /// Deliberately not a bare cube: a round-trip test on positions alone would pass
 /// with the entire attribute system broken, and the attribute system is what
@@ -70,7 +72,27 @@ fn rich_mesh() -> MeshData {
                 .collect(),
         )),
     );
+    let solid = CadSolid {
+        file: Arc::from(&b"what the CAD file said"[..]),
+        faces: Arc::from([1, 2, 3]),
+    };
+    let turned = DMat3::from_axis_angle(dvec3(0.36, 0.48, 0.8), 1.0) * 1e-3;
+    let place = DAffine3::from_mat3_translation(turned, dvec3(0.1, -2.0, 1.0 / 3.0));
+    mesh.set_cad_source(solid, place);
     mesh
+}
+
+/// All that is known of what a mesh was cut from: the file, its faces, where
+/// it is and the shape it was.
+type Source<'a> = (&'a [u8], &'a [u32], [f64; 12], u64);
+
+fn source(mesh: &MeshData) -> Option<Source<'_>> {
+    let CadSource {
+        solid,
+        place,
+        shape,
+    } = mesh.cad_source()?;
+    Some((&solid.file, &solid.faces, place.to_cols_array(), *shape))
 }
 
 fn assert_same(a: &MeshData, b: &MeshData) {
@@ -115,7 +137,84 @@ fn a_mesh_survives_a_round_trip_with_every_attribute() {
     let bytes = kmesh::write(&mesh, &[]);
     let loaded = kmesh::read(&bytes).expect("reads back");
     assert_same(&mesh, &loaded.mesh);
+    assert!(source(&mesh).is_some());
+    assert_eq!(source(&mesh), source(&loaded.mesh));
     assert!(loaded.unknown.is_empty());
+}
+
+#[test]
+fn a_mesh_that_was_worked_on_no_longer_says_what_it_was_cut_from() {
+    // The solid is the shape the mesh had. Written beside another, a program
+    // that trusted it would show the user a part they had since changed.
+    let mut moved = rich_mesh();
+    moved.positions_mut()[2].x += 0.5;
+    let mut plain = moved.clone();
+    plain.keep_cad_source(None);
+    let bytes = kmesh::write(&moved, &[]);
+    assert_eq!(bytes, kmesh::write(&plain, &[]));
+    let loaded = kmesh::read(&bytes).expect("reads");
+    assert!(loaded.mesh.kept_cad_source().is_none());
+
+    // And one written beside another all the same is not believed.
+    let mut bytes = kmesh::write(&rich_mesh(), &[]);
+    let at = source_at(&bytes);
+    bytes[at + 8] ^= 1;
+    let loaded = kmesh::read(&bytes).expect("reads");
+    assert!(loaded.mesh.cad_source().is_none());
+}
+
+/// Where in a file the solid starts that the mesh was cut from.
+fn source_at(bytes: &[u8]) -> usize {
+    let kind = |i: usize| {
+        let at = 64 + i * 48 + 12;
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    };
+    let offsets = buffer_offsets(bytes);
+    let i = (0..offsets.len()).find(|i| kind(*i) == 1002);
+    offsets[i.expect("it has one")] as usize
+}
+
+#[test]
+fn a_mesh_is_whole_without_what_it_was_cut_from() {
+    // It is there for one thing, to go into a CAD file again as it came out of
+    // one. A mesh whose shape is all there is not refused for it.
+    let mesh = rich_mesh();
+    let bytes = kmesh::write(&mesh, &[]);
+    let at = source_at(&bytes);
+    let number = |v: f64| v.to_le_bytes();
+    for (what, from, with) in [
+        ("a place that is none", 16, number(f64::NAN)),
+        ("one that is nowhere", 16 + 9 * 8, number(f64::INFINITY)),
+        ("more faces than there are bytes", 112, 9u64.to_le_bytes()),
+        ("more than there can be", 112, u64::MAX.to_le_bytes()),
+    ] {
+        let mut bytes = bytes.clone();
+        bytes[at + from..at + from + 8].copy_from_slice(&with);
+        let loaded = kmesh::read(&bytes).expect("the mesh is whole");
+        assert!(loaded.mesh.kept_cad_source().is_none(), "{what}");
+        assert!(loaded.unknown.is_empty(), "{what}");
+        assert_same(&mesh, &loaded.mesh);
+    }
+    let mut flat = bytes.clone();
+    flat[at + 16..at + 16 + 3 * 8].fill(0);
+    let loaded = kmesh::read(&flat).expect("the mesh is whole");
+    assert!(
+        loaded.mesh.kept_cad_source().is_none(),
+        "no way back from it"
+    );
+}
+
+#[test]
+fn a_source_laid_out_by_a_newer_writer_is_carried_along() {
+    let mesh = rich_mesh();
+    let mut bytes = kmesh::write(&mesh, &[]);
+    let at = source_at(&bytes);
+    bytes[at] = 2;
+    let loaded = kmesh::read(&bytes).expect("reads");
+    assert!(loaded.mesh.kept_cad_source().is_none());
+    assert_eq!(loaded.unknown.len(), 1);
+    assert_eq!(loaded.unknown[0].name, "$cad_source");
+    assert_eq!(kmesh::write(&loaded.mesh, &loaded.unknown), bytes);
 }
 
 #[test]
@@ -345,7 +444,7 @@ fn corrupting_any_single_byte_of_the_header_or_table_never_panics() {
     // assertion is not "this must fail" but "this must not crash" — which is
     // the property that matters when the input came from somewhere else.
     let original = kmesh::write(&rich_mesh(), &[]);
-    let table_end = 64 + 48 * 9;
+    let table_end = 64 + 48 * buffer_offsets(&original).len();
     for i in 0..table_end.min(original.len()) {
         for bit in [0x01u8, 0x80] {
             let mut bytes = original.clone();

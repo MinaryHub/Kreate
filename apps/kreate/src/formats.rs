@@ -4,6 +4,8 @@
 //! One table for the menus and the file dialogs, so a format the readers
 //! learn is offered in both places or in neither.
 
+use std::path::Path;
+
 /// A format: the name people know it by, and its extensions (the first is
 /// the one a new file gets).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +101,7 @@ pub const EXPORT: &[Format] = &[
         extensions: &["3mf"],
     },
     Format {
-        name: "STEP (CAD, faceted)",
+        name: "STEP (CAD)",
         extensions: &["step", "stp"],
     },
     Format {
@@ -128,6 +130,31 @@ pub const EXPORT: &[Format] = &[
     },
 ];
 
+/// What an export to `path` is written as: what it ends in, without the dot,
+/// and a glTF binary where it ends in nothing.
+pub fn ending_of(path: &Path) -> String {
+    path.extension()
+        .map_or("glb".into(), |e| e.to_string_lossy().to_ascii_lowercase())
+}
+
+/// Whether Export writes files that end in this, and what it does write when
+/// it does not.
+pub fn exported(ending: &str) -> Result<(), String> {
+    let mut endings = EXPORT.iter().flat_map(|f| f.extensions);
+    if endings.any(|e| *e == ending) {
+        return Ok(());
+    }
+    if ending == "kreate" {
+        return Err("cannot export: a .kreate file is what Save writes".into());
+    }
+    let endings = EXPORT.iter().flat_map(|f| f.extensions);
+    let all: Vec<String> = endings.map(|e| format!(".{e}")).collect();
+    Err(format!(
+        "cannot export: .{ending} is not written, only {}",
+        all.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +169,20 @@ mod tests {
         offered.sort_unstable();
         read.sort_unstable();
         assert_eq!(offered, read);
+    }
+
+    #[test]
+    fn an_ending_that_is_not_written_is_refused_with_those_that_are() {
+        for (path, ending) in [("a.STEP", "step"), ("a.b.glb", "glb"), ("a", "glb")] {
+            assert_eq!(ending_of(Path::new(path)), ending);
+            assert_eq!(exported(ending), Ok(()));
+        }
+        // Read, and not written.
+        let why = exported(&ending_of(Path::new("scan.PLY"))).unwrap_err();
+        assert!(why.contains(".ply is not written"), "{why}");
+        assert!(why.contains(".glb, ") && why.contains(", .urdf"), "{why}");
+        let why = exported("kreate").unwrap_err();
+        assert!(why.contains("Save"), "{why}");
     }
 
     #[test]

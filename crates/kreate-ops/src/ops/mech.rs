@@ -1317,8 +1317,8 @@ impl Default for SweepAlongParams {
 
 /// A profile carried along the active object's lines — a sketch's or a
 /// mesh's edges: a pipe run, a handrail, a gasket in its groove. The profile
-/// is another selected sketch's largest region, as drawn about that
-/// sketch's origin, or else a circle.
+/// is another selected sketch's largest region, where [`shapes::set_out`]
+/// puts it, or else a circle.
 pub struct SweepAlong;
 
 impl Operator for SweepAlong {
@@ -1348,17 +1348,19 @@ impl Operator for SweepAlong {
             .iter()
             .copied()
             .filter(|id| *id != path_id)
-            .find_map(|id| shapes::largest_region(d, id))
-            .unwrap_or_else(|| {
-                (
-                    kreate_mesh::primitives::circle_profile(params.radius as f32, params.segments),
-                    Vec::new(),
-                )
-            });
+            .find_map(|id| Some((id, [shapes::largest_region(d, id)?])));
+        let (path, profiles) = if let Some((sketch, region)) = profile {
+            let out = shapes::set_out(d, sketch, &region, path, closed)
+                .ok_or_else(|| OpError::Failed("the path goes nowhere".into()))?;
+            (out.path, out.profiles)
+        } else {
+            let round =
+                kreate_mesh::primitives::circle_profile(params.radius as f32, params.segments);
+            (path, vec![(round, Vec::new())])
+        };
         let start = path[0];
-        let mut mesh =
-            shapes::sweep_world(&path, closed, &[profile], params.scale_end, params.caps)
-                .map_err(OpError::Failed)?;
+        let mut mesh = shapes::sweep_world(&path, closed, &profiles, params.scale_end, params.caps)
+            .map_err(OpError::Failed)?;
         for p in mesh.positions_mut() {
             *p = (p.as_dvec3() - start).as_vec3();
         }
@@ -1399,7 +1401,7 @@ impl Operator for Loft {
                 "select two or more sketches with closed outlines".into(),
             ));
         }
-        let mut mesh = shapes::loft_world(sections).map_err(OpError::Failed)?;
+        let mut mesh = shapes::loft_world(&sections).map_err(OpError::Failed)?;
         // Placed at its middle, as a part added is.
         let start = mesh.positions().iter().map(|p| p.as_dvec3()).sum::<DVec3>()
             / mesh.num_verts().max(1) as f64;

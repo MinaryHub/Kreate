@@ -3,14 +3,18 @@
 //! A CAD file describes solids exactly — a hole is a cylinder, a fillet a
 //! torus or a spline — and Kreate holds meshes, so every face is cut into
 //! triangles here, finely enough that the facets stay within a small fraction
-//! of the model's size of the true surface. What comes through:
+//! of the model's size of the true surface. What the file said of a solid is
+//! kept beside its triangles ([`kreate_mesh::CadSource`]), for the file it is
+//! written into again. What comes through:
 //!
 //! - **Solids and surfaces**: `MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`,
 //!   `FACETED_BREP`, `SHELL_BASED_SURFACE_MODEL` — the forms AP203, AP214
 //!   and AP242 write.
 //! - **Surfaces**: planes, cylinders, cones, spheres, tori, B-splines
-//!   (rational or not), surfaces of revolution and of extrusion, offsets.
-//!   Anything else is drawn as a flat patch over its edges, and said.
+//!   (rational or not), surfaces of revolution and of extrusion, offsets, and
+//!   any of them trimmed. A part with anything else in it is cut by the CAD
+//!   kernel; where there is none, that face is drawn as a flat patch over its
+//!   edges, and said.
 //! - **Assemblies**: each part once, placed as often as the assembly places
 //!   it, as a hierarchy of objects.
 //! - **Colours**: a solid's or a face's colour becomes a material.
@@ -25,12 +29,16 @@ use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
 
 use glam::{DAffine3, DQuat, DVec2, DVec3, Vec3};
+use rayon::prelude::*;
 
 use crate::ir::{
     ImportMaterial, ImportMesh, ImportNode, ImportNodeData, ImportScene, ImportTransform,
     LossyNote, SourceMetadata,
 };
 use crate::scene_file::{ReadProgress, ReadStage};
+
+pub(crate) mod part;
+mod trim;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StepError {
@@ -50,10 +58,11 @@ pub fn parse_step(text: &str, name: &str) -> Result<ImportScene, StepError> {
     parse_step_with(text, name, &ReadProgress::default())
 }
 
-/// Imports a STEP file directly through OpenCASCADE (`kreate-occt`) when
-/// compiled with `--features occt`. Uses XDE (`STEPCAFControl_Reader`) first to
-/// preserve assembly hierarchy, real part names, RGB colors, and lossless B-rep
-/// solids (so imported STEP parts remain editable in exact CAD mode).
+/// A STEP file as OpenCASCADE reads it, all of it: what [`parse_step`] falls
+/// back on for a file it finds nothing in itself. `None` without the kernel.
+///
+/// Its parts come as bodies with the solid as their first feature, in the
+/// assembly they are in and with their names and colours, as XDE has them.
 pub fn parse_step_occt(text: &str, name: &str) -> Option<ImportScene> {
     if !kreate_occt::available() || !text.contains("ISO-10303-21") {
         return None;
@@ -88,42 +97,16 @@ pub fn parse_step_occt(text: &str, name: &str) -> Option<ImportScene> {
                             part_name: String,
                             mat_idx: Option<i32>|
      -> Option<(ImportMesh, Option<Vec<u8>>)> {
-        let tess = solid.mesh(1e-4, 0.2)?;
-        if tess.triangles.is_empty() {
+        let (positions, triangles) = weld(&solid.mesh(1e-4, 0.2)?, 1.0);
+        if triangles.is_empty() {
             return None;
         }
-        let mut pos_map: HashMap<[u32; 3], u32> = HashMap::new();
-        let mut positions: Vec<Vec3> = Vec::new();
-        let remap: Vec<u32> = tess
-            .positions
-            .iter()
-            .map(|p| {
-                let v = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
-                let key = [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
-                *pos_map.entry(key).or_insert_with(|| {
-                    positions.push(v);
-                    positions.len() as u32 - 1
-                })
-            })
-            .collect();
-        let faces: Vec<Vec<u32>> = tess
-            .triangles
-            .iter()
-            .filter_map(|t| {
-                let a = remap[t[0] as usize];
-                let b = remap[t[1] as usize];
-                let c = remap[t[2] as usize];
-                (a != b && b != c && a != c).then(|| vec![a, b, c])
-            })
-            .collect();
-        if faces.is_empty() {
-            return None;
-        }
+        let faces: Vec<Vec<u32>> = triangles.iter().map(|(t, _)| t.to_vec()).collect();
         let face_materials = mat_idx.map(|m| vec![m; faces.len()]);
         Some((
             ImportMesh {
                 name: part_name,
-                positions,
+                positions: positions.iter().map(|p| p.as_vec3()).collect(),
                 faces,
                 face_materials,
                 ..ImportMesh::default()
@@ -175,26 +158,17 @@ pub fn parse_step_occt(text: &str, name: &str) -> Option<ImportScene> {
                 scene.mesh_breps.push(brep);
                 let n_idx = scene.nodes.len();
                 scene.nodes.push(ImportNode {
-                    name: node_name,
-                    transform: ImportTransform::default(),
-                    data: ImportNodeData::Mesh(mesh_idx),
                     parent,
-                    skin: None,
-                    robot: None,
-                    hidden: false,
+                    data: ImportNodeData::Mesh(mesh_idx),
+                    ..ImportNode::new(node_name)
                 });
                 node_map[idx] = Some(n_idx);
             } else {
                 // Assembly group node (empty container preserving sub-assembly tree).
                 let n_idx = scene.nodes.len();
                 scene.nodes.push(ImportNode {
-                    name: node_name,
-                    transform: ImportTransform::default(),
-                    data: ImportNodeData::Empty,
                     parent,
-                    skin: None,
-                    robot: None,
-                    hidden: false,
+                    ..ImportNode::new(node_name)
                 });
                 node_map[idx] = Some(n_idx);
             }
@@ -222,13 +196,8 @@ pub fn parse_step_occt(text: &str, name: &str) -> Option<ImportScene> {
         scene.meshes.push(import_mesh);
         scene.mesh_breps.push(brep);
         scene.nodes.push(ImportNode {
-            name: part_name,
-            transform: ImportTransform::default(),
             data: ImportNodeData::Mesh(mesh_idx),
-            parent: None,
-            skin: None,
-            robot: None,
-            hidden: false,
+            ..ImportNode::new(part_name)
         });
     }
     (!scene.meshes.is_empty()).then_some(scene)
@@ -251,16 +220,16 @@ pub fn parse_step_with(
         }
     };
     let mut source = SourceMetadata::new("step");
-    let unit = model.unit("LENGTH_UNIT");
-    match unit {
-        Some(u) if u.is_normal() => source.unit_scale = u as f32,
+    let length = match model.unit("LENGTH_UNIT") {
+        Some(u) if u.is_normal() => u,
         _ => {
-            source.unit_scale = 1e-3;
             source.notes.push(LossyNote::AssumedUnitScale {
                 assumed: "millimetres (the file names no length unit)".into(),
             });
+            1e-3
         }
-    }
+    };
+    source.unit_scale = length as f32;
     let angle = model.unit("PLANE_ANGLE_UNIT").unwrap_or(1.0);
     if model.skipped > 0 {
         source.notes.push(LossyNote::Unsupported {
@@ -268,7 +237,7 @@ pub fn parse_step_with(
         });
     }
 
-    let mut reader = Reader::new(&model, angle, progress);
+    let mut reader = Reader::new(&model, length, angle, progress);
     let mut scene = ImportScene::new(source);
     if let Err(e) = reader.read_into(&mut scene, name) {
         if matches!(e, StepError::Cancelled) || progress.cancelled() {
@@ -282,25 +251,7 @@ pub fn parse_step_with(
     if progress.cancelled() {
         return Err(StepError::Cancelled);
     }
-    if (reader.rough > 0 || !reader.unknown_surfaces.is_empty()) && kreate_occt::available() {
-        if let Some(occt_scene) = parse_step_occt(text, name) {
-            return Ok(occt_scene);
-        }
-    }
-    if reader.rough > 0 {
-        scene.source.notes.push(LossyNote::Unsupported {
-            what: format!(
-                "{} STEP faces that could not be followed exactly (drawn flat over their edges)",
-                reader.rough
-            ),
-        });
-    }
-    if !reader.unknown_surfaces.is_empty() {
-        let kinds: Vec<_> = reader.unknown_surfaces.iter().cloned().collect();
-        scene.source.notes.push(LossyNote::Unsupported {
-            what: format!("STEP surfaces of kind {}", kinds.join(", ")),
-        });
-    }
+    scene.source.notes.extend(reader.lost.notes());
     if model.ids.iter().any(|id| {
         model
             .get(*id)
@@ -386,6 +337,8 @@ fn arg(args: &[Value], i: usize) -> &Value {
 #[derive(Debug)]
 struct Entity {
     parts: Vec<(String, Vec<Value>)>,
+    /// Where in the file's text it starts, and where it ends.
+    at: (usize, usize),
 }
 
 impl Entity {
@@ -409,7 +362,8 @@ impl Entity {
     }
 }
 
-struct Model {
+struct Model<'t> {
+    text: &'t str,
     ents: HashMap<u32, Entity>,
     /// Every id, in order: what anything that walks the whole file walks, so
     /// a file reads the same way every time.
@@ -602,6 +556,7 @@ impl Parser<'_> {
     }
     /// `#12=NAME(...);` or `#12=(A(...)B(...));`
     fn statement(&mut self) -> Parse<(u32, Entity)> {
+        let start = self.i;
         self.expect(b'#')?;
         let id = self.integer()?;
         self.expect(b'=')?;
@@ -626,7 +581,8 @@ impl Parser<'_> {
         if parts.is_empty() {
             return Err(());
         }
-        Ok((id, Entity { parts }))
+        let at = (start, self.i);
+        Ok((id, Entity { parts, at }))
     }
 }
 
@@ -704,8 +660,8 @@ fn decode(raw: &[u8]) -> String {
     out
 }
 
-impl Model {
-    fn parse(text: &str, progress: &ReadProgress) -> Result<Self, StepError> {
+impl<'t> Model<'t> {
+    fn parse(text: &'t str, progress: &ReadProgress) -> Result<Self, StepError> {
         let head = text.trim_start_matches('\u{feff}').trim_start();
         if !head.starts_with("ISO-10303-21") {
             return Err(StepError::NotStep);
@@ -751,11 +707,21 @@ impl Model {
         }
         let mut ids: Vec<u32> = ents.keys().copied().collect();
         ids.sort_unstable();
-        Ok(Self { ents, ids, skipped })
+        Ok(Self {
+            text,
+            ents,
+            ids,
+            skipped,
+        })
     }
 
     fn get(&self, id: u32) -> Option<&Entity> {
         self.ents.get(&id)
+    }
+    /// An entity's words in the file, from its number to its semicolon.
+    fn statement(&self, id: u32) -> Option<&'t str> {
+        let (start, end) = self.get(id)?.at;
+        self.text.get(start..end)
     }
     fn at(&self, v: &Value) -> Option<&Entity> {
         self.get(v.id()?)
@@ -814,22 +780,77 @@ impl Model {
         identity
     }
 
-    /// Metres (or radians) per unit of the kind the file assigns globally.
+    /// Metres (or radians) per unit of the kind the file assigns first: the
+    /// one it is all in, but for a representation that says it is in another.
     fn unit(&self, kind: &str) -> Option<f64> {
-        for id in &self.ids {
-            let Some(a) = self
-                .get(*id)
-                .and_then(|e| e.part("GLOBAL_UNIT_ASSIGNED_CONTEXT"))
-            else {
-                continue;
-            };
-            for u in arg(a, 0).list() {
-                if let Some(f) = self.unit_factor(u, kind, 0) {
-                    return Some(f);
+        let mut contexts = self.ids.iter().filter_map(|id| self.get(*id));
+        contexts.find_map(|e| self.unit_in(e, kind))
+    }
+    /// The same of one context.
+    fn unit_in(&self, context: &Entity, kind: &str) -> Option<f64> {
+        let assigned = context.part("GLOBAL_UNIT_ASSIGNED_CONTEXT")?;
+        let mut units = arg(assigned, 0).list().iter();
+        units.find_map(|u| self.unit_factor(u, kind, 0))
+    }
+    /// What a representation's numbers are measured in.
+    fn context(&self, representation: &Entity) -> Option<&Entity> {
+        let args = representation
+            .part("REPRESENTATION")
+            .unwrap_or(representation.args());
+        self.at(arg(args, 2))
+    }
+    /// Every face of a part's solids and surfaces, in the file's order:
+    /// whether it is turned over, and what it is in, from the solid to the
+    /// face itself.
+    ///
+    /// A shell counts once. Two solids of one part that have the same one are
+    /// the same solid, said twice.
+    fn each_face(&self, solids: &[Value], found: &mut dyn FnMut(u32, bool, &[u32])) {
+        let mut shells = HashSet::new();
+        for solid in solids {
+            self.faces_in(solid, false, &mut Vec::new(), &mut shells, found);
+        }
+    }
+    fn faces_in(
+        &self,
+        v: &Value,
+        flip: bool,
+        within: &mut Vec<u32>,
+        shells: &mut HashSet<u32>,
+        found: &mut dyn FnMut(u32, bool, &[u32]),
+    ) {
+        let (Some(id), Some(e), true) = (v.id(), self.at(v), within.len() < 12) else {
+            return;
+        };
+        let a = e.args();
+        within.push(id);
+        match e.kind() {
+            "MANIFOLD_SOLID_BREP" | "FACETED_BREP" => {
+                self.faces_in(arg(a, 1), flip, within, shells, found);
+            }
+            "BREP_WITH_VOIDS" => {
+                for shell in std::iter::once(arg(a, 1)).chain(arg(a, 2).list()) {
+                    self.faces_in(shell, flip, within, shells, found);
                 }
             }
+            "SHELL_BASED_SURFACE_MODEL"
+            | "FACE_BASED_SURFACE_MODEL"
+            | "CLOSED_SHELL"
+            | "OPEN_SHELL"
+            | "CONNECTED_FACE_SET"
+                if shells.insert(id) =>
+            {
+                for x in arg(a, 1).list() {
+                    self.faces_in(x, flip, within, shells, found);
+                }
+            }
+            "ORIENTED_CLOSED_SHELL" | "ORIENTED_OPEN_SHELL" | "ORIENTED_FACE" => {
+                self.faces_in(arg(a, 2), flip ^ !flag(a, 3), within, shells, found);
+            }
+            "ADVANCED_FACE" | "FACE_SURFACE" | "FACE" => found(id, flip, within),
+            _ => {}
         }
-        None
+        within.pop();
     }
     fn unit_factor(&self, v: &Value, kind: &str, depth: u32) -> Option<f64> {
         let e = self.at(v)?;
@@ -891,13 +912,14 @@ struct Frame {
 impl Frame {
     fn new(o: DVec3, z: DVec3, x: Option<DVec3>) -> Self {
         let z = z.try_normalize().unwrap_or(DVec3::Z);
-        let x = x
-            .map(|x| x - z * x.dot(z))
-            .and_then(DVec3::try_normalize)
-            .unwrap_or_else(|| {
-                let a = if z.x.abs() < 0.9 { DVec3::X } else { DVec3::Y };
-                (a - z * a.dot(z)).normalize()
-            });
+        // Across from the axis; where the file does not say, along X as far
+        // as that is across, and along Y where X is the axis itself.
+        let across = |x: DVec3| {
+            let x = x - z * x.dot(z);
+            (x.length_squared() > 1e-12).then(|| x.normalize())
+        };
+        let x = x.and_then(across).or_else(|| across(DVec3::X));
+        let x = x.unwrap_or_else(|| (DVec3::Y - z * z.y).normalize());
         Self {
             o,
             x,
@@ -992,7 +1014,6 @@ impl Nurbs {
         nv: usize,
         ctrl: Vec<DVec3>,
         w: Vec<f64>,
-        closed: [bool; 2],
     ) -> Option<Self> {
         if pu > 15
             || pv > 15
@@ -1018,8 +1039,39 @@ impl Nurbs {
             nv,
             ctrl,
             w,
-            closed,
+            closed: [false; 2],
         })
+    }
+    /// Where the `i`th control point of line `j` along an axis is.
+    fn index(&self, axis: usize, i: usize, j: usize) -> usize {
+        if axis == 0 {
+            i * self.nv + j
+        } else {
+            j * self.nv + i
+        }
+    }
+    /// The point at `t` of the spline that line `j` of the control points
+    /// along an axis makes.
+    fn line(&self, axis: usize, j: usize, t: f64) -> DVec3 {
+        let (n, p, k) = if axis == 0 {
+            (self.nu, self.pu, &self.ku)
+        } else {
+            (self.nv, self.pv, &self.kv)
+        };
+        let span = find_span(n, p, t, k);
+        let mut b = [0.0; 16];
+        basis(span, t, p, k, &mut b);
+        let (mut sum, mut wsum) = (DVec3::ZERO, 0.0);
+        for (i, b) in b.iter().enumerate().take(p + 1) {
+            let at = self.index(axis, span - p + i, j);
+            sum += self.ctrl[at] * *b * self.w[at];
+            wsum += b * self.w[at];
+        }
+        if wsum.abs() > 0.0 {
+            sum / wsum
+        } else {
+            sum
+        }
     }
     fn domain(&self, axis: usize) -> (f64, f64) {
         if axis == 0 {
@@ -1027,6 +1079,20 @@ impl Nurbs {
         } else {
             (self.kv[self.pv], self.kv[self.nv])
         }
+    }
+    /// The pieces it is made of along an axis, each one polynomial.
+    fn pieces(&self, axis: usize) -> usize {
+        if axis == 0 {
+            self.nu - self.pu
+        } else {
+            self.nv - self.pv
+        }
+    }
+    /// See [`Surface::grain`].
+    fn grain(&self, axis: usize) -> f64 {
+        let (lo, hi) = self.domain(axis);
+        let degree = [self.pu, self.pv][axis];
+        (hi - lo) / (self.pieces(axis) * degree.saturating_sub(1).max(1)) as f64
     }
     fn fold(&self, axis: usize, t: f64) -> f64 {
         let (lo, hi) = self.domain(axis);
@@ -1114,20 +1180,61 @@ fn spline_kind(e: &Entity) -> &'static str {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Conic {
+    Ellipse,
+    Parabola,
+    Hyperbola,
+}
+
+impl Conic {
+    /// How much of its two axes a point of it is.
+    fn at(self, t: f64) -> (f64, f64) {
+        match self {
+            Conic::Ellipse => (t.cos(), t.sin()),
+            Conic::Parabola => (t * t, 2.0 * t),
+            Conic::Hyperbola => (t.cosh(), t.sinh()),
+        }
+    }
+    /// The parameter of the point that is this much of the axes.
+    fn parameter(self, x: f64, y: f64) -> f64 {
+        match self {
+            Conic::Ellipse => y.atan2(x),
+            Conic::Parabola => y * 0.5,
+            Conic::Hyperbola => y.asinh(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum Curve {
-    Line { p: DVec3, d: DVec3 },
-    Conic { f: Frame, a: f64, b: f64 },
+    Line {
+        p: DVec3,
+        d: DVec3,
+    },
+    /// About `o`, its axes `x` and `y` as long as it is: square to each other,
+    /// except in one that [`Curve::seen_along`] a slant.
+    Conic {
+        kind: Conic,
+        o: DVec3,
+        x: DVec3,
+        y: DVec3,
+    },
     Spline(Nurbs),
     Polyline(Vec<DVec3>),
-    Unknown,
+    /// One that is not known here, by what the file calls it: nothing where
+    /// it has none.
+    Unknown(String),
 }
 
 impl Curve {
     fn eval(&self, t: f64) -> DVec3 {
         match self {
             Curve::Line { p, d } => *p + *d * t,
-            Curve::Conic { f, a, b } => f.at(DVec3::new(a * t.cos(), b * t.sin(), 0.0)),
+            Curve::Conic { kind, o, x, y } => {
+                let (a, b) = kind.at(t);
+                *o + *x * a + *y * b
+            }
             Curve::Spline(s) => s.eval(t, 0.0),
             Curve::Polyline(pts) => {
                 let last = pts.len().saturating_sub(1);
@@ -1136,20 +1243,26 @@ impl Curve {
                 let f = t - i as f64;
                 pts[i].lerp(pts[(i + 1).min(last)], f)
             }
-            Curve::Unknown => DVec3::ZERO,
+            Curve::Unknown(_) => DVec3::ZERO,
         }
     }
     fn domain(&self) -> Option<(f64, f64)> {
         match self {
             Curve::Spline(s) => Some(s.domain(0)),
-            Curve::Conic { .. } => Some((0.0, TAU)),
+            Curve::Conic {
+                kind: Conic::Ellipse,
+                ..
+            } => Some((0.0, TAU)),
             Curve::Polyline(p) => Some((0.0, p.len().saturating_sub(1) as f64)),
             _ => None,
         }
     }
     fn periodic(&self) -> Option<f64> {
         match self {
-            Curve::Conic { .. } => Some(TAU),
+            Curve::Conic {
+                kind: Conic::Ellipse,
+                ..
+            } => Some(TAU),
             Curve::Spline(s) if s.closed[0] => {
                 let (lo, hi) = s.domain(0);
                 Some(hi - lo)
@@ -1157,13 +1270,80 @@ impl Curve {
             _ => None,
         }
     }
+    /// See [`Surface::grain`].
+    fn grain(&self) -> f64 {
+        match self {
+            Curve::Line { .. } | Curve::Unknown(_) => f64::INFINITY,
+            Curve::Conic {
+                kind: Conic::Ellipse,
+                ..
+            } => PI / 2.0,
+            Curve::Conic { .. } | Curve::Polyline(_) => 1.0,
+            Curve::Spline(s) => s.grain(0),
+        }
+    }
+    /// The curve as it looks along `dir`: drawn on a plane across it, each
+    /// point at the parameter it had.
+    fn seen_along(&self, dir: DVec3) -> Curve {
+        let along = dir.normalize_or_zero();
+        let drawn = |p: DVec3| p - along * p.dot(along);
+        match self {
+            Curve::Line { p, d } => Curve::Line {
+                p: drawn(*p),
+                d: drawn(*d),
+            },
+            Curve::Conic { kind, o, x, y } => Curve::Conic {
+                kind: *kind,
+                o: drawn(*o),
+                x: drawn(*x),
+                y: drawn(*y),
+            },
+            Curve::Spline(s) => {
+                let mut s = s.clone();
+                s.ctrl.iter_mut().for_each(|p| *p = drawn(*p));
+                Curve::Spline(s)
+            }
+            Curve::Polyline(pts) => Curve::Polyline(pts.iter().map(|p| drawn(*p)).collect()),
+            Curve::Unknown(kind) => Curve::Unknown(kind.clone()),
+        }
+    }
+    /// The parameters that an edge from the first of `ends` to the other runs
+    /// between: backwards unless it runs the `same` way, and all the way round
+    /// where the two are one. That they are near does not make them one: an
+    /// arc can be as short as that.
+    fn between(&self, ends: [DVec3; 2], same: bool) -> (f64, f64) {
+        let closed = ends[0].distance(ends[1]) <= 1e-7 * self.size();
+        let [t1, mut t2] = ends.map(|p| self.closest(p, None));
+        match (self.periodic(), self.domain()) {
+            (Some(period), _) if closed => t2 = t1 + if same { period } else { -period },
+            (Some(period), _) => {
+                while same && t2 <= t1 {
+                    t2 += period;
+                }
+                while !same && t2 >= t1 {
+                    t2 -= period;
+                }
+            }
+            (None, Some((lo, hi))) if closed => return if same { (lo, hi) } else { (hi, lo) },
+            _ => {}
+        }
+        (t1, t2)
+    }
     /// The parameter of the point nearest `p`.
     fn closest(&self, p: DVec3, hint: Option<f64>) -> f64 {
         match self {
             Curve::Line { p: o, d } => (p - *o).dot(*d) / d.length_squared().max(1e-300),
-            Curve::Conic { f, a, b } => {
-                let l = f.local(p);
-                (l.y / b).atan2(l.x / a)
+            Curve::Conic { kind, o, x, y } => {
+                let d = p - *o;
+                let (xx, xy, yy) = (x.length_squared(), x.dot(*y), y.length_squared());
+                let (dx, dy) = (d.dot(*x), d.dot(*y));
+                let det = xx * yy - xy * xy;
+                if det > xx * yy * 1e-12 {
+                    kind.parameter((dx * yy - dy * xy) / det, (dy * xx - dx * xy) / det)
+                } else {
+                    // Seen from its side.
+                    0.0
+                }
             }
             Curve::Polyline(pts) => {
                 let mut best = (f64::MAX, 0.0);
@@ -1178,34 +1358,44 @@ impl Curve {
                 }
                 best.1
             }
-            Curve::Spline(s) => {
-                let (lo, hi) = s.domain(0);
-                let n = (s.nu * 8).clamp(16, 512);
-                let step = (hi - lo) / n as f64;
-                let mut best = (f64::MAX, lo);
-                let look = |t: f64, best: &mut (f64, f64)| {
-                    let d = s.eval(t, 0.0).distance_squared(p);
-                    if d < best.0 {
-                        *best = (d, t);
-                    }
-                };
-                for i in 0..=n {
-                    look(lo + step * i as f64, &mut best);
-                }
-                if let Some(h) = hint {
-                    look(s.fold(0, h), &mut best);
-                }
-                golden(
-                    |t| s.eval(t, 0.0).distance_squared(p),
-                    best.1 - step,
-                    best.1 + step,
-                    lo,
-                    hi,
-                )
-            }
-            Curve::Unknown => 0.0,
+            Curve::Spline(s) => least(
+                |t| s.eval(t, 0.0).distance_squared(p),
+                s.domain(0),
+                self.looks(),
+                hint.map(|h| s.fold(0, h)),
+            ),
+            Curve::Unknown(_) => 0.0,
         }
     }
+    fn size(&self) -> f64 {
+        let along = |p: &[DVec3]| p.windows(2).map(|w| w[0].distance(w[1])).sum();
+        match self {
+            Curve::Conic { x, y, .. } => x.length().max(y.length()),
+            Curve::Spline(s) => along(&s.ctrl),
+            Curve::Polyline(p) => along(p),
+            Curve::Line { .. } | Curve::Unknown(_) => 0.0,
+        }
+    }
+    /// How many looks along it find the part of it nearest something.
+    fn looks(&self) -> usize {
+        match self {
+            Curve::Spline(s) => (s.nu * 8).clamp(16, 512),
+            Curve::Polyline(p) => (p.len() * 4).clamp(16, 512),
+            _ => 64,
+        }
+    }
+}
+
+/// Where `f` is least on `[lo, hi]`: near the best of `n` looks and `hint`.
+fn least(f: impl Fn(f64) -> f64, (lo, hi): (f64, f64), n: usize, hint: Option<f64>) -> f64 {
+    let step = (hi - lo) / n as f64;
+    let best = (0..=n)
+        .map(|i| lo + step * i as f64)
+        .chain(hint)
+        .map(|t| (f(t), t))
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(lo, |x| x.1);
+    golden(f, best - step, best + step, lo, hi)
 }
 
 /// The minimum of `f` on `[a, b]` (inside `[lo, hi]`), by golden section.
@@ -1240,21 +1430,28 @@ enum Surface {
     /// Radius at the frame, and the tangent of the half angle.
     Cone(Frame, f64, f64),
     Sphere(Frame, f64),
+    /// A sphere spread on a plane from the point opposite the frame's z: it
+    /// has all of itself but that point on it once.
+    Ball(Frame, f64),
     Torus(Frame, f64, f64),
     Spline(Box<Nurbs>, Vec<(DVec2, DVec3)>),
-    /// The curve turned about the axis, `e` the direction the curve lies in.
+    /// The curve turned about the axis, `e` the direction the curve lies in
+    /// if it and the axis lie in one plane.
     Revolution {
         curve: Rc<Curve>,
         o: DVec3,
         axis: DVec3,
-        e: DVec3,
+        e: Option<DVec3>,
     },
+    /// The curve carried along `dir`, `seen` what it looks like that way.
     Extrusion {
         curve: Rc<Curve>,
         dir: DVec3,
+        seen: Curve,
     },
     Offset(Rc<Surface>, f64),
-    Unknown,
+    /// See [`Curve::Unknown`].
+    Unknown(String),
 }
 
 impl Surface {
@@ -1272,6 +1469,10 @@ impl Surface {
                 r * v.cos() * u.sin(),
                 r * v.sin(),
             )),
+            Surface::Ball(f, r) => {
+                let d = 1.0 + q.length_squared();
+                f.at(DVec3::new(2.0 * u, 2.0 * v, 2.0 - d) * (r / d))
+            }
             Surface::Torus(f, big, small) => {
                 let rr = big + small * v.cos();
                 f.at(DVec3::new(rr * u.cos(), rr * u.sin(), small * v.sin()))
@@ -1280,9 +1481,9 @@ impl Surface {
             Surface::Revolution { curve, o, axis, .. } => {
                 DQuat::from_axis_angle(*axis, u) * (curve.eval(v) - *o) + *o
             }
-            Surface::Extrusion { curve, dir } => curve.eval(u) + *dir * v,
+            Surface::Extrusion { curve, dir, .. } => curve.eval(u) + *dir * v,
             Surface::Offset(b, d) => b.eval(q) + b.normal(q) * *d,
-            Surface::Unknown => DVec3::ZERO,
+            Surface::Unknown(_) => DVec3::ZERO,
         }
     }
 
@@ -1302,6 +1503,10 @@ impl Surface {
             }
             Surface::Sphere(f, _) | Surface::Torus(f, _, _) => {
                 f.x * (v.cos() * u.cos()) + f.y * (v.cos() * u.sin()) + f.z * v.sin()
+            }
+            Surface::Ball(f, _) => {
+                let d = 1.0 + q.length_squared();
+                (f.x * (2.0 * u) + f.y * (2.0 * v) + f.z * (2.0 - d)) / d
             }
             Surface::Offset(b, _) => b.normal(q),
             _ => self.fd_normal(q),
@@ -1323,6 +1528,23 @@ impl Surface {
             }
             Surface::Offset(b, _) => b.spans(),
             _ => DVec2::ONE,
+        }
+    }
+
+    /// How far along each parameter the surface bends no more than one look
+    /// at the middle tells.
+    fn grain(&self) -> DVec2 {
+        let quarter = PI / 2.0;
+        match self {
+            Surface::Cylinder(..) | Surface::Cone(..) => DVec2::new(quarter, f64::INFINITY),
+            Surface::Sphere(..) | Surface::Torus(..) => DVec2::splat(quarter),
+            Surface::Spline(s, _) => DVec2::new(s.grain(0), s.grain(1)),
+            Surface::Revolution { curve, .. } => DVec2::new(quarter, curve.grain()),
+            Surface::Extrusion { curve, .. } => DVec2::new(curve.grain(), f64::INFINITY),
+            Surface::Offset(b, _) => b.grain(),
+            Surface::Plane(_) | Surface::Ball(..) | Surface::Unknown(_) => {
+                DVec2::splat(f64::INFINITY)
+            }
         }
     }
 
@@ -1358,32 +1580,53 @@ impl Surface {
                 let l = f.local(p);
                 DVec2::new(l.y.atan2(l.x), l.z.atan2(l.x.hypot(l.y)))
             }
+            Surface::Ball(f, _) => {
+                let l = f.local(p);
+                DVec2::new(l.x, l.y) / (l.length() + l.z)
+            }
             Surface::Torus(f, big, _) => {
                 let l = f.local(p);
                 DVec2::new(l.y.atan2(l.x), l.z.atan2(l.x.hypot(l.y) - big))
             }
             Surface::Spline(s, grid) => invert_spline(s, grid, p, hint),
             Surface::Revolution { curve, o, axis, e } => {
-                let d = p - *o;
-                let h = d.dot(*axis);
-                let rad = d - *axis * h;
-                let q = *o + *axis * h + *e * rad.length();
-                let v = curve.closest(q, hint.map(|x| x.y));
-                let u = e.cross(rad).dot(*axis).atan2(e.dot(rad));
+                // How far along the axis and which way from it a point is.
+                let place = |p: DVec3| {
+                    let h = (p - *o).dot(*axis);
+                    (h, p - *o - *axis * h)
+                };
+                let (h, out) = place(p);
+                let r = out.length();
+                let hint = hint.map(|x| x.y);
+                let (v, from) = match (e, curve.domain()) {
+                    (Some(e), _) => (curve.closest(*o + *axis * h + *e * r, hint), *e),
+                    (None, Some(domain)) => {
+                        // Each point of the curve goes round at its own angle.
+                        let off = |t: f64| {
+                            let (at, side) = place(curve.eval(t));
+                            (at - h).powi(2) + (side.length() - r).powi(2)
+                        };
+                        let v = least(off, domain, curve.looks(), hint);
+                        (v, place(curve.eval(v)).1)
+                    }
+                    (None, None) => {
+                        // A line beside the axis, or a curve like one.
+                        let (h0, h1) = (place(curve.eval(0.0)).0, place(curve.eval(1.0)).0);
+                        let v = if h1 == h0 { 0.0 } else { (h - h0) / (h1 - h0) };
+                        (v, place(curve.eval(v)).1)
+                    }
+                };
+                let u = from.cross(out).dot(*axis).atan2(from.dot(out));
                 DVec2::new(u, v)
             }
-            Surface::Extrusion { curve, dir } => {
-                let len2 = dir.length_squared().max(1e-300);
-                let mut u = curve.closest(p, hint.map(|x| x.x));
-                let mut v = 0.0;
-                for _ in 0..4 {
-                    v = (p - curve.eval(u)).dot(*dir) / len2;
-                    u = curve.closest(p - *dir * v, Some(u));
-                }
+            Surface::Extrusion { curve, dir, seen } => {
+                let along = dir.normalize();
+                let u = seen.closest(p - along * p.dot(along), hint.map(|x| x.x));
+                let v = (p - curve.eval(u)).dot(*dir) / dir.length_squared();
                 DVec2::new(u, v)
             }
             Surface::Offset(b, _) => b.invert(p, hint),
-            Surface::Unknown => DVec2::ZERO,
+            Surface::Unknown(_) => DVec2::ZERO,
         }
     }
 
@@ -1432,11 +1675,16 @@ impl Surface {
                 1,
             ) => match &**curve {
                 Curve::Line { p, d } => {
-                    // Where the line meets the axis.
+                    // Where the line meets the axis, if it does.
                     let r0 = (*p - *o) - *ax * (*p - *o).dot(*ax);
                     let rd = *d - *ax * d.dot(*ax);
-                    let t = -r0.dot(rd) / rd.length_squared().max(1e-300);
-                    (Some(t), Some(t))
+                    if rd.length_squared() <= 1e-24 * d.length_squared() {
+                        return (None, None);
+                    }
+                    let t = -r0.dot(rd) / rd.length_squared();
+                    let meets = (r0 + rd * t).length_squared() <= 1e-12 * r0.length_squared();
+                    let t = meets.then_some(t);
+                    (t, t)
                 }
                 c => c.domain().map_or((None, None), |(a, b)| (Some(a), Some(b))),
             },
@@ -1512,7 +1760,7 @@ fn invert_spline(s: &Nurbs, grid: &[(DVec2, DVec3)], p: DVec3, hint: Option<DVec
     };
     // Try the continuity hint first: consecutive points along a trim curve lie
     // right beside the previous answer, so converging near `p` skips scanning
-    // the 625-sample grid and running Newton a second time.
+    // the whole grid and running Newton a second time.
     if let Some(h) = hint {
         let tried = newton(DVec2::new(s.fold(0, h.x), s.fold(1, h.y)));
         if tried.0 <= 1e-14 {
@@ -1551,6 +1799,48 @@ enum Key {
 /// An edge's vertices and points, from its first vertex to its second.
 type SampledEdge = Rc<(Vec<u32>, Vec<DVec3>)>;
 
+/// What of a part is not drawn as its file has it.
+#[derive(Debug, Default, PartialEq)]
+struct Lost {
+    /// Faces that could not be cut out of their surface or have not all of
+    /// their bounds.
+    faces: usize,
+    /// The kinds that are not known here, of surfaces, whose faces are drawn
+    /// flat over their edges, and of curves, drawn straight from end to end.
+    surfaces: BTreeSet<String>,
+    curves: BTreeSet<String>,
+}
+
+impl Lost {
+    fn add(&mut self, other: Lost) {
+        self.faces += other.faces;
+        self.surfaces.extend(other.surfaces);
+        self.curves.extend(other.curves);
+    }
+    /// For whoever opened the file.
+    fn notes(&self) -> Vec<LossyNote> {
+        let mut said = Vec::new();
+        if self.faces > 0 {
+            said.push(format!(
+                "{} STEP faces that could not be followed exactly (drawn flat over their edges)",
+                self.faces
+            ));
+        }
+        let all = |kinds: &BTreeSet<String>| kinds.iter().cloned().collect::<Vec<_>>().join(", ");
+        if !self.surfaces.is_empty() {
+            said.push(format!("STEP surfaces of kind {}", all(&self.surfaces)));
+        }
+        if !self.curves.is_empty() {
+            said.push(format!(
+                "STEP curves of kind {} (drawn straight from end to end)",
+                all(&self.curves)
+            ));
+        }
+        let note = |what| LossyNote::Unsupported { what };
+        said.into_iter().map(note).collect()
+    }
+}
+
 #[derive(Default)]
 struct MeshBuilder {
     positions: Vec<DVec3>,
@@ -1564,6 +1854,10 @@ struct MeshBuilder {
     tris: Vec<[u32; 3]>,
     normals: Vec<[DVec3; 3]>,
     mats: Vec<i32>,
+    /// How many of the triangles each of the part's faces is, in the order
+    /// [`Model::each_face`] has them; none where that is not known.
+    cut: Vec<u32>,
+    lost: Lost,
 }
 
 impl MeshBuilder {
@@ -1585,6 +1879,39 @@ impl MeshBuilder {
         self.positions.push(at);
         (self.positions.len() - 1) as u32
     }
+    /// How long the edges are together that have a triangle on one side only.
+    fn border(&self) -> f64 {
+        let mut sides: HashMap<(u32, u32), i32> = HashMap::new();
+        for t in &self.tris {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                *sides.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+            }
+        }
+        let long =
+            |(a, b): (u32, u32)| self.positions[a as usize].distance(self.positions[b as usize]);
+        let open = sides.into_iter().filter(|(_, n)| *n != 0);
+        open.map(|(edge, _)| long(edge)).sum()
+    }
+    /// Lets go of the points no triangle has, such as those along the seam of
+    /// a ball.
+    fn drop_unused(&mut self) {
+        let mut place = vec![u32::MAX; self.positions.len()];
+        for i in self.tris.iter().flatten() {
+            place[*i as usize] = 0;
+        }
+        let mut n = 0;
+        for (i, at) in place.iter_mut().enumerate() {
+            if *at == 0 {
+                *at = n as u32;
+                self.positions[n] = self.positions[i];
+                n += 1;
+            }
+        }
+        self.positions.truncate(n);
+        for i in self.tris.iter_mut().flatten() {
+            *i = place[*i as usize];
+        }
+    }
 }
 
 /// A face's boundary: its points in order, and each one's vertex.
@@ -1592,15 +1919,6 @@ struct Loop {
     ids: Vec<u32>,
     pts: Vec<DVec3>,
     /// The bound's orientation: whether the loop runs as the face's.
-    orient: bool,
-}
-
-/// A loop on a surface's parameters.
-struct Ring {
-    uv: Vec<DVec2>,
-    ids: Vec<Option<u32>>,
-    pts: Vec<Option<DVec3>>,
-    wind: [i64; 2],
     orient: bool,
 }
 
@@ -1615,13 +1933,15 @@ const GEOMETRY: &[&str] = &[
 ];
 
 struct Reader<'m> {
-    m: &'m Model,
+    m: &'m Model<'m>,
     progress: &'m ReadProgress,
     /// Faces cut so far, for the progress bar.
     faces_done: u64,
     /// How far a facet may stray from the true surface, in file units.
     tol: f64,
-    /// Radians per angle unit.
+    /// Metres per length unit.
+    length: f64,
+    /// Radians per angle unit of the part being read.
     angle: f64,
     colours: HashMap<u32, [f64; 3]>,
     materials: Vec<ImportMaterial>,
@@ -1629,12 +1949,15 @@ struct Reader<'m> {
     surfaces: HashMap<u32, Rc<Surface>>,
     curves: HashMap<u32, Rc<Curve>>,
     mesh: MeshBuilder,
-    rough: usize,
-    unknown_surfaces: BTreeSet<String>,
+    /// What the file says of each mesh's part, as a file of its own, with
+    /// the mesh's place among the scene's and see [`MeshBuilder::cut`].
+    parts: Vec<(usize, String, Vec<u32>)>,
+    /// What is not drawn as the file has it, in all of its parts.
+    lost: Lost,
 }
 
 impl<'m> Reader<'m> {
-    fn new(m: &'m Model, angle: f64, progress: &'m ReadProgress) -> Self {
+    fn new(m: &'m Model<'m>, length: f64, angle: f64, progress: &'m ReadProgress) -> Self {
         // The tolerance from the model's size: a part a few millimetres
         // across and a building get the same look.
         let mut lo = DVec3::splat(f64::MAX);
@@ -1660,6 +1983,7 @@ impl<'m> Reader<'m> {
             progress,
             faces_done: 0,
             tol,
+            length,
             angle,
             colours: HashMap::new(),
             materials: Vec::new(),
@@ -1667,8 +1991,8 @@ impl<'m> Reader<'m> {
             surfaces: HashMap::new(),
             curves: HashMap::new(),
             mesh: MeshBuilder::default(),
-            rough: 0,
-            unknown_surfaces: BTreeSet::new(),
+            parts: Vec::new(),
+            lost: Lost::default(),
         };
         reader.find_colours();
         reader
@@ -1748,7 +2072,7 @@ impl<'m> Reader<'m> {
 
     fn curve(&mut self, v: &Value) -> Rc<Curve> {
         let Some(id) = v.id() else {
-            return Rc::new(Curve::Unknown);
+            return Rc::new(Curve::Unknown(String::new()));
         };
         if let Some(c) = self.curves.get(&id) {
             return c.clone();
@@ -1760,11 +2084,12 @@ impl<'m> Reader<'m> {
 
     fn make_curve(&mut self, id: u32, depth: u32) -> Curve {
         let m = self.m;
+        let none = Curve::Unknown(String::new());
         let Some(e) = m.get(id) else {
-            return Curve::Unknown;
+            return none;
         };
         if depth > 8 {
-            return Curve::Unknown;
+            return none;
         }
         if let Some(s) = self.spline(e, false) {
             return Curve::Spline(s);
@@ -1773,24 +2098,30 @@ impl<'m> Reader<'m> {
         match e.kind() {
             "LINE" => match (m.point(arg(a, 1)), m.vector(arg(a, 2))) {
                 (Some(p), Some(d)) if d.length_squared() > 0.0 => Curve::Line { p, d },
-                _ => Curve::Unknown,
+                _ => none,
             },
-            "CIRCLE" => Curve::Conic {
-                f: m.frame(arg(a, 1)),
-                a: num(a, 2),
-                b: num(a, 2),
-            },
-            "ELLIPSE" => Curve::Conic {
-                f: m.frame(arg(a, 1)),
-                a: num(a, 2),
-                b: num(a, 3),
-            },
+            "CIRCLE" | "ELLIPSE" | "PARABOLA" | "HYPERBOLA" => {
+                let f = m.frame(arg(a, 1));
+                let size = num(a, 2);
+                let (kind, other) = match e.kind() {
+                    "CIRCLE" => (Conic::Ellipse, size),
+                    "PARABOLA" => (Conic::Parabola, size),
+                    "ELLIPSE" => (Conic::Ellipse, num(a, 3)),
+                    _ => (Conic::Hyperbola, num(a, 3)),
+                };
+                Curve::Conic {
+                    kind,
+                    o: f.o,
+                    x: f.x * size,
+                    y: f.y * other,
+                }
+            }
             "POLYLINE" => {
                 let pts: Vec<DVec3> = arg(a, 1).list().iter().filter_map(|p| m.point(p)).collect();
                 if pts.len() >= 2 {
                     Curve::Polyline(pts)
                 } else {
-                    Curve::Unknown
+                    none
                 }
             }
             "SURFACE_CURVE"
@@ -1799,9 +2130,9 @@ impl<'m> Reader<'m> {
             | "INTERSECTION_CURVE"
             | "TRIMMED_CURVE" => match arg(a, 1).id() {
                 Some(c) => self.make_curve(c, depth + 1),
-                None => Curve::Unknown,
+                None => none,
             },
-            _ => Curve::Unknown,
+            other => Curve::Unknown(other.to_string()),
         }
     }
 
@@ -1888,18 +2219,9 @@ impl<'m> Reader<'m> {
                 ),
                 None => (made_knots(kind, nu, pu), made_knots(kind, nv, pv)),
             };
-            let tol = self.tol;
-            let same =
-                |a: &[DVec3], b: &[DVec3]| a.iter().zip(b).all(|(x, y)| x.distance(*y) < tol);
-            let first_row = &ctrl[..nv.min(ctrl.len())];
-            let last_row = &ctrl[ctrl.len().saturating_sub(nv)..];
-            let first_col: Vec<DVec3> = (0..nu).map(|i| ctrl[i * nv]).collect();
-            let last_col: Vec<DVec3> = (0..nu).map(|i| ctrl[i * nv + nv - 1]).collect();
-            let closed = [
-                nu > 1 && same(first_row, last_row),
-                nv > 1 && same(&first_col, &last_col),
-            ];
-            Nurbs::new(pu, pv, ku, kv, nu, nv, ctrl, w, closed)
+            let mut s = Nurbs::new(pu, pv, ku, kv, nu, nv, ctrl, w)?;
+            s.closed = [0, 1].map(|axis| self.comes_round(&s, axis));
+            Some(s)
         } else {
             let p = num(fields, 0) as usize;
             let ctrl: Vec<DVec3> = arg(fields, 1)
@@ -1923,14 +2245,35 @@ impl<'m> Reader<'m> {
                 Some(k) => expand_knots(arg(k, 0).list(), arg(k, 1).list()),
                 None => made_knots(kind, n, p),
             };
-            let closed = n > 2 && ctrl[0].distance(ctrl[n - 1]) < self.tol;
-            Nurbs::new(p, 0, ku, vec![0.0, 1.0], n, 1, ctrl, w, [closed, false])
+            let mut s = Nurbs::new(p, 0, ku, vec![0.0, 1.0], n, 1, ctrl, w)?;
+            s.closed[0] = self.comes_round(&s, 0);
+            Some(s)
         }
+    }
+
+    /// Whether a spline ends where it begins along an axis: not just near
+    /// there, as one across a narrow strip does, but near for how far it
+    /// goes. Its points need not say so: those of NX go on past the end.
+    fn comes_round(&self, s: &Nurbs, axis: usize) -> bool {
+        let (n, lines) = if axis == 0 {
+            (s.nu, s.nv)
+        } else {
+            (s.nv, s.nu)
+        };
+        let far = |j: usize| {
+            (1..n)
+                .map(|i| s.ctrl[s.index(axis, i - 1, j)].distance(s.ctrl[s.index(axis, i, j)]))
+                .sum::<f64>()
+        };
+        let long = (0..lines).map(far).fold(0.0, f64::max);
+        let near = self.tol.min(long * 1e-2);
+        let (lo, hi) = s.domain(axis);
+        long > 0.0 && (0..lines).all(|j| s.line(axis, j, lo).distance(s.line(axis, j, hi)) < near)
     }
 
     fn surface(&mut self, v: &Value) -> Rc<Surface> {
         let Some(id) = v.id() else {
-            return Rc::new(Surface::Unknown);
+            return Rc::new(Surface::Unknown(String::new()));
         };
         if let Some(s) = self.surfaces.get(&id) {
             return s.clone();
@@ -1942,22 +2285,37 @@ impl<'m> Reader<'m> {
 
     fn make_surface(&mut self, id: u32, depth: u32) -> Surface {
         let m = self.m;
+        let none = Surface::Unknown(String::new());
         let Some(e) = m.get(id) else {
-            return Surface::Unknown;
+            return none;
         };
         if depth > 6 {
-            return Surface::Unknown;
+            return none;
         }
+        // One made from a curve that is not known is not known either.
+        let made_of = |curve: &Curve| match curve {
+            Curve::Unknown(kind) => Some(Surface::Unknown(format!("{} of {kind}", e.kind()))),
+            _ => None,
+        };
         if let Some(s) = self.spline(e, true) {
             let (ulo, uhi) = s.domain(0);
             let (vlo, vhi) = s.domain(1);
-            let n = 24;
-            let mut grid = Vec::with_capacity((n + 1) * (n + 1));
-            for i in 0..=n {
-                for j in 0..=n {
+            // As fine as the surface is: one wound up like a thread has turns
+            // that lie closer together than a fixed number of points would.
+            let [mut nu, mut nv] = [0, 1].map(|a| (s.pieces(a) * 3).clamp(24, 1200));
+            while (nu + 1) * (nv + 1) > 40_000 {
+                if nu > nv {
+                    nu = (nu * 3 / 4).max(24);
+                } else {
+                    nv = (nv * 3 / 4).max(24);
+                }
+            }
+            let mut grid = Vec::with_capacity((nu + 1) * (nv + 1));
+            for i in 0..=nu {
+                for j in 0..=nv {
                     let q = DVec2::new(
-                        ulo + (uhi - ulo) * i as f64 / n as f64,
-                        vlo + (vhi - vlo) * j as f64 / n as f64,
+                        ulo + (uhi - ulo) * i as f64 / nu as f64,
+                        vlo + (vhi - vlo) * j as f64 / nv as f64,
                     );
                     grid.push((q, s.eval(q.x, q.y)));
                 }
@@ -1982,43 +2340,61 @@ impl<'m> Reader<'m> {
             }
             "SURFACE_OF_REVOLUTION" => {
                 let curve = self.curve(arg(a, 1));
+                if let Some(unknown) = made_of(&curve) {
+                    return unknown;
+                }
                 let ax = m.frame(arg(a, 2));
                 let (o, axis) = (ax.o, ax.z);
                 // The side of the axis the profile lies on.
-                let samples: Vec<f64> = match curve.domain() {
-                    Some((lo, hi)) => (0..=8).map(|i| lo + (hi - lo) * i as f64 / 8.0).collect(),
+                let samples: Vec<DVec3> = match curve.domain() {
+                    Some((lo, hi)) => (0..=32)
+                        .map(|i| lo + (hi - lo) * f64::from(i) / 32.0)
+                        .collect(),
                     None => vec![0.0, 1.0, -1.0],
-                };
-                let e = samples
+                }
+                .into_iter()
+                .map(|t| {
+                    let d = curve.eval(t) - o;
+                    d - axis * d.dot(axis)
+                })
+                .collect();
+                let far = samples
                     .iter()
-                    .map(|t| {
-                        let d = curve.eval(*t) - o;
-                        d - axis * d.dot(axis)
-                    })
                     .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
-                    .and_then(DVec3::try_normalize)
+                    .copied()
+                    .unwrap_or_default();
+                let e = far
+                    .try_normalize()
                     .unwrap_or_else(|| Frame::new(o, axis, None).x);
+                // It need not lie in a plane with the axis.
+                let across = axis.cross(e);
+                let flat = samples
+                    .iter()
+                    .all(|d| d.dot(across).abs() <= 1e-6 * far.length());
+                let e = flat.then_some(e);
                 Surface::Revolution { curve, o, axis, e }
             }
             "SURFACE_OF_LINEAR_EXTRUSION" => match m.vector(arg(a, 2)) {
-                Some(dir) if dir.length_squared() > 0.0 => Surface::Extrusion {
-                    curve: self.curve(arg(a, 1)),
-                    dir,
-                },
-                _ => Surface::Unknown,
+                Some(dir) if dir.length_squared() > 0.0 => {
+                    let curve = self.curve(arg(a, 1));
+                    if let Some(unknown) = made_of(&curve) {
+                        return unknown;
+                    }
+                    let seen = curve.seen_along(dir);
+                    Surface::Extrusion { curve, dir, seen }
+                }
+                _ => none,
             },
-            "OFFSET_SURFACE" => match arg(a, 1).id() {
-                Some(b) => Surface::Offset(Rc::new(self.make_surface(b, depth + 1)), num(a, 2)),
-                None => Surface::Unknown,
+            "OFFSET_SURFACE" => match arg(a, 1).id().map(|b| self.make_surface(b, depth + 1)) {
+                Some(Surface::Unknown(kind)) => Surface::Unknown(kind),
+                Some(base) => Surface::Offset(Rc::new(base), num(a, 2)),
+                None => none,
             },
             "RECTANGULAR_TRIMMED_SURFACE" | "CURVE_BOUNDED_SURFACE" => match arg(a, 1).id() {
                 Some(b) => self.make_surface(b, depth + 1),
-                None => Surface::Unknown,
+                None => none,
             },
-            other => {
-                self.unknown_surfaces.insert(other.to_string());
-                Surface::Unknown
-            }
+            other => Surface::Unknown(other.to_string()),
         }
     }
 
@@ -2084,56 +2460,33 @@ impl<'m> Reader<'m> {
         let p2 = m.vertex(arg(a, 2))?;
         let same = flag(a, 4);
         let curve = self.curve(arg(a, 3));
-        let closed = p1.distance(p2) <= self.tol * 1e-2;
+        let (t1, t2) = curve.between([p1, p2], same);
         let mut pts = match &*curve {
-            Curve::Conic { f, a: ra, b: rb } => {
-                let param = |p: DVec3| {
-                    let l = f.local(p);
-                    (l.y / rb).atan2(l.x / ra)
-                };
-                let t1 = param(p1);
-                let mut t2 = param(p2);
-                if closed {
-                    t2 = if same { t1 + TAU } else { t1 - TAU };
-                } else if same {
-                    while t2 <= t1 {
-                        t2 += TAU;
-                    }
-                } else {
-                    while t2 >= t1 {
-                        t2 -= TAU;
-                    }
-                }
-                let n = self
-                    .segments(ra.max(*rb), t2 - t1)
-                    .max(if closed { 8 } else { 1 });
+            Curve::Conic {
+                kind: Conic::Ellipse,
+                x,
+                y,
+                ..
+            } => {
+                let n = self.segments(x.length().max(y.length()), t2 - t1);
                 (0..=n)
                     .map(|i| curve.eval(t1 + (t2 - t1) * i as f64 / n as f64))
                     .collect()
             }
-            Curve::Spline(s) => {
-                let (lo, hi) = s.domain(0);
-                let range = hi - lo;
-                let t1 = curve.closest(p1, None);
-                let mut t2 = curve.closest(p2, None);
-                if closed {
-                    t2 = if same { t1 + range } else { t1 - range };
-                } else if s.closed[0] {
-                    if same && t2 < t1 {
-                        t2 += range;
-                    } else if !same && t2 > t1 {
-                        t2 -= range;
+            Curve::Conic { .. } | Curve::Spline(_) => {
+                let n0 = match &*curve {
+                    Curve::Spline(s) => {
+                        let (lo, hi) = s.domain(0);
+                        let share = ((t2 - t1).abs() / (hi - lo)).clamp(0.0, 1.0);
+                        (s.nu as f64 * 2.0 * share).ceil() as usize
                     }
-                }
-                let share = ((t2 - t1).abs() / range).clamp(0.0, 1.0);
-                let n0 = ((s.nu as f64 * 2.0 * share).ceil() as usize).max(2);
+                    _ => 2,
+                };
                 let mut out = Vec::new();
-                self.adapt(&|t| curve.eval(t), t1, t2, n0, &mut out);
+                self.adapt(&|t| curve.eval(t), t1, t2, n0.max(2), &mut out);
                 out.into_iter().map(|x| x.1).collect()
             }
             Curve::Polyline(_) => {
-                let t1 = curve.closest(p1, None);
-                let t2 = curve.closest(p2, None);
                 let mut out = vec![curve.eval(t1)];
                 let (lo, hi) = (t1.min(t2), t1.max(t2));
                 let mut inner: Vec<f64> = (lo.floor() as i64 + 1..=hi.ceil() as i64 - 1)
@@ -2146,6 +2499,10 @@ impl<'m> Reader<'m> {
                 out.extend(inner.iter().map(|t| curve.eval(*t)));
                 out.push(curve.eval(t2));
                 out
+            }
+            Curve::Unknown(kind) if !kind.is_empty() => {
+                self.mesh.lost.curves.insert(kind.clone());
+                vec![p1, p2]
             }
             _ => vec![p1, p2],
         };
@@ -2250,88 +2607,98 @@ impl<'m> Reader<'m> {
         out
     }
 
-    /// Notes, for each edge, the surfaces of the faces it bounds that
-    /// [`Reader::densify`] must look at.
-    fn gather(&mut self, v: &Value, depth: u32) {
+    /// Grows the part's box by a face, and notes, for each edge it has, its
+    /// surface, if that is one [`Reader::densify`] must look at.
+    fn gather(&mut self, face: u32) {
         let m = self.m;
-        let (Some(e), true) = (m.at(v), depth < 12) else {
+        let Some(e) = m.get(face) else {
             return;
         };
         let a = e.args();
-        match e.kind() {
-            "MANIFOLD_SOLID_BREP" | "FACETED_BREP" => self.gather(arg(a, 1), depth + 1),
-            "BREP_WITH_VOIDS" => {
-                self.gather(arg(a, 1), depth + 1);
-                for x in arg(a, 2).list() {
-                    self.gather(x, depth + 1);
-                }
-            }
-            "SHELL_BASED_SURFACE_MODEL"
-            | "FACE_BASED_SURFACE_MODEL"
-            | "CLOSED_SHELL"
-            | "OPEN_SHELL"
-            | "CONNECTED_FACE_SET" => {
-                for x in arg(a, 1).list() {
-                    self.gather(x, depth + 1);
-                }
-            }
-            "ORIENTED_CLOSED_SHELL" | "ORIENTED_OPEN_SHELL" | "ORIENTED_FACE" => {
-                self.gather(arg(a, 2), depth + 1)
-            }
-            "ADVANCED_FACE" | "FACE_SURFACE" | "FACE" => {
-                let s = (e.kind() != "FACE").then(|| self.surface(arg(a, 2)));
-                let bent = s.as_deref().is_some_and(|s| {
-                    matches!(
-                        s,
-                        Surface::Spline(..)
-                            | Surface::Revolution { .. }
-                            | Surface::Extrusion { .. }
-                            | Surface::Offset(..)
-                    )
-                });
-                for b in arg(a, 1).list() {
-                    let Some(bound) = m
-                        .part(b, "FACE_OUTER_BOUND")
-                        .or_else(|| m.part(b, "FACE_BOUND"))
-                    else {
-                        continue;
-                    };
-                    if let Some(poly) = m.part(arg(bound, 1), "POLY_LOOP") {
-                        for p in arg(poly, 1).list() {
-                            if let Some(p) = m.point(p) {
-                                self.mesh.grow(p);
-                            }
-                        }
-                        continue;
+        let s = (e.kind() != "FACE").then(|| self.surface(arg(a, 2)));
+        let mut bounded = false;
+        let bent = s.as_deref().is_some_and(|s| {
+            matches!(
+                s,
+                Surface::Spline(..)
+                    | Surface::Revolution { .. }
+                    | Surface::Extrusion { .. }
+                    | Surface::Offset(..)
+            )
+        });
+        for b in arg(a, 1).list() {
+            let Some(bound) = m
+                .part(b, "FACE_OUTER_BOUND")
+                .or_else(|| m.part(b, "FACE_BOUND"))
+            else {
+                continue;
+            };
+            if let Some(poly) = m.part(arg(bound, 1), "POLY_LOOP") {
+                bounded = true;
+                for p in arg(poly, 1).list() {
+                    if let Some(p) = m.point(p) {
+                        self.mesh.grow(p);
                     }
-                    let Some(edges) = m.part(arg(bound, 1), "EDGE_LOOP") else {
-                        continue;
-                    };
-                    for oe in arg(edges, 1).list() {
-                        let Some(edge) = m.part(oe, "ORIENTED_EDGE").and_then(|o| arg(o, 3).id())
-                        else {
-                            continue;
-                        };
-                        if let Some(ec) = m.get(edge).and_then(|e| e.part("EDGE_CURVE")) {
-                            for v in [arg(ec, 1), arg(ec, 2)] {
-                                if let Some(p) = m.vertex(v) {
-                                    self.mesh.grow(p);
-                                }
-                            }
-                        }
-                        if let (true, Some(s)) = (bent, &s) {
-                            let list = self.mesh.edge_surfaces.entry(edge).or_default();
-                            if !list.iter().any(|x| Rc::ptr_eq(x, s)) {
-                                list.push(s.clone());
-                            }
-                        }
+                }
+                continue;
+            }
+            let Some(edges) = m.part(arg(bound, 1), "EDGE_LOOP") else {
+                continue;
+            };
+            bounded = true;
+            for oe in arg(edges, 1).list() {
+                let Some(edge) = m.part(oe, "ORIENTED_EDGE").and_then(|o| arg(o, 3).id()) else {
+                    continue;
+                };
+                if let Some(ec) = m.get(edge).and_then(|e| e.part("EDGE_CURVE")) {
+                    self.reach(ec);
+                }
+                if let (true, Some(s)) = (bent, &s) {
+                    let list = self.mesh.edge_surfaces.entry(edge).or_default();
+                    if !list.iter().any(|x| Rc::ptr_eq(x, s)) {
+                        list.push(s.clone());
                     }
                 }
             }
+        }
+        // All of a ball or a ring, which no edge gives the size of.
+        let whole = match s.as_deref() {
+            Some(Surface::Sphere(f, r)) => Some((f.o, *r)),
+            Some(Surface::Torus(f, big, small)) => Some((f.o, big + small)),
+            _ => None,
+        };
+        if let (false, Some((middle, r))) = (bounded, whole) {
+            self.mesh.grow(middle - DVec3::splat(r));
+            self.mesh.grow(middle + DVec3::splat(r));
+        }
+    }
+
+    /// Grows the part's box by an edge: by its ends, and by what is between
+    /// them where that is round. A circle has the one vertex, and a part whose
+    /// edges all are circles would be no larger than its axis.
+    fn reach(&mut self, edge: &[Value]) {
+        let m = self.m;
+        let (Some(p1), Some(p2)) = (m.vertex(arg(edge, 1)), m.vertex(arg(edge, 2))) else {
+            return;
+        };
+        self.mesh.grow(p1);
+        self.mesh.grow(p2);
+        let curve = self.curve(arg(edge, 3));
+        match &*curve {
+            Curve::Conic { .. } => {
+                let (t1, t2) = curve.between([p1, p2], flag(edge, 4));
+                for i in 1..8 {
+                    self.mesh
+                        .grow(curve.eval(t1 + (t2 - t1) * f64::from(i) / 8.0));
+                }
+            }
+            Curve::Spline(s) if p1 == p2 => s.ctrl.iter().for_each(|p| self.mesh.grow(*p)),
             _ => {}
         }
     }
 
+    /// A bound's points. `None` where the file has not all of what they are
+    /// made of.
     fn loop_points(&mut self, v: &Value, orient: bool) -> Option<Loop> {
         let m = self.m;
         let e = m.at(v)?;
@@ -2364,68 +2731,22 @@ impl<'m> Reader<'m> {
                     pts.pop();
                 }
             }
+            // A point, which bounds nothing.
+            "VERTEX_LOOP" => {}
             _ => return None,
         }
-        (pts.len() >= 3).then_some(Loop { ids, pts, orient })
+        Some(Loop { ids, pts, orient })
     }
 
     // -- faces -----------------------------------------------------------------
 
-    fn solid(&mut self, v: &Value, flip: bool, colour: Option<[f64; 3]>, depth: u32) {
+    /// Cuts one of the part's faces, which is `within` other things, into
+    /// triangles. The colour of the innermost that has one is its.
+    fn face(&mut self, id: u32, flip: bool, within: &[u32]) {
         let m = self.m;
-        let (Some(id), true) = (v.id(), depth < 10) else {
-            return;
-        };
         let Some(e) = m.get(id) else {
             return;
         };
-        let colour = self.colours.get(&id).copied().or(colour);
-        let a = e.args();
-        match e.kind() {
-            "MANIFOLD_SOLID_BREP" | "FACETED_BREP" => {
-                self.solid(arg(a, 1), flip, colour, depth + 1)
-            }
-            "BREP_WITH_VOIDS" => {
-                self.solid(arg(a, 1), flip, colour, depth + 1);
-                for s in arg(a, 2).list() {
-                    self.solid(s, flip, colour, depth + 1);
-                }
-            }
-            "SHELL_BASED_SURFACE_MODEL" | "FACE_BASED_SURFACE_MODEL" => {
-                for s in arg(a, 1).list() {
-                    self.solid(s, flip, colour, depth + 1);
-                }
-            }
-            "CLOSED_SHELL" | "OPEN_SHELL" | "CONNECTED_FACE_SET" => {
-                for f in arg(a, 1).list() {
-                    self.face(f, flip, colour, 0);
-                }
-            }
-            "ORIENTED_CLOSED_SHELL" | "ORIENTED_OPEN_SHELL" => {
-                self.solid(arg(a, 2), flip ^ !flag(a, 3), colour, depth + 1)
-            }
-            "ADVANCED_FACE" | "FACE_SURFACE" | "FACE" | "ORIENTED_FACE" => {
-                self.face(v, flip, colour, 0)
-            }
-            _ => {}
-        }
-    }
-
-    fn face(&mut self, v: &Value, flip: bool, colour: Option<[f64; 3]>, depth: u32) {
-        let m = self.m;
-        let Some(id) = v.id() else {
-            return;
-        };
-        let Some(e) = m.get(id) else {
-            return;
-        };
-        let a = e.args();
-        if e.kind() == "ORIENTED_FACE" {
-            if depth < 4 {
-                self.face(arg(a, 2), flip ^ !flag(a, 3), colour, depth + 1);
-            }
-            return;
-        }
         self.faces_done += 1;
         if self.faces_done.is_multiple_of(64) {
             self.progress.advance(self.faces_done);
@@ -2433,58 +2754,96 @@ impl<'m> Reader<'m> {
         if self.progress.cancelled() {
             return;
         }
-        let colour = self.colours.get(&id).copied().or(colour);
-        let (bounds, surface, same) = match e.kind() {
-            "ADVANCED_FACE" | "FACE_SURFACE" => (arg(a, 1).list(), Some(arg(a, 2)), flag(a, 3)),
-            "FACE" => (arg(a, 1).list(), None, true),
-            _ => return,
+        self.mesh.cut.push(0);
+        let colour = within.iter().rev().find_map(|id| self.colours.get(id));
+        let colour = colour.copied();
+        let a = e.args();
+        let bounds = arg(a, 1).list();
+        let (surface, same) = match e.kind() {
+            "FACE" => (None, true),
+            _ => (Some(arg(a, 2)), flag(a, 3)),
         };
         let mut loops: Vec<Loop> = Vec::new();
+        // Whether all it is bounded by is a point, if anything.
+        let mut whole = true;
         for b in bounds {
-            let Some(be) = m.at(b) else { continue };
-            let Some(ba) = be.part("FACE_OUTER_BOUND").or(be.part("FACE_BOUND")) else {
+            let bound = m.at(b).and_then(|e| {
+                let args = e.part("FACE_OUTER_BOUND").or(e.part("FACE_BOUND"))?;
+                Some((e.is("FACE_OUTER_BOUND"), args))
+            });
+            let Some((outer, ba)) = bound else {
+                self.mesh.lost.faces += 1;
+                whole = false;
                 continue;
             };
-            let outer = be.is("FACE_OUTER_BOUND");
-            if let Some(l) = self.loop_points(arg(ba, 1), flag(ba, 2)) {
-                if outer {
-                    loops.insert(0, l);
-                } else {
-                    loops.push(l);
-                }
+            whole &= m.part(arg(ba, 1), "VERTEX_LOOP").is_some();
+            match self.loop_points(arg(ba, 1), flag(ba, 2)) {
+                Some(l) if l.pts.len() < 3 => {}
+                Some(l) if outer => loops.insert(0, l),
+                Some(l) => loops.push(l),
+                None => self.mesh.lost.faces += 1,
             }
         }
         if loops.is_empty() {
+            // It is all of its surface.
+            if let (Some(s), true) = (surface, whole) {
+                let s = self.surface(s);
+                let mat = self.material(colour);
+                self.cut_out(&s, &[], same, flip, mat);
+            }
             return;
         }
+        // The outside of a flat face is its largest loop. A file need not say
+        // which that is: NX and CATIA call each of them no more than a bound.
+        let outer = (0..loops.len())
+            .rev()
+            .max_by(|a, b| {
+                let size = |i: usize| newell(&loops[i].pts).length_squared();
+                size(*a).total_cmp(&size(*b))
+            })
+            .unwrap_or(0);
         let mat = self.material(colour);
         let surface = surface.map(|s| self.surface(s));
         let done = match surface.as_deref() {
             Some(Surface::Plane(f)) => {
                 let sign = if same != flip { 1.0 } else { -1.0 };
-                self.planar(*f, sign, &loops, mat);
+                self.planar(*f, sign, &loops, outer, mat);
                 true
             }
-            Some(Surface::Unknown) | None => false,
-            Some(s) => self.curved(s, &loops, same, flip, mat).is_ok(),
+            None => false,
+            Some(s) => self.cut_out(s, &loops, same, flip, mat),
         };
         if !done {
-            if surface.is_some() && !matches!(surface.as_deref(), Some(Surface::Unknown)) {
-                self.rough += 1;
-            }
             // Flat over the edges, facing the way the outer loop runs.
-            let outer = &loops[0];
-            let mut n = newell(&outer.pts);
-            if !outer.orient {
+            let round = &loops[outer];
+            let mut n = newell(&round.pts);
+            if !round.orient {
                 n = -n;
             }
             if flip {
                 n = -n;
             }
             if let Some(n) = n.try_normalize() {
-                self.planar(Frame::new(outer.pts[0], n, None), 1.0, &loops, mat);
+                let plane = Frame::new(round.pts[0], n, None);
+                self.planar(plane, 1.0, &loops, outer, mat);
             }
         }
+    }
+
+    /// Cuts a face out of its surface, which is not a plane, or notes that it
+    /// could not be.
+    fn cut_out(&mut self, s: &Surface, loops: &[Loop], same: bool, flip: bool, mat: i32) -> bool {
+        if let Surface::Unknown(kind) = s {
+            if kind.is_empty() {
+                self.mesh.lost.faces += 1;
+            } else {
+                self.mesh.lost.surfaces.insert(kind.clone());
+            }
+            return false;
+        }
+        let cut = self.curved(s, loops, same, flip, mat).is_ok();
+        self.mesh.lost.faces += usize::from(!cut);
+        cut
     }
 
     fn push_tri(&mut self, ids: [u32; 3], normals: [DVec3; 3], mat: i32) {
@@ -2494,11 +2853,16 @@ impl<'m> Reader<'m> {
         self.mesh.tris.push(ids);
         self.mesh.normals.push(normals);
         self.mesh.mats.push(mat);
+        if let Some(cut) = self.mesh.cut.last_mut() {
+            *cut += 1;
+        }
     }
 
-    /// A flat face: its loops in the plane, triangulated. `sign` turns the
-    /// plane's normal to the face's.
-    fn planar(&mut self, f: Frame, sign: f64, loops: &[Loop], mat: i32) {
+    /// A flat face: its loops in the plane, triangulated, `outer` the one
+    /// round the others. `sign` turns the plane's normal to the face's.
+    fn planar(&mut self, f: Frame, sign: f64, loops: &[Loop], outer: usize, mat: i32) {
+        let mut loops: Vec<&Loop> = loops.iter().collect();
+        loops.swap(0, outer);
         let rings: Vec<Vec<DVec2>> = loops
             .iter()
             .map(|l| {
@@ -2522,409 +2886,6 @@ impl<'m> Reader<'m> {
         }
     }
 
-    /// A loop's points on the surface's parameters, unwrapped where the
-    /// surface closes on itself.
-    fn ring(&self, s: &Surface, l: &Loop) -> Result<Ring, ()> {
-        let n = l.pts.len();
-        let periods = s.periods();
-        let mut uv = Vec::with_capacity(n);
-        let mut hint = None;
-        for p in &l.pts {
-            let q = s.invert(*p, hint);
-            if !q.is_finite() {
-                return Err(());
-            }
-            uv.push(q);
-            hint = Some(q);
-        }
-        let singular: Vec<Option<usize>> = l
-            .pts
-            .iter()
-            .zip(&uv)
-            .map(|(p, q)| s.singular(*p, *q, self.tol * 0.01))
-            .collect();
-        let Some(start) = singular.iter().position(|s| s.is_none()) else {
-            return Err(());
-        };
-        let mut ids = l.ids.clone();
-        let mut pts = l.pts.clone();
-        let mut singular = singular;
-        uv.rotate_left(start);
-        ids.rotate_left(start);
-        pts.rotate_left(start);
-        singular.rotate_left(start);
-
-        let mut wind = [0i64; 2];
-        for (a, period) in periods.iter().enumerate() {
-            let Some(p) = *period else { continue };
-            let mut prev = uv[0][a];
-            for i in 1..n {
-                if singular[i] == Some(a) {
-                    continue;
-                }
-                let x = uv[i][a] - p * ((uv[i][a] - prev) / p).round();
-                uv[i][a] = x;
-                prev = x;
-            }
-            let d = uv[0][a] - prev;
-            let wrapped = d - p * (d / p).round();
-            wind[a] = ((prev + wrapped - uv[0][a]) / p).round() as i64;
-        }
-
-        // A loop that passes through the axis can come back on the other side
-        // of the seam: a cone's side from its rim up the seam to the apex and
-        // down again. Its angle is free at the axis, so that is where it goes
-        // round — not at the seam, where it would fold the face over itself.
-        for (k, period) in periods.iter().enumerate() {
-            let (Some(p), true) = (*period, wind[k] != 0) else {
-                continue;
-            };
-            if let Some(first) = singular.iter().position(|s| *s == Some(k)) {
-                for i in first + 1..n {
-                    if singular[i] != Some(k) {
-                        uv[i][k] -= wind[k] as f64 * p;
-                    }
-                }
-                wind[k] = 0;
-            }
-        }
-
-        // A loop that is only the seam, from pole to pole and back — a whole
-        // sphere — has no width: the way back is the seam's other side.
-        for (k, period) in periods.iter().enumerate() {
-            let Some(p) = *period else { continue };
-            let poles: Vec<usize> = (0..n).filter(|i| singular[*i] == Some(k)).collect();
-            if poles.len() < 2 || wind[k] != 0 {
-                continue;
-            }
-            let (lo, hi) = (0..n)
-                .filter(|i| singular[*i] != Some(k))
-                .fold((f64::MAX, f64::MIN), |(lo, hi), i| {
-                    (lo.min(uv[i][k]), hi.max(uv[i][k]))
-                });
-            if hi - lo < p * 1e-6 {
-                for q in &mut uv[poles[0] + 1..poles[1]] {
-                    q[k] += p;
-                }
-            }
-        }
-
-        // A point on the axis is where the loop crosses it: its angle is that
-        // of the way in and of the way out, so it is two points there.
-        let mut out = Ring {
-            uv: Vec::with_capacity(n + 4),
-            ids: Vec::with_capacity(n + 4),
-            pts: Vec::with_capacity(n + 4),
-            wind,
-            orient: l.orient,
-        };
-        for i in 0..n {
-            if let Some(k) = singular[i] {
-                let before = out.uv.last().map(|q| q[k]).unwrap_or(uv[0][k]);
-                let after = (i + 1..n)
-                    .find(|j| singular[*j] != Some(k))
-                    .map(|j| uv[j][k])
-                    .unwrap_or(uv[0][k] + wind[k] as f64 * periods[k].unwrap_or(0.0));
-                for x in [before, after] {
-                    let mut q = uv[i];
-                    q[k] = x;
-                    out.uv.push(q);
-                    out.ids.push(Some(ids[i]));
-                    out.pts.push(Some(pts[i]));
-                }
-            } else {
-                out.uv.push(uv[i]);
-                out.ids.push(Some(ids[i]));
-                out.pts.push(Some(pts[i]));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Points along a cut across the surface from `a` to `b`, not including
-    /// either: each a vertex both sides of the cut share.
-    fn cut(&mut self, s: &Surface, a: DVec2, b: DVec2) -> Vec<(DVec2, u32)> {
-        let mut pts = Vec::new();
-        self.adapt(&|t| s.eval(a.lerp(b, t)), 0.0, 1.0, 4, &mut pts);
-        let n = pts.len();
-        pts[1..n.saturating_sub(1)]
-            .iter()
-            .map(|(t, p)| (a.lerp(b, *t), self.mesh.vertex(*p)))
-            .collect()
-    }
-
-    fn curved(
-        &mut self,
-        s: &Surface,
-        loops: &[Loop],
-        same: bool,
-        flip: bool,
-        mat: i32,
-    ) -> Result<(), ()> {
-        let periods = s.periods();
-        let mut rings: Vec<Ring> = Vec::with_capacity(loops.len());
-        for l in loops {
-            rings.push(self.ring(s, l)?);
-        }
-        let axis = (0..2).find(|a| rings.iter().any(|r| r.wind[*a] != 0));
-        let mut polys: Vec<Ring> = Vec::new();
-        match axis {
-            None => {
-                // The outside is the largest.
-                let outer = (0..rings.len())
-                    .max_by(|a, b| {
-                        area(&rings[*a].uv)
-                            .abs()
-                            .total_cmp(&area(&rings[*b].uv).abs())
-                    })
-                    .unwrap_or(0);
-                polys.push(rings.remove(outer));
-            }
-            Some(a) => {
-                if rings.iter().any(|r| r.wind[1 - a] != 0) {
-                    return Err(());
-                }
-                let winding: Vec<usize> = (0..rings.len())
-                    .filter(|i| rings[*i].wind[a] != 0)
-                    .collect();
-                let p = periods[a].ok_or(())?;
-                match winding.len() {
-                    1 => {
-                        let r = rings.remove(winding[0]);
-                        polys.push(self.close_at_pole(s, r, a, p, same)?);
-                    }
-                    2 => {
-                        let r2 = rings.remove(winding[1]);
-                        let r1 = rings.remove(winding[0]);
-                        polys.push(self.band(s, r1, r2, a, p));
-                    }
-                    _ => return Err(()),
-                }
-            }
-        }
-        // Holes: into the outside's range of each period.
-        for mut r in rings {
-            for (a, period) in periods.iter().enumerate() {
-                let Some(p) = *period else { continue };
-                let (lo, hi) = polys[0]
-                    .uv
-                    .iter()
-                    .fold((f64::MAX, f64::MIN), |(lo, hi), q| {
-                        (lo.min(q[a]), hi.max(q[a]))
-                    });
-                let mid = r.uv.iter().map(|q| q[a]).sum::<f64>() / r.uv.len() as f64;
-                let k = ((lo + hi) * 0.5 - mid) / p;
-                let shift = k.round() * p;
-                for q in &mut r.uv {
-                    q[a] += shift;
-                }
-            }
-            polys.push(r);
-        }
-
-        // Parameters as lengths, so the triangulation sees the shape's shape.
-        let scale = self.metric(s, &polys[0].uv);
-        let xy: Vec<Vec<DVec2>> = polys
-            .iter()
-            .map(|r| r.uv.iter().map(|q| *q * scale).collect())
-            .collect();
-        let tris = triangulate(&xy);
-
-        let mut uv: Vec<DVec2> = Vec::new();
-        let mut ids: Vec<Option<u32>> = Vec::new();
-        let mut pos: Vec<DVec3> = Vec::new();
-        let mut fixed = HashSet::new();
-        for r in &polys {
-            let base = uv.len();
-            let n = r.uv.len();
-            for i in 0..n {
-                uv.push(r.uv[i]);
-                ids.push(r.ids[i]);
-                pos.push(r.pts[i].unwrap_or_else(|| s.eval(r.uv[i])));
-                fixed.insert(edge_key(base + i, base + (i + 1) % n));
-            }
-        }
-        let on = uv.iter().map(|q| s.eval(*q)).collect();
-        let mut refine = Refiner {
-            s,
-            uv,
-            pos,
-            on,
-            tris,
-            edges: HashMap::new(),
-            fixed,
-            tol: self.tol * 2.0,
-            scale,
-        };
-        refine.run(20_000);
-        let sense = same != flip;
-        let sign = if sense { 1.0 } else { -1.0 };
-        let mut made: Vec<Option<u32>> = ids;
-        made.resize(refine.uv.len(), None);
-        for t in refine.tris.clone() {
-            let mut c = [0u32; 3];
-            for k in 0..3 {
-                let i = t[k];
-                c[k] = match made[i] {
-                    Some(id) => id,
-                    None => {
-                        let id = self.mesh.vertex(refine.pos[i]);
-                        made[i] = Some(id);
-                        id
-                    }
-                };
-            }
-            let mut n = t.map(|i| s.normal(refine.uv[i]) * sign);
-            if !sense {
-                c.swap(1, 2);
-                n.swap(1, 2);
-            }
-            self.push_tri(c, n, mat);
-        }
-        Ok(())
-    }
-
-    /// Lengths per unit of each parameter, about the ring.
-    fn metric(&self, s: &Surface, ring: &[DVec2]) -> DVec2 {
-        let span = s.spans();
-        let h = span * 1e-4;
-        let step = (ring.len() / 16).max(1);
-        let mut sum = DVec2::ZERO;
-        let mut count = 0.0f64;
-        for q in ring.iter().step_by(step) {
-            let du = s
-                .eval(*q + DVec2::new(h.x, 0.0))
-                .distance(s.eval(*q - DVec2::new(h.x, 0.0)))
-                / (2.0 * h.x);
-            let dv = s
-                .eval(*q + DVec2::new(0.0, h.y))
-                .distance(s.eval(*q - DVec2::new(0.0, h.y)))
-                / (2.0 * h.y);
-            sum += DVec2::new(du, dv);
-            count += 1.0;
-        }
-        let m = sum / count.max(1.0);
-        DVec2::new(
-            if m.x.is_normal() { m.x } else { 1.0 },
-            if m.y.is_normal() { m.y } else { 1.0 },
-        )
-    }
-
-    /// One loop that goes once around the surface — a sphere's cap, a cone's
-    /// side — closed off at the pole on the face's side.
-    fn close_at_pole(
-        &mut self,
-        s: &Surface,
-        mut r: Ring,
-        a: usize,
-        p: f64,
-        same: bool,
-    ) -> Result<Ring, ()> {
-        let b = 1 - a;
-        let k = r.wind[a] as f64;
-        // The face lies to the left of its loop, seen from its normal.
-        let left = same == r.orient;
-        let high = if a == 0 {
-            (k > 0.0) == left
-        } else {
-            (k > 0.0) != left
-        };
-        let (lo, hi) = s.limits(b);
-        let target = if high { hi } else { lo }.ok_or(())?;
-        let first = r.uv[0];
-        let mut shifted = first;
-        shifted[a] += k * p;
-        let mut pole_a = shifted;
-        pole_a[b] = target;
-        let mut pole_b = first;
-        pole_b[b] = target;
-        let cut = self.cut(s, shifted, pole_a);
-        let pole = self.mesh.vertex(s.eval(pole_a));
-        let first_id = r.ids[0];
-        let first_pt = r.pts[0];
-        r.uv.push(shifted);
-        r.ids.push(first_id);
-        r.pts.push(first_pt);
-        for (q, id) in &cut {
-            r.uv.push(*q);
-            r.ids.push(Some(*id));
-            r.pts.push(None);
-        }
-        for q in [pole_a, pole_b] {
-            r.uv.push(q);
-            r.ids.push(Some(pole));
-            r.pts.push(None);
-        }
-        for (q, id) in cut.iter().rev() {
-            let mut q = *q;
-            q[a] -= k * p;
-            r.uv.push(q);
-            r.ids.push(Some(*id));
-            r.pts.push(None);
-        }
-        Ok(r)
-    }
-
-    /// Two loops that each go once around — a cylinder's side between two
-    /// circles — joined by a cut into one.
-    fn band(&mut self, s: &Surface, mut r1: Ring, mut r2: Ring, a: usize, p: f64) -> Ring {
-        let k1 = r1.wind[a];
-        if r2.wind[a] == k1 {
-            r2.uv.reverse();
-            r2.ids.reverse();
-            r2.pts.reverse();
-            r2.wind[a] = -k1;
-        }
-        let k2 = r2.wind[a] as f64;
-        let mut start = r1.uv[0];
-        start[a] += k1 as f64 * p;
-        let wrap = |d: f64| d - p * (d / p).round();
-        let j = (0..r2.uv.len())
-            .min_by(|x, y| {
-                wrap(r2.uv[*x][a] - start[a])
-                    .abs()
-                    .total_cmp(&wrap(r2.uv[*y][a] - start[a]).abs())
-            })
-            .unwrap_or(0);
-        let shift = ((start[a] - r2.uv[j][a]) / p).round() * p;
-        let n2 = r2.uv.len();
-        let mut seq: Vec<(DVec2, Option<u32>, Option<DVec3>)> = Vec::with_capacity(n2 + 1);
-        for k in 0..n2 {
-            let i = (j + k) % n2;
-            let mut q = r2.uv[i];
-            q[a] += shift + if i < j { k2 * p } else { 0.0 };
-            seq.push((q, r2.ids[i], r2.pts[i]));
-        }
-        let (mut end, end_id, end_pt) = seq[0];
-        end[a] += k2 * p;
-        seq.push((end, end_id, end_pt));
-        let cut = self.cut(s, start, seq[0].0);
-
-        let first = (r1.ids[0], r1.pts[0]);
-        r1.uv.push(start);
-        r1.ids.push(first.0);
-        r1.pts.push(first.1);
-        for (q, id) in &cut {
-            r1.uv.push(*q);
-            r1.ids.push(Some(*id));
-            r1.pts.push(None);
-        }
-        for (q, id, pt) in seq {
-            r1.uv.push(q);
-            r1.ids.push(id);
-            r1.pts.push(pt);
-        }
-        for (q, id) in cut.iter().rev() {
-            let mut q = *q;
-            q[a] -= k1 as f64 * p;
-            r1.uv.push(q);
-            r1.ids.push(Some(*id));
-            r1.pts.push(None);
-        }
-        r1.wind = [0, 0];
-        r1
-    }
-
     // -- the hierarchy -----------------------------------------------------------
 
     fn read_into(&mut self, scene: &mut ImportScene, file_name: &str) -> Result<(), StepError> {
@@ -2945,6 +2906,17 @@ impl<'m> Reader<'m> {
             }
             i
         }
+
+        // Each is measured in what its own context says: an assembly can have
+        // parts in inches among others in millimetres.
+        let (length, angle) = (self.length, self.angle);
+        let measures = |rep: u32| m.measures(m.get(rep).expect("listed"), length, angle);
+        // One of its placements, in the unit the scene is in.
+        let placement = |v: &Value, rep: u32| {
+            let mut frame = m.frame(v);
+            frame.o *= measures(rep).length / length;
+            frame.matrix()
+        };
 
         // Product definitions and their representations, for names and to
         // tell an assembly's parent from its child.
@@ -3015,8 +2987,7 @@ impl<'m> Reader<'m> {
                     };
                     // Takes the first item's frame, in rep 1, onto the
                     // second's, in rep 2.
-                    let mut tr =
-                        m.frame(arg(idt, 3)).matrix() * m.frame(arg(idt, 2)).matrix().inverse();
+                    let mut tr = placement(arg(idt, 3), r2) * placement(arg(idt, 2), r1).inverse();
                     let (mut child, mut par) = (r1, r2);
                     // The assembly's own record of which is which, when it
                     // says the other way.
@@ -3053,6 +3024,7 @@ impl<'m> Reader<'m> {
         }
         let groups = group_ids.len();
         let mut items: Vec<Vec<Value>> = vec![Vec::new(); groups];
+        let mut measured: Vec<Option<part::Measures>> = vec![None; groups];
         let mut name: Vec<Option<String>> = vec![None; groups];
         let mut children: Vec<Vec<(usize, DAffine3)>> = vec![Vec::new(); groups];
         let mut is_child = vec![false; groups];
@@ -3066,6 +3038,7 @@ impl<'m> Reader<'m> {
                 let Some(ie) = m.at(item) else { continue };
                 if GEOMETRY.contains(&ie.kind()) {
                     items[g].push(item.clone());
+                    measured[g].get_or_insert_with(|| measures(*r));
                     if name[g].is_none() {
                         let n = arg(ie.args(), 0).text();
                         if !n.is_empty() {
@@ -3076,10 +3049,13 @@ impl<'m> Reader<'m> {
                     let Some(map) = m.part(arg(mi, 1), "REPRESENTATION_MAP") else {
                         continue;
                     };
-                    let Some(child) = arg(map, 1).id().and_then(|c| index.get(&c)) else {
+                    let Some(mapped) = arg(map, 1).id() else {
                         continue;
                     };
-                    let t = m.frame(arg(mi, 2)).matrix() * m.frame(arg(map, 0)).matrix().inverse();
+                    let Some(child) = index.get(&mapped) else {
+                        continue;
+                    };
+                    let t = placement(arg(mi, 2), *r) * placement(arg(map, 0), mapped).inverse();
                     let c = group_of[*child];
                     if c != g {
                         children[g].push((c, t));
@@ -3099,6 +3075,25 @@ impl<'m> Reader<'m> {
             if c != p {
                 children[p].push((c, l.t));
                 is_child[c] = true;
+            }
+        }
+
+        // A solid can be named again beside the product it belongs to, to hang
+        // the volume its maker measured on (CATIA, Creo). That is no second
+        // part lying over the first.
+        let mut of_product = vec![false; groups];
+        for rep in pd_rep.values() {
+            if let Some(i) = index.get(rep) {
+                of_product[group_of[*i]] = true;
+            }
+        }
+        let placed: HashSet<u32> = (0..groups)
+            .filter(|g| of_product[*g])
+            .flat_map(|g| items[g].iter().filter_map(Value::id))
+            .collect();
+        for g in 0..groups {
+            if !of_product[g] && !is_child[g] {
+                items[g].retain(|item| !item.id().is_some_and(|id| placed.contains(&id)));
             }
         }
 
@@ -3160,8 +3155,10 @@ impl<'m> Reader<'m> {
             let mesh = match meshes[g] {
                 Some(made) => made,
                 None => {
-                    let made =
-                        self.build(&items[g], name[g].as_deref().unwrap_or(&fallback), scene);
+                    let name = name[g].as_deref().unwrap_or(&fallback);
+                    let made = measured[g]
+                        .as_ref()
+                        .and_then(|measures| self.build(&items[g], measures, name, scene));
                     meshes[g] = Some(made);
                     made
                 }
@@ -3170,6 +3167,10 @@ impl<'m> Reader<'m> {
             let mut n = ImportNode::new(name[g].clone().unwrap_or_else(|| fallback.clone()));
             n.parent = up;
             n.transform = import_transform(&t);
+            n.exactly = Some(DAffine3 {
+                translation: t.translation * length,
+                ..t
+            });
             n.data = match mesh {
                 Some(i) => ImportNodeData::Mesh(i),
                 None => ImportNodeData::Empty,
@@ -3198,7 +3199,12 @@ impl<'m> Reader<'m> {
                 .map(|id| Value::Ref(*id))
                 .collect();
             scene.nodes.clear();
-            if let Some(i) = self.build(&loose, file_name, scene) {
+            let measures = part::Measures {
+                length,
+                angle,
+                uncertainty: None,
+            };
+            if let Some(i) = self.build(&loose, &measures, file_name, scene) {
                 let mut n = ImportNode::new(file_name);
                 n.data = ImportNodeData::Mesh(i);
                 scene.nodes.push(n);
@@ -3208,6 +3214,16 @@ impl<'m> Reader<'m> {
             return Err(StepError::NoGeometry);
         }
         scene.materials = std::mem::take(&mut self.materials);
+        let parts: Vec<_> = std::mem::take(&mut self.parts)
+            .into_par_iter()
+            .map(|(mesh, text, faces)| (mesh, part::pack(&text), faces))
+            .collect();
+        for (mesh, file, faces) in parts {
+            scene.meshes[mesh].cad_source = file.map(|file| kreate_mesh::CadSolid {
+                file,
+                faces: faces.into(),
+            });
+        }
         Ok(())
     }
 
@@ -3225,12 +3241,82 @@ impl<'m> Reader<'m> {
             .map(|n| n.trim().to_string())
     }
 
-    /// One mesh from a part's solids, or `None` when they make no triangles.
-    fn build(&mut self, items: &[Value], name: &str, scene: &mut ImportScene) -> Option<usize> {
-        self.mesh = MeshBuilder::default();
-        for item in items {
-            self.gather(item, 0);
+    /// A part as the CAD kernel cuts it, from the part's own file: for one
+    /// that has what is not followed here, of which `own` was made instead.
+    /// It has the colour that most of that has.
+    ///
+    /// `None` where that is not all of the part: the kernel leaves out a face
+    /// it does not know, and says nothing. Nor where it is somewhere else: it
+    /// takes how far an offset curve is off for metres, whatever the unit of
+    /// the file, `length` metres.
+    fn by_kernel(
+        &self,
+        file: &str,
+        own: &MeshBuilder,
+        length: f64,
+        solid: bool,
+    ) -> Option<MeshBuilder> {
+        let near = (self.tol * length).max(1e-7);
+        let cut = kreate_occt::read_step_text(file)?.mesh(near, 0.2)?;
+        let mut much: HashMap<i32, f64> = HashMap::new();
+        for (t, mat) in own.tris.iter().zip(&own.mats) {
+            let [a, b, c] = t.map(|i| own.positions[i as usize]);
+            *much.entry(*mat).or_default() += (b - a).cross(c - a).length();
         }
+        let mat = much
+            .into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+            .map_or(-1, |x| x.0);
+
+        let mut mesh = MeshBuilder::default();
+        let (positions, triangles) = weld(&cut, length);
+        positions.iter().for_each(|p| mesh.grow(*p));
+        mesh.positions = positions;
+        // Smooth over each face, as the surface under it is, and sharp from
+        // one to the next.
+        let mut normals: HashMap<(u32, u32), DVec3> = HashMap::new();
+        for (t, face) in &triangles {
+            let at = t.map(|i| mesh.positions[i as usize]);
+            let n = (at[1] - at[0]).cross(at[2] - at[0]).normalize_or_zero();
+            for k in 0..3 {
+                let (to, from) = (at[(k + 1) % 3] - at[k], at[(k + 2) % 3] - at[k]);
+                *normals.entry((*face, t[k])).or_default() += n * to.angle_between(from);
+            }
+        }
+        for (t, face) in &triangles {
+            mesh.tris.push(*t);
+            mesh.mats.push(mat);
+            mesh.normals
+                .push(t.map(|i| normals[&(*face, i)].normalize_or(DVec3::Z)));
+        }
+
+        let (ours, theirs) = (own.lo?, mesh.lo?);
+        let size = ours.0.distance(ours.1);
+        let off = (ours.0 - theirs.0).abs().max((ours.1 - theirs.1).abs());
+        let whole = if solid {
+            mesh.border() <= size * 0.01
+        } else {
+            let cut: HashSet<u32> = triangles.iter().map(|(_, face)| *face).collect();
+            cut.len() >= own.cut.len()
+        };
+        (whole && off.max_element() <= size * 0.5).then_some(mesh)
+    }
+
+    /// One mesh from a part's solids, or `None` when they make no triangles.
+    fn build(
+        &mut self,
+        items: &[Value],
+        measures: &part::Measures,
+        name: &str,
+        scene: &mut ImportScene,
+    ) -> Option<usize> {
+        if items.is_empty() {
+            return None;
+        }
+        let m = self.m;
+        self.angle = measures.angle;
+        self.mesh = MeshBuilder::default();
+        m.each_face(items, &mut |id, _, _| self.gather(id));
         // The tolerance from the part's size: a screw and a building get the
         // same look.
         if let Some((lo, hi)) = self.mesh.lo {
@@ -3239,10 +3325,34 @@ impl<'m> Reader<'m> {
                 self.tol = diag * 4e-4;
             }
         }
-        for item in items {
-            self.solid(item, false, None, 0);
+        m.each_face(items, &mut |id, flip, within| self.face(id, flip, within));
+        let mut mesh = std::mem::take(&mut self.mesh);
+        mesh.drop_unused();
+        let lost = std::mem::take(&mut mesh.lost);
+        let followed = lost == Lost::default() && !mesh.tris.is_empty();
+        // A part of flat triangles is as well off without.
+        let triangles = if followed {
+            mesh.tris.len()
+        } else {
+            usize::MAX
+        };
+        let file = part::write(m, items, measures, triangles);
+        if !followed {
+            let solid = items.iter().all(|i| {
+                let kind = m.at(i).map(Entity::kind);
+                matches!(
+                    kind,
+                    Some(
+                        "MANIFOLD_SOLID_BREP" | "BREP_WITH_VOIDS" | "FACETED_BREP" | "CLOSED_SHELL"
+                    )
+                )
+            });
+            let better = file.as_deref();
+            match better.and_then(|f| self.by_kernel(f, &mesh, measures.length, solid)) {
+                Some(better) => mesh = better,
+                None => self.lost.add(lost),
+            }
         }
-        let mesh = std::mem::take(&mut self.mesh);
         if mesh.tris.is_empty() {
             return None;
         }
@@ -3256,9 +3366,11 @@ impl<'m> Reader<'m> {
                 }
             }
         }
+        let scale = measures.length / self.length;
+        let positions = mesh.positions.iter();
         scene.meshes.push(ImportMesh {
             name: name.to_string(),
-            positions: mesh.positions.iter().map(|p| p.as_vec3()).collect(),
+            positions: positions.map(|p| (*p * scale).as_vec3()).collect(),
             faces: mesh.tris.iter().map(|t| t.to_vec()).collect(),
             corner_uvs: None,
             corner_normals: Some(
@@ -3270,9 +3382,42 @@ impl<'m> Reader<'m> {
             corner_colors: None,
             face_materials: coloured.then_some(mats),
             smoothing_groups: None,
+            cad_source: None,
         });
-        Some(scene.meshes.len() - 1)
+        let made = scene.meshes.len() - 1;
+        self.parts.extend(file.map(|file| (made, file, mesh.cut)));
+        Some(made)
     }
+}
+
+/// The points of what the kernel cut, in units of so many metres, and its
+/// triangles by their points, each with the face it is on. The kernel cuts
+/// each face for itself, along the same points where two of them meet: here
+/// those are one.
+fn weld(cut: &kreate_occt::Mesh, metres: f64) -> (Vec<DVec3>, Vec<([u32; 3], u32)>) {
+    let mut place: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut positions: Vec<DVec3> = Vec::new();
+    let ids: Vec<u32> = cut
+        .positions
+        .iter()
+        .map(|p| {
+            let p = DVec3::from(*p) / metres;
+            // With nought added to it, nought is only one number.
+            let key = p.as_vec3().to_array().map(|c| (c + 0.0).to_bits());
+            *place.entry(key).or_insert_with(|| {
+                positions.push(p);
+                positions.len() as u32 - 1
+            })
+        })
+        .collect();
+    let triangles = cut
+        .triangles
+        .iter()
+        .zip(&cut.faces)
+        .map(|(t, face)| (t.map(|i| ids[i as usize]), *face))
+        .filter(|([a, b, c], _)| a != b && b != c && a != c)
+        .collect();
+    (positions, triangles)
 }
 
 /// A representation's items, for an entity that is one.
@@ -3355,13 +3500,10 @@ fn orient(a: DVec2, b: DVec2, c: DVec2) -> f64 {
 struct Refiner<'s> {
     s: &'s Surface,
     uv: Vec<DVec2>,
-    /// Where each point goes in the mesh: the boundary's own points, which
-    /// its neighbours share.
-    pos: Vec<DVec3>,
-    /// Where each point is on the surface. The two differ on the boundary by
-    /// however far the file's edges are from its surfaces, and the bending is
-    /// judged on this one, or a boundary point a little off the surface would
-    /// look like a bend that splitting never straightens.
+    /// Where each point is on the surface. The boundary's own points can be a
+    /// little off it, by however far the file's edges are from its surfaces;
+    /// the bending is judged on this, or one of those would look like a bend
+    /// that splitting never straightens.
     on: Vec<DVec3>,
     tris: Vec<[usize; 3]>,
     edges: HashMap<(usize, usize), Vec<usize>>,
@@ -3370,6 +3512,13 @@ struct Refiner<'s> {
     /// Lengths per unit of each parameter: where the shape of a triangle is
     /// judged.
     scale: DVec2,
+    /// See [`Surface::grain`].
+    grain: DVec2,
+    /// The shortest edge worth a split, on the parameters as `scale` has them.
+    least: f64,
+    /// How far the surface is from each boundary edge that is not within the
+    /// tolerance of it.
+    loose: HashMap<(usize, usize), f64>,
 }
 
 /// Positive when `d` is inside the circle through the anticlockwise `a b c`.
@@ -3379,7 +3528,42 @@ fn incircle(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> f64 {
     a.x * (b.y * lc - lb * c.y) - a.y * (b.x * lc - lb * c.x) + la * (b.x * c.y - b.y * c.x)
 }
 
-impl Refiner<'_> {
+impl<'s> Refiner<'s> {
+    fn new(
+        s: &'s Surface,
+        uv: Vec<DVec2>,
+        tris: Vec<[usize; 3]>,
+        fixed: HashSet<(usize, usize)>,
+        tol: f64,
+        scale: DVec2,
+    ) -> Self {
+        let (lo, hi) = uv.iter().fold((DVec2::MAX, DVec2::MIN), |(lo, hi), q| {
+            (lo.min(*q), hi.max(*q))
+        });
+        let on: Vec<DVec3> = uv.iter().map(|q| s.eval(*q)).collect();
+        let loose = fixed
+            .iter()
+            .map(|(a, b)| {
+                let middle = s.eval((uv[*a] + uv[*b]) * 0.5);
+                ((*a, *b), middle.distance((on[*a] + on[*b]) * 0.5))
+            })
+            .filter(|(_, off)| *off > tol)
+            .collect();
+        Self {
+            on,
+            loose,
+            grain: s.grain(),
+            least: ((hi - lo) * scale).length() * 1e-5,
+            s,
+            uv,
+            tris,
+            edges: HashMap::new(),
+            fixed,
+            tol,
+            scale,
+        }
+    }
+
     fn xy(&self, i: usize) -> DVec2 {
         self.uv[i] * self.scale
     }
@@ -3394,8 +3578,9 @@ impl Refiner<'_> {
 
     /// Flips the inside edges until every pair of triangles is Delaunay on
     /// the parameters: no slivers between the points of a long boundary,
-    /// and none left flat on a straight one.
-    fn flip(&mut self, mut stack: Vec<(usize, usize)>) {
+    /// and none left flat on a straight one. The edges that makes go into
+    /// `made`.
+    fn flip(&mut self, mut stack: Vec<(usize, usize)>, made: &mut Vec<(usize, usize)>) {
         // Lawson's flips can take the square of the triangles: an ear-clipped
         // fan turned into a strip does.
         let n = self.tris.len() + 32;
@@ -3438,6 +3623,7 @@ impl Refiner<'_> {
             self.tris[t2] = [y, c, d];
             self.edges.remove(&e);
             self.edges.insert(edge_key(c, d), vec![t1, t2]);
+            made.push(edge_key(c, d));
             for (edge, from, to) in [((y, c), t1, t2), ((x, d), t2, t1)] {
                 if let Some(l) = self.edges.get_mut(&edge_key(edge.0, edge.1)) {
                     for t in l.iter_mut() {
@@ -3456,23 +3642,81 @@ impl Refiner<'_> {
     fn point(&mut self, q: DVec2) -> usize {
         let at = self.s.eval(q);
         self.uv.push(q);
-        self.pos.push(at);
         self.on.push(at);
         self.uv.len() - 1
     }
 
+    /// Whether a triangle is as near a boundary edge as the surface along
+    /// that is itself. The edge stays as it is, and to follow the surface up
+    /// to it would take ever smaller triangles without end.
+    fn settled(&self, t: usize) -> bool {
+        let tri = self.tris[t];
+        (0..3).any(|k| {
+            let (a, b, c) = (tri[k], tri[(k + 1) % 3], tri[(k + 2) % 3]);
+            self.loose.get(&edge_key(a, b)).is_some_and(|off| {
+                let (a, b, c) = (self.on[a], self.on[b], self.on[c]);
+                let t = (c - a).dot(b - a) / (b - a).length_squared().max(1e-300);
+                c.distance(a.lerp(b, t.clamp(0.0, 1.0))) < off * 1.5
+            })
+        })
+    }
+
     fn needs(&self, a: usize, b: usize) -> bool {
-        if self.fixed.contains(&edge_key(a, b)) {
+        let edge = edge_key(a, b);
+        if self.fixed.contains(&edge) || self.xy(a).distance(self.xy(b)) < self.least {
+            return false;
+        }
+        if !self.loose.is_empty()
+            && self
+                .edges
+                .get(&edge)
+                .is_some_and(|l| l.iter().any(|t| self.settled(*t)))
+        {
             return false;
         }
         let (pa, pb) = (self.on[a], self.on[b]);
-        if pa.distance(pb) < self.tol {
-            return false;
+        let (qa, qb) = (self.uv[a], self.uv[b]);
+        let at = |t: f64| self.s.eval(qa.lerp(qb, t));
+        // How far off the straight line a point is, and how far along it.
+        let way = pb - pa;
+        let off = |p: DVec3| {
+            let t = (p - pa).dot(way) / way.length_squared().max(1e-300);
+            let t = t.clamp(0.0, 1.0);
+            (p.distance(pa + way * t), t)
+        };
+        let middle = at(0.5);
+        let (far, t) = off(middle);
+        // The middle on the parameters can be nearer one end, and there a bend
+        // is less far off than it is halfway.
+        if far > self.tol * 4.0 * (t * (1.0 - t)).max(0.04) {
+            return true;
         }
-        self.s
-            .eval((self.uv[a] + self.uv[b]) * 0.5)
-            .distance((pa + pb) * 0.5)
-            > self.tol
+        // Too long for one look: a turn of a thread on, the middle can lie on
+        // the straight line again.
+        let long = ((qb - qa).abs() / self.grain).max_element();
+        let mut seen = vec![pa];
+        if long > 1.0 {
+            let n = (long.min(15.0).ceil() as usize + 1).next_multiple_of(2);
+            for i in 1..n {
+                let p = if i * 2 == n {
+                    middle
+                } else {
+                    at(i as f64 / n as f64)
+                };
+                if off(p).0 > self.tol {
+                    return true;
+                }
+                seen.push(p);
+            }
+        } else {
+            seen.push(middle);
+        }
+        seen.push(pb);
+        // Within the tolerance it may still be a pipe finer than that, which
+        // is not to fall flat: no edge goes round more than an eighth of it.
+        let way: f64 = seen.windows(2).map(|w| w[0].distance(w[1])).sum();
+        let steps = (seen.len() - 1) as f64;
+        way > self.tol * 0.05 && trim::bend(&seen) * steps / (steps - 1.0) > PI / 4.0
     }
 
     fn split(&mut self, a: usize, b: usize, out: &mut Vec<(usize, usize)>) {
@@ -3542,7 +3786,7 @@ impl Refiner<'_> {
         for _ in 0..6 {
             let mut all: Vec<(usize, usize)> = self.edges.keys().copied().collect();
             all.sort_unstable();
-            self.flip(all.clone());
+            self.flip(all, &mut Vec::new());
             // Longest first, so a long edge is cut before the short ones
             // beside it, and the triangles stay shapely.
             let mut stack: Vec<(usize, usize)> = self.edges.keys().copied().collect();
@@ -3576,7 +3820,7 @@ impl Refiner<'_> {
                             }
                         }
                     }
-                    self.flip(flips.clone());
+                    self.flip(std::mem::take(&mut flips), &mut fresh);
                     stack.extend(fresh.iter().map(|(x, y)| edge_key(*x, *y)));
                 }
             }
@@ -3589,11 +3833,14 @@ impl Refiner<'_> {
                 }
                 let [a, b, c] = self.tris[t];
                 let (pa, pb, pc) = (self.on[a], self.on[b], self.on[c]);
-                if (pb - pa).cross(pc - pa).length() < self.tol * self.tol {
+                let n = (pb - pa).cross(pc - pa);
+                if n.length() < self.tol * self.tol || (!self.loose.is_empty() && self.settled(t)) {
                     continue;
                 }
                 let mid = self.s.eval((self.uv[a] + self.uv[b] + self.uv[c]) / 3.0);
-                if mid.distance((pa + pb + pc) / 3.0) > self.tol {
+                // On a ball it is a third farther there than at the middle of
+                // an edge, which alone is no bulge.
+                if (mid - pa).dot(n.normalize()).abs() > self.tol * 1.5 {
                     self.split_centre(t);
                     any = true;
                 }
@@ -3794,6 +4041,71 @@ END-ISO-10303-21;
             })
             .collect();
         assert_eq!(placed, vec![0.0, 50.0]);
+    }
+
+    /// The cylinder with its upper rim drawn by a curve that is not known
+    /// here.
+    fn strange_rim() -> String {
+        cylinder().replace(
+            "#21=CIRCLE('',#6,10.);",
+            "#21=OFFSET_CURVE_3D('',#28,2.,.F.,#2);
+#28=CIRCLE('',#6,12.);",
+        )
+    }
+
+    /// Where a part has what is not followed here, the CAD kernel cuts it,
+    /// and where there is no kernel it is said.
+    #[test]
+    fn a_part_not_followed_is_the_kernels() {
+        let text = strange_rim().replace(".MILLI.", "$");
+        let scene = parse_step(&text, "file").expect("reads");
+        let mesh = &scene.meshes[0];
+        assert_eq!(mesh.name, "Can");
+        if !kreate_occt::available() {
+            let said = format!("{:?}", scene.source.notes);
+            assert!(said.contains("curves of kind OFFSET_CURVE_3D"), "{said}");
+            return;
+        }
+        assert_eq!(scene.source.notes, []);
+        assert!(watertight(mesh));
+        let (v, exact) = (volume(mesh), PI * 100.0 * 20.0);
+        assert!((v - exact).abs() < exact * 0.01, "{v} against {exact}");
+        // Its normals follow the round side and do not go round its edges.
+        let normals = mesh.corner_normals.as_ref().unwrap();
+        for (f, face) in mesh.faces.iter().enumerate() {
+            for k in 0..3 {
+                let (p, n) = (mesh.positions[face[k] as usize], normals[f * 3 + k]);
+                let out = Vec3::new(p.x, p.y, 0.0).normalize_or_zero();
+                assert!(n.z.abs() > 0.999 || out.dot(n) > 0.99, "{p:?} faces {n:?}");
+            }
+        }
+        assert!(mesh.cad_source.is_some());
+    }
+
+    /// What the kernel reads wrongly stays what was made of it here, and is
+    /// said: a curve it takes a thousand times too far off in a file in
+    /// millimetres, and a side it leaves out.
+    #[test]
+    fn a_part_the_kernel_misreads_is_not_taken_from_it() {
+        let copied = cylinder().replace(
+            "#10=CYLINDRICAL_SURFACE('',#4,10.);",
+            "#10=SURFACE_REPLICA('',#28,#29);
+#28=CYLINDRICAL_SURFACE('',#4,10.);
+#29=CARTESIAN_TRANSFORMATION_OPERATOR_3D('',$,$,#1,1.,$);",
+        );
+        for (text, kind) in [
+            (strange_rim(), "curves of kind OFFSET_CURVE_3D"),
+            (copied, "surfaces of kind SURFACE_REPLICA"),
+        ] {
+            let scene = parse_step(&text, "file").expect("reads");
+            let mesh = &scene.meshes[0];
+            let far = mesh.positions.iter().map(|p| p.abs().max_element());
+            assert!(far.fold(0.0, f32::max) < 25.0, "{kind}");
+            // A kernel that has learnt it is as good.
+            let right = (volume(mesh) - PI * 2000.0).abs() < 60.0 && watertight(mesh);
+            let said = format!("{:?}", scene.source.notes);
+            assert!(right || said.contains(kind), "{said}");
+        }
     }
 
     #[test]

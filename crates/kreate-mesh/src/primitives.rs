@@ -11,8 +11,9 @@
 
 use std::f32::consts::{PI, TAU};
 
-use glam::{Vec2, Vec3};
+use glam::{DVec3, Vec2, Vec3};
 
+use crate::along::{self, Along};
 use crate::attribute::{names, AttrData, Domain};
 use crate::MeshData;
 
@@ -516,8 +517,9 @@ pub struct Sweep<'a> {
     /// each of them, `resolution` steps between neighbours; a resolution of
     /// one joins them with straight lines.
     pub path: &'a [Vec3],
-    /// The cross-section, in the plane across the path: x along the path's
-    /// normal, y along its binormal. Closed: the last point joins the first.
+    /// The cross-section, in the plane across the path: x as near up as it
+    /// can be where the path starts, y to the right of that as you look
+    /// along it. Closed: the last point joins the first.
     pub profile: &'a [Vec2],
     pub resolution: u32,
     /// The path is a loop: its end joins its start.
@@ -542,18 +544,21 @@ pub fn circle_profile(radius: f32, segments: u32) -> Vec<Vec2> {
 
 /// A profile swept along a path: a pipe, a handle, a spout, a picture frame.
 ///
-/// The cross-section is carried along the path on rotation-minimising frames
-/// (Wang et al.'s double reflection), so it does not twist about the path
-/// except where the path itself turns — the naive Frenet frame flips over at
-/// every inflection and has no answer at all on a straight run. A closed path
-/// has whatever twist is left over when the frame comes back round spread
-/// evenly along it, so the ends meet.
+/// Each straight leg is a prism of the profile, and at a corner two of them
+/// meet as mitred mouldings do; the profile does not twist about the path
+/// except where the path itself turns, and a closed path has whatever twist
+/// is left over when it comes back round spread evenly along it, so the ends
+/// meet: see [`crate::along`].
 pub fn sweep(s: &Sweep<'_>) -> MeshData {
     let points = smooth_path(s.path, s.resolution.max(1), s.closed);
     let mut profile: Vec<Vec2> = s.profile.to_vec();
-    if points.len() < 2 || profile.len() < 2 {
+    let path: Vec<DVec3> = points.iter().map(|p| p.as_dvec3()).collect();
+    let reach = profile.iter().map(|p| p.length()).fold(0.0, f32::max)
+        * s.scale.0.abs().max(s.scale.1.abs());
+    let along = Along::new(&path, s.closed, f64::from(reach), along::up);
+    let (Some(along), true) = (along, profile.len() >= 2) else {
         return MeshData::from_faces(Vec::new(), &[]);
-    }
+    };
     // Counter-clockwise, so the walls face out whatever order it came in.
     let area: f32 = (0..profile.len())
         .map(|i| {
@@ -566,91 +571,32 @@ pub fn sweep(s: &Sweep<'_>) -> MeshData {
     }
 
     let n = points.len();
-    let tangent = |i: usize| -> Vec3 {
-        let (prev, next) = if s.closed {
-            (points[(i + n - 1) % n], points[(i + 1) % n])
-        } else {
-            (points[i.saturating_sub(1)], points[(i + 1).min(n - 1)])
-        };
-        (next - prev).normalize_or_zero()
-    };
-    let tangents: Vec<Vec3> = (0..n).map(tangent).collect();
-    let first = tangents[0];
-    let up = if first.z.abs() < 0.9 {
-        Vec3::Z
-    } else {
-        Vec3::X
-    };
-    let mut normals = vec![first.cross(up).cross(first).normalize_or_zero(); n];
-    for i in 0..n - 1 {
-        let v1 = points[i + 1] - points[i];
-        let c1 = v1.dot(v1);
-        if c1 < 1e-20 {
-            normals[i + 1] = normals[i];
-            continue;
-        }
-        let r_l = normals[i] - v1 * (2.0 / c1 * v1.dot(normals[i]));
-        let t_l = tangents[i] - v1 * (2.0 / c1 * v1.dot(tangents[i]));
-        let v2 = tangents[i + 1] - t_l;
-        let c2 = v2.dot(v2);
-        normals[i + 1] = if c2 < 1e-20 {
-            r_l
-        } else {
-            r_l - v2 * (2.0 / c2 * v2.dot(r_l))
-        };
-    }
-    if s.closed {
-        // Carried once more round to the start, the frame comes back turned by
-        // some angle; undo it a little at each step.
-        let v1 = points[0] - points[n - 1];
-        let c1 = v1.dot(v1).max(1e-20);
-        let r_l = normals[n - 1] - v1 * (2.0 / c1 * v1.dot(normals[n - 1]));
-        let t_l = tangents[n - 1] - v1 * (2.0 / c1 * v1.dot(tangents[n - 1]));
-        let v2 = tangents[0] - t_l;
-        let c2 = v2.dot(v2);
-        let back = if c2 < 1e-20 {
-            r_l
-        } else {
-            r_l - v2 * (2.0 / c2 * v2.dot(r_l))
-        };
-        let angle = back
-            .cross(normals[0])
-            .dot(tangents[0])
-            .atan2(back.dot(normals[0]));
-        for (i, normal) in normals.iter_mut().enumerate() {
-            let turn = glam::Quat::from_axis_angle(tangents[i], angle * i as f32 / n as f32);
-            *normal = turn * *normal;
-        }
-    }
-
     // Distance along the path, for the taper and for V.
-    let mut along = vec![0.0f32; n];
+    let mut gone = vec![0.0f32; n];
     for i in 1..n {
-        along[i] = along[i - 1] + points[i].distance(points[i - 1]);
+        gone[i] = gone[i - 1] + points[i].distance(points[i - 1]);
     }
     let total = if s.closed {
-        along[n - 1] + points[0].distance(points[n - 1])
+        gone[n - 1] + points[0].distance(points[n - 1])
     } else {
-        along[n - 1]
+        gone[n - 1]
     }
     .max(1e-9);
 
     let m = profile.len();
     let mut positions = Vec::with_capacity(n * m);
-    for i in 0..n {
-        let t = along[i] / total;
-        let size = s.scale.0 + (s.scale.1 - s.scale.0) * t;
-        let normal = normals[i].normalize_or_zero();
-        let binormal = tangents[i].cross(normal).normalize_or_zero();
+    for ((at, [x, y]), gone) in path.iter().zip(along.axes()).zip(&gone) {
+        let size = s.scale.0 + (s.scale.1 - s.scale.0) * (gone / total);
         for p in &profile {
-            positions.push(points[i] + (normal * p.x + binormal * p.y) * size);
+            let (px, py) = (f64::from(p.x * size), f64::from(p.y * size));
+            positions.push((*at + x * px + y * py).as_vec3());
         }
     }
 
     let mut faces: Vec<Vec<u32>> = Vec::new();
     let mut uvs: Vec<Vec2> = Vec::new();
     let rings = if s.closed { n } else { n - 1 };
-    let v_at = |i: usize| if i == n { 1.0 } else { along[i] / total };
+    let v_at = |i: usize| if i == n { 1.0 } else { gone[i] / total };
     for i in 0..rings {
         let next = (i + 1) % n;
         for j in 0..m {
@@ -1180,5 +1126,46 @@ mod tests {
             }
         }
         assert!(uses.values().all(|c| *c == 2), "the loop's ends met");
+        // As wide on every side as its section, out to the corners.
+        let size = mesh.bounds().max - mesh.bounds().min;
+        assert!((size - Vec3::new(2.1, 0.04, 1.5)).length() < 1e-5, "{size}");
+        let volume = crate::measure::mass_properties(&mesh, |p| p).volume;
+        assert!((volume - 0.1 * 0.04 * 6.8).abs() < 1e-7, "{volume}");
+    }
+
+    /// A duct that turns three ways: as much in it as in a straight one as
+    /// long, and every side of every leg flat.
+    #[test]
+    fn a_duct_is_as_wide_past_a_corner_as_before_it() {
+        let path = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(2.0, 1.5, 0.0),
+            Vec3::new(2.0, 1.5, 2.5),
+            Vec3::new(1.0, 1.5, 1.5),
+        ];
+        let profile = [
+            Vec2::new(-0.1, -0.05),
+            Vec2::new(0.1, -0.05),
+            Vec2::new(0.1, 0.05),
+            Vec2::new(-0.1, 0.05),
+        ];
+        let mesh = sweep(&Sweep {
+            path: &path,
+            profile: &profile,
+            resolution: 1,
+            closed: false,
+            scale: (1.0, 1.0),
+            caps: true,
+        });
+        mesh.assert_valid();
+        let long: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
+        let volume = crate::measure::mass_properties(&mesh, |p| p).volume;
+        assert!((volume - 0.02 * f64::from(long)).abs() < 1e-6, "{volume}");
+        for f in 0..mesh.num_faces() {
+            let at = |k: usize| mesh.positions()[mesh.face_verts(f)[k] as usize];
+            let normal = (at(1) - at(0)).cross(at(2) - at(0)).normalize();
+            assert!(normal.dot(at(3) - at(0)).abs() < 1e-5, "face {f} is bent");
+        }
     }
 }

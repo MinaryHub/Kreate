@@ -5,11 +5,12 @@
 //! topology, callers record a [`FaceRef`] or [`EdgeRef`] capturing the
 //! entity's birth feature order and geometric invariants (normal/tangent,
 //! surface/curve kind, centroid/midpoint, and area/length). On rebuild,
-//! [`FaceRef::resolve`] and [`EdgeRef::resolve`] match against either OCCT
+//! [`FaceRef::resolve`] and [`Edges::find`] match against either OCCT
 //! B-rep signatures or tessellated `MeshData` signatures.
 
 use kreate_math::DVec3;
 use kreate_mesh::MeshData;
+pub use kreate_occt::Sides;
 use kreate_occt::{EdgeSignature, FaceSignature};
 
 /// Persistent reference to a B-rep or mesh face across parametric rebuilds.
@@ -38,6 +39,20 @@ pub struct EdgeRef {
     pub length: f64,
     /// Curve classification (`0` = line, `1` = circle/arc, `2` = ellipse, ..., `255` = mesh).
     pub curve_kind: u8,
+    /// How it stood in the body; `None` in what Kreate up to 0.29 wrote.
+    pub stood: Option<Stood>,
+}
+
+/// How an edge stood in its body when a reference to it was taken: what tells
+/// the edge round the top of a part from the one round its bottom, and the top
+/// of one step from the next, when the part's height changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stood {
+    /// The faces beside it, at its middle.
+    pub sides: Sides,
+    /// Where its middle was in the box round the body, from 0 to 1 along each
+    /// axis.
+    pub place: [f64; 3],
 }
 
 impl FaceRef {
@@ -99,18 +114,55 @@ impl FaceRef {
 }
 
 impl EdgeRef {
-    pub fn from_signature(feature_order: u64, sig: EdgeSignature) -> Self {
-        Self {
-            feature_order,
-            start: sig.start,
-            mid: sig.mid,
-            end: sig.end,
-            length: sig.length,
-            curve_kind: sig.curve_kind,
-        }
+    /// How unlike the edge this was taken from another one is, in the body as
+    /// it is now: nought for the same. `None` for one whose faces stand quite
+    /// another way, as those on the far side of the body do.
+    fn unlike(&self, other: &EdgeSignature, body: &Extent) -> Option<f64> {
+        /// Turned this far, it is another edge: one of its faces the opposite
+        /// way is 1.
+        const ANOTHER: f64 = 0.9;
+        /// What that counts, against a way as long as the body.
+        const TURNED: f64 = 2.0;
+        /// What another kind of curve counts, and quite another length.
+        const MEASURE: f64 = 0.25;
+        let Stood { sides, place } = self.stood?;
+        // Along each axis it stayed where it was, or went with the body as
+        // that grew.
+        let was = DVec3::from_array(self.mid);
+        let grown = body.at(place);
+        let moved = |at: [f64; 3]| {
+            let at = DVec3::from_array(at);
+            let off = (at - was).abs().min((at - grown).abs());
+            off.length() / body.size()
+        };
+        // Where it comes nearest to this one, or at its middle: a hole that
+        // went aside further than it is wide is nearest on its other side.
+        let places = [(other.near, other.near_sides), (other.mid, other.mid_sides)];
+        let off = places
+            .into_iter()
+            .filter(|(_, there)| there.inside == sides.inside)
+            .map(|(at, there)| (turned(&sides, &there), moved(at)))
+            .filter(|(turned, _)| *turned < ANOTHER)
+            .map(|(turned, moved)| turned * TURNED + moved)
+            .min_by(f64::total_cmp)?;
+        let kinds = (self.curve_kind, other.curve_kind);
+        let another_kind = kinds.0 != kinds.1 && kinds.0 != MESH && kinds.1 != MESH;
+        // A round edge is many short ones in a mesh, so their lengths say
+        // nothing of it; a straight one is the same in both.
+        let measured = match kinds {
+            (MESH, kind) | (kind, MESH) => kind == MESH || kind == LINE,
+            _ => true,
+        };
+        let (short, long) = (self.length.min(other.length), self.length.max(other.length));
+        let another_length = match measured && long > 0.0 {
+            true => 1.0 - short / long,
+            false => 0.0,
+        };
+        Some(off + MEASURE * (f64::from(u8::from(another_kind)) + another_length))
     }
 
-    /// Resolves this persistent edge reference against rebuilt edge signatures.
+    /// Resolves an edge reference that does not say how it stood against
+    /// rebuilt edge signatures, as Kreate up to 0.29 did all of them.
     pub fn resolve(&self, candidates: &[EdgeSignature]) -> Option<EdgeSignature> {
         if candidates.is_empty() {
             return None;
@@ -190,49 +242,267 @@ pub fn face_signatures_from_mesh(mesh: &MeshData) -> Vec<FaceSignature> {
     out
 }
 
-/// Extracts edge signatures directly from a tessellated `MeshData`.
-pub fn edge_signatures_from_mesh(mesh: &MeshData) -> Vec<EdgeSignature> {
-    let pos = mesh.positions();
-    mesh.edges()
-        .iter()
-        .enumerate()
-        .map(|(i, &[a, b])| {
-            let pa = pos[a as usize].as_dvec3();
-            let pb = pos[b as usize].as_dvec3();
-            let mid = (pa + pb) * 0.5;
-            EdgeSignature {
-                index: i as u32,
-                start: pa.to_array(),
-                mid: mid.to_array(),
-                end: pb.to_array(),
-                length: pa.distance(pb),
-                curve_kind: 255,
-            }
-        })
-        .collect()
+/// `curve_kind` of a straight edge.
+const LINE: u8 = 0;
+/// `curve_kind` of an edge of a mesh, which may be a piece of a round one.
+const MESH: u8 = 255;
+
+/// The edge of a mesh between two of its points, which nothing is known of
+/// the faces of.
+fn segment(index: usize, a: DVec3, b: DVec3) -> EdgeSignature {
+    let mid = ((a + b) * 0.5).to_array();
+    EdgeSignature {
+        index: index as u32,
+        start: a.to_array(),
+        mid,
+        end: b.to_array(),
+        length: a.distance(b),
+        curve_kind: MESH,
+        mid_sides: Sides::default(),
+        near: mid,
+        near_sides: Sides::default(),
+    }
 }
 
-/// Resolves persistent [`EdgeRef`]s against rebuilt edge signatures, returning
-/// up-to-date 3D edge midpoints (or falling back to legacy `fallback` points
-/// when `refs` is empty).
-pub fn resolve_edge_points(
-    refs: &[EdgeRef],
-    fallback: &[[f64; 3]],
-    sigs: &[EdgeSignature],
-) -> Vec<[f64; 3]> {
-    if refs.is_empty() || sigs.is_empty() {
-        return fallback.to_vec();
-    }
-    let mut pts = Vec::with_capacity(refs.len());
-    for r in refs {
-        if let Some(resolved) = r.resolve(sigs) {
-            pts.push(resolved.mid);
+/// Every edge of a tessellated `MeshData`, those inside a flat or a round face
+/// too.
+pub fn edge_signatures_from_mesh(mesh: &MeshData) -> Vec<EdgeSignature> {
+    let at = |v: u32| mesh.positions()[v as usize].as_dvec3();
+    let edges = mesh.edges().iter().enumerate();
+    edges.map(|(i, &[a, b])| segment(i, at(a), at(b))).collect()
+}
+
+/// The edges of a mesh that its faces make a corner at, and how they stand.
+fn corners(mesh: &MeshData) -> Vec<EdgeSignature> {
+    let at = |v: u32| mesh.positions()[v as usize].as_dvec3();
+    let sharp = kreate_mesh::modifiers::bevel::sharp_edges(mesh);
+    let place: std::collections::HashMap<[u32; 2], usize> =
+        sharp.iter().enumerate().map(|(i, e)| (*e, i)).collect();
+    // The ways out that the faces of each face, and the way from it into the
+    // first of them.
+    let mut beside: Vec<(Vec<DVec3>, DVec3)> = vec![Default::default(); sharp.len()];
+    for f in 0..mesh.num_faces() {
+        let ring = mesh.face_verts(f);
+        let sides = ring.iter().zip(ring.iter().cycle().skip(1));
+        let mut out: Option<DVec3> = None;
+        for (&a, &b) in sides {
+            let Some(&i) = place.get(&[a.min(b), a.max(b)]) else {
+                continue;
+            };
+            let out = *out.get_or_insert_with(|| {
+                let first = at(ring[0]);
+                let turns = ring[1..].windows(2);
+                let square = turns.map(|p| (at(p[0]) - first).cross(at(p[1]) - first));
+                square.sum::<DVec3>().normalize_or_zero()
+            });
+            let (faces, into) = &mut beside[i];
+            if faces.is_empty() {
+                *into = out.cross((at(b) - at(a)).normalize_or_zero());
+            }
+            faces.push(out);
         }
     }
-    if pts.is_empty() {
-        fallback.to_vec()
-    } else {
-        pts
+    let told = sharp.iter().zip(beside).enumerate();
+    told.map(|(i, (&[a, b], (faces, into)))| {
+        let out = [faces[0], *faces.get(1).unwrap_or(&faces[0])];
+        let sides = Sides {
+            out: out.map(|v| v.to_array()),
+            inside: into.dot(out[1]) > 1e-6,
+        };
+        EdgeSignature {
+            mid_sides: sides,
+            near_sides: sides,
+            ..segment(i, at(a), at(b))
+        }
+    })
+    .collect()
+}
+
+/// How far the faces beside an edge are turned from those beside another: 0
+/// for not at all, 1 for a quarter turn of both or half a turn of one, 2 for
+/// the opposite ways.
+fn turned(a: &Sides, b: &Sides) -> f64 {
+    let off = |i: usize, k: usize| 1.0 - DVec3::from(a.out[i]).dot(b.out[k].into());
+    // Which of them is the first says nothing.
+    let straight = off(0, 0) + off(1, 1);
+    let crossed = off(0, 1) + off(1, 0);
+    straight.min(crossed) * 0.5
+}
+
+/// The way an edge runs between two faces that make a corner; `None` where
+/// one goes on smoothly in the other.
+fn way_along(sides: &Sides) -> Option<DVec3> {
+    /// What the faces turn by at least: one degree.
+    const LEAST: f64 = 0.017;
+    let along = DVec3::from(sides.out[0]).cross(sides.out[1].into());
+    (along.length() > LEAST).then(|| along.normalize())
+}
+
+/// The box round a body.
+struct Extent {
+    min: DVec3,
+    max: DVec3,
+}
+
+impl Extent {
+    /// From one corner to the other.
+    fn size(&self) -> f64 {
+        (self.max - self.min).length().max(1e-9)
+    }
+
+    /// Where a point is in it, from 0 to 1 along each axis: halfway along one
+    /// that it has no length in.
+    fn place(&self, at: DVec3) -> [f64; 3] {
+        let part = (at - self.min) / (self.max - self.min);
+        part.to_array().map(|v| if v.is_finite() { v } else { 0.5 })
+    }
+
+    /// The point at such a place.
+    fn at(&self, place: [f64; 3]) -> DVec3 {
+        self.min + (self.max - self.min) * DVec3::from_array(place)
+    }
+}
+
+/// The edges of a body as it is: what the references of a fillet are taken
+/// from, and where they are found when the body has been built again.
+pub struct Edges<'a> {
+    of: Of<'a>,
+    body: Extent,
+}
+
+enum Of<'a> {
+    Solid(&'a kreate_occt::Shape),
+    /// With its [`corners`].
+    Mesh(&'a MeshData, Vec<EdgeSignature>),
+}
+
+impl<'a> Edges<'a> {
+    pub fn of_solid(solid: &'a kreate_occt::Shape) -> Self {
+        let (min, max) = solid.bbox().unwrap_or_default();
+        Self {
+            of: Of::Solid(solid),
+            body: Extent {
+                min: min.into(),
+                max: max.into(),
+            },
+        }
+    }
+
+    pub fn of_mesh(mesh: &'a MeshData) -> Self {
+        let bounds = mesh.bounds();
+        Self {
+            of: Of::Mesh(mesh, corners(mesh)),
+            body: Extent {
+                min: bounds.min.as_dvec3(),
+                max: bounds.max.as_dvec3(),
+            },
+        }
+    }
+
+    /// The edges that come within `within` of a point, as they are met from
+    /// there.
+    fn near(&self, at: DVec3, within: f64) -> Vec<EdgeSignature> {
+        match &self.of {
+            Of::Solid(solid) => solid.edges_near(at.to_array(), within),
+            Of::Mesh(_, corners) => {
+                let met = corners.iter().map(|e| {
+                    let (a, b) = (DVec3::from(e.start), DVec3::from(e.end));
+                    let way = (at - a).dot(b - a) / (b - a).length_squared();
+                    let near = match way.is_finite() {
+                        true => a.lerp(b, way.clamp(0.0, 1.0)),
+                        false => a,
+                    };
+                    EdgeSignature {
+                        near: near.to_array(),
+                        ..*e
+                    }
+                });
+                met.filter(|e| at.distance(e.near.into()) <= within)
+                    .collect()
+            }
+        }
+    }
+
+    /// A reference to the edge at a point, or to the one nearest to it. An
+    /// edge that its faces go on smoothly over is none.
+    pub fn take(&self, feature_order: u64, at: [f64; 3]) -> Option<EdgeRef> {
+        let at = DVec3::from_array(at);
+        let size = self.body.size();
+        let nearest = |within: f64| {
+            let mut found = self.near(at, within);
+            found.retain(|e| {
+                way_along(&e.near_sides)
+                    .or(way_along(&e.mid_sides))
+                    .is_some()
+            });
+            let far = |e: &EdgeSignature| at.distance(e.near.into());
+            let least = found.iter().map(far).min_by(f64::total_cmp)?;
+            // Several are as near from a corner of the body: the one whose
+            // middle is nearest too.
+            let as_near = found.iter().filter(|e| far(e) <= least + size * 1e-6);
+            let middle = |e: &EdgeSignature| at.distance(e.mid.into());
+            as_near
+                .min_by(|a, b| middle(a).total_cmp(&middle(b)))
+                .copied()
+        };
+        // Beside it first: a large part has thousands.
+        let edge = nearest(size * 1e-2).or_else(|| nearest(f64::INFINITY))?;
+        Some(EdgeRef {
+            feature_order,
+            start: edge.start,
+            mid: edge.mid,
+            end: edge.end,
+            length: edge.length,
+            curve_kind: edge.curve_kind,
+            stood: Some(Stood {
+                sides: edge.mid_sides,
+                place: self.body.place(edge.mid.into()),
+            }),
+        })
+    }
+
+    /// The middle of the edge that a reference was taken from, where it is
+    /// now. `None` when the body has no such edge any more.
+    pub fn find(&self, r: &EdgeRef) -> Option<[f64; 3]> {
+        /// As unlike as an edge may be that needs no other looked at.
+        const THERE: f64 = 1e-3;
+        if r.stood.is_none() {
+            return self.find_by_measure(r);
+        }
+        let likest = |within: f64| {
+            let all = self.near(r.mid.into(), within).into_iter();
+            all.filter_map(|e| Some((r.unlike(&e, &self.body)?, e.mid)))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+        };
+        // Nothing before the fillet has changed, most often, and it is there.
+        let there = likest(self.body.size() * THERE).filter(|(unlike, _)| *unlike < THERE);
+        let found = there.or_else(|| likest(f64::INFINITY));
+        found.map(|(_, mid)| mid)
+    }
+
+    /// [`Self::find`] for a reference of Kreate up to 0.29. It was taken from
+    /// the body's triangles, so of a round edge it has one short straight
+    /// piece, which resembles any other edge more than the round one.
+    fn find_by_measure(&self, r: &EdgeRef) -> Option<[f64; 3]> {
+        /// How far the middle of such a piece may be from the edge.
+        const OFF: f64 = 1.5e-5;
+        if let Of::Mesh(mesh, _) = &self.of {
+            let found = r.resolve(&edge_signatures_from_mesh(mesh));
+            return found.map(|e| e.mid);
+        }
+        let mid = DVec3::from_array(r.mid);
+        let way = (DVec3::from(r.end) - DVec3::from(r.start)).normalize_or_zero();
+        let along = |e: &EdgeSignature| {
+            way_along(&e.near_sides).is_some_and(|along| along.dot(way).abs() > 0.9)
+        };
+        let on = self.near(mid, OFF + self.body.size() * 1e-6);
+        let far = |e: &EdgeSignature| mid.distance(e.near.into());
+        let on = on
+            .into_iter()
+            .filter(along)
+            .min_by(|a, b| far(a).total_cmp(&far(b)));
+        on.or_else(|| r.resolve(&self.near(mid, f64::INFINITY)))
+            .map(|e| e.mid)
     }
 }
 
@@ -475,11 +745,130 @@ mod tests {
         let cube = kreate_mesh::primitives::cube(2.0);
         let sigs = edge_signatures_from_mesh(&cube);
         let picked = sigs[3];
-        let eref = EdgeRef::from_signature(1, picked);
+        let eref = as_before(&picked);
         let mut shuffled = sigs.clone();
         shuffled.reverse();
         let resolved = eref.resolve(&shuffled).expect("resolved");
         assert_eq!(resolved.index, picked.index);
+    }
+
+    /// A reference to an edge as Kreate up to 0.29 took it.
+    fn as_before(edge: &EdgeSignature) -> EdgeRef {
+        EdgeRef {
+            feature_order: 1,
+            start: edge.start,
+            mid: edge.mid,
+            end: edge.end,
+            length: edge.length,
+            curve_kind: edge.curve_kind,
+            stood: None,
+        }
+    }
+
+    /// A bar along Y, 2 long from the origin, of this outline seen from the
+    /// front, anticlockwise with X to the right and Z up.
+    fn bar(outline: &[[f32; 2]]) -> MeshData {
+        let n = outline.len() as u32;
+        let points = [0.0, 2.0]
+            .iter()
+            .flat_map(|y| {
+                outline
+                    .iter()
+                    .map(|[x, z]| kreate_math::Vec3::new(*x, *y, *z))
+            })
+            .collect();
+        let mut faces = vec![(0..n).collect(), (n..2 * n).rev().collect()];
+        for i in 0..n {
+            let k = (i + 1) % n;
+            faces.push(vec![k, i, i + n, k + n]);
+        }
+        MeshData::from_faces(points, &faces)
+    }
+
+    /// A low step on the right and a high one on the left.
+    fn steps(low: f32, high: f32, wide: f32) -> MeshData {
+        bar(&[
+            [0.0, 0.0],
+            [wide, 0.0],
+            [wide, low],
+            [2.0, low],
+            [2.0, high],
+            [0.0, high],
+        ])
+    }
+
+    fn found(mesh: &MeshData, r: &EdgeRef) -> Option<[f64; 3]> {
+        let at = Edges::of_mesh(mesh).find(r)?;
+        Some(at.map(|v| (v * 1e4).round() / 1e4))
+    }
+
+    /// Of a long edge and a short one that meet, the one that the point is
+    /// on: not the one whose middle is nearer to it.
+    #[test]
+    fn a_point_near_the_end_of_an_edge_takes_that_edge() {
+        let block = steps(1.0, 3.0, 40.0);
+        let edges = Edges::of_mesh(&block);
+        let took = |x: f64, y: f64, z: f64| edges.take(7, [x, y, z]).unwrap();
+        let long = took(39.5, 0.0, 1.0);
+        assert_eq!((long.mid, long.feature_order), ([21.0, 0.0, 1.0], 7));
+        assert_eq!(took(40.0, 0.0, 0.8).mid, [40.0, 0.0, 0.5]);
+        // Well off all of them it is the nearest still.
+        assert_eq!(took(20.0, -3.0, 1.5).mid, [21.0, 0.0, 1.0]);
+        // From a corner, the one with the nearest middle.
+        assert_eq!(took(40.0, 0.0, 1.0).mid, [40.0, 0.0, 0.5]);
+        // Where nothing changed, each is found where it is.
+        for at in [[39.5, 0.0, 1.0], [40.0, 0.0, 0.8], [2.0, 1.9, 1.0]] {
+            let r = edges.take(0, at).unwrap();
+            assert_eq!(edges.find(&r), Some(r.mid));
+        }
+    }
+
+    /// An edge is the same one when the part it is of grows: the top of a step
+    /// is not its foot, nor the top of the other.
+    #[test]
+    fn an_edge_is_found_again_in_a_part_that_grew() {
+        let was = steps(1.0, 3.0, 4.0);
+        let edges = Edges::of_mesh(&was);
+        let took = |x: f64, z: f64| edges.take(0, [x, 1.0, z]).unwrap();
+        let (low, high, corner) = (took(4.0, 1.0), took(2.0, 3.0), took(2.0, 1.0));
+        assert!(corner.stood.unwrap().sides.inside);
+        assert!(!low.stood.unwrap().sides.inside);
+        for (a, b, wide) in [
+            (1.0, 3.0, 4.0),
+            (1.0, 9.0, 4.0),
+            (2.5, 3.0, 4.0),
+            (0.2, 1.4, 4.0),
+            (4.0, 9.0, 4.0),
+            (1.0, 3.0, 12.0),
+            (3.0, 9.0, 12.0),
+        ] {
+            let now = steps(a, b, wide);
+            let (a, b, wide) = (f64::from(a), f64::from(b), f64::from(wide));
+            let round = |v: f64| (v * 1e4).round() / 1e4;
+            let said = format!("{a} {b} {wide}");
+            assert_eq!(found(&now, &low), Some([wide, 1.0, round(a)]), "{said}");
+            assert_eq!(found(&now, &high), Some([2.0, 1.0, round(b)]), "{said}");
+            assert_eq!(found(&now, &corner), Some([2.0, 1.0, round(a)]), "{said}");
+        }
+        // What is under it stays there when its top goes up.
+        let foot = edges.take(0, [1.0, 0.0, 0.0]).unwrap();
+        assert_eq!(found(&steps(1.0, 9.0, 4.0), &foot), Some([2.0, 0.0, 0.0]));
+        // Without the high step there is no inside corner left.
+        let plain = bar(&[[0.0, 0.0], [4.0, 0.0], [4.0, 1.0], [0.0, 1.0]]);
+        assert_eq!(found(&plain, &corner), None);
+        assert_eq!(found(&MeshData::empty(), &low), None);
+    }
+
+    /// The references of older documents go to the edges they went to.
+    #[test]
+    fn a_reference_that_does_not_say_how_it_stood_goes_by_its_measures() {
+        let was = steps(1.0, 3.0, 4.0);
+        for edge in corners(&was) {
+            assert_eq!(found(&was, &as_before(&edge)), Some(edge.mid));
+        }
+        let top = Edges::of_mesh(&was).take(0, [2.0, 1.0, 3.0]).unwrap();
+        let top = EdgeRef { stood: None, ..top };
+        assert_eq!(found(&steps(1.0, 3.5, 4.0), &top), Some([2.0, 1.0, 3.5]));
     }
 
     #[test]

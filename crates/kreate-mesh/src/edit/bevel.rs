@@ -675,6 +675,22 @@ pub fn bevel_edges_segments(
         }
     }
 
+    // The face that a lone bevelled edge ends at is cut at both ends of the
+    // round, which lies in it: it goes along that, and nothing is left open.
+    for ring in &mut rebuilt {
+        let mut whole = Vec::with_capacity(ring.len());
+        for (i, &from) in ring.iter().enumerate() {
+            let to = ring[(i + 1) % ring.len()];
+            whole.push(from);
+            if let Some(k) = arc_at.get(&(from, to)) {
+                whole.extend(&arc_verts[*k].0);
+            } else if let Some(k) = arc_at.get(&(to, from)) {
+                whole.extend(arc_verts[*k].0.iter().rev());
+            }
+        }
+        *ring = whole;
+    }
+
     // The points made at each vertex, for the corners below.
     let mut made_at: HashMap<VertId, Vec<VertId>> = HashMap::new();
     let mut insets_at: HashMap<VertId, Vec<&CornerPoint>> = HashMap::new();
@@ -688,6 +704,17 @@ pub fn bevel_edges_segments(
     for (made, vertex) in &arc_verts {
         made_at.entry(*vertex).or_default().extend(made);
     }
+
+    // Where several faces meet across the end of a lone one, what is between
+    // them and the round is as flat as they are.
+    let lone: HashSet<VertId> = touched
+        .iter()
+        .copied()
+        .filter(|v| {
+            let around = mesh.vert_edges(*v).into_iter();
+            around.filter(|g| bevelled(*g)).count() == 1
+        })
+        .collect();
 
     // Where each corner's round is centred: the ball that touches every face
     // at its inset corner. On a cube bevelled all round, every arc at the
@@ -883,7 +910,7 @@ pub fn bevel_edges_segments(
         }
         let cycle = cycle.clone();
         if let Ok(cap) = super::fill::fill(mesh, &cycle) {
-            if segments < 2 {
+            if segments < 2 || lone.contains(&v) {
                 out.caps.extend(cap.faces);
                 continue;
             }
@@ -1817,6 +1844,56 @@ mod tests {
                 (radial - 0.4).abs() < 1e-4,
                 "{v:?} is {radial} from the axis"
             );
+        }
+    }
+
+    #[test]
+    fn a_lone_round_edge_ends_flat() {
+        // The faces it ends at go along the round and stay as flat as they
+        // were: nothing is put between the two, and nothing stands out.
+        for segments in 2..7 {
+            let mut m = cube();
+            let e = m.edge_ids().next().unwrap();
+            let out = bevel_edges_segments(&mut m, &[e], 0.5, segments).unwrap();
+            m.assert_valid();
+            assert!(watertight(&m));
+            assert!(out.caps.is_empty(), "{segments}");
+            assert_eq!(m.num_faces(), 6 + segments as usize);
+            let reach = m.vert_ids().filter_map(|v| m.position(v));
+            let reach = reach.map(|p| p.abs().max_element()).fold(0.0, f32::max);
+            assert!(reach < 1.0 + 1e-6, "{segments}: out to {reach}");
+        }
+        // With the top cut from the corner that the edge comes up to: there
+        // is something between, and it is flat.
+        let points = primitives::cube(2.0).positions().to_vec();
+        let at = |x: f32, y: f32, z: f32| {
+            let corner = Vec3::new(x, y, z);
+            points.iter().position(|p| *p == corner).unwrap() as u32
+        };
+        let ring = |ring: &[[f32; 3]]| ring.iter().map(|[x, y, z]| at(*x, *y, *z)).collect();
+        let (i, o) = (-1.0, 1.0);
+        let faces: [Vec<u32>; 7] = [
+            ring(&[[i, i, o], [o, i, o], [o, o, o]]),
+            ring(&[[i, i, o], [o, o, o], [i, o, o]]),
+            ring(&[[i, i, i], [i, o, i], [o, o, i], [o, i, i]]),
+            ring(&[[i, i, i], [o, i, i], [o, i, o], [i, i, o]]),
+            ring(&[[o, i, i], [o, o, i], [o, o, o], [o, i, o]]),
+            ring(&[[o, o, i], [i, o, i], [i, o, o], [o, o, o]]),
+            ring(&[[i, o, i], [i, i, i], [i, i, o], [i, o, o]]),
+        ];
+        for segments in 2..7 {
+            let mut m = BMesh::from_mesh_data(&crate::MeshData::from_faces(points.clone(), &faces));
+            let up = m.edge_ids().find(|e| {
+                let ends = m.edge_verts(*e).unwrap().map(|v| m.position(v).unwrap());
+                ends.iter().all(|p| p.x == 1.0 && p.y == 1.0)
+            });
+            bevel_edges_segments(&mut m, &[up.unwrap()], 0.5, segments).unwrap();
+            m.assert_valid();
+            assert!(watertight(&m));
+            assert_eq!(euler(&m), 2);
+            let high = m.vert_ids().filter_map(|v| m.position(v)).map(|p| p.z);
+            let high = high.fold(0.0, f32::max);
+            assert!(high < 1.0 + 1e-6, "{segments}: up to {high}");
         }
     }
 

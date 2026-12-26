@@ -943,17 +943,11 @@ fn model_thumbnail(file: &Path) -> Option<Picture> {
     let default_rgb = [0.86f32, 0.90, 1.0];
     let mut colored = Vec::new();
     for (id, object) in doc.objects() {
-        let eval_fallback;
-        let mesh: &kreate_mesh::MeshData = match object.mesh().and_then(|m| doc.mesh(m)) {
-            Some(m) if !m.is_empty() => m,
-            _ if !object.features.is_empty() => {
-                eval_fallback =
-                    kreate_scene::feature::body(&doc, &object.features, doc.world_transform(id));
-                if eval_fallback.is_empty() {
-                    continue;
-                }
-                &eval_fallback
-            }
+        // A body's own mesh is not what it shows.
+        let body = kreate_scene::feature::body_of(&doc, id);
+        let held = || object.mesh().and_then(|m| doc.mesh(m));
+        let mesh = match body.as_ref().or_else(held) {
+            Some(mesh) if !mesh.is_empty() => mesh,
             _ => continue,
         };
         let base_rgb = doc

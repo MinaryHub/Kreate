@@ -479,6 +479,7 @@ fn build_mesh(
         corner_colors,
         face_materials: g.materials.iter().any(|&m| m >= 0).then_some(g.materials),
         smoothing_groups: Some(g.smoothing),
+        cad_source: None,
     }
 }
 

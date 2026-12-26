@@ -39,6 +39,7 @@ pub mod scene_file;
 pub mod sheet;
 pub mod step;
 pub mod step_read;
+pub mod step_scene;
 pub mod stl;
 pub mod sync;
 pub mod threemf;

@@ -123,10 +123,20 @@ fn not_reachable(doc: &Document, object: ObjectId) -> Option<&'static str> {
     }
 }
 
-/// Moves what `mesh` holds through `change`: the vertices, and what is
-/// measured from them — a shape key's offsets, authored normals — with the
-/// faces turned over when the change mirrors them, so that outside stays out.
+/// Moves what `mesh` holds through `change`, and the solid it was cut from
+/// with it, if it has one: the part of a CAD file is the same part after.
 fn move_mesh(mesh: &mut kreate_mesh::MeshData, change: DAffine3) {
+    let source = mesh.cad_source().cloned();
+    move_shape(mesh, change);
+    if let Some(source) = source {
+        mesh.set_cad_source(source.solid, change * source.place);
+    }
+}
+
+/// Moves the vertices, and what is measured from them — a shape key's
+/// offsets, authored normals — with the faces turned over when the change
+/// mirrors them, so that outside stays out.
+fn move_shape(mesh: &mut kreate_mesh::MeshData, change: DAffine3) {
     use kreate_mesh::attribute::{names, AttrData};
     for p in mesh.positions_mut() {
         *p = change.transform_point3(p.as_dvec3()).as_vec3();
@@ -697,6 +707,63 @@ mod tests {
         run(&mut doc, "object.transform_apply", &[]).unwrap();
         assert!(same(&before, &drawn(&doc, cube)));
         assert!(volume(&doc) > 7.9, "inside out: {}", volume(&doc));
+    }
+
+    /// A part from a CAD file is still that part with its origin elsewhere or
+    /// its turn applied, and what the file said of it is where its points are.
+    #[test]
+    fn the_solid_of_a_part_goes_along() {
+        let (mut doc, cube, _) = scene();
+        doc.cursor = DVec3::new(-1.0, 2.0, 0.5);
+        let mesh = doc.object(cube).unwrap().mesh().unwrap();
+        // In the file it is in inches, and has its middle at zero.
+        let inch = 0.0254;
+        let data = doc.mesh_mut(mesh).unwrap();
+        let points = data.positions().iter();
+        let said: Vec<DVec3> = points.map(|p| (p.as_dvec3() - DVec3::X) / inch).collect();
+        let solid = kreate_mesh::CadSolid {
+            file: std::sync::Arc::from(&b"file"[..]),
+            faces: std::sync::Arc::from([1; 6]),
+        };
+        let there =
+            DAffine3::from_mat3_translation(DMat3::from_diagonal(DVec3::splat(inch)), DVec3::X);
+        data.set_cad_source(solid, there);
+        let origin = |kind| {
+            (
+                "object.origin_set",
+                vec![("kind", PropertyValue::Enum(kind))],
+            )
+        };
+        let apply = ("object.transform_apply", Vec::new());
+        for (k, (op, pairs)) in [origin(0), origin(1), apply, origin(2), origin(3)]
+            .into_iter()
+            .enumerate()
+        {
+            if k == 2 {
+                // It turns the faces over too.
+                doc.object_mut(cube).unwrap().transform.scale.x *= -1.0;
+            }
+            let was = doc.mesh(mesh).unwrap().positions().to_vec();
+            run(&mut doc, op, &pairs).unwrap();
+            let data = doc.mesh(mesh).unwrap();
+            assert_ne!(data.positions(), was, "{k} did nothing");
+            let source = data.cad_source().expect("the same part");
+            assert_eq!(&*source.solid.file, b"file");
+            for (p, said) in data.positions().iter().zip(&said) {
+                let off = source.place.transform_point3(*said) - p.as_dvec3();
+                assert!(off.length() < 1e-6, "{k}: {off}");
+            }
+        }
+        // One that was worked on is no longer it, and does not become it.
+        doc.mesh_mut(mesh).unwrap().positions_mut()[0].z += 0.25;
+        doc.cursor = DVec3::X;
+        run(
+            &mut doc,
+            "object.origin_set",
+            &[("kind", PropertyValue::Enum(1))],
+        )
+        .unwrap();
+        assert!(doc.mesh(mesh).unwrap().cad_source().is_none());
     }
 
     #[test]

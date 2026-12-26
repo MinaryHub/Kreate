@@ -576,14 +576,10 @@ pub fn shown_base(doc: &Document, id: ObjectId) -> Option<Arc<MeshData>> {
     if let Some(curve) = &o.curve {
         return Some(Arc::new(curve.to_mesh()));
     }
-    if !o.features.is_empty() {
-        return Some(Arc::new(crate::feature::body(
-            doc,
-            &o.features,
-            doc.world_transform(id),
-        )));
+    match crate::feature::body_of(doc, id) {
+        Some(body) => Some(Arc::new(body)),
+        None => doc.mesh_arc(o.mesh()?).cloned(),
     }
-    doc.mesh_arc(o.mesh()?).cloned()
 }
 
 /// The other objects `id`'s booleans read, resolved now: each one's mesh and

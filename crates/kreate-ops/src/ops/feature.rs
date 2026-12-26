@@ -41,21 +41,94 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<MirrorFeature>();
 }
 
+/// Whether features go on an object: it is a body, or a part of a CAD file
+/// that the first of them makes one (see [`take_up`]).
+pub fn takes_features(doc: &Document, id: ObjectId) -> bool {
+    let Some(object) = doc.object(id) else {
+        return false;
+    };
+    let from_cad = || {
+        let mesh = object.mesh().and_then(|m| doc.mesh(m));
+        mesh.is_some_and(|m| m.kept_cad_source().is_some()) && feature::exact::enabled()
+    };
+    !object.features.is_empty() || from_cad()
+}
+
+/// Makes a part of a CAD file a body, with what the file said of it as its
+/// first feature: the next ones have its true surfaces to work on, and not
+/// the triangles it is shown with. A body is one already.
+fn take_up(doc: &mut Document, id: ObjectId) -> Result<(), OpError> {
+    let object = doc.object(id).expect("an object");
+    if !object.features.is_empty() {
+        return Ok(());
+    }
+    let mesh = object.mesh().and_then(|m| doc.mesh(m));
+    let solid = mesh.and_then(kreate_io::step_scene::solid_of);
+    let (Some(mesh), Some(brep)) = (mesh, solid) else {
+        return Err(OpError::Failed(format!(
+            "`{}` is not the solid its CAD file had any more: work on its mesh in edit mode",
+            object.name
+        )));
+    };
+    // A body is all of one material, its first: the one most of the part has.
+    let slots = mesh
+        .attributes()
+        .get_i32(kreate_mesh::attribute::names::MATERIAL_INDEX);
+    let mut faces: std::collections::BTreeMap<i32, usize> = Default::default();
+    for slot in slots.into_iter().flatten() {
+        *faces.entry(*slot).or_default() += 1;
+    }
+    let most = faces.into_iter().max_by_key(|(_, n)| *n);
+    let slot = most.map_or(0, |(slot, _)| usize::try_from(slot).unwrap_or(0));
+    let material = doc.material_id_at(id, slot).filter(|_| slot > 0);
+    let feature = Feature {
+        shape: Shape::ImportedBrep { brep },
+        sketch: kreate_scene::Uid::NONE,
+        seeds: Vec::new(),
+        operation: Operation::Join,
+        order: 0,
+        suppressed: false,
+        name: object.name.clone(),
+    };
+    let order = feature::take_order(doc);
+    let object = doc.object_mut(id).expect("an object");
+    if material.is_some() {
+        match object.material_overrides.first_mut() {
+            Some(first) => *first = material,
+            None => object.material_overrides.push(material),
+        }
+    }
+    object.features.push(Feature { order, ..feature });
+    Ok(())
+}
+
 /// The body a body-level feature goes on: by name, or the active body.
 fn body_for(doc: &Document, name: &str) -> Result<ObjectId, OpError> {
-    if name.trim().is_empty() {
-        doc.selection
-            .active
-            .filter(|id| doc.object(*id).is_some_and(|o| !o.features.is_empty()))
+    let named = name.trim();
+    if named.is_empty() {
+        doc.selection.active
     } else {
-        body_named(doc, name)
+        body_named(doc, named).or_else(|| {
+            let part = doc.objects().find(|(_, o)| o.name == named);
+            part.map(|(id, _)| id)
+        })
     }
-    .ok_or_else(|| OpError::Failed("pick a body made from a sketch".into()))
+    .filter(|id| takes_features(doc, *id))
+    .ok_or_else(|| OpError::Failed(format!("pick {}", what_takes_features())))
+}
+
+/// What [`takes_features`] is true of, for a message.
+fn what_takes_features() -> &'static str {
+    match feature::exact::enabled() {
+        true => "a body made from a sketch, or a part of a CAD file",
+        false => "a body made from a sketch",
+    }
 }
 
 /// Adds a feature that works on the body so far, as the next step of its
 /// timeline, doing what the step before it did — joining or cutting.
 fn add_on_body(doc: &mut DocMut<'_>, body: ObjectId, shape: Shape) -> Result<OpResult, OpError> {
+    take_up(doc.document_mut(), body)?;
     let order = feature::take_order(doc.document_mut());
     let before = |o: &Object| {
         let mut before = o.features.iter().rev().filter(|f| f.order < order);
@@ -241,7 +314,7 @@ impl Operator for RibFeature {
         "Rib"
     }
     fn poll(_ctx: &Context, doc: &Document) -> bool {
-        doc.objects().any(|(_, o)| !o.features.is_empty())
+        doc.objects().any(|(id, _)| takes_features(doc, id))
     }
     fn execute(
         params: &Self::Params,
@@ -272,25 +345,20 @@ impl Operator for RibFeature {
         let sketch_uid = d
             .object_uid(sketch_id)
             .ok_or_else(|| OpError::Failed("sketch has no uid".into()))?;
-        let body = if !params.body.trim().is_empty() {
-            body_named(d, &params.body)
-        } else {
-            d.selection
-                .active
-                .filter(|id| d.object(*id).is_some_and(|o| !o.features.is_empty()))
-                .or_else(|| {
-                    d.objects()
-                        .filter(|(_, o)| !o.features.is_empty())
-                        .last()
-                        .map(|(id, _)| id)
-                })
-        }
-        .ok_or_else(|| OpError::Failed("pick a feature body to attach the rib to".into()))?;
+        let last = || {
+            let bodies = d.objects().filter(|(_, o)| !o.features.is_empty());
+            bodies.last().map(|(id, _)| id)
+        };
+        let body = body_for(d, &params.body)
+            .ok()
+            .or_else(|| last().filter(|_| params.body.trim().is_empty()))
+            .ok_or_else(|| OpError::Failed("pick a feature body to attach the rib to".into()))?;
         let depth = if params.depth.is_finite() && params.depth >= 0.0 {
             params.depth
         } else {
             0.0
         };
+        take_up(doc.document_mut(), body)?;
         let order = feature::take_order(doc.document_mut());
         doc.document_mut()
             .object_mut(body)
@@ -573,10 +641,16 @@ fn add_from(
     // 0 a new body, 1 join, 2 cut.
     let into = match operation {
         0 => None,
-        _ => Some(
-            target_of(d, target)
-                .ok_or_else(|| OpError::Failed("there is no body to join or cut".into()))?,
-        ),
+        _ => {
+            // With no body yet and none named, the part of a CAD file that
+            // the sketch is drawn on is about to be the first.
+            let drawn_on = || {
+                let on = d.object(sketch)?.parent?;
+                (target.trim().is_empty() && takes_features(d, on)).then_some(on)
+            };
+            let into = target_of(d, target).or_else(drawn_on);
+            Some(into.ok_or_else(|| OpError::Failed("there is no body to join or cut".into()))?)
+        }
     };
     let f = Feature {
         shape,
@@ -591,9 +665,12 @@ fn add_from(
         suppressed: false,
         name: String::new(),
     };
-    let plain = into.filter(|o| d.object(*o).is_some_and(|o| o.features.is_empty()));
-    if let Some(target) = plain {
-        return join_or_cut_mesh(doc, f, target);
+    // A part of a CAD file as a body, if it can be one, and any other mesh as
+    // the mesh it is.
+    if let Some(target) = into {
+        if !takes_features(d, target) || take_up(doc.document_mut(), target).is_err() {
+            return join_or_cut_mesh(doc, f, target);
+        }
     }
     let d = doc.document_mut();
     let mut f = f;
@@ -787,8 +864,11 @@ impl Operator for SweepFeature {
             return crate::ops::mech::SweepAlong::execute(&round, doc, ctx);
         };
         let seeds = feature::profile_seeds(d, profile);
-        let profiles = feature::shapes::picked_regions(d, profile, &seeds);
-        feature::shapes::sweep_world(&points, closed, &profiles, params.scale_end, params.caps)
+        let regions = feature::shapes::picked_regions(d, profile, &seeds);
+        let out = feature::shapes::set_out(d, profile, &regions, points, closed)
+            .ok_or_else(|| OpError::Failed("the path goes nowhere".into()))?;
+        let (scale_end, caps) = (params.scale_end, params.caps);
+        feature::shapes::sweep_world(&out.path, closed, &out.profiles, scale_end, caps)
             .map_err(OpError::Failed)?;
         let shape = Shape::Sweep {
             path: d.object_uid(path).expect("an object"),
@@ -841,7 +921,7 @@ impl Operator for LoftFeature {
             .iter()
             .filter_map(|id| feature::shapes::section_world(d, *id))
             .collect();
-        feature::shapes::loft_world(sections).map_err(OpError::Failed)?;
+        feature::shapes::loft_world(&sections).map_err(OpError::Failed)?;
         let shape = Shape::Loft {
             sections: sketches[1..]
                 .iter()
@@ -1060,6 +1140,7 @@ impl Operator for Extrude {
                     offset: finite(params.offset),
                     taper: finite(params.taper).clamp(-1.4, 1.4),
                     through: params.through,
+                    ..Default::default()
                 },
             },
             &params.seeds,
@@ -1395,11 +1476,13 @@ impl Operator for Set {
                     *distance = params.amount;
                     *symmetric = params.symmetric;
                     let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+                    let taper = finite(params.taper).clamp(-1.4, 1.4);
                     *more = kreate_scene::feature::ExtrudeMore {
                         second: finite(params.second).abs(),
                         offset: finite(params.offset),
-                        taper: finite(params.taper).clamp(-1.4, 1.4),
+                        taper,
                         through: params.through,
+                        old_lean: more.old_lean && taper != 0.0,
                     };
                 }
             }
@@ -1781,22 +1864,17 @@ impl Operator for Round {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let d = doc.document();
-        let body = if params.body.trim().is_empty() {
-            d.selection
-                .active
-                .filter(|id| d.object(*id).is_some_and(|o| !o.features.is_empty()))
-        } else {
-            body_named(d, &params.body)
-        }
-        .ok_or_else(|| {
-            OpError::Failed(
-                "pick a body made from a sketch; on a mesh, round its edges in edit mode".into(),
-            )
+        let body = body_for(doc.document(), &params.body).map_err(|_| {
+            OpError::Failed(format!(
+                "pick {}; on a mesh, round its edges in edit mode",
+                what_takes_features()
+            ))
         })?;
         if params.radius.is_nan() || params.radius <= 0.0 {
             return Ok(OpResult::Cancelled);
         }
+        take_up(doc.document_mut(), body)?;
+        let d = doc.document();
         // The edges, in the body's own space: they stay its edges however
         // it is moved.
         let body_world = d.world_transform(body);
@@ -1813,66 +1891,45 @@ impl Operator for Round {
             })
             .filter(|p| p.iter().all(|v| v.is_finite()))
             .collect();
-        // Optional G1 tangent edge chain expansion via the exact B-rep kernel.
-        if params.tangent_chain && !edges.is_empty() {
-            if let Some(o) = d.object(body) {
-                // Of the body as it shows: a suppressed feature's edges are
-                // not there to run along.
-                let shown = feature::active_features(d, &o.features);
-                if let Some(solid) = kreate_scene::feature::exact::body_solid(d, &shown, body_world)
-                {
-                    let mut expanded: Vec<[f64; 3]> = Vec::new();
-                    for &seed in &edges {
-                        let chain = solid.tangent_chain(seed);
-                        if chain.is_empty() {
-                            expanded.push(seed);
-                        } else {
-                            for pt in chain {
-                                let p = kreate_math::DVec3::from_array(pt);
-                                if !expanded.iter().any(|&q| {
-                                    kreate_math::DVec3::from_array(q).distance_squared(p) < 1e-10
-                                }) {
-                                    expanded.push(pt);
-                                }
-                            }
+        // The edges as things of the body, so that they stay the same ones when
+        // a step before this is changed: of the exact body where the kernel
+        // builds it, and as it shows, for a suppressed feature's edges are not
+        // there to take.
+        let mut edge_refs: Vec<kreate_scene::topo::EdgeRef> = Vec::new();
+        if !edges.is_empty() {
+            use kreate_scene::feature::exact;
+            let features = &d.object(body).expect("a body").features;
+            let shown = feature::active_features(d, features);
+            let solid = exact::body_solid_cached(d, &shown, body_world);
+            let mesh = match solid {
+                Some(_) => None,
+                None => feature::body_of(d, body),
+            };
+            let now = match (&solid, &mesh) {
+                (Some(solid), _) => Some(kreate_scene::topo::Edges::of_solid(solid)),
+                (None, Some(mesh)) => Some(kreate_scene::topo::Edges::of_mesh(mesh)),
+                (None, None) => None,
+            };
+            let birth_order = features.last().map_or(0, |f| f.order);
+            let take = |at: &[f64; 3]| now.as_ref()?.take(birth_order, *at);
+            // With all that each runs on in smoothly, when that was asked for.
+            if let Some(solid) = solid.as_ref().filter(|_| params.tangent_chain) {
+                let mut all: Vec<[f64; 3]> = Vec::new();
+                for at in &edges {
+                    let seed = take(at).map_or(*at, |r| r.mid);
+                    let chain = solid.tangent_chain(seed);
+                    let chain = if chain.is_empty() { vec![*at] } else { chain };
+                    for p in chain {
+                        let there = kreate_math::DVec3::from(p);
+                        if !all.iter().any(|q| there.distance((*q).into()) < 1e-5) {
+                            all.push(p);
                         }
                     }
-                    edges = expanded;
                 }
+                edges = all;
             }
+            edge_refs = edges.iter().filter_map(take).collect();
         }
-        // Capture persistent topological edge references from the current body
-        // geometry so upstream dimension edits keep the fillet/chamfer bound
-        // to the same edges.
-        let edge_refs: Vec<kreate_scene::topo::EdgeRef> = if !edges.is_empty() {
-            let eval_mesh = d
-                .object(body)
-                .map(|o| feature::body(d, &o.features, body_world));
-            let sigs = eval_mesh
-                .as_ref()
-                .map(kreate_scene::topo::edge_signatures_from_mesh)
-                .unwrap_or_default();
-            let birth_order = d
-                .object(body)
-                .and_then(|o| o.features.last().map(|f| f.order))
-                .unwrap_or(0);
-            edges
-                .iter()
-                .filter_map(|&pt| {
-                    let p = kreate_math::DVec3::from_array(pt);
-                    sigs.iter()
-                        .copied()
-                        .min_by(|a, b| {
-                            let da = kreate_math::DVec3::from_array(a.mid).distance_squared(p);
-                            let db = kreate_math::DVec3::from_array(b.mid).distance_squared(p);
-                            da.total_cmp(&db)
-                        })
-                        .map(|sig| kreate_scene::topo::EdgeRef::from_signature(birth_order, sig))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         let distance2 = if params.distance2.is_finite() && params.distance2 > 0.0 {
             params.distance2
         } else {
@@ -1942,9 +1999,17 @@ impl Operator for ToMesh {
         let Some(mesh) = object.mesh() else {
             return Ok(OpResult::Cancelled);
         };
-        let built = feature::body(d, &object.features, d.world_transform(body));
+        let built = feature::body_of(d, body).expect("a body");
+        // The mesh it holds may be others' too, a copy's or another part's of
+        // the same shape, and they are not what this one was made into.
+        let shared = d.mesh_users(mesh) > 1;
         let d = doc.document_mut();
-        if let Some(m) = d.mesh_mut(mesh) {
+        if shared {
+            let slots = d.mesh_slots(mesh).to_vec();
+            let own = d.add_mesh(built);
+            d.set_mesh_slots(own, slots);
+            d.object_mut(body).expect("a body").data = ObjectData::Mesh(own);
+        } else if let Some(m) = d.mesh_mut(mesh) {
             *m = built;
         }
         let object = d.object_mut(body).expect("a body");

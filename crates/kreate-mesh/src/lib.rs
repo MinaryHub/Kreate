@@ -6,11 +6,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod along;
 pub mod arch;
 pub mod arena;
 pub mod attribute;
 pub mod bake;
 pub mod bmesh;
+pub mod cad_source;
 pub mod check;
 pub mod dyntopo;
 pub mod earcut;
@@ -37,6 +39,7 @@ pub mod text;
 pub use arena::{Arena, ArenaIndex, EdgeId, FaceId, LoopId, VertId};
 pub use attribute::{AttrData, AttrType, AttributeStore, Domain, ElementValues, Layer};
 pub use bmesh::{BMesh, BmError, BmViolation, Edge, ElementId, Face, Loop, SelectMode, Vert};
+pub use cad_source::{CadSolid, CadSource};
 pub use edit::{
     delete, dissolve_edges, dissolve_faces, dissolve_verts, extrude_faces, extrude_selected_faces,
     subdivide_faces, subdivide_selected, DeleteMode, Dissolution, Extrusion, Subdivision,

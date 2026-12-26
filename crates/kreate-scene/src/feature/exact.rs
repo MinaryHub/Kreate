@@ -10,11 +10,13 @@
 //! answer is `None` and the caller carries on.
 
 use kreate_geom2d::{Curve2D, DVec2};
-use kreate_math::{DAffine3, DVec3, Vec3};
+use kreate_math::{DAffine3, DVec3, Vec2, Vec3};
+use kreate_mesh::along::{self, Along};
 use kreate_mesh::MeshData;
 use kreate_occt::{Boolean, Loop, Piece, Shape as Solid};
 
 use super::{Feature, Operation, Shape};
+use crate::document::ObjectId;
 use crate::Document;
 
 /// Whether bodies are built by the kernel: it is linked in, and
@@ -29,6 +31,21 @@ const DEFLECTION: f64 = 1e-5;
 /// …nor turn more than this from one to the next, so a large curve is
 /// smooth however far it is from its chord.
 const ANGLE: f64 = 0.2;
+
+/// How far the triangles of a body with these features may stray from it.
+/// A part that came from another program is cut as finely as it was when it
+/// was read, by its own size: at [`DEFLECTION`] a robot of four metres would
+/// be millions of triangles.
+fn deflection(features: &[Feature], solid: &Solid) -> f64 {
+    let read = features
+        .iter()
+        .any(|f| matches!(f.shape, Shape::ImportedBrep { .. }));
+    let size = match read.then(|| solid.bbox()).flatten() {
+        Some((lo, hi)) => DVec3::from(lo).distance(DVec3::from(hi)),
+        None => 0.0,
+    };
+    DEFLECTION.max(size * 4e-4)
+}
 
 /// An affine map's rows, three of four.
 fn rows(m: DAffine3) -> [[f64; 4]; 3] {
@@ -292,10 +309,16 @@ fn solid(doc: &Document, f: &Feature, reach: Option<f64>) -> Option<Solid> {
                     face
                 };
                 let prism = face.extrude([0.0, 0.0, hi - lo])?;
-                if more.taper.abs() > 1e-9 {
+                if more.taper.abs() <= 1e-9 {
+                    prism
+                } else if more.old_lean {
                     prism.draft(more.taper, [0.0, 0.0, 1.0], [0.0, 0.0, lo])?
                 } else {
-                    prism
+                    // As drawn where it starts, and wider as it goes for a
+                    // positive taper: a draft, which leans the sides in the
+                    // way it is pulled, the other way about.
+                    let way = if z1 < z0 { -1.0 } else { 1.0 };
+                    prism.draft(-more.taper, [0.0, 0.0, way], [0.0, 0.0, z0])?
                 }
             }
             Shape::Revolve { axis, angle } => {
@@ -318,16 +341,76 @@ fn solid(doc: &Document, f: &Feature, reach: Option<f64>) -> Option<Solid> {
     made
 }
 
-/// Builds the largest planar face of a sketch in the body's local space, for Loft.
-fn largest_sketch_face(
-    doc: &Document,
-    sketch_uid: kreate_reflect::Uid,
-    to_body: DAffine3,
-) -> Option<Solid> {
-    let sketch_id = doc.object_by_uid(sketch_uid)?;
-    let object = doc.object(sketch_id)?;
-    let sketch_world = doc.world_transform(sketch_id);
-    let face = if let Some(drawing) = object.drawing.as_deref() {
+/// More legs than this take the kernel longer than a change should take to
+/// show, a second or so. A profile's outside counts once and each of its
+/// holes twice, being carried and taken out. A path of so many is a curve in
+/// small steps, which the mesh path is as good for.
+const MOST_LEGS: usize = 200;
+
+/// A sweep's solid in the world: its profile where `shapes::set_out` has it,
+/// carried along the path from there.
+fn swept(doc: &Document, f: &Feature, path: Vec<DVec3>, closed: bool) -> Option<Solid> {
+    let sketch = doc.object_by_uid(f.sketch)?;
+    let regions = super::shapes::picked_regions(doc, sketch, &f.seeds);
+    let super::shapes::SetOut {
+        path,
+        place,
+        profiles,
+    } = super::shapes::set_out(doc, sketch, &regions, path, closed)?;
+    let reach = profiles
+        .iter()
+        .flat_map(|(outline, _)| outline)
+        .fold(0.0f32, |far, p| far.max(p.length()));
+    let along = Along::new(&path, closed, f64::from(reach), along::up)?;
+    // One that comes back round turned against itself is turned a little all
+    // the way there, which straight legs are not.
+    if along.twist().abs() > 1e-6 {
+        return None;
+    }
+    let spine: Vec<DVec3> = along.corners().into_iter().map(|i| path[i]).collect();
+    let legs = if closed { spine.len() } else { spine.len() - 1 };
+    let rings: usize = profiles.iter().map(|(_, holes)| 1 + 2 * holes.len()).sum();
+    if legs * rings > MOST_LEGS {
+        return None;
+    }
+    let mut made: Option<Solid> = None;
+    for face in faces(doc, f)? {
+        let face = face.transformed(rows(place))?;
+        let piece = if legs == 1 {
+            face.extrude((spine[1] - spine[0]).to_array())?
+        } else {
+            let spine: Vec<[f64; 3]> = spine.iter().map(|p| p.to_array()).collect();
+            face.sweep(&spine, closed)?
+        };
+        made = Some(match made {
+            None => piece,
+            Some(m) => m.boolean(&piece, Boolean::Join)?,
+        });
+    }
+    // As much as the mesh path makes, but for what its chords leave out of a
+    // round section.
+    let long: f64 = (0..legs)
+        .map(|i| spine[i].distance(spine[(i + 1) % spine.len()]))
+        .sum();
+    let round = |ring: &[Vec2]| -> f64 {
+        (0..ring.len())
+            .map(|i| f64::from(ring[i].distance(ring[(i + 1) % ring.len()])))
+            .sum()
+    };
+    let around: f64 = profiles
+        .iter()
+        .map(|(outline, holes)| round(outline) + holes.iter().map(|h| round(h)).sum::<f64>())
+        .sum();
+    let want = super::shapes::swept_volume(&path, closed, &profiles);
+    let slack = want * 0.01 + around * long * super::DRAWING_CHORD;
+    made.filter(|m| (m.volume() - want).abs() <= slack)
+}
+
+/// What a loft takes of a sketch, in the world: the outside of its largest
+/// region, and each of that region's holes, as faces.
+fn section(doc: &Document, sketch: ObjectId) -> Option<(Solid, Vec<Solid>)> {
+    let object = doc.object(sketch)?;
+    let (outer, holes): (Loop, Vec<Loop>) = if let Some(drawing) = object.drawing.as_deref() {
         let regions = drawing.regions(super::DRAWING_CHORD);
         let best = regions
             .iter()
@@ -339,12 +422,11 @@ fn largest_sketch_face(
             }
             Some(out)
         };
-        let outer = to_loop(&best.outer)?;
-        let holes: Vec<Loop> = best.holes.iter().map(to_loop).collect::<Option<_>>()?;
-        Solid::face(&outer, &holes)?
+        let holes = best.holes.iter().map(to_loop).collect::<Option<_>>()?;
+        (to_loop(&best.outer)?, holes)
     } else {
-        let (outline, holes) = super::shapes::largest_region(doc, sketch_id)?;
-        let ring = |r: &[kreate_math::Vec2]| -> Loop {
+        let (outline, holes) = super::shapes::largest_region(doc, sketch)?;
+        let ring = |r: &[Vec2]| -> Loop {
             (0..r.len())
                 .map(|k| {
                     let (a, b) = (r[k], r[(k + 1) % r.len()]);
@@ -355,10 +437,54 @@ fn largest_sketch_face(
                 })
                 .collect()
         };
-        let holes_loops: Vec<Loop> = holes.iter().map(|h| ring(h)).collect();
-        Solid::face(&ring(&outline), &holes_loops)?
+        (ring(&outline), holes.iter().map(|h| ring(h)).collect())
     };
-    face.transformed(rows(to_body * sketch_world))
+    let world = rows(doc.world_transform(sketch));
+    let place = |l: &Loop| Solid::face(l, &[])?.transformed(world);
+    Some((
+        place(&outer)?,
+        holes.iter().map(place).collect::<Option<_>>()?,
+    ))
+}
+
+/// A loft's solid in the world, through the sections `shapes::loft_world`
+/// goes through, in the same order, and the same of their holes taken out.
+fn lofted(doc: &Document, sketches: &[ObjectId]) -> Option<Solid> {
+    let (ids, sections): (Vec<ObjectId>, Vec<super::shapes::Section>) = sketches
+        .iter()
+        .filter_map(|id| Some((*id, super::shapes::section_world(doc, *id)?)))
+        .unzip();
+    if ids.len() < 2 {
+        return None;
+    }
+    let middles: Vec<DVec3> = sections
+        .iter()
+        .map(|(outline, _)| super::shapes::middle(outline))
+        .collect();
+    let mut through: Vec<(Solid, Vec<Solid>)> = Vec::new();
+    let mut sits: Vec<(DVec3, Vec<DVec3>)> = Vec::new();
+    for i in super::shapes::loft_order(&middles) {
+        let (outside, holes) = section(doc, ids[i])?;
+        let middle = |s: &Solid| s.surface().map(|(_, at)| DVec3::from(at));
+        sits.push((
+            middle(&outside)?,
+            holes.iter().map(middle).collect::<Option<_>>()?,
+        ));
+        through.push((outside, holes));
+    }
+    let outsides: Vec<&Solid> = through.iter().map(|(outside, _)| outside).collect();
+    let mut made = Solid::loft(&outsides, true, false)?;
+    for run in super::shapes::loft_holes(&sits) {
+        let hole: Vec<&Solid> = run.iter().zip(&through).map(|(k, s)| &s.1[*k]).collect();
+        made = made.boolean(&Solid::loft(&hole, true, false)?, Boolean::Cut)?;
+    }
+    // Between two sections as much as the mesh path makes, near enough:
+    // which point of one runs to which of the other is each path's own.
+    // Through more it is smooth where that is straight from each to the next,
+    // and may well differ, but not beyond recognition.
+    let want = super::shapes::lofted_volume(&sections);
+    let slack = want * if ids.len() == 2 { 0.05 } else { 0.5 };
+    ((made.volume() - want).abs() <= slack).then_some(made)
 }
 
 /// Bounded thread-safe LRU cache of intermediate and final exact OCCT solids
@@ -519,11 +645,16 @@ pub fn body_solid_cached(
                 edge_refs,
             } => {
                 let current = out.as_deref()?;
-                let resolved_edges = if !edge_refs.is_empty() {
-                    let sigs = current.edge_signatures();
-                    crate::topo::resolve_edge_points(edge_refs, edges, &sigs)
-                } else {
+                let resolved_edges = if edge_refs.is_empty() {
                     edges.clone()
+                } else {
+                    let now = crate::topo::Edges::of_solid(current);
+                    let found: Vec<_> = edge_refs.iter().filter_map(|r| now.find(r)).collect();
+                    // Gone, all of them: none named is every edge.
+                    if found.is_empty() {
+                        return None;
+                    }
+                    found
                 };
                 let rounded = if *chamfer {
                     if *distance2 > 1e-9 && (*distance2 - *radius).abs() > 1e-9 {
@@ -622,39 +753,19 @@ pub fn body_solid_cached(
                     return None;
                 }
                 let path_id = doc.object_by_uid(*path)?;
-                let (pts_world, closed) = super::shapes::object_path(doc, path_id)?;
-                let spine: Vec<[f64; 3]> = pts_world
-                    .iter()
-                    .map(|p| {
-                        let q = to_body.transform_point3(*p);
-                        [q.x, q.y, q.z]
-                    })
-                    .collect();
-                let sketch_world = doc
-                    .object_by_uid(f.sketch)
-                    .map(|id| doc.world_transform(id))
-                    .unwrap_or(DAffine3::IDENTITY);
-                let mut piece: Option<Solid> = None;
-                for face in faces(doc, f)? {
-                    let placed = face.transformed(rows(to_body * sketch_world))?;
-                    let swept = placed.sweep(&spine, closed)?;
-                    piece = Some(match piece {
-                        None => swept,
-                        Some(acc) => acc.boolean(&swept, Boolean::Join)?,
-                    });
-                }
-                let piece = std::sync::Arc::new(piece?);
+                let (path, closed) = super::shapes::object_path(doc, path_id)?;
+                let piece = swept(doc, f, path, closed)?.transformed(rows(to_body))?;
+                let piece = std::sync::Arc::new(piece);
                 out = combine_arc(out, &piece, f.operation)?;
                 last = Some((piece, f.operation));
             }
             Shape::Loft { sections } => {
-                let mut profiles = Vec::with_capacity(1 + sections.len());
-                profiles.push(largest_sketch_face(doc, f.sketch, to_body)?);
-                for &uid in sections {
-                    profiles.push(largest_sketch_face(doc, uid, to_body)?);
-                }
-                let refs: Vec<&Solid> = profiles.iter().collect();
-                let piece = std::sync::Arc::new(Solid::loft(&refs, true, false)?);
+                let sketches: Vec<ObjectId> = std::iter::once(&f.sketch)
+                    .chain(sections)
+                    .filter_map(|uid| doc.object_by_uid(*uid))
+                    .collect();
+                let piece = lofted(doc, &sketches)?.transformed(rows(to_body))?;
+                let piece = std::sync::Arc::new(piece);
                 out = combine_arc(out, &piece, f.operation)?;
                 last = Some((piece, f.operation));
             }
@@ -720,6 +831,16 @@ pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) ->
 /// Returns `None` if the kernel is unavailable, the object has modifiers or
 /// no features, or any active feature falls back to the mesh kernel.
 pub fn world_solid(doc: &Document, id: crate::document::ObjectId) -> Option<Solid> {
+    placed_solid(doc, id, doc.world_transform(id))
+}
+
+/// [`world_solid`], put where `place` puts the object's own space instead of
+/// where the object is.
+pub fn placed_solid(
+    doc: &Document,
+    id: crate::document::ObjectId,
+    place: DAffine3,
+) -> Option<Solid> {
     if !enabled() {
         return None;
     }
@@ -731,9 +852,8 @@ pub fn world_solid(doc: &Document, id: crate::document::ObjectId) -> Option<Soli
     if active.is_empty() {
         return None;
     }
-    let world = doc.world_transform(id);
-    let local = body_solid_cached(doc, &active, world)?;
-    local.transformed(rows(world))
+    let local = body_solid_cached(doc, &active, doc.world_transform(id))?;
+    local.transformed(rows(place))
 }
 
 /// A body built exactly and meshed for the screen, its faces' shared
@@ -744,7 +864,7 @@ pub fn body_mesh(doc: &Document, features: &[Feature], body_world: DAffine3) -> 
         return None;
     }
     let solid = body_solid_cached(doc, features, body_world)?;
-    let mesh = solid.mesh(DEFLECTION, ANGLE)?;
+    let mesh = solid.mesh(deflection(features, &solid), ANGLE)?;
     if mesh.triangles.is_empty() {
         return None;
     }
@@ -1296,5 +1416,47 @@ mod tests {
             solid.volume(),
             expected
         );
+    }
+
+    /// A large part from another program is not cut to a hundredth of a
+    /// millimetre, and is cut the same each time.
+    #[test]
+    fn a_part_from_elsewhere_is_cut_by_its_size() {
+        if !enabled() {
+            return;
+        }
+        let doc = Document::new();
+        let drum = Solid::face(
+            &vec![Piece::Circle {
+                centre: [0.0, 0.0],
+                radius: 0.5,
+            }],
+            &[],
+        )
+        .and_then(|f| f.extrude([0.0, 0.0, 1.0]))
+        .expect("a drum");
+        let step = |shape| Feature {
+            shape,
+            sketch: kreate_reflect::Uid::NONE,
+            seeds: Vec::new(),
+            operation: Operation::Join,
+            order: 1,
+            suppressed: false,
+            name: "Imported".into(),
+        };
+        let features = [step(Shape::ImportedBrep {
+            brep: drum.to_brep_bytes().expect("bytes"),
+        })];
+        let first = body_mesh(&doc, &features, DAffine3::IDENTITY).expect("meshed");
+        let around = first
+            .positions()
+            .iter()
+            .filter(|p| p.z.abs() < 1e-6 && p.truncate().length() > 0.4)
+            .count();
+        // By its size some 85 points; to a hundredth of a millimetre it
+        // would be 700, by the turn alone 32.
+        assert!((50..150).contains(&around), "{around} around");
+        let again = body_mesh(&doc, &features, DAffine3::IDENTITY).expect("meshed again");
+        assert_eq!(first.positions(), again.positions());
     }
 }

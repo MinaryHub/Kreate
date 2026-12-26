@@ -136,8 +136,19 @@ pub struct FaceSignature {
     pub surface_kind: u8,
 }
 
-/// Geometric signature of one B-rep edge, used for persistent topological
-/// naming across feature regeneration.
+/// How the two faces beside an edge stand at a point of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sides {
+    /// The ways out of the body that they face; nought for one that has none
+    /// there, as at the tip of a cone.
+    pub out: [[f64; 3]; 2],
+    /// Whether they make an inside corner, as a pocket has round its floor.
+    pub inside: bool,
+}
+
+/// Geometric signature of one edge between two faces of a body, used for
+/// persistent topological naming across feature regeneration: the edge as it
+/// is met from a point (see [`Shape::edges_near`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeSignature {
     pub index: u32,
@@ -146,6 +157,12 @@ pub struct EdgeSignature {
     pub end: [f64; 3],
     pub length: f64,
     pub curve_kind: u8,
+    /// How its faces stand at `mid`.
+    pub mid_sides: Sides,
+    /// Its point nearest to the one it was asked from.
+    pub near: [f64; 3],
+    /// How its faces stand there.
+    pub near_sides: Sides,
 }
 
 /// One projected 2D curve produced by OCCT's exact Hidden-Line Removal engine.
@@ -193,13 +210,16 @@ pub fn available() -> bool {
     cfg!(feature = "occt")
 }
 
-pub use imp::{read_step, read_step_xde, write_step, write_step_named, write_step_xde, Shape};
+pub use imp::{
+    read_step, read_step_text, read_step_xde, step_text, write_step, write_step_named,
+    write_step_xde, Shape,
+};
 
 #[cfg(feature = "occt")]
 mod imp {
     use super::{
-        encode, Boolean, EdgeSignature, FaceSignature, HlrCurve, HlrEdge, Loop, Mesh, XdeReadPart,
-        XdeWriteNode,
+        encode, Boolean, EdgeSignature, FaceSignature, HlrCurve, HlrEdge, Loop, Mesh, Sides,
+        XdeReadPart, XdeWriteNode,
     };
     use std::ffi::{c_char, c_int, CStr, CString};
     use std::sync::{Mutex, MutexGuard, Once, PoisonError};
@@ -292,6 +312,11 @@ mod imp {
         fn kocc_doubles_free(p: *mut f64);
         fn kocc_to_brep(s: *const KShape, out_data: *mut *mut c_char, out_len: *mut usize)
             -> c_int;
+        fn kocc_step_text(
+            s: *const KShape,
+            out_data: *mut *mut c_char,
+            out_len: *mut usize,
+        ) -> c_int;
         fn kocc_bytes_free(p: *mut c_char);
         fn kocc_from_brep(data: *const c_char, len: usize) -> *mut KShape;
         fn kocc_shell(
@@ -328,11 +353,18 @@ mod imp {
         ) -> *mut KShape;
         fn kocc_transform(s: *const KShape, m: *const f64) -> *mut KShape;
         fn kocc_volume(s: *const KShape) -> f64;
+        fn kocc_surface(s: *const KShape, out: *mut f64) -> c_int;
         fn kocc_valid(s: *const KShape) -> c_int;
         fn kocc_count_faces(s: *const KShape) -> usize;
         fn kocc_count_edges(s: *const KShape) -> usize;
         fn kocc_face_signatures(s: *const KShape) -> *mut KTopoSig;
-        fn kocc_edge_signatures(s: *const KShape) -> *mut KTopoSig;
+        fn kocc_edges_near(
+            s: *const KShape,
+            px: f64,
+            py: f64,
+            pz: f64,
+            within: f64,
+        ) -> *mut KTopoSig;
         fn kocc_topo_sig_free(sig: *mut KTopoSig);
         fn kocc_project_hlr(
             s: *const KShape,
@@ -348,6 +380,7 @@ mod imp {
         fn kocc_mesh_free(m: *mut KMesh);
         fn kocc_step_ready();
         fn kocc_read_step(path: *const c_char) -> *mut KShape;
+        fn kocc_read_step_text(text: *const c_char, len: usize) -> *mut KShape;
         fn kocc_explode_solids(
             s: *const KShape,
             out_shapes: *mut *mut *mut KShape,
@@ -569,7 +602,10 @@ mod imp {
             })
         }
 
-        /// Sweeps this planar face/profile along a 3D spine polyline.
+        /// This face carried along the straight legs between the points of
+        /// `spine`, from where it stands at the first of them: at a corner
+        /// the legs meet as two mitred mouldings do. Its holes go with it.
+        /// `closed`, the last point leads back to the first.
         pub fn sweep(&self, spine: &[[f64; 3]], closed: bool) -> Option<Shape> {
             if spine.len() < 2 {
                 return None;
@@ -587,7 +623,8 @@ mod imp {
             })
         }
 
-        /// Lofts a solid (or shell) smoothly through two or more planar section shapes.
+        /// A solid (or a shell) through the outsides of two or more flat
+        /// faces, in order: smooth, or `ruled`, straight from each to the next.
         pub fn loft(sections: &[&Shape], solid: bool, ruled: bool) -> Option<Shape> {
             if sections.len() < 2 {
                 return None;
@@ -639,6 +676,16 @@ mod imp {
             unsafe { kocc_volume(self.at(&turn)) }
         }
 
+        /// How much surface it has, in square metres, and where the middle of
+        /// that surface is.
+        pub fn surface(&self) -> Option<(f64, [f64; 3])> {
+            let mut m = [0.0f64; 4];
+            let turn = turn();
+            // SAFETY: a live shape and room for the four numbers.
+            let ok = unsafe { kocc_surface(self.at(&turn), m.as_mut_ptr()) };
+            (ok != 0 && m.iter().all(|x| x.is_finite())).then_some((m[0], [m[1], m[2], m[3]]))
+        }
+
         /// Whether the kernel's checker finds nothing wrong with it.
         pub fn is_valid(&self) -> bool {
             let turn = turn();
@@ -684,28 +731,40 @@ mod imp {
             }
         }
 
-        /// Geometric signatures of all edges in this shape.
-        pub fn edge_signatures(&self) -> Vec<EdgeSignature> {
+        /// The edges of this body that come within `within` of a point, each as
+        /// it is met from there: all of them within infinity. The line that a
+        /// round face closes along is none, having that one face on both sides.
+        pub fn edges_near(&self, from: [f64; 3], within: f64) -> Vec<EdgeSignature> {
+            const EACH: usize = 29;
             let turn = turn();
+            let [x, y, z] = from;
             // SAFETY: shim allocates KTopoSig and frees via kocc_topo_sig_free.
             unsafe {
-                let ptr = kocc_edge_signatures(self.at(&turn));
+                let ptr = kocc_edges_near(self.at(&turn), x, y, z, within);
                 if ptr.is_null() {
                     return Vec::new();
                 }
                 let sig = &*ptr;
-                let raw = std::slice::from_raw_parts(sig.data, sig.count * 11);
-                let mut out = Vec::with_capacity(sig.count);
-                for (i, chunk) in raw.as_chunks::<11>().0.iter().enumerate() {
-                    out.push(EdgeSignature {
-                        index: i as u32,
-                        start: [chunk[0], chunk[1], chunk[2]],
-                        mid: [chunk[3], chunk[4], chunk[5]],
-                        end: [chunk[6], chunk[7], chunk[8]],
-                        length: chunk[9],
-                        curve_kind: chunk[10] as u8,
-                    });
-                }
+                let raw = std::slice::from_raw_parts(sig.data, sig.count * EACH);
+                let edge = |e: &[f64; EACH]| {
+                    let point = |i: usize| [e[i], e[i + 1], e[i + 2]];
+                    let sides = |i: usize| Sides {
+                        out: [point(i), point(i + 3)],
+                        inside: e[i + 6] > 0.5,
+                    };
+                    EdgeSignature {
+                        index: e[0] as u32,
+                        start: point(1),
+                        mid: point(4),
+                        end: point(7),
+                        length: e[10],
+                        curve_kind: e[11] as u8,
+                        mid_sides: sides(12),
+                        near: point(19),
+                        near_sides: sides(22),
+                    }
+                };
+                let out = raw.as_chunks().0.iter().map(edge).collect();
                 kocc_topo_sig_free(ptr);
                 out
             }
@@ -928,20 +987,9 @@ mod imp {
         /// Serializes this exact B-rep solid into lossless OCCT BREP bytes so
         /// imported STEP solids survive `.kreate` save/load and stay editable.
         pub fn to_brep_bytes(&self) -> Option<Vec<u8>> {
-            let mut ptr: *mut c_char = std::ptr::null_mut();
-            let mut len: usize = 0;
             let turn = turn();
-            // SAFETY: live shape and valid out-pointers.
-            let ok = unsafe { kocc_to_brep(self.at(&turn), &mut ptr, &mut len) };
-            if ok == 0 || ptr.is_null() || len == 0 {
-                if !ptr.is_null() {
-                    unsafe { kocc_bytes_free(ptr) };
-                }
-                return None;
-            }
-            let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len).to_vec() };
-            unsafe { kocc_bytes_free(ptr) };
-            Some(bytes)
+            // SAFETY: a live shape, and what `handed_over` gives.
+            handed_over(|ptr, len| unsafe { kocc_to_brep(self.at(&turn), ptr, len) })
         }
 
         /// Restores an exact B-rep shape from serialized OCCT BREP bytes.
@@ -955,12 +1003,46 @@ mod imp {
         }
     }
 
+    /// The bytes the kernel hands over: `say` has it put where they are and
+    /// how many, and say whether it could.
+    fn handed_over(say: impl FnOnce(*mut *mut c_char, *mut usize) -> c_int) -> Option<Vec<u8>> {
+        let (mut ptr, mut len) = (std::ptr::null_mut::<c_char>(), 0usize);
+        let ok = say(&mut ptr, &mut len);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `len` bytes of the kernel's that are ours to free, once,
+        // which is after they are copied.
+        let bytes = unsafe {
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, len).to_vec();
+            kocc_bytes_free(ptr);
+            bytes
+        };
+        (ok != 0 && !bytes.is_empty()).then_some(bytes)
+    }
+
+    /// A shape as the text of a STEP AP214 file, its lengths in millimetres.
+    pub fn step_text(shape: &Shape) -> Option<String> {
+        let _file = file_turn();
+        let turn = turn();
+        // SAFETY: a live shape, and what `handed_over` gives.
+        let text = handed_over(|ptr, len| unsafe { kocc_step_text(shape.at(&turn), ptr, len) })?;
+        String::from_utf8(text).ok()
+    }
+
     /// Reads a STEP AP203/AP214/AP242 file into an exact B-rep shape (in metres).
     pub fn read_step(path: &std::path::Path) -> Option<Shape> {
         let path = path.to_str().and_then(|p| CString::new(p).ok())?;
         let _file = file_turn();
         // SAFETY: NUL-terminated path string, read only.
         own(unsafe { kocc_read_step(path.as_ptr()) })
+    }
+
+    /// [`read_step`] for a file that is not on the disk, by its text.
+    pub fn read_step_text(text: &str) -> Option<Shape> {
+        let _file = file_turn();
+        // SAFETY: the text and its length, read only.
+        own(unsafe { kocc_read_step_text(text.as_ptr().cast(), text.len()) })
     }
 
     /// The shapes as one STEP AP214 file, its lengths in millimetres or
@@ -1158,6 +1240,9 @@ mod imp {
         pub fn volume(&self) -> f64 {
             f64::NAN
         }
+        pub fn surface(&self) -> Option<(f64, [f64; 3])> {
+            None
+        }
         pub fn is_valid(&self) -> bool {
             false
         }
@@ -1170,7 +1255,7 @@ mod imp {
         pub fn face_signatures(&self) -> Vec<FaceSignature> {
             Vec::new()
         }
-        pub fn edge_signatures(&self) -> Vec<EdgeSignature> {
+        pub fn edges_near(&self, _from: [f64; 3], _within: f64) -> Vec<EdgeSignature> {
             Vec::new()
         }
         pub fn project_hlr(
@@ -1198,6 +1283,14 @@ mod imp {
     }
 
     pub fn read_step(_path: &std::path::Path) -> Option<Shape> {
+        None
+    }
+
+    pub fn read_step_text(_text: &str) -> Option<Shape> {
+        None
+    }
+
+    pub fn step_text(_shape: &Shape) -> Option<String> {
         None
     }
 
@@ -1285,10 +1378,458 @@ mod tests {
             "{}",
             part.volume()
         );
+        let size = part.bbox().unwrap();
+        for (is, want) in size
+            .0
+            .iter()
+            .chain(&size.1)
+            .zip([0.0, 0.0, 0.0, 0.1, 0.06, 0.025])
+        {
+            assert!((is - want).abs() < 1e-6, "{size:?}");
+        }
         let mesh = part.mesh(1e-5, 0.2).unwrap();
+        assert_eq!(part.bbox().unwrap(), size, "triangles or not");
         assert!(!mesh.triangles.is_empty());
         assert_eq!(mesh.faces.len(), mesh.triangles.len());
         assert!(*mesh.faces.iter().max().unwrap() as usize + 1 == part.face_count());
+    }
+
+    fn drum(r: f64, h: f64) -> Shape {
+        let circle = Piece::Circle {
+            centre: [0.0, 0.0],
+            radius: r,
+        };
+        let face = Shape::face(&vec![circle], &[]).unwrap();
+        face.extrude([0.0, 0.0, h]).unwrap()
+    }
+
+    const MM: f64 = 1e-3;
+
+    /// Straight lines through points in millimetres and back to the first.
+    fn outline(points: &[[f64; 2]]) -> Loop {
+        let at = |i: usize| points[i % points.len()].map(|v| v * MM);
+        (0..points.len())
+            .map(|i| Piece::Line {
+                a: at(i),
+                b: at(i + 1),
+            })
+            .collect()
+    }
+
+    /// A drum of radius `r` along x from `from` to `to`, at the height `z`.
+    fn drum_along_x(r: f64, from: f64, to: f64, z: f64) -> Shape {
+        drum(r, to - from)
+            .transformed([
+                [0.0, 0.0, 1.0, from],
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, z],
+            ])
+            .unwrap()
+    }
+
+    /// What OCCT itself measures by is meant for millimetres, and with metres
+    /// a cup of a millimetre's wall came out broken, or of a volume a third
+    /// too small, as the edges between its sides passed for smooth ones.
+    #[test]
+    fn a_thin_wall_is_as_thick_as_asked() {
+        let pi = std::f64::consts::PI;
+        let (r, h) = (10.0 * MM, 20.0 * MM);
+        let up = Some([0.0, 0.0, 1.0]);
+        for wall in [0.1, 0.5, 1.0, 2.0, 4.5].map(|w| w * MM) {
+            // A drum, and prisms with sides as far out as the drum's.
+            let mut bodies = vec![(drum(r, h), pi)];
+            for n in [4u32, 6, 12, 24] {
+                let half = pi / f64::from(n);
+                let corner = |i: u32| {
+                    let a = f64::from(2 * i + 1) * half;
+                    [10.0 / half.cos() * a.cos(), 10.0 / half.cos() * a.sin()]
+                };
+                let sides = outline(&(0..n).map(corner).collect::<Vec<_>>());
+                let face = Shape::face(&sides, &[]).unwrap();
+                let prism = face.extrude([0.0, 0.0, h]).unwrap();
+                bodies.push((prism, f64::from(n) * half.tan()));
+            }
+            for (body, across) in &bodies {
+                let whole = across * r * r * h;
+                let inside = across * (r - wall).powi(2);
+                let cup = body.shell(wall, &[], up).expect("a cup");
+                let hollow = body.shell(wall, &[], None).expect("hollow");
+                for (made, room) in [(cup, h - wall), (hollow, h - 2.0 * wall)] {
+                    let want = whole - inside * room;
+                    let is = made.volume();
+                    assert!(made.is_valid(), "{across} {wall}");
+                    assert!((is - want).abs() < want * 1e-6, "{wall}: {is} {want}");
+                }
+            }
+        }
+        // Where the walls cannot be made, none are: not the body as it was.
+        let soft = drum(r, h).chamfer(2.0 * MM, &[]).unwrap();
+        for body in [
+            soft,
+            Shape::face(&rect(0.0, 0.0, r, r), &[])
+                .and_then(|f| f.extrude([0.0, 0.0, r])?.chamfer(2.0 * MM, &[]))
+                .unwrap(),
+        ] {
+            for wall in [0.2, 1.0, 2.0] {
+                if let Some(made) = body.shell(wall * MM, &[], up) {
+                    let part = made.volume() / body.volume();
+                    assert!(part > 0.0 && part < 0.95, "{wall}: {part}");
+                }
+            }
+        }
+    }
+
+    /// The same of roundings, where round faces cross or meet a flat one.
+    #[test]
+    fn small_roundings_are_made_on_round_faces() {
+        let pi = std::f64::consts::PI;
+        let (r, h) = (10.0 * MM, 20.0 * MM);
+        // Out of the mouth of a hole across a drum.
+        let bore = drum_along_x(4.0 * MM, -h, h, h / 2.0);
+        let bored = drum(r, h).boolean(&bore, Boolean::Cut).unwrap();
+        let mouth = [r, 0.0, h / 2.0 + 4.0 * MM];
+        // Round the edge of a flat cut on a ball.
+        let half = r * 0.5f64.sqrt();
+        let ball = Shape::face(
+            &vec![
+                Piece::Line {
+                    a: [0.0, 0.0],
+                    b: [r, 0.0],
+                },
+                Piece::Arc {
+                    centre: [0.0, 0.0],
+                    radius: r,
+                    start: 0.0,
+                    sweep: pi / 4.0,
+                },
+                Piece::Line {
+                    a: [half, half],
+                    b: [0.0, half],
+                },
+                Piece::Line {
+                    a: [0.0, half],
+                    b: [0.0, 0.0],
+                },
+            ],
+            &[],
+        )
+        .and_then(|f| f.revolve([0.0; 3], [0.0, 1.0, 0.0], 2.0 * pi))
+        .unwrap();
+        for size in [0.1, 0.2, 0.5, 1.0].map(|s| s * MM) {
+            for (body, at) in [(&bored, mouth), (&ball, [half, half, 0.0])] {
+                for made in [body.fillet(size, &[at]), body.chamfer(size, &[at])] {
+                    let made = made.unwrap_or_else(|| panic!("none of {size}"));
+                    assert!(made.is_valid(), "{size}");
+                    assert!(made.face_count() > body.face_count(), "{size}");
+                    // No more than a chamfer all along either edge takes.
+                    let lost = (body.volume() - made.volume()) / (size * size * MM);
+                    assert!(lost > 0.0 && lost < 20.0, "{size}: {lost}");
+                }
+            }
+        }
+        // Where an arm meets a drum, the corner is filled in, all round it:
+        // four times as much at twice the size.
+        let arm = Shape::face(&rect(0.0, -5.0 * MM, 25.0 * MM, 5.0 * MM), &[])
+            .and_then(|f| f.extrude([0.0, 0.0, h / 2.0]))
+            .and_then(|s| {
+                s.transformed([
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, h / 4.0],
+                ])
+            })
+            .unwrap();
+        let joined = drum(r, h).boolean(&arm, Boolean::Join).unwrap();
+        let x = 75.0f64.sqrt() * MM;
+        let round = [
+            [x, 5.0 * MM, h / 2.0],
+            [x, -5.0 * MM, h / 2.0],
+            [r, 0.0, h * 0.75],
+            [r, 0.0, h * 0.25],
+        ];
+        let filled = |size: f64| {
+            let made = joined.fillet(size * MM, &round).expect("rounded");
+            assert!(made.is_valid(), "{size}");
+            made.volume() - joined.volume()
+        };
+        let (small, large) = (filled(0.5), filled(1.0));
+        assert!(small > 0.0, "{small}");
+        assert!((large / small - 4.0).abs() < 0.02, "{small} {large}");
+    }
+
+    /// Round a corner the section keeps its size, as in a mitred moulding,
+    /// and it does not twist: what it came to was an eighth short at a bend of
+    /// 45 degrees, and nothing at all round a frame.
+    #[test]
+    fn a_section_is_carried_whole_round_corners() {
+        let square = outline(&[[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]);
+        let bore = vec![Piece::Circle {
+            centre: [0.0; 2],
+            radius: 0.5 * MM,
+        }];
+        let pi = std::f64::consts::PI;
+        let coil: Vec<[f64; 3]> = (0..=48)
+            .map(|i| {
+                let a = pi * f64::from(i) / 12.0;
+                [12.0 * a.cos(), 12.0 * a.sin(), a]
+            })
+            .collect();
+        let deg = |a: f64| {
+            let (s, c) = a.to_radians().sin_cos();
+            vec![[0.0; 3], [20.0, 0.0, 0.0], [20.0 + 20.0 * c, 20.0 * s, 0.0]]
+        };
+        let slanted = vec![
+            [0.0, 0.0, 0.0],
+            [20.0, 0.0, 5.0],
+            [30.0, 15.0, 0.0],
+            [25.0, 15.0, 25.0],
+            [0.0, 20.0, 30.0],
+        ];
+        let frame = vec![
+            [0.0, 0.0, 0.0],
+            [40.0, 0.0, 0.0],
+            [40.0, 30.0, 0.0],
+            [0.0, 30.0, 0.0],
+        ];
+        for (path, closed) in [
+            (vec![[0.0; 3], [0.0, 0.0, 20.0]], false),
+            (vec![[0.0; 3], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0]], false),
+            (deg(15.0), false),
+            (deg(90.0), false),
+            (deg(150.0), false),
+            (slanted, false),
+            (frame, true),
+            (coil, false),
+        ] {
+            let n = path.len();
+            let way = |i: usize| {
+                let (a, b) = (path[i % n], path[(i + 1) % n]);
+                let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                (d, d.iter().map(|v| v * v).sum::<f64>().sqrt())
+            };
+            let legs = if closed { n } else { n - 1 };
+            let long: f64 = (0..legs).map(|i| way(i).1).sum();
+            // Square to the first leg, one way about it or another.
+            let (d, l) = way(0);
+            let z = d.map(|v| v / l);
+            let up = if z[2].abs() < 0.9 {
+                [0.0, 0.0, 1.0]
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+            let cross = |a: [f64; 3], b: [f64; 3]| {
+                [
+                    a[1] * b[2] - a[2] * b[1],
+                    a[2] * b[0] - a[0] * b[2],
+                    a[0] * b[1] - a[1] * b[0],
+                ]
+            };
+            let y = cross(z, up);
+            let l = y.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let y = y.map(|v| v / l);
+            let x = cross(y, z);
+            let place = [0, 1, 2].map(|k| [x[k], y[k], z[k], path[0][k] * MM]);
+            let spine: Vec<[f64; 3]> = path.iter().map(|p| p.map(|v| v * MM)).collect();
+            for (holes, area) in [(vec![], 4.0), (vec![bore.clone()], 4.0 - 0.25 * pi)] {
+                let face = Shape::face(&square, &holes).unwrap();
+                let made = face
+                    .transformed(place)
+                    .and_then(|f| f.sweep(&spine, closed))
+                    .expect("swept");
+                assert!(made.is_valid(), "{path:?}");
+                let (is, want) = (made.volume() / MM.powi(3), area * long);
+                assert!((is - want).abs() < want * 1e-6, "{is} {want}: {path:?}");
+                assert_eq!(made.explode_solids().len(), 1);
+            }
+        }
+        // Drawn to one side of the path, on the outside of the bend there: so
+        // much longer is each leg.
+        let beside = Shape::face(
+            &outline(&[[1.0, 0.0], [3.0, 0.0], [3.0, 1.0], [1.0, 1.0]]),
+            &[],
+        )
+        .unwrap();
+        let bend = [[0.0; 3], [0.04, 0.0, 0.0], [0.04, 0.04, 0.0]];
+        let made = beside
+            .transformed([
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+            ])
+            .and_then(|f| f.sweep(&bend, false))
+            .unwrap();
+        let is = made.volume() / MM.powi(3);
+        assert!((is - 2.0 * 81.0).abs() < 1e-6, "{is}");
+        let (lo, hi) = made.bbox().unwrap();
+        for (is, want) in lo.iter().chain(&hi).zip([0.0, -1.0, 1.0, 41.0, 40.0, 3.0]) {
+            assert!((is / MM - want).abs() < 1e-3, "{lo:?} {hi:?}");
+        }
+        // No way round between two points.
+        assert!(beside.sweep(&bend[..2], true).is_none());
+        assert!(beside.sweep(&[bend[1]; 3], false).is_none());
+    }
+
+    /// Its ellipse is as fine in a part of 2 mm as in one of two metres: a
+    /// view fills the sheet either way.
+    #[test]
+    fn a_round_hole_seen_aslant_is_round_in_a_small_part_too() {
+        let r = std::f64::consts::FRAC_1_SQRT_2;
+        let t = 3f64.sqrt().recip();
+        for size in [2.0, 40.0, 2000.0] {
+            let k = size * MM;
+            let corner = |x: f64, y: f64| [x * size, y * size];
+            let square = [
+                corner(-0.5, -0.5),
+                corner(0.5, -0.5),
+                corner(0.5, 0.5),
+                corner(-0.5, 0.5),
+            ];
+            let plate = Shape::face(&outline(&square), &[]).unwrap();
+            let plate = plate.extrude([0.0, 0.0, 0.25 * k]).unwrap();
+            let bore = Piece::Circle {
+                centre: [0.0, 0.0],
+                radius: 0.1 * k,
+            };
+            let bore = Shape::face(&vec![bore], &[]).unwrap();
+            let bore = bore.extrude([0.0, 0.0, 0.25 * k]).unwrap();
+            let bored = plate.boolean(&bore, Boolean::Cut).unwrap();
+            let seen = bored.project_hlr([t, -t, t], [r, r, 0.0]).unwrap();
+            let mut curves = 0;
+            for edge in &seen {
+                let HlrCurve::Polyline(points) = &edge.curve else {
+                    continue;
+                };
+                curves += 1;
+                let step = |w: &[[f64; 2]]| [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+                for w in points.windows(3) {
+                    let (a, b) = (step(&w[..2]), step(&w[1..]));
+                    let turn = (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]);
+                    assert!(
+                        turn.abs() < 0.6,
+                        "{size} mm: a corner of {turn} in {points:?}"
+                    );
+                }
+                assert!(points.len() > 4, "{size} mm: {points:?}");
+            }
+            assert!(curves >= 2, "{size} mm: {seen:?}");
+        }
+    }
+
+    /// A hole that cannot be made must not spoil the body it was tried on:
+    /// that body is kept, and the next hole is made in it.
+    #[test]
+    fn what_fails_leaves_the_body_as_it_was() {
+        let pi = std::f64::consts::PI;
+        let r = 8.0 * MM;
+        let half = vec![
+            Piece::Line {
+                a: [0.0, -r],
+                b: [0.0, r],
+            },
+            Piece::Arc {
+                centre: [0.0; 2],
+                radius: r,
+                start: pi / 2.0,
+                sweep: -pi,
+            },
+        ];
+        let ball = Shape::face(&half, &[])
+            .and_then(|f| f.revolve([0.0; 3], [0.0, 1.0, 0.0], 2.0 * pi))
+            .unwrap();
+        let was = ball.to_brep_bytes().unwrap();
+        let bore = |size: f64| drum_along_x(size * MM, -0.02, 0.02, 0.0);
+        let good = ball.boolean(&bore(3.0), Boolean::Cut).unwrap();
+        // As wide as the ball itself, but for a thousandth.
+        let wide = bore(7.999);
+        for op in [Boolean::Cut, Boolean::Join, Boolean::Common] {
+            let _ = ball.boolean(&wide, op);
+        }
+        let _ = ball.shell(7.9 * MM, &[], Some([0.0, 0.0, 1.0]));
+        let _ = ball.fillet(5.0 * MM, &[]);
+        assert!(ball.to_brep_bytes().unwrap() == was, "changed");
+        let again = ball.boolean(&bore(3.0), Boolean::Cut).expect("bored");
+        assert!(again.is_valid());
+        assert_eq!(again.volume(), good.volume());
+    }
+
+    /// The rim of a drum is one edge all the way round, the line its side
+    /// closes along none: a point on the rim finds it wherever it is, right
+    /// where that line meets it too.
+    #[test]
+    fn a_rim_is_rounded_wherever_it_is_picked() {
+        let pi = std::f64::consts::PI;
+        let (r, h, f) = (0.01, 0.02, 0.002);
+        let drum = drum(r, h);
+        assert_eq!(drum.edges_near([0.0; 3], f64::INFINITY).len(), 2);
+        let whole = pi * r * r * h;
+        // What a corner loses, turned about the axis.
+        let square = f * f * (r - f / 2.0);
+        let quarter = pi * f * f / 4.0 * (r - f + 4.0 * f / (3.0 * pi));
+        let round = 2.0 * pi * (square - quarter);
+        let cut = 2.0 * pi * f * f / 2.0 * (r - f / 3.0);
+        for turn in 0..24 {
+            let (sin, cos) = (pi * f64::from(turn) / 12.0).sin_cos();
+            let at = [r * cos, r * sin, h];
+            let lost = |s: Option<Shape>| whole - s.expect("rounded").volume();
+            let of = |lost: f64, want: f64| (lost - want).abs() < want * 1e-6;
+            assert!(of(lost(drum.fillet(f, &[at])), round), "{turn}");
+            assert!(of(lost(drum.chamfer(f, &[at])), cut), "{turn}");
+            let two = lost(drum.chamfer_two(f, f, &[at]));
+            assert!(of(two, cut), "{turn}");
+            let chain = drum.tangent_chain(at);
+            assert_eq!(chain.len(), 1, "{turn}: {chain:?}");
+            assert!((chain[0][2] - h).abs() < 1e-9, "{turn}: {chain:?}");
+        }
+    }
+
+    /// An edge tells which ways its two faces face, and an inside corner from
+    /// an outside one.
+    #[test]
+    fn an_edge_is_told_by_the_faces_beside_it() {
+        let block = Shape::face(&rect(0.0, 0.0, 0.1, 0.06), &[])
+            .unwrap()
+            .extrude([0.0, 0.0, 0.03])
+            .unwrap();
+        let tool = Shape::face(&rect(0.02, 0.02, 0.08, 0.04), &[])
+            .unwrap()
+            .extrude([0.0, 0.0, 0.03])
+            .unwrap()
+            .transformed([
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.02],
+            ])
+            .unwrap();
+        let tray = block.boolean(&tool, Boolean::Cut).unwrap();
+        let faces = |s: &Sides, a: [f64; 3], b: [f64; 3]| {
+            let same = |p: [f64; 3], q: [f64; 3]| (0..3).all(|i| (p[i] - q[i]).abs() < 1e-9);
+            let [x, y] = s.out;
+            (same(x, a) && same(y, b)) || (same(x, b) && same(y, a))
+        };
+        let (up, front, back) = ([0.0, 0.0, 1.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0]);
+        // Beside the near edge of the top, a little outside.
+        let near = tray.edges_near([0.03, -0.001, 0.031], 0.002);
+        let [edge] = near[..] else { panic!("{near:?}") };
+        assert!((edge.length - 0.1).abs() < 1e-9);
+        assert_eq!(edge.curve_kind, 0);
+        for (x, at) in [(0.03, edge.near), (0.05, edge.mid)] {
+            let off = [at[0] - x, at[1], at[2] - 0.03];
+            assert!(off.iter().all(|v| v.abs() < 1e-9), "{edge:?}");
+        }
+        for sides in [edge.near_sides, edge.mid_sides] {
+            assert!(faces(&sides, up, front) && !sides.inside, "{edge:?}");
+        }
+        // The near wall of the pocket faces back: it meets the top round the
+        // outside, and the floor in the inside.
+        for (z, inside) in [(0.03, false), (0.02, true)] {
+            let near = tray.edges_near([0.05, 0.02, z], 1e-6);
+            let [edge] = near[..] else { panic!("{near:?}") };
+            assert!(faces(&edge.mid_sides, up, back), "{edge:?}");
+            assert_eq!(edge.mid_sides.inside, inside, "{edge:?}");
+        }
+        // Eight edges round the pocket and four down it, with the block's own.
+        assert_eq!(tray.edges_near([0.0; 3], f64::INFINITY).len(), 24);
+        assert!(tray.edges_near([0.05, 0.03, 0.01], 0.005).is_empty());
     }
 
     /// An arc, a spline and an ellipse make a face, and a half turn of a
@@ -1371,6 +1912,15 @@ mod tests {
             expected_tray_vol
         );
 
+        // Nothing opened: hollow, with walls all round
+        let hollow = box_solid.shell(0.01, &[], None).unwrap();
+        assert!(hollow.is_valid());
+        assert_eq!(hollow.explode_solids().len(), 1);
+        assert_eq!(hollow.face_count(), 12);
+        let expected_hollow_vol = box_vol - 0.08f64.powi(3);
+        assert!((hollow.volume() - expected_hollow_vol).abs() < 1e-9);
+        assert!(box_solid.shell(0.06, &[], None).is_none(), "all wall");
+
         // Loft between square and smaller square
         let bot = Shape::face(&rect(-0.05, -0.05, 0.05, 0.05), &[]).unwrap();
         let top = Shape::face(&rect(-0.025, -0.025, 0.025, 0.025), &[])
@@ -1432,7 +1982,7 @@ mod tests {
 
         // Topology signatures
         assert_eq!(box_solid.face_signatures().len(), 6);
-        assert_eq!(box_solid.edge_signatures().len(), 12);
+        assert_eq!(box_solid.edges_near([0.0; 3], f64::INFINITY).len(), 12);
 
         // Exact HLR projection of a cylinder contains a true circular arc
         let cyl = Shape::face(

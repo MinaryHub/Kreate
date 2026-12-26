@@ -34,7 +34,8 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
   the same undoable operator pipeline as manual tools.
 - **Files & Assets** — glTF, FBX and USD (rigged and animated), OBJ, COLLADA,
   STL, 3MF, PLY, OFF, STEP, URDF and DXF in; glTF, FBX, USD, USDZ, OBJ, STL,
-  3MF, STEP, URDF, PDF and DXF out; versioned `.kreate` project files; local
+  3MF, STEP, URDF, PDF and DXF out; a STEP part keeps its exact surfaces from
+  the one CAD program to the next; versioned `.kreate` project files; local
   folders and Poly Haven assets.
 - **Shared Editing** — real-time collaborative scene editing through a built-in
   relay or standalone `kreate-relay`.

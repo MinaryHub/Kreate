@@ -253,6 +253,8 @@ pub struct ImportMesh {
     pub face_materials: Option<Vec<i32>>,
     /// Face domain. `0` means flat shading; equal non-zero values smooth together.
     pub smoothing_groups: Option<Vec<u32>>,
+    /// The solid the mesh was cut from: in metres, along the file's own axes.
+    pub cad_source: Option<kreate_mesh::CadSolid>,
 }
 
 impl ImportMesh {
@@ -666,6 +668,10 @@ pub struct ImportNode {
     /// the document stores parents the same way.
     pub parent: Option<usize>,
     pub transform: ImportTransform,
+    /// The same to twice as many places, in metres along the file's own axes,
+    /// where the file has them: parts that fit into one another do so to
+    /// less than a micron.
+    pub exactly: Option<kreate_math::DAffine3>,
     pub data: ImportNodeData,
     /// Index into [`ImportScene::skins`], for a mesh the joints deform.
     pub skin: Option<usize>,
@@ -682,6 +688,7 @@ impl ImportNode {
             name: name.into(),
             parent: None,
             transform: ImportTransform::default(),
+            exactly: None,
             data: ImportNodeData::Empty,
             skin: None,
             robot: None,
@@ -1227,6 +1234,21 @@ impl ImportScene {
         }
     }
 
+    /// Where a node stands in its parent, in Kreate space.
+    pub fn stand(&self, node: usize) -> kreate_math::DAffine3 {
+        let n = &self.nodes[node];
+        match n.exactly {
+            Some(m) => {
+                let axis = self.source.axis.to_kreate().as_dmat3();
+                kreate_math::DAffine3::from_mat3_translation(
+                    axis * m.matrix3 * axis.transpose(),
+                    axis * m.translation,
+                )
+            }
+            None => self.place(node, &n.transform),
+        }
+    }
+
     pub fn new(source: SourceMetadata) -> Self {
         Self {
             meshes: Vec::new(),
@@ -1396,6 +1418,10 @@ impl ImportScene {
             for p in &mut m.positions {
                 *p = xform * *p;
             }
+            // Its solid is along the axes the mesh was.
+            if source.axis != kreate_math::AxisConvention::KREATE {
+                m.cad_source = None;
+            }
             if let Some(uvs) = &mut m.corner_uvs {
                 let turned = per_face_reorder(uvs, &m.faces, flip);
                 *uvs = turned
@@ -1419,8 +1445,10 @@ impl ImportScene {
             }
         }
         for at in 0..self.nodes.len() {
-            let t = self.nodes[at].transform;
-            let placed = self.place(at, &t);
+            let placed = self.stand(at);
+            if let Some(exactly) = &mut self.nodes[at].exactly {
+                *exactly = placed;
+            }
             let (scale, rotation, translation) = glam::Affine3A::from_mat3_translation(
                 placed.matrix3.as_mat3(),
                 placed.translation.as_vec3(),
@@ -1595,6 +1623,10 @@ fn convert_mesh(m: &ImportMesh, src: &SourceMetadata) -> MeshData {
             apply_smoothing_groups(&mut mesh, groups);
         }
     }
+    if let Some(solid) = &m.cad_source {
+        let turn = kreate_math::DAffine3::from_mat3(src.axis.to_kreate().as_dmat3());
+        mesh.set_cad_source(solid.clone(), turn);
+    }
     mesh
 }
 
@@ -1695,6 +1727,7 @@ mod weld_tests {
             corner_colors: None,
             face_materials: None,
             smoothing_groups: None,
+            cad_source: None,
         }
     }
 
@@ -1766,6 +1799,7 @@ mod weld_tests {
             corner_colors: None,
             face_materials: None,
             smoothing_groups: None,
+            cad_source: None,
         };
         let mut notes = Vec::new();
         mesh.weld(1e-5, &mut notes);
@@ -1799,6 +1833,7 @@ mod weld_tests {
             corner_colors: None,
             face_materials: None,
             smoothing_groups: None,
+            cad_source: None,
         };
         let mut notes = Vec::new();
         mesh.weld(1e-5, &mut notes);
@@ -1833,6 +1868,7 @@ mod weld_tests {
             corner_colors: None,
             face_materials: None,
             smoothing_groups: None,
+            cad_source: None,
         };
         let mut notes = Vec::new();
         mesh.weld(1e-5, &mut notes);
@@ -1863,6 +1899,7 @@ mod weld_tests {
             corner_colors: None,
             face_materials: None,
             smoothing_groups: None,
+            cad_source: None,
         };
         let mut notes = Vec::new();
         mesh.weld(1e-5, &mut notes);
@@ -1895,6 +1932,7 @@ mod weld_tests {
             corner_colors: None,
             face_materials: None,
             smoothing_groups: None,
+            cad_source: None,
         };
         let reference = {
             let mut m = make();
@@ -1944,6 +1982,7 @@ mod weld_tests {
             corner_colors: None,
             face_materials: None,
             smoothing_groups: None,
+            cad_source: None,
         };
         let mut notes = Vec::new();
         mesh.weld(epsilon, &mut notes);
@@ -1985,6 +2024,7 @@ mod weld_tests {
             corner_colors: None,
             face_materials: None,
             smoothing_groups: None,
+            cad_source: None,
         };
         let mut notes = Vec::new();
         mesh.weld(0.7, &mut notes);
@@ -2027,6 +2067,7 @@ mod weld_tests {
             corner_colors: None,
             face_materials: None,
             smoothing_groups: None,
+            cad_source: None,
         };
         mesh.weld(1e-5, &mut Vec::new());
         assert!(mesh.positions.is_empty());

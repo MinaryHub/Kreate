@@ -513,6 +513,21 @@ pub struct EdgeRefRecord {
     pub length: f64,
     #[serde(default)]
     pub curve_kind: u8,
+    /// How it stood in the body; none in the files of Kreate up to 0.29.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stood: Option<StoodRecord>,
+}
+
+/// How an edge stood in its body (`kreate_scene::topo::Stood`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoodRecord {
+    /// The ways out of the body that the two faces beside it faced.
+    pub out: [[f64; 3]; 2],
+    /// Whether the two made an inside corner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inside: bool,
+    /// Where its middle was in the box round the body, from 0 to 1.
+    pub place: [f64; 3],
 }
 
 /// An armature: its bones at rest.
@@ -4205,6 +4220,10 @@ pub struct FeatureRecord {
     /// Lossless serialized OCCT BREP text for `Shape::ImportedBrep`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub brep_text: String,
+    /// An extrude's taper is how much it widens as it goes. One without this
+    /// is of a document from before 0.30, and leans as it did there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taper_widens: bool,
     /// Left out of the body for now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub suppressed: bool,
@@ -4250,6 +4269,11 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
                 end: r.end,
                 length: r.length,
                 curve_kind: r.curve_kind,
+                stood: r.stood.map(|s| StoodRecord {
+                    out: s.sides.out,
+                    inside: s.sides.inside,
+                    place: s.place,
+                }),
             })
             .collect(),
         _ => Vec::new(),
@@ -4270,6 +4294,10 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
     let brep_text = match &f.shape {
         Shape::ImportedBrep { brep } => String::from_utf8_lossy(brep).into_owned(),
         _ => String::new(),
+    };
+    let taper_widens = match &f.shape {
+        Shape::Extrude { more, .. } => more.taper != 0.0 && !more.old_lean,
+        _ => false,
     };
     let (distance, symmetric, axis, angle, count, step, open) = match &f.shape {
         // An extrude's second side, start offset and taper in `step`, and
@@ -4369,6 +4397,7 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
         edge_refs,
         open_faces,
         brep_text,
+        taper_widens,
         suppressed: f.suppressed,
         name: f.name.clone(),
         extra: BTreeMap::new(),
@@ -4420,16 +4449,20 @@ fn known_feature(r: &FeatureRecord) -> bool {
 fn feature_from(r: &FeatureRecord) -> Option<kreate_scene::feature::Feature> {
     use kreate_scene::feature::{Feature, Operation, Shape};
     let shape = match r.kind.as_str() {
-        "extrude" if r.distance.is_finite() => Shape::Extrude {
-            distance: r.distance,
-            symmetric: r.symmetric,
-            more: kreate_scene::feature::ExtrudeMore {
-                second: Some(r.step[0]).filter(|v| v.is_finite()).unwrap_or(0.0),
-                offset: Some(r.step[1]).filter(|v| v.is_finite()).unwrap_or(0.0),
-                taper: Some(r.step[2]).filter(|v| v.is_finite()).unwrap_or(0.0),
-                through: r.open != 0,
-            },
-        },
+        "extrude" if r.distance.is_finite() => {
+            let [second, offset, taper] = r.step.map(|v| if v.is_finite() { v } else { 0.0 });
+            Shape::Extrude {
+                distance: r.distance,
+                symmetric: r.symmetric,
+                more: kreate_scene::feature::ExtrudeMore {
+                    second,
+                    offset,
+                    taper,
+                    through: r.open != 0,
+                    old_lean: taper != 0.0 && !r.taper_widens,
+                },
+            }
+        }
         "revolve" if r.angle.is_finite() => Shape::Revolve {
             axis: r.axis,
             angle: r.angle,
@@ -4456,6 +4489,13 @@ fn feature_from(r: &FeatureRecord) -> Option<kreate_scene::feature::Feature> {
                     end: er.end,
                     length: er.length,
                     curve_kind: er.curve_kind,
+                    stood: er.stood.as_ref().map(|s| kreate_scene::topo::Stood {
+                        sides: kreate_scene::topo::Sides {
+                            out: s.out,
+                            inside: s.inside,
+                        },
+                        place: s.place,
+                    }),
                 })
                 .collect(),
         },

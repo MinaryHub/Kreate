@@ -1124,6 +1124,10 @@ fn a_file_is_saved_and_exported_when_they_said_yes() {
     assert!(lines[0].starts_with("Export over the file"), "{lines:?}");
     assert!(lines[1].starts_with("Save this document as"), "{lines:?}");
     assert!(lines[2].contains("over another file"), "{lines:?}");
+    // Nobody is asked about a file that cannot be made.
+    let scan = json!({ "path": folder.join("scan.ply") });
+    let why = ask(&mut app, "export", scan).unwrap_err();
+    assert!(why.contains("is not written"), "{why}");
     // One that does not say where it is: that is shown.
     held(&mut app, "export", json!({ "path": "part.glb" }));
     let whole = std::path::absolute("part.glb").expect("a path");
@@ -1245,6 +1249,51 @@ fn the_formats_in_parts_are_known() {
             };
             let parts = made.files(&path).len() > 1;
             assert_eq!(parts, IN_PARTS.contains(ending), "{ending}");
+        }
+    }
+}
+
+/// A file is what it is called, and what it is asked to be where its name
+/// does not say: one part as well as all there is.
+#[test]
+fn a_file_is_of_the_format_its_name_or_the_call_says() {
+    let folder = Folder::new("format");
+    let mut app = app();
+    app.run_script_reporting(ADD_A_CUBE);
+    let part = app.doc.objects().next().expect("a cube").1.uid.raw();
+    let mut export = |name: &str, format: Option<&str>, one: bool| {
+        let path = folder.join(name);
+        let mut call = json!({ "out_path": path });
+        if let Some(format) = format {
+            call["format"] = json!(format);
+        }
+        if one {
+            call["object_uid"] = json!(part);
+        }
+        let answer = app.bridge_call("mhub_artifact_export", &call)?;
+        let start = std::fs::read(&path).expect("written");
+        std::fs::remove_file(&path).expect("there");
+        let format = answer["format"].as_str().expect("said").to_string();
+        Ok::<_, String>((format, String::from_utf8_lossy(&start[..4]).into_owned()))
+    };
+    for one in [true, false] {
+        for (name, asked, format, start) in [
+            ("a.glb", None, "glb", "glTF"),
+            ("a.glb", Some("step"), "glb", "glTF"),
+            ("a.STP", None, "stp", "ISO-"),
+            ("a.part", Some("STEP"), "step", "ISO-"),
+            ("a.part", Some(".glb"), "glb", "glTF"),
+            ("a", Some("glb"), "glb", "glTF"),
+            ("a", None, "step", "ISO-"),
+        ] {
+            let made = export(name, asked, one);
+            let want = (format.to_string(), start.to_string());
+            assert_eq!(made, Ok(want), "{name} as {asked:?}");
+        }
+        for (name, asked) in [("a.ply", None), ("a.ply", Some("ply")), ("a", Some("doc"))] {
+            let why = export(name, asked, one).unwrap_err();
+            assert!(why.contains("is not written, only .glb"), "{why}");
+            assert!(!folder.join(name).exists(), "{name}");
         }
     }
 }

@@ -612,6 +612,7 @@ fn from_imported(
             corner_colors: any_colors.then_some(colors),
             face_materials: (!face_materials.is_empty()).then_some(face_materials),
             smoothing_groups: None,
+            cad_source: None,
         };
         if options.weld {
             // glTF splits a vertex wherever any attribute differs. Those splits

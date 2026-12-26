@@ -1195,6 +1195,19 @@ fn write_out(
             }
         }
     }
+    // Parts of a CAD file as that file had them, among the rest.
+    if is_step(dst) {
+        let name = stem_of(dst, "part");
+        let unit = f64::from(opts.unit_scale);
+        let made = kreate_io::step_scene::write(document, &shown, only.is_some(), &name, unit);
+        if let Some(made) = made {
+            write_file(dst, &made.text)?;
+            return Ok(match made.faceted {
+                0 => format!("{} exact part(s)", made.exact),
+                flat => format!("{} exact part(s), {flat} as flat faces", made.exact),
+            });
+        }
+    }
     save_meshes(dst, document, &shown, opts)
 }
 

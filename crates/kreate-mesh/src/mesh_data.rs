@@ -28,6 +28,7 @@ use ahash::AHashMap;
 use glam::Vec3;
 
 use crate::attribute::{names, AttrData, AttrType, AttributeStore, Domain};
+use crate::cad_source::CadSource;
 
 /// A structural problem found by [`MeshData::validate`].
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +105,8 @@ pub struct MeshData {
     /// their own attribute domain (crease, seam, sharp, selection).
     edges: Arc<Vec<[u32; 2]>>,
     attributes: AttributeStore,
+    /// What it was cut from, and whether or not it still has that shape.
+    cad_source: Option<CadSource>,
 }
 
 /// The same to the last bit: the connectivity, the positions and every layer,
@@ -133,6 +136,7 @@ impl MeshData {
             corner_verts: Arc::new(Vec::new()),
             edges: Arc::new(Vec::new()),
             attributes,
+            cad_source: None,
         }
     }
 
@@ -164,6 +168,7 @@ impl MeshData {
             corner_verts: Arc::new(corner_verts),
             edges: Arc::new(Vec::new()),
             attributes,
+            cad_source: None,
         };
         mesh.rebuild_edges();
         mesh
@@ -190,6 +195,7 @@ impl MeshData {
             corner_verts: Arc::new(corner_verts),
             edges: Arc::new(Vec::new()),
             attributes,
+            cad_source: None,
         };
         mesh.rebuild_edges();
         mesh
@@ -262,6 +268,7 @@ impl MeshData {
             corner_verts: Arc::new(corner_verts),
             edges: Arc::new(edges),
             attributes,
+            cad_source: None,
         };
         // Rebuilt when the supplied list does not match what the faces imply.
         // Trusting it would let a file declare edge attributes against edges
@@ -566,6 +573,10 @@ impl MeshData {
             + self.corner_verts.len() * 4
             + self.edges.len() * 8
             + self.attributes.memory_bytes()
+            + self
+                .cad_source
+                .as_ref()
+                .map_or(0, |s| s.solid.memory_bytes())
     }
 
     /// Heap bytes of the arrays `other` does not share: what this mesh keeps
@@ -591,7 +602,25 @@ impl MeshData {
                 total += layer.data.memory_bytes();
             }
         }
+        if let Some(source) = &self.cad_source {
+            let theirs = other.cad_source.as_ref();
+            if !theirs.is_some_and(|theirs| Arc::ptr_eq(&source.solid.file, &theirs.solid.file)) {
+                total += source.solid.memory_bytes();
+            }
+        }
         total
+    }
+
+    // --- what it was cut from -------------------------------------------------
+
+    /// What was said of where the mesh comes from, whether or not it still
+    /// has the shape it was said of: see [`MeshData::cad_source`].
+    pub fn kept_cad_source(&self) -> Option<&CadSource> {
+        self.cad_source.as_ref()
+    }
+
+    pub fn keep_cad_source(&mut self, source: Option<CadSource>) {
+        self.cad_source = source;
     }
 
     // --- topology -----------------------------------------------------------

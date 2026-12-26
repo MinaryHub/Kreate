@@ -8,6 +8,9 @@
 //! back into a true one, which is the honest limit of sending a mesh.
 //!
 //! Each part is its own product, placed in the world, in the scene's unit.
+//!
+//! Of a scene where more is known of some part than what it looks like, the
+//! file is [`crate::step_scene`]'s.
 
 use std::fmt::Write as _;
 
@@ -16,15 +19,18 @@ use kreate_mesh::MeshData;
 
 /// The SI prefix STEP names a unit by, or `None` for a unit that is not
 /// metric (inches and feet are written as millimetres).
-fn si_prefix(metres_per_unit: f64) -> Option<&'static str> {
+pub(crate) fn si_prefix(metres_per_unit: f64) -> Option<&'static str> {
     [
         (1.0, "$"),
+        (1e-1, ".DECI."),
         (1e-2, ".CENTI."),
         (1e-3, ".MILLI."),
         (1e-6, ".MICRO."),
+        (1e-9, ".NANO."),
+        (1e3, ".KILO."),
     ]
     .iter()
-    .find(|(m, _)| (m - metres_per_unit).abs() < 1e-12)
+    .find(|(m, _)| (m - metres_per_unit).abs() < m * 1e-9)
     .map(|(_, p)| *p)
 }
 
@@ -74,128 +80,176 @@ pub fn write_step(
             "PRODUCT_DEFINITION('design','',#{formation},#{definition_context})"
         ));
         let shape = w.add(&format!("PRODUCT_DEFINITION_SHAPE('','',#{definition})"));
-
-        // Points, in the world and the unit.
-        let points: Vec<usize> = mesh
-            .positions()
-            .iter()
-            .map(|p| {
-                let q = world.transform_point3(p.as_dvec3()) / scale;
-                w.add(&format!(
-                    "CARTESIAN_POINT('',({},{},{}))",
-                    real(q.x),
-                    real(q.y),
-                    real(q.z)
-                ))
-            })
-            .collect();
-        let flip = world.matrix3.determinant() < 0.0;
-        let positions: Vec<DVec3> = mesh.positions().iter().map(|p| p.as_dvec3()).collect();
-        let mut faces = Vec::new();
-        let mut add_face = |w: &mut Writer, ring: &[u32]| {
-            let mut ids: Vec<String> = ring
-                .iter()
-                .map(|v| format!("#{}", points[*v as usize]))
-                .collect();
-            if flip {
-                ids.reverse();
-            }
-            let poly = w.add(&format!("POLY_LOOP('',({}))", ids.join(",")));
-            let bound = w.add(&format!("FACE_OUTER_BOUND('',#{poly},.T.)"));
-            faces.push(w.add(&format!("FACE('',(#{bound}))")));
-        };
-        for f in 0..mesh.num_faces() {
-            let ring = mesh.face_verts(f);
-            if ring.len() < 3 {
-                continue;
-            }
-            // A face that is not flat cannot be one planar polygon: its
-            // triangles go instead.
-            if ring.len() == 3 || is_planar(&positions, ring) {
-                add_face(&mut w, ring);
-            } else {
-                let points: Vec<_> = ring
-                    .iter()
-                    .map(|v| positions[*v as usize].as_vec3())
-                    .collect();
-                let mut tris = Vec::new();
-                kreate_mesh::tessellate::triangulate_polygon(&points, &mut tris);
-                for t in tris {
-                    add_face(&mut w, &t.map(|i| ring[i as usize]));
-                }
-            }
-        }
-        let list = faces
-            .iter()
-            .map(|f| format!("#{f}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let representation = if kreate_mesh::measure::is_closed(mesh) {
-            let shell = w.add(&format!("CLOSED_SHELL('',({list}))"));
-            let brep = w.add(&format!("FACETED_BREP('{part}',#{shell})"));
-            w.add(&format!(
-                "FACETED_BREP_SHAPE_REPRESENTATION('{part}',(#{brep},#{placement}),#{context})"
-            ))
-        } else {
-            let shell = w.add(&format!("OPEN_SHELL('',({list}))"));
-            let model = w.add(&format!("SHELL_BASED_SURFACE_MODEL('{part}',(#{shell}))"));
-            w.add(&format!(
-                "MANIFOLD_SURFACE_SHAPE_REPRESENTATION('{part}',(#{model},#{placement}),#{context})"
-            ))
-        };
+        let (kind, faces) = facets(&mut w, &part, mesh, *world, scale);
+        let kind = representation_of(kind);
+        let representation = w.add(&format!(
+            "{kind}('{part}',(#{faces},#{placement}),#{context})"
+        ));
         w.add(&format!(
             "SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})"
         ));
     }
-
-    let mut out = String::new();
-    out.push_str("ISO-10303-21;\nHEADER;\n");
-    out.push_str("FILE_DESCRIPTION(('Kreate faceted model'),'2;1');\n");
-    let _ = writeln!(
-        out,
-        "FILE_NAME('{}','',(''),(''),'Kreate','Kreate','');",
-        escape(name)
-    );
-    out.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n");
-    out.push_str(&w.body);
-    out.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
-    out
+    file("Kreate faceted model", name, &w.text)
 }
 
-#[derive(Default)]
-struct Writer {
-    next: usize,
-    body: String,
-}
-
-impl Writer {
-    fn add(&mut self, entity: &str) -> usize {
-        self.next += 1;
-        let _ = writeln!(self.body, "#{}={};", self.next, entity);
-        self.next
+/// Puts down a mesh as faces that are each flat, where `place` puts it, in
+/// units of `metres`: what they are, a solid or a surface, and its number.
+/// `name` is as [`escape`] has it.
+pub(crate) fn facets(
+    w: &mut Writer,
+    name: &str,
+    mesh: &MeshData,
+    place: DAffine3,
+    metres: f64,
+) -> (&'static str, u32) {
+    let points: Vec<u32> = mesh
+        .positions()
+        .iter()
+        .map(|p| {
+            // Six places: the points are single precision, and more digits
+            // would only write down its rounding.
+            let at = place.transform_point3(p.as_dvec3()) / metres;
+            w.add(&format!("CARTESIAN_POINT('',{})", triple(at, 6)))
+        })
+        .collect();
+    let flip = place.matrix3.determinant() < 0.0;
+    let positions: Vec<DVec3> = mesh.positions().iter().map(|p| p.as_dvec3()).collect();
+    let mut faces = Vec::new();
+    let mut add_face = |w: &mut Writer, ring: &[u32]| {
+        let mut ids: Vec<u32> = ring.iter().map(|v| points[*v as usize]).collect();
+        if flip {
+            ids.reverse();
+        }
+        let poly = w.add(&format!("POLY_LOOP('',{})", list(&ids)));
+        let bound = w.add(&format!("FACE_OUTER_BOUND('',#{poly},.T.)"));
+        faces.push(w.add(&format!("FACE('',(#{bound}))")));
+    };
+    for f in 0..mesh.num_faces() {
+        let ring = mesh.face_verts(f);
+        if ring.len() < 3 {
+            continue;
+        }
+        // A face that is not flat cannot be one planar polygon: its
+        // triangles go instead.
+        if ring.len() == 3 || is_planar(&positions, ring) {
+            add_face(w, ring);
+        } else {
+            let points: Vec<_> = ring
+                .iter()
+                .map(|v| positions[*v as usize].as_vec3())
+                .collect();
+            let mut tris = Vec::new();
+            kreate_mesh::tessellate::triangulate_polygon(&points, &mut tris);
+            for t in tris {
+                add_face(w, &t.map(|i| ring[i as usize]));
+            }
+        }
+    }
+    let faces = list(&faces);
+    if kreate_mesh::measure::is_closed(mesh) {
+        let shell = w.add(&format!("CLOSED_SHELL('',{faces})"));
+        let solid = w.add(&format!("FACETED_BREP('{name}',#{shell})"));
+        ("FACETED_BREP", solid)
+    } else {
+        let shell = w.add(&format!("OPEN_SHELL('',{faces})"));
+        let model = w.add(&format!("SHELL_BASED_SURFACE_MODEL('{name}',(#{shell}))"));
+        ("SHELL_BASED_SURFACE_MODEL", model)
     }
 }
 
-/// A real as STEP writes one: always with a point.
-fn real(v: f64) -> String {
-    let v = if v == 0.0 { 0.0 } else { v };
-    // Six places: the points are single precision, and more digits
-    // would only write down its rounding.
-    let text = format!("{v:.6}");
+/// The kind of representation that holds shapes of this kind.
+pub(crate) fn representation_of(shape: &str) -> &'static str {
+    match shape {
+        "MANIFOLD_SOLID_BREP" | "BREP_WITH_VOIDS" => "ADVANCED_BREP_SHAPE_REPRESENTATION",
+        "FACETED_BREP" => "FACETED_BREP_SHAPE_REPRESENTATION",
+        "SHELL_BASED_SURFACE_MODEL" => "MANIFOLD_SURFACE_SHAPE_REPRESENTATION",
+        _ => "SHAPE_REPRESENTATION",
+    }
+}
+
+/// A whole file: `statements`, what they are and what the file is called.
+pub(crate) fn file(what: &str, name: &str, statements: &str) -> String {
+    format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('{}'),'2;1');\n\
+         FILE_NAME('{}','',(''),(''),'Kreate','Kreate','');\n\
+         FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));\nENDSEC;\nDATA;\n\
+         {statements}ENDSEC;\nEND-ISO-10303-21;\n",
+        escape(what),
+        escape(name)
+    )
+}
+
+/// Statements as they are put down, each with the next number.
+#[derive(Default)]
+pub(crate) struct Writer {
+    /// The number the last one has.
+    pub last: u32,
+    pub text: String,
+}
+
+impl Writer {
+    pub fn add(&mut self, entity: &str) -> u32 {
+        self.last += 1;
+        let _ = writeln!(self.text, "#{}={entity};", self.last);
+        self.last
+    }
+
+    /// Puts down `count` statements that are numbered from one among
+    /// themselves, and answers what has been added to those numbers.
+    pub fn put(&mut self, statements: &str, count: u32) -> u32 {
+        let before = self.last;
+        self.last += count;
+        self.text.reserve(statements.len() + statements.len() / 4);
+        let mut quoted = false;
+        let mut rest = statements;
+        while let Some(at) = rest.find(['\'', '#']) {
+            let (plain, mark) = rest.split_at(at + 1);
+            self.text.push_str(plain);
+            rest = mark;
+            // A quote in a string is two, which close it and open it again.
+            if plain.ends_with('\'') {
+                quoted = !quoted;
+                continue;
+            }
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if let (false, Ok(n)) = (quoted, rest[..digits].parse::<u32>()) {
+                let _ = write!(self.text, "{}", n + before);
+                rest = &rest[digits..];
+            }
+        }
+        self.text.push_str(rest);
+        before
+    }
+}
+
+/// Statements named in a list, by their numbers.
+pub(crate) fn list(numbers: &[u32]) -> String {
+    let names: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
+    format!("({})", names.join(","))
+}
+
+/// The three numbers of a point or a direction.
+pub(crate) fn triple(v: DVec3, places: usize) -> String {
+    let [x, y, z] = v.to_array().map(|c| real(c, places));
+    format!("({x},{y},{z})")
+}
+
+/// A real as STEP writes one, always with a point: to so many places, and no
+/// more of them than there is something in.
+pub(crate) fn real(v: f64, places: usize) -> String {
+    let text = format!("{v:.places$}");
     let text = text.trim_end_matches('0');
-    if text == "-0." {
-        "0.".to_string()
-    } else if text.contains('.') {
-        text.to_string()
-    } else {
-        format!("{text}.")
+    match text {
+        "-0." => "0.".to_string(),
+        _ if text.contains('.') => text.to_string(),
+        _ => format!("{text}."),
     }
 }
 
 /// A name as a STEP string holds it: a quote doubled, a backslash doubled,
 /// and everything that is not plain ASCII as `\X2\…\X0\`, UTF-16 in hex —
 /// the format is ASCII, and another program reads raw UTF-8 as noise.
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut wide = false;
     for c in s.chars() {
@@ -280,9 +334,28 @@ mod tests {
 
     #[test]
     fn reals_always_have_a_point() {
-        assert_eq!(real(10.0), "10.");
-        assert_eq!(real(-0.5), "-0.5");
-        assert_eq!(real(0.0), "0.");
+        assert_eq!(real(10.0, 6), "10.");
+        assert_eq!(real(-0.5, 6), "-0.5");
+        assert_eq!(real(0.0, 6), "0.");
+        assert_eq!(real(-0.0, 6), "0.");
+        assert_eq!(real(-1e-9, 6), "0.");
+        assert_eq!(real(1e-9, 9), "0.000000001");
+    }
+
+    /// Statements taken from elsewhere get the numbers that come next, and a
+    /// `#` in a name is no number.
+    #[test]
+    fn statements_put_in_are_numbered_on() {
+        let mut w = Writer::default();
+        assert_eq!(w.add("FIRST()"), 1);
+        let more = "#1=POINT('it''s #1 of 2',(1.,2.));\n#2=LINE('',#1,(#1,#3));\n#3=END('');\n";
+        assert_eq!(w.put(more, 3), 1);
+        assert_eq!(w.add("LAST(#4)"), 5);
+        assert_eq!(
+            w.text,
+            "#1=FIRST();\n#2=POINT('it''s #1 of 2',(1.,2.));\n\
+             #3=LINE('',#2,(#2,#4));\n#4=END('');\n#5=LAST(#4);\n"
+        );
     }
 
     #[test]

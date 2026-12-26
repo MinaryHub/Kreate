@@ -361,6 +361,7 @@ fn assemble(triangles: Vec<Triangle>, name: &str, options: &StlOptions) -> Impor
         corner_colors: None,
         face_materials: None,
         smoothing_groups: None,
+        cad_source: None,
     };
     // The step that makes the result editable rather than merely viewable.
     mesh.weld(options.weld_epsilon, &mut source.notes);

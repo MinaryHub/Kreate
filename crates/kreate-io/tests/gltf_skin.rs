@@ -301,6 +301,7 @@ fn a_mesh_hung_from_a_joint_follows_its_bone() {
         corner_colors: None,
         face_materials: None,
         smoothing_groups: None,
+        cad_source: None,
     });
     let mut glove = kreate_io::ir::ImportNode::new("Glove");
     glove.parent = Some(hand);

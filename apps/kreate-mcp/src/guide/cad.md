@@ -34,7 +34,9 @@ print(size("Base"))
 - Hold: constrain(kind="tangent", refs="3 5"), dimension(kind="aligned", refs="1", value=80mm), refs as "3", "3.start 5.end", "2.center". dimension_set(id, value) changes one.
 
 ## Features
-extrude (distance; negative the other way; symmetric; second=; taper=; through=True), revolve(axis=[line id] or about="sketch_y"), sweep and loft (of the drawings in objects=), hole (one at every point of the active drawing), round (radius; chamfer=True; edges=[(x, y, z), ...] a point on each edge, none = all sharp ones), shell (thickness, open="+z"), pattern and circular (repeat the body's last feature), mirror, rib, draft.
+extrude (distance; negative the other way; symmetric; second=; taper=, wider as it goes when positive; through=True), revolve(axis=[line id] or about="sketch_y"), sweep and loft (of the drawings in objects=), hole (one at every point of the active drawing), round (radius; chamfer=True; edges=[(x, y, z), ...] a point on each edge, none = all sharp ones), shell (thickness, open="+z"), pattern and circular (repeat the body's last feature), mirror, rib, draft.
+- sweep(objects=["Section", "Path"]): a section drawn across an end of the path stays as it is drawn; any other goes on the path's start by its origin, its x up. loft goes through its sections as they are named.
+- They go on a part of an imported STEP file too, into its true surfaces: round(body="Bracket", radius=2mm, edges=[...]), or a drawing on its face and extrude(..., operation="cut", target="Bracket"). A part whose mesh was edited is a mesh like any other.
 - operation: new_body, join, cut, intersect, into `target`. seeds=[(x, y)] picks regions by a point in each; without it every closed outline counts, holes left out.
 - get_scene lists a body's features: feature.set(body="Base", index=0, amount=12mm) changes one, feature.suppress and feature.remove take one out, feature.rollback(order=n) builds up to one (order=-1: all).
 ```
@@ -60,4 +62,4 @@ kreate.ops.assembly.joint(uid="Axle", target="Base", kind="revolute", from=(0.4,
 robot.set_joint(joint=, position=) moves it within lower and upper; assembly.motion_link couples two; object.check_interference and check_overlaps find collisions; assembly.explode_view(factor=0.5) spreads the parts for a look.
 
 ## Checks and files
-measure gives volume, mass (scene.density_set or the material), gaps and wall thickness. export_file writes .step for machining, .3mf or .stl for printing, .dxf for a drawing. Printing: walls of 1.2 mm or more, 0.2 to 0.3 mm of play between parts that move.
+measure gives volume, mass (scene.density_set or the material), gaps and wall thickness. export_file writes .step for machining (bodies and STEP parts exactly, other meshes as flat faces), .3mf or .stl for printing, .dxf for a drawing. Printing: walls of 1.2 mm or more, 0.2 to 0.3 mm of play between parts that move.

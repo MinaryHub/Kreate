@@ -34,10 +34,17 @@
 //! on their behalf the first time it falls over.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// The argument that turns this executable into the dump writer.
 pub const REPORTER_FLAG: &str = "--crash-reporter";
+
+/// How long the reporter waits for the process that started it to come and
+/// be watched. That one tries for a second, so by then it has ended, or gone
+/// on without a reporter.
+const NOBODY_COMES: Duration = Duration::from_secs(30);
 
 /// A handle that keeps the reporter alive.
 ///
@@ -45,18 +52,24 @@ pub const REPORTER_FLAG: &str = "--crash-reporter";
 /// and lets the reporter exit, which is the right thing on a clean shutdown and
 /// which is why this is returned rather than leaked.
 pub struct Reporter {
+    // Let go of in this order.
     _handler: crash_handler::CrashHandler,
+    _writer: Writer,
+}
+
+/// The reporter's process. It goes when this does, whatever the reason: left
+/// behind, it would wait for a crash for as long as the computer is on.
+struct Writer {
     child: std::process::Child,
-    /// Where the two met: a file of its own on some systems.
+    /// Where the two meet: a file of its own on some systems.
     socket: PathBuf,
 }
 
-impl Drop for Reporter {
+impl Drop for Writer {
     fn drop(&mut self) {
-        // The handler is detached by its own `Drop` before this runs. Killing
-        // the reporter rather than waiting for it: it is blocked in a message
-        // loop that only exits on a dump or a disconnect, and on a clean
-        // shutdown there is nothing for it to report.
+        // Killed rather than waited for: it is blocked in a message loop that
+        // only exits on a dump or a disconnect, and on a clean shutdown there
+        // is nothing for it to report.
         let _ = self.child.kill();
         let _ = self.child.wait();
         // Killed, it does not tidy up after itself.
@@ -90,17 +103,23 @@ pub fn install() -> Option<Reporter> {
         .arg(&socket)
         .spawn()
         .ok()?;
+    watched(Writer { child, socket })
+}
 
+/// Has a crash of this process written down by `writer`, which has just been
+/// started. `None`, and that one ended, when the two do not meet.
+fn watched(writer: Writer) -> Option<Reporter> {
     // The server needs to be listening before the client can connect, and there
     // is no handshake to wait on. Retried rather than slept once: a fixed sleep
     // is either too short on a loaded machine or wasted on an idle one.
     let mut client = None;
     for _ in 0..50 {
-        if let Ok(c) = minidumper::Client::with_name(minidumper::SocketName::Path(&socket)) {
+        let at = minidumper::SocketName::Path(&writer.socket);
+        if let Ok(c) = minidumper::Client::with_name(at) {
             client = Some(c);
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(20));
     }
     let client = client?;
     let _ = client.send_message(MESSAGE_VERSION, env!("CARGO_PKG_VERSION"));
@@ -119,8 +138,7 @@ pub fn install() -> Option<Reporter> {
 
     Some(Reporter {
         _handler: handler,
-        child,
-        socket,
+        _writer: writer,
     })
 }
 
@@ -154,8 +172,20 @@ pub fn run_reporter(socket: &Path) -> ! {
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "crash".to_string());
-    let shutdown = AtomicBool::new(false);
-    let handler = Handler { dir, subject };
+    // Ended before the two have met, the process that started this one is not
+    // seen to go.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let met = Arc::new(AtomicBool::new(false));
+    std::thread::spawn({
+        let (shutdown, met) = (shutdown.clone(), met.clone());
+        move || {
+            std::thread::sleep(NOBODY_COMES);
+            if !met.load(Relaxed) {
+                shutdown.store(true, Relaxed);
+            }
+        }
+    });
+    let handler = Handler { dir, subject, met };
     // No stale timeout: it drops a client that has *said* nothing for that
     // long, and this one has nothing to say until it crashes — with five
     // seconds here, no crash after the first five was ever written down. The
@@ -173,6 +203,8 @@ struct Handler {
     dir: PathBuf,
     /// The watched process's socket stem, used to name its dump.
     subject: String,
+    /// Whether that process has come.
+    met: Arc<AtomicBool>,
 }
 
 impl minidumper::ServerHandler for Handler {
@@ -206,6 +238,11 @@ impl minidumper::ServerHandler for Handler {
         // not be a second request, and staying alive would leave a stray process
         // behind after every crash.
         minidumper::LoopAction::Exit
+    }
+
+    fn on_client_connected(&self, _clients: usize) -> minidumper::LoopAction {
+        self.met.store(true, Relaxed);
+        minidumper::LoopAction::Continue
     }
 
     /// The process watched is gone — ended, or killed from a task manager —
@@ -296,6 +333,33 @@ mod tests {
         // Rather than defaulting to some path: a reporter listening somewhere
         // nobody is connecting to is a process that never exits.
         assert!(reporter_socket(&[REPORTER_FLAG.to_string()]).is_none());
+    }
+
+    /// Run by the test below, as a process of its own that only waits.
+    #[test]
+    #[ignore = "waits, for another test"]
+    fn waits() {
+        println!("waiting");
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_reporter_that_is_not_met_is_ended() {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("this"))
+            .args(["--exact", "crashreport::tests::waits", "--ignored"])
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("started");
+        let mut said = child.stdout.take().expect("piped");
+        let from = std::time::Instant::now();
+        let name = format!("kreate-test-nobody-{}.sock", std::process::id());
+        let socket = std::env::temp_dir().join(name);
+        assert!(watched(Writer { child, socket }).is_none());
+        // What it says comes to an end only with the process.
+        let mut all = String::new();
+        std::io::Read::read_to_string(&mut said, &mut all).expect("read");
+        assert!(from.elapsed() < Duration::from_secs(30), "{all}");
     }
 
     #[test]

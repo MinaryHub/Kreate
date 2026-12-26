@@ -1155,6 +1155,7 @@ pub struct Document {
 }
 
 mod names;
+pub use names::stem as name_stem;
 mod sync;
 pub use sync::{BlockKey, Changes, SITE_SHIFT};
 

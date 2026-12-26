@@ -2,7 +2,8 @@
 //! (`Shape::Sweep`, `Shape::Loft`) and by the Mechanical menu's one-off
 //! operators, so the two make the same shape of the same sketches.
 
-use kreate_math::{DVec3, Vec2, Vec3};
+use kreate_math::{DAffine3, DMat3, DVec2, DVec3, Vec2, Vec3};
+use kreate_mesh::along::{self, Along, Leg};
 use kreate_mesh::MeshData;
 
 use crate::document::ObjectId;
@@ -65,6 +66,115 @@ pub fn object_path(doc: &Document, id: ObjectId) -> Option<(Vec<DVec3>, bool)> {
     (points.len() >= 2).then_some((points, closed))
 }
 
+/// A sketch's regions as a sweep sets out with them.
+pub struct SetOut {
+    /// The path, from where the regions are.
+    pub path: Vec<DVec3>,
+    /// Where the sketch's space is in the world there, square to the path.
+    pub place: DAffine3,
+    /// The regions seen along the path there, about where it starts: what
+    /// [`sweep_world`] carries.
+    pub profiles: Vec<Region2>,
+}
+
+/// How a sweep along `path` sets out with a sketch's `regions`.
+///
+/// Drawn across the path, they stay turned as they are drawn; drawn along it,
+/// they are stood up in it, their x up, or along X where it goes up itself.
+/// Drawn where it starts, they stay where they are too, about the path or
+/// beside it; and that is at either end, or at any corner of a closed one, for
+/// nobody sees where a line starts. Drawn anywhere else, or about their
+/// sketch's origin with the path outside of them, they go on the path's start
+/// by that origin.
+///
+/// `None` when there is nothing to carry, or nowhere to go.
+pub fn set_out(
+    doc: &Document,
+    sketch: ObjectId,
+    regions: &[Region2],
+    mut path: Vec<DVec3>,
+    closed: bool,
+) -> Option<SetOut> {
+    let drawn = doc.world_transform(sketch);
+    let (u, v) = (drawn.matrix3.x_axis, drawn.matrix3.y_axis);
+    let size = DVec2::new(u.length(), v.length());
+    let normal = u.cross(v).try_normalize()?;
+    let points = || {
+        let outlines = regions.iter().flat_map(|(outline, _)| outline);
+        outlines.map(|p| p.as_dvec2())
+    };
+    let (lo, hi) = (points().reduce(DVec2::min)?, points().reduce(DVec2::max)?);
+    // Drawn by hand, or a long way off, a start is nearly there.
+    let slack = (hi - lo).length() * 1e-2;
+    let within = |p: DVec2| p.cmpge(lo - slack).all() && p.cmple(hi + slack).all();
+    let reach = points().fold(0.0f64, |far, p| far.max((p * size).length()));
+
+    // Where the path starts in the sketch, if it is drawn there.
+    let n = path.len();
+    let way = |i: usize, back: bool| {
+        let next = |k: usize| if back { i + n - k } else { i + k } % n;
+        let mut legs = (1..n).map(|k| path[next(k)] - path[i]);
+        legs.find(|leg| leg.length() > reach * 1e-3)
+    };
+    let starts: Vec<(usize, bool)> = if closed {
+        (0..n).flat_map(|i| [(i, false), (i, true)]).collect()
+    } else {
+        vec![(0, false), (n.checked_sub(1)?, true)]
+    };
+    let to_sketch = drawn.inverse();
+    let here = starts.into_iter().filter_map(|(i, back)| {
+        let at = to_sketch.transform_point3(path[i]).truncate();
+        let off = (path[i] - drawn.translation).dot(normal).abs();
+        let there = off <= (slack * size.max_element()).max(1e-5);
+        let there = there && (within(at) || !within(DVec2::ZERO));
+        let across = there && way(i, back)?.normalize().dot(normal).abs() >= along::ALIKE;
+        across.then_some((i, back, at))
+    });
+    let far = |at: &DVec2| at.distance((lo + hi) * 0.5);
+    let at = match here.min_by(|a, b| far(&a.2).total_cmp(&far(&b.2))) {
+        Some((i, back, at)) => {
+            if back {
+                path.reverse();
+            }
+            path.rotate_left(if back { n - 1 - i } else { i });
+            at
+        }
+        None => DVec2::ZERO,
+    };
+
+    let Leg { way, x } = Along::new(&path, closed, reach, along::up)?.start();
+    let y = way.cross(x);
+    let across = normal.dot(way);
+    let (u, v) = if across.abs() >= along::ALIKE {
+        let u = along::square_to(u, way);
+        (u, way.cross(u) * across.signum())
+    } else {
+        (x, y)
+    };
+    let square = DMat3::from_cols(u * size.x, v * size.y, u.cross(v));
+    let seen = |ring: &Vec<Vec2>| -> Vec<Vec2> {
+        let mut ring: Vec<Vec2> = ring
+            .iter()
+            .map(|p| square * (p.as_dvec2() - at).extend(0.0))
+            .map(|p| DVec2::new(p.dot(x), p.dot(y)).as_vec2())
+            .collect();
+        // Seen from behind, they go round the other way.
+        if u.cross(v).dot(way) < 0.0 {
+            ring.reverse();
+        }
+        ring
+    };
+    let profiles = regions
+        .iter()
+        .map(|(outline, holes)| (seen(outline), holes.iter().map(seen).collect()))
+        .collect();
+    Some(SetOut {
+        place: DAffine3::from_mat3_translation(square, path[0] - square * at.extend(0.0)),
+        path,
+        profiles,
+    })
+}
+
 /// `solid` with each of `holes` taken out of it.
 fn cut_out(mut solid: MeshData, holes: Vec<MeshData>) -> Result<MeshData, String> {
     for hole in holes {
@@ -78,11 +188,41 @@ fn cut_out(mut solid: MeshData, holes: Vec<MeshData>) -> Result<MeshData, String
     Ok(solid)
 }
 
-/// Each profile carried along `path` (in the world) — as drawn about its
-/// sketch's origin, square to the path at its start — its size going from
-/// one to `scale_end`, the ends closed when `caps` (a closed path has none);
-/// each profile's holes swept the same way and taken out. The solid in the
-/// world, or why there is none.
+/// One outline carried along `path`, about where the path starts.
+fn carried(path: &[DVec3], closed: bool, outline: &[Vec2], scale_end: f64, caps: bool) -> MeshData {
+    let start = path.first().copied().unwrap_or_default();
+    let local: Vec<Vec3> = path.iter().map(|p| (*p - start).as_vec3()).collect();
+    kreate_mesh::primitives::sweep(&kreate_mesh::primitives::Sweep {
+        path: &local,
+        profile: outline,
+        resolution: 1,
+        closed,
+        scale: (1.0, scale_end as f32),
+        caps,
+    })
+}
+
+fn volume(mesh: &MeshData) -> f64 {
+    kreate_mesh::measure::mass_properties(mesh, |p| p)
+        .volume
+        .abs()
+}
+
+/// How much there is in what [`sweep_world`] makes of these at an even size,
+/// in cubic metres, without making it.
+pub fn swept_volume(path: &[DVec3], closed: bool, profiles: &[Region2]) -> f64 {
+    let of = |ring: &[Vec2]| volume(&carried(path, closed, ring, 1.0, true));
+    profiles
+        .iter()
+        .map(|(outline, holes)| of(outline) - holes.iter().map(|h| of(h)).sum::<f64>())
+        .sum()
+}
+
+/// Each profile carried along `path` (in the world) — as [`set_out`] has it,
+/// about the path and square to its start — its size going from one to
+/// `scale_end`, the ends closed when `caps` (a closed path has none); each
+/// profile's holes swept the same way and taken out. The solid in the world,
+/// or why there is none.
 pub fn sweep_world(
     path: &[DVec3],
     closed: bool,
@@ -93,17 +233,7 @@ pub fn sweep_world(
     let Some(&start) = path.first() else {
         return Err("the path has no points".into());
     };
-    let local: Vec<Vec3> = path.iter().map(|p| (*p - start).as_vec3()).collect();
-    let swept = |profile: &[Vec2]| {
-        kreate_mesh::primitives::sweep(&kreate_mesh::primitives::Sweep {
-            path: &local,
-            profile,
-            resolution: 1,
-            closed,
-            scale: (1.0, scale_end as f32),
-            caps,
-        })
-    };
+    let swept = |profile: &[Vec2]| carried(path, closed, profile, scale_end, caps);
     let mut out = MeshData::empty();
     for (outline, holes) in profiles {
         let mesh = swept(outline);
@@ -133,82 +263,117 @@ pub fn sweep_world(
     Ok(out)
 }
 
+/// A closed outline in the world, and its holes.
+pub type Section = (Vec<DVec3>, Vec<Vec<DVec3>>);
+
+/// The middle of an outline's points.
+pub fn middle(ring: &[DVec3]) -> DVec3 {
+    ring.iter().copied().sum::<DVec3>() / ring.len().max(1) as f64
+}
+
+/// The order a loft goes through sections with these middles: as they were
+/// picked, unless that turns back on itself somewhere, and then from the one
+/// furthest from them all, each next the nearest left. The nearest is not
+/// always the next: in a hairpin it is on the other leg.
+pub fn loft_order(middles: &[DVec3]) -> Vec<usize> {
+    let back = |w: &[DVec3]| (w[1] - w[0]).dot(w[2] - w[1]) < 0.0;
+    let mut left: Vec<usize> = (0..middles.len()).collect();
+    if !middles.windows(3).any(back) {
+        return left;
+    }
+    let all = middle(middles);
+    let far = |i: usize| middles[i].distance(all);
+    let Some(first) = (0..left.len()).max_by(|a, b| far(*a).total_cmp(&far(*b))) else {
+        return left;
+    };
+    let mut order = vec![left.swap_remove(first)];
+    while !left.is_empty() {
+        let here = middles[order[order.len() - 1]];
+        let away = |k: usize| middles[left[k]].distance(here);
+        let next = (0..left.len())
+            .min_by(|a, b| away(*a).total_cmp(&away(*b)))
+            .expect("one left");
+        order.push(left.swap_remove(next));
+    }
+    order
+}
+
+/// The holes a loft runs through its sections, in their order: for each, its
+/// place among every section's holes, by where it sits in its section.
+/// `sections` are the middles of each one's outline and of its holes. None
+/// unless every section has as many: a hole in some and not others has
+/// nothing to run to.
+pub fn loft_holes(sections: &[(DVec3, Vec<DVec3>)]) -> Vec<Vec<usize>> {
+    let count = sections.first().map_or(0, |(_, holes)| holes.len());
+    if sections.iter().any(|(_, holes)| holes.len() != count) {
+        return Vec::new();
+    }
+    (0..count)
+        .map(|first| {
+            let mut run = vec![first];
+            for pair in sections.windows(2) {
+                let [(from, before), (to, holes)] = pair else {
+                    unreachable!("pairs");
+                };
+                let want = before[run[run.len() - 1]] - *from;
+                let off = |k: usize| (holes[k] - *to).distance(want);
+                run.push(
+                    (0..count)
+                        .min_by(|a, b| off(*a).total_cmp(&off(*b)))
+                        .expect("as many holes"),
+                );
+            }
+            run
+        })
+        .collect()
+}
+
+/// The solids a loft is made of, about where it starts: the one through its
+/// sections' outlines, and those through their holes, to be taken out.
+fn lofted(sections: &[Section]) -> Option<(MeshData, Vec<MeshData>, DVec3)> {
+    let order = loft_order(&sections.iter().map(|s| middle(&s.0)).collect::<Vec<_>>());
+    let sections: Vec<&Section> = order.iter().map(|i| &sections[*i]).collect();
+    let start = middle(&sections.first()?.0);
+    let through = |rings: Vec<&Vec<DVec3>>| {
+        let local: Vec<Vec<Vec3>> = rings
+            .iter()
+            .map(|s| s.iter().map(|p| (*p - start).as_vec3()).collect())
+            .collect();
+        kreate_mesh::mech::loft(&local)
+    };
+    let middles: Vec<(DVec3, Vec<DVec3>)> = sections
+        .iter()
+        .map(|(outline, holes)| (middle(outline), holes.iter().map(|h| middle(h)).collect()))
+        .collect();
+    let holes = loft_holes(&middles)
+        .iter()
+        .map(|run| through(run.iter().zip(&sections).map(|(k, s)| &s.1[*k]).collect()))
+        .collect();
+    let outside = through(sections.iter().map(|s| &s.0).collect());
+    Some((outside, holes, start))
+}
+
+/// How much there is in what [`loft_world`] makes of these, in cubic metres,
+/// without taking its holes out one by one.
+pub fn lofted_volume(sections: &[Section]) -> f64 {
+    lofted(sections).map_or(0.0, |(outside, holes, _)| {
+        volume(&outside) - holes.iter().map(volume).sum::<f64>()
+    })
+}
+
 /// A solid through outlines in the world, each with its holes, in order
-/// through space — from an end, each next the nearest left — and the holes
-/// lofted through the sections that each have as many and taken out. The
-/// solid in the world, or why there is none.
-pub fn loft_world(sections: Vec<(Vec<DVec3>, Vec<Vec<DVec3>>)>) -> Result<MeshData, String> {
-    let (mut outlines, mut holes): (Vec<_>, Vec<_>) = sections.into_iter().unzip();
-    if outlines.len() < 2 {
+/// through space (see [`loft_order`]), and the holes lofted through the
+/// sections that each have as many and taken out. The solid in the world, or
+/// why there is none.
+pub fn loft_world(sections: &[Section]) -> Result<MeshData, String> {
+    if sections.len() < 2 {
         return Err("a loft needs two or more closed outlines".into());
     }
-    let centre = |s: &[DVec3]| s.iter().copied().sum::<DVec3>() / s.len().max(1) as f64;
-    let mid = outlines.iter().map(|s| centre(s)).sum::<DVec3>() / outlines.len() as f64;
-    let first = (0..outlines.len())
-        .max_by(|a, b| {
-            centre(&outlines[*a])
-                .distance(mid)
-                .total_cmp(&centre(&outlines[*b]).distance(mid))
-        })
-        .unwrap_or(0);
-    let mut order = vec![outlines.swap_remove(first)];
-    let mut order_holes = vec![holes.swap_remove(first)];
-    while !outlines.is_empty() {
-        let here = centre(order.last().expect("one"));
-        let next = (0..outlines.len())
-            .min_by(|a, b| {
-                centre(&outlines[*a])
-                    .distance(here)
-                    .total_cmp(&centre(&outlines[*b]).distance(here))
-            })
-            .expect("one left");
-        order.push(outlines.swap_remove(next));
-        order_holes.push(holes.swap_remove(next));
-    }
-    let start = centre(&order[0]);
-    let local: Vec<Vec<Vec3>> = order
-        .iter()
-        .map(|s| s.iter().map(|p| (*p - start).as_vec3()).collect())
-        .collect();
-    let mesh = kreate_mesh::mech::loft(&local);
+    let (mesh, holes, start) = lofted(sections).expect("two or more");
     if mesh.num_faces() == 0 || !mesh.validate().is_empty() {
         return Err("these outlines cannot be lofted".into());
     }
-    // Holes, when every section has as many: each lofted through the
-    // sections — matched by where they sit in their section — and taken
-    // out. A hole in some sections and not others has nothing to run to.
-    let k = order_holes[0].len();
-    let mut mesh = if k == 0 || order_holes.iter().any(|h| h.len() != k) {
-        mesh
-    } else {
-        let mut chains: Vec<Vec<Vec<Vec3>>> = Vec::new();
-        for i in 0..k {
-            let mut chain = vec![order_holes[0][i].clone()];
-            for (s, holes) in order_holes.iter().enumerate().skip(1) {
-                let prev = chain.last().expect("one");
-                let want = centre(prev) - centre(&order[s - 1]);
-                let pick = holes
-                    .iter()
-                    .min_by(|a, b| {
-                        let da = (centre(a) - centre(&order[s])).distance(want);
-                        let db = (centre(b) - centre(&order[s])).distance(want);
-                        da.total_cmp(&db)
-                    })
-                    .expect("as many holes");
-                chain.push(pick.clone());
-            }
-            chains.push(
-                chain
-                    .iter()
-                    .map(|ring| ring.iter().map(|p| (*p - start).as_vec3()).collect())
-                    .collect(),
-            );
-        }
-        cut_out(
-            mesh,
-            chains.iter().map(|c| kreate_mesh::mech::loft(c)).collect(),
-        )?
-    };
+    let mut mesh = cut_out(mesh, holes)?;
     for p in mesh.positions_mut() {
         *p = (p.as_dvec3() + start).as_vec3();
     }
@@ -216,7 +381,7 @@ pub fn loft_world(sections: Vec<(Vec<DVec3>, Vec<Vec<DVec3>>)>) -> Result<MeshDa
 }
 
 /// A sketch's largest region placed in the world: what a loft takes of it.
-pub fn section_world(doc: &Document, id: ObjectId) -> Option<(Vec<DVec3>, Vec<Vec<DVec3>>)> {
+pub fn section_world(doc: &Document, id: ObjectId) -> Option<Section> {
     let (outline, holes) = largest_region(doc, id)?;
     let world = doc.world_transform(id);
     let place = |ring: &[Vec2]| -> Vec<DVec3> {

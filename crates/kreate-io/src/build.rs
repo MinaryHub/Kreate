@@ -380,7 +380,7 @@ pub fn build_into(scene: &ImportScene, doc: &mut Document) -> (Vec<ObjectId>, Ve
             continue;
         }
         if let Some(object) = doc.object_mut(*id) {
-            object.transform = to_transform(scene.place(index, &node.transform));
+            object.transform = to_transform(scene.stand(index));
             // A joint rests where the file put it.
             if let Some(kreate_scene::robot::RobotPart::Joint(j)) = &mut object.robot {
                 j.rest = object.transform;
