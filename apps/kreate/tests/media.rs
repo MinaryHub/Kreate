@@ -26,6 +26,8 @@ use kreate_scene::Document;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const SAMPLED_AS: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The frames a view at rest is the mean of in the application.
+const STILL: u32 = kreate_render::accum::SAMPLES;
 
 struct ShotSpec<'a> {
     doc: &'a Document,
@@ -175,6 +177,8 @@ impl MediaRig {
         out_path: &Path,
         arrange: impl FnOnce(&mut kreate::shell::ShellState),
     ) {
+        // As the application does before it draws a frame.
+        kreate_reflect::set_display_length_unit(spec.doc.design.length_unit);
         let ctx = egui::Context::default();
         kreate_ui::install_fonts(&ctx);
         kreate_ui::Theme::new(kreate_ui::Appearance::Dark, kreate_ui::Density::default())
@@ -212,6 +216,7 @@ impl MediaRig {
         self.viewport.path_trace = false;
         self.viewport.path_trace_when_still = false;
         self.viewport.path_trace_denoise = spec.path_trace;
+        self.viewport.path_trace_clean = spec.path_trace;
         self.viewport.path_trace_bounces = 4;
         self.viewport.sample_cap = Some(spec.samples.max(1));
         self.viewport.show_grid = spec.shading != ShadingMode::Rendered;
@@ -525,8 +530,9 @@ impl MediaRig {
         );
 
         // Accumulate temporal supersampling or path-traced samples cleanly.
-        let total_passes = spec.samples.max(1);
-        for pass_i in 0..total_passes {
+        // The traced one is cleaned at the end, on a thread of its own.
+        let patience = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
             let mut vp_enc =
                 self.gpu
                     .device
@@ -541,9 +547,13 @@ impl MediaRig {
                 .device
                 .poll(wgpu::PollType::wait_indefinitely())
                 .expect("viewport poll");
-            if pass_i + 1 < total_passes && !self.viewport.accumulating() {
+            if !self.viewport.accumulating() && !self.viewport.cleaning() {
                 break;
             }
+            assert!(
+                std::time::Instant::now() < patience,
+                "the picture never came to rest"
+            );
         }
 
         // Composite final egui shell around the rendered viewport texture.
@@ -1976,7 +1986,7 @@ fn generate_screenshots() {
                 edit_mode: false,
                 shading: ShadingMode::Material,
                 path_trace: false,
-                samples: 4,
+                samples: STILL,
                 studio_preset: Some(StudioPreset::Studio),
                 centre: DVec3::new(0.032, 0.0, 0.020),
                 radius: 0.082,
@@ -2005,7 +2015,7 @@ fn generate_screenshots() {
                 edit_mode: false,
                 shading: ShadingMode::Rendered,
                 path_trace: true,
-                samples: 12,
+                samples: 512,
                 studio_preset: Some(StudioPreset::GreyRoom),
                 centre: DVec3::new(-0.005, 0.005, 0.082),
                 radius: 0.128,
@@ -2037,7 +2047,7 @@ fn generate_screenshots() {
                 edit_mode: false,
                 shading: ShadingMode::Material,
                 path_trace: false,
-                samples: 4,
+                samples: STILL,
                 studio_preset: Some(StudioPreset::Studio),
                 centre: DVec3::new(0.032, 0.0, 0.020),
                 radius: 0.086,
@@ -2116,7 +2126,7 @@ fn generate_screenshots() {
                 edit_mode: true,
                 shading: ShadingMode::Material,
                 path_trace: false,
-                samples: 4,
+                samples: STILL,
                 studio_preset: Some(StudioPreset::Studio),
                 centre: DVec3::new(0.0, 0.0, 0.064),
                 radius: 0.145,
@@ -2151,7 +2161,7 @@ fn generate_screenshots() {
                 edit_mode: false,
                 shading: ShadingMode::Material,
                 path_trace: false,
-                samples: 4,
+                samples: STILL,
                 studio_preset: Some(StudioPreset::Studio),
                 centre: DVec3::new(0.0, 0.0, 0.205),
                 radius: 0.155,
@@ -2187,7 +2197,7 @@ fn generate_screenshots() {
                 edit_mode: false,
                 shading: ShadingMode::Material,
                 path_trace: false,
-                samples: 4,
+                samples: STILL,
                 studio_preset: Some(StudioPreset::Studio),
                 centre: DVec3::new(0.040, 0.018, 0.007),
                 radius: 0.052,
@@ -2253,7 +2263,7 @@ fn generate_screenshots() {
                 edit_mode: false,
                 shading: ShadingMode::Material,
                 path_trace: false,
-                samples: 4,
+                samples: STILL,
                 studio_preset: Some(StudioPreset::Studio),
                 centre: DVec3::new(-0.020, 0.0, 0.055),
                 radius: 0.185,
@@ -2285,7 +2295,7 @@ fn generate_screenshots() {
                 state.sheet.number = "KR-2026-042".into();
                 state.sheet.material = "6061-T6 / C360 Brass".into();
                 state.sheet.author = "MinaryHub".into();
-                state.sheet.date = "2026-12-02".into();
+                state.sheet.date = "2026-12-27".into();
             },
         );
     }
@@ -2303,7 +2313,7 @@ fn generate_screenshots() {
                 edit_mode: false,
                 shading: ShadingMode::Material,
                 path_trace: false,
-                samples: 4,
+                samples: STILL,
                 studio_preset: Some(StudioPreset::Studio),
                 centre: DVec3::new(0.06, 0.0, 0.90),
                 radius: 0.78,
@@ -2363,7 +2373,7 @@ fn generate_gif_frames() {
                 edit_mode: false,
                 shading: ShadingMode::Material,
                 path_trace: false,
-                samples: 2,
+                samples: STILL,
                 studio_preset: Some(StudioPreset::Studio),
                 centre: DVec3::new(0.032, 0.0, 0.020),
                 radius: 0.082,
@@ -2397,7 +2407,7 @@ fn generate_gif_frames() {
                 edit_mode: false,
                 shading: ShadingMode::Material,
                 path_trace: false,
-                samples: 2,
+                samples: STILL,
                 studio_preset: Some(StudioPreset::Studio),
                 centre: DVec3::new(0.06, 0.0, 0.90),
                 radius: 0.78,
@@ -2455,7 +2465,7 @@ fn generate_gif_frames() {
                 edit_mode: false,
                 shading: ShadingMode::Material,
                 path_trace: false,
-                samples: 2,
+                samples: STILL,
                 studio_preset: Some(StudioPreset::Studio),
                 centre: DVec3::new(width_m * 0.5, 0.018, extrude_m * 0.4),
                 radius: 0.056,
