@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.29.2] - 2026-12-26
+
 ### Fixed
 
 - **Kreate no longer closes by itself while exact bodies or STEP files are worked on in two places at once**: two STEP files being read together, or one while a body was being built. It did not happen every time, and there was no message.
@@ -2114,7 +2116,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.29.1...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.29.2...HEAD
+[0.29.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.2
 [0.29.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.1
 [0.29.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.0
 [0.28.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.28.0
