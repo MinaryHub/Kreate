@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-27
+
 ### Added
 
 - **Features on the parts of a STEP file**: Fillet, Chamfer, Shell, Hole, Rib and whatever is drawn on a face of the part go into its true surfaces, each a step in its timeline, as on a body drawn in Kreate. With the first of them the part becomes a body, in the one material most of it had.
@@ -2144,7 +2146,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.29.2...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.30.0
 [0.29.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.2
 [0.29.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.1
 [0.29.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.0
