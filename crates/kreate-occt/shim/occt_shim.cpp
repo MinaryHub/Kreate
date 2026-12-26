@@ -4,6 +4,10 @@
 //
 // A face is handed over as numbers (see `loops_face`); everything else is
 // shapes in and shapes out. Lengths are metres, as Kreate keeps them.
+//
+// OCCT works on shapes for one thread at a time, and on STEP files for one:
+// lib.rs sees to both (`turn`, `file_turn`). A file may be read while shapes
+// are worked on.
 
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
@@ -55,9 +59,11 @@
 #include <STEPControl_Controller.hxx>
 #include <STEPControl_Reader.hxx>
 #include <STEPControl_Writer.hxx>
+#include <ShapeExtend.hxx>
 #include <ShapeFix_Face.hxx>
 #include <ShapeFix_Shape.hxx>
 #include <Standard_Failure.hxx>
+#include <Standard_Version.hxx>
 #include <TColStd_Array1OfInteger.hxx>
 #include <TColStd_Array1OfReal.hxx>
 #include <TColgp_Array1OfPnt.hxx>
@@ -98,6 +104,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <queue>
 #include <sstream>
 #include <string>
@@ -391,6 +398,31 @@ void emit_hlr_compound(const TopoDS_Shape& compound, double flags, std::vector<d
             }
         }
     }
+}
+
+// The right to read numbers from text. A STEP file and a body brought back
+// from text are read by two threads that otherwise share nothing, and up to
+// OCCT 7.9 the parser both go through keeps the memory it works in for the
+// whole program (`Standard_Strtod.cxx`; since 8.0 every thread has its own).
+class NumberTurn {
+#if OCC_VERSION_HEX < 0x080000
+    static std::mutex& parser() {
+        static std::mutex only;
+        return only;
+    }
+    std::lock_guard<std::mutex> held{parser()};
+#endif
+
+public:
+    NumberTurn() {}
+};
+
+// The text of a STEP file, all its numbers with it. Its shapes are made by
+// the transfer that follows, which takes longer and reads none.
+template <class Reader>
+bool read_text(Reader& reader, const char* path) {
+    NumberTurn turn;
+    return reader.ReadFile(path) == IFSelect_RetDone;
 }
 
 }  // namespace
@@ -969,6 +1001,17 @@ void kocc_mesh_free(KMesh* m) {
     std::free(m);
 }
 
+// What the STEP translator makes ready at its first use, the messages of shape
+// healing among it: the repair of a face looks those up as well. To be called
+// while nobody else is in the kernel.
+void kocc_step_ready(void) {
+    try {
+        STEPControl_Controller::Init();
+        ShapeExtend::Init();
+    } catch (...) {
+    }
+}
+
 // Reads a STEP (AP203/AP214/AP242) file from `path`, scaling lengths to metres.
 KShape* kocc_read_step(const char* path) {
     try {
@@ -976,7 +1019,7 @@ KShape* kocc_read_step(const char* path) {
         STEPControl_Controller::Init();
         Interface_Static::SetCVal("xstep.cascade.unit", "M");
         STEPControl_Reader reader;
-        if (reader.ReadFile(path) != IFSelect_RetDone) return nullptr;
+        if (!read_text(reader, path)) return nullptr;
         reader.TransferRoots();
         TopoDS_Shape s = reader.OneShape();
         if (s.IsNull()) return nullptr;
@@ -1308,6 +1351,7 @@ KShape* kocc_from_brep(const char* data, size_t len) {
         std::istringstream iss(str);
         TopoDS_Shape shape;
         BRep_Builder builder;
+        NumberTurn turn;
         BRepTools::Read(shape, iss, builder);
         if (shape.IsNull()) return nullptr;
         return wrap(shape);
@@ -1540,7 +1584,7 @@ int kocc_read_step_xde(const char* path, KXdeReadPart** out_parts, size_t* out_c
         reader.SetNameMode(Standard_True);
         reader.SetColorMode(Standard_True);
         reader.SetLayerMode(Standard_True);
-        if (reader.ReadFile(path) != IFSelect_RetDone) return 0;
+        if (!read_text(reader, path)) return 0;
 
         Handle(XCAFApp_Application) app = XCAFApp_Application::GetApplication();
         Handle(TDocStd_Document) doc;

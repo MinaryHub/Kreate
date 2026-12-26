@@ -12,6 +12,9 @@
 //! lofted, drafted, projected with hidden-line removal, measured, meshed for
 //! the screen (each triangle knowing the face it is on), and read/written as
 //! STEP AP214/AP242.
+//!
+//! Any thread may ask, and any may share a [`Shape`] with another; the kernel
+//! itself does one thing at a time (see `turn`), reading a file apart.
 
 /// One piece of a loop, in the plane z = 0.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,6 +202,7 @@ mod imp {
         XdeWriteNode,
     };
     use std::ffi::{c_char, c_int, CStr, CString};
+    use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
     #[repr(C)]
     struct KShape {
@@ -342,6 +346,7 @@ mod imp {
         fn kocc_hlr_free(b: *mut KHlrBuffer);
         fn kocc_mesh(s: *const KShape, deflection: f64, angle: f64) -> *mut KMesh;
         fn kocc_mesh_free(m: *mut KMesh);
+        fn kocc_step_ready();
         fn kocc_read_step(path: *const c_char) -> *mut KShape;
         fn kocc_explode_solids(
             s: *const KShape,
@@ -387,12 +392,58 @@ mod imp {
         fn kocc_free(s: *mut KShape);
     }
 
+    /// The right to work on shapes: one thread has it at a time.
+    ///
+    /// OCCT's shapes are not the plain values they look like. One that was
+    /// given to two threads is one shape, and what is made from a shape keeps
+    /// the faces that did not change; meshing writes its triangles into those
+    /// faces, and a boolean its tolerances. Two threads that meshed the same
+    /// body freed the same memory twice. Shapes of one's own would not do
+    /// either: fillets, chamfers and outlines keep what they are working on in
+    /// variables of the whole program (`TopOpeBRepBuild` and `BlendFunc` up to
+    /// OCCT 7.9, `Contap` still in 8.0).
+    struct Turn {
+        _held: MutexGuard<'static, ()>,
+    }
+
+    /// Waits until no other thread is working on shapes.
+    fn turn() -> Turn {
+        static SHAPES: Mutex<()> = Mutex::new(());
+        Turn {
+            // It guards no data of ours that a panic could leave half done.
+            _held: SHAPES.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// Waits until no other thread is reading or writing a STEP file: the
+    /// units, the schema and the open documents of the translator are the
+    /// whole program's.
+    ///
+    /// It is not the shapes' [`turn`]: a large file is read for minutes, on a
+    /// thread of its own, while the window goes on building bodies, and the
+    /// shapes being read are nobody else's yet. The one place where the two do
+    /// meet, the reading of numbers, has a lock in the shim (`NumberTurn`).
+    /// Who wants both turns takes this one first.
+    fn file_turn() -> MutexGuard<'static, ()> {
+        static FILES: Mutex<()> = Mutex::new(());
+        static READY: Once = Once::new();
+        let held = FILES.lock().unwrap_or_else(PoisonError::into_inner);
+        // The messages of shape healing, which the translator loads the first
+        // time, are looked up where a face is made as well.
+        READY.call_once(|| {
+            let _turn = turn();
+            // SAFETY: nobody else is in the kernel.
+            unsafe { kocc_step_ready() }
+        });
+        held
+    }
+
     /// A shape the kernel holds: a face, a solid, or several.
     pub struct Shape(*mut KShape);
 
-    // SAFETY: a shape is owned by its handle alone and OCCT's shapes are
-    // immutable values; the kernel's algorithms build new ones and read the
-    // old, which OCCT allows from several threads.
+    // SAFETY: whatever is done with a shape is done by the thread whose turn
+    // it is (`Shape::at` asks for it), and what a shape points at is counted
+    // atomically, so any thread may let go of it at any time.
     unsafe impl Send for Shape {}
     unsafe impl Sync for Shape {}
 
@@ -408,26 +459,41 @@ mod imp {
     }
 
     impl Shape {
+        /// Where the kernel has it, for who has the turn.
+        fn at(&self, _: &Turn) -> *const KShape {
+            self.0
+        }
+
         /// A face in the plane z = 0: `outer` its outside, `holes` taken out.
         pub fn face(outer: &Loop, holes: &[Loop]) -> Option<Shape> {
             let data = encode(outer, holes);
+            let _turn = turn();
             // SAFETY: the shim reads `len` numbers and keeps none of them.
             own(unsafe { kocc_face(data.as_ptr(), data.len()) })
         }
 
         /// The face pushed along `d`: a solid.
         pub fn extrude(&self, d: [f64; 3]) -> Option<Shape> {
-            // SAFETY: a live shape, read only.
-            own(unsafe { kocc_prism(self.0, d[0], d[1], d[2]) })
+            let turn = turn();
+            // SAFETY: a live shape.
+            own(unsafe { kocc_prism(self.at(&turn), d[0], d[1], d[2]) })
         }
 
         /// The face turned `angle` radians about the line through `at`
         /// along `axis`.
         pub fn revolve(&self, at: [f64; 3], axis: [f64; 3], angle: f64) -> Option<Shape> {
-            // SAFETY: a live shape, read only.
+            let turn = turn();
+            // SAFETY: a live shape.
             own(unsafe {
                 kocc_revolve(
-                    self.0, at[0], at[1], at[2], axis[0], axis[1], axis[2], angle,
+                    self.at(&turn),
+                    at[0],
+                    at[1],
+                    at[2],
+                    axis[0],
+                    axis[1],
+                    axis[2],
+                    angle,
                 )
             })
         }
@@ -438,8 +504,9 @@ mod imp {
                 Boolean::Cut => 1,
                 Boolean::Common => 2,
             };
-            // SAFETY: two live shapes, read only.
-            own(unsafe { kocc_boolean(self.0, other.0, op) })
+            let turn = turn();
+            // SAFETY: two live shapes.
+            own(unsafe { kocc_boolean(self.at(&turn), other.at(&turn), op) })
         }
 
         /// Rounds the edges nearest `edges` (or all edges when empty) to `radius`.
@@ -450,8 +517,9 @@ mod imp {
             } else {
                 flat.as_ptr()
             };
+            let turn = turn();
             // SAFETY: live shape and contiguous flat xyz array.
-            own(unsafe { kocc_fillet(self.0, radius, ptr, edges.len()) })
+            own(unsafe { kocc_fillet(self.at(&turn), radius, ptr, edges.len()) })
         }
 
         /// Chamfers the edges nearest `edges` (or all edges when empty) by `distance`.
@@ -462,8 +530,9 @@ mod imp {
             } else {
                 flat.as_ptr()
             };
+            let turn = turn();
             // SAFETY: live shape and contiguous flat xyz array.
-            own(unsafe { kocc_chamfer(self.0, distance, ptr, edges.len()) })
+            own(unsafe { kocc_chamfer(self.at(&turn), distance, ptr, edges.len()) })
         }
 
         /// Hollows the solid inward by `thickness`, opening either the faces
@@ -484,10 +553,11 @@ mod imp {
                 Some(v) => (1, v),
                 None => (0, [0.0; 3]),
             };
+            let turn = turn();
             // SAFETY: live shape and contiguous flat xyz array.
             own(unsafe {
                 kocc_shell(
-                    self.0,
+                    self.at(&turn),
                     thickness,
                     ptr,
                     open_faces.len(),
@@ -505,8 +575,16 @@ mod imp {
                 return None;
             }
             let flat: Vec<f64> = spine.iter().flatten().copied().collect();
+            let turn = turn();
             // SAFETY: live profile shape and contiguous spine xyz array.
-            own(unsafe { kocc_sweep(self.0, flat.as_ptr(), spine.len(), c_int::from(closed)) })
+            own(unsafe {
+                kocc_sweep(
+                    self.at(&turn),
+                    flat.as_ptr(),
+                    spine.len(),
+                    c_int::from(closed),
+                )
+            })
         }
 
         /// Lofts a solid (or shell) smoothly through two or more planar section shapes.
@@ -514,8 +592,9 @@ mod imp {
             if sections.len() < 2 {
                 return None;
             }
-            let ptrs: Vec<*const KShape> = sections.iter().map(|s| s.0 as *const KShape).collect();
-            // SAFETY: live shapes, read only.
+            let turn = turn();
+            let ptrs: Vec<*const KShape> = sections.iter().map(|s| s.at(&turn)).collect();
+            // SAFETY: live shapes.
             own(unsafe {
                 kocc_loft(
                     ptrs.as_ptr(),
@@ -529,10 +608,11 @@ mod imp {
         /// Applies a mold draft angle (radians) to side faces parallel to `pull_dir`
         /// anchored at neutral plane point `neutral`.
         pub fn draft(&self, angle: f64, pull_dir: [f64; 3], neutral: [f64; 3]) -> Option<Shape> {
-            // SAFETY: live shape, read only.
+            let turn = turn();
+            // SAFETY: a live shape.
             own(unsafe {
                 kocc_draft(
-                    self.0,
+                    self.at(&turn),
                     angle,
                     pull_dir[0],
                     pull_dir[1],
@@ -547,37 +627,43 @@ mod imp {
         /// Moved by the affine map whose rows are given.
         pub fn transformed(&self, rows: [[f64; 4]; 3]) -> Option<Shape> {
             let m: Vec<f64> = rows.iter().flatten().copied().collect();
-            // SAFETY: twelve numbers, read only.
-            own(unsafe { kocc_transform(self.0, m.as_ptr()) })
+            let turn = turn();
+            // SAFETY: a live shape and twelve numbers.
+            own(unsafe { kocc_transform(self.at(&turn), m.as_ptr()) })
         }
 
         /// Cubic metres, NaN when it cannot be measured.
         pub fn volume(&self) -> f64 {
-            // SAFETY: a live shape, read only.
-            unsafe { kocc_volume(self.0) }
+            let turn = turn();
+            // SAFETY: a live shape.
+            unsafe { kocc_volume(self.at(&turn)) }
         }
 
         /// Whether the kernel's checker finds nothing wrong with it.
         pub fn is_valid(&self) -> bool {
-            // SAFETY: a live shape, read only.
-            unsafe { kocc_valid(self.0) != 0 }
+            let turn = turn();
+            // SAFETY: a live shape.
+            unsafe { kocc_valid(self.at(&turn)) != 0 }
         }
 
         pub fn face_count(&self) -> usize {
-            // SAFETY: a live shape, read only.
-            unsafe { kocc_count_faces(self.0) }
+            let turn = turn();
+            // SAFETY: a live shape.
+            unsafe { kocc_count_faces(self.at(&turn)) }
         }
 
         pub fn edge_count(&self) -> usize {
-            // SAFETY: a live shape, read only.
-            unsafe { kocc_count_edges(self.0) }
+            let turn = turn();
+            // SAFETY: a live shape.
+            unsafe { kocc_count_edges(self.at(&turn)) }
         }
 
         /// Geometric signatures of all faces in this shape.
         pub fn face_signatures(&self) -> Vec<FaceSignature> {
+            let turn = turn();
             // SAFETY: shim allocates KTopoSig and frees via kocc_topo_sig_free.
             unsafe {
-                let ptr = kocc_face_signatures(self.0);
+                let ptr = kocc_face_signatures(self.at(&turn));
                 if ptr.is_null() {
                     return Vec::new();
                 }
@@ -600,9 +686,10 @@ mod imp {
 
         /// Geometric signatures of all edges in this shape.
         pub fn edge_signatures(&self) -> Vec<EdgeSignature> {
+            let turn = turn();
             // SAFETY: shim allocates KTopoSig and frees via kocc_topo_sig_free.
             unsafe {
-                let ptr = kocc_edge_signatures(self.0);
+                let ptr = kocc_edge_signatures(self.at(&turn));
                 if ptr.is_null() {
                     return Vec::new();
                 }
@@ -627,10 +714,11 @@ mod imp {
         /// Exact analytic hidden-line removal projection along `view_dir` with
         /// horizontal axis `right_dir`.
         pub fn project_hlr(&self, view_dir: [f64; 3], right_dir: [f64; 3]) -> Option<Vec<HlrEdge>> {
+            let turn = turn();
             // SAFETY: shim allocates KHlrBuffer and frees via kocc_hlr_free.
             unsafe {
                 let ptr = kocc_project_hlr(
-                    self.0,
+                    self.at(&turn),
                     view_dir[0],
                     view_dir[1],
                     view_dir[2],
@@ -704,11 +792,12 @@ mod imp {
 
         /// Splits a compound shape into its constituent solids (or shells).
         pub fn explode_solids(&self) -> Vec<Shape> {
+            let turn = turn();
             // SAFETY: shim allocates array of owned KShape pointers.
             unsafe {
                 let mut arr: *mut *mut KShape = std::ptr::null_mut();
                 let mut count: usize = 0;
-                if kocc_explode_solids(self.0, &mut arr, &mut count) == 0 || arr.is_null() {
+                if kocc_explode_solids(self.at(&turn), &mut arr, &mut count) == 0 || arr.is_null() {
                     return Vec::new();
                 }
                 let slice = std::slice::from_raw_parts(arr, count);
@@ -721,10 +810,11 @@ mod imp {
         /// Triangles no further than `deflection` metres from the surface,
         /// nor more than `angle` radians turned from one to the next.
         pub fn mesh(&self, deflection: f64, angle: f64) -> Option<Mesh> {
+            let turn = turn();
             // SAFETY: the shim hands back arrays of the lengths it says,
             // copied out here, then freed by it.
             unsafe {
-                let m = kocc_mesh(self.0, deflection, angle);
+                let m = kocc_mesh(self.at(&turn), deflection, angle);
                 if m.is_null() {
                     return None;
                 }
@@ -750,8 +840,9 @@ mod imp {
         /// Axis-aligned bounding box `(min, max)` in metres.
         pub fn bbox(&self) -> Option<([f64; 3], [f64; 3])> {
             let mut mm = [0.0f64; 6];
+            let turn = turn();
             // SAFETY: live shape and 6-element output array.
-            let ok = unsafe { kocc_bbox(self.0, mm.as_mut_ptr()) };
+            let ok = unsafe { kocc_bbox(self.at(&turn), mm.as_mut_ptr()) };
             (ok != 0).then_some(([mm[0], mm[1], mm[2]], [mm[3], mm[4], mm[5]]))
         }
 
@@ -761,8 +852,9 @@ mod imp {
             if shapes.is_empty() {
                 return None;
             }
-            let ptrs: Vec<*const KShape> = shapes.iter().map(|s| s.0 as *const KShape).collect();
-            // SAFETY: live shapes, read only.
+            let turn = turn();
+            let ptrs: Vec<*const KShape> = shapes.iter().map(|s| s.at(&turn)).collect();
+            // SAFETY: live shapes.
             own(unsafe { kocc_compound(ptrs.as_ptr(), ptrs.len()) })
         }
 
@@ -774,6 +866,7 @@ mod imp {
             }
             let flat_pos: Vec<f64> = positions.iter().flatten().copied().collect();
             let flat_tris: Vec<u32> = tris.iter().flatten().copied().collect();
+            let _turn = turn();
             // SAFETY: contiguous flat arrays matching lengths passed.
             own(unsafe {
                 kocc_solid_from_triangles(
@@ -794,8 +887,9 @@ mod imp {
             } else {
                 flat.as_ptr()
             };
+            let turn = turn();
             // SAFETY: live shape and flat 3*n array.
-            own(unsafe { kocc_chamfer_two(self.0, d1, d2, ptr, edges.len()) })
+            own(unsafe { kocc_chamfer_two(self.at(&turn), d1, d2, ptr, edges.len()) })
         }
 
         /// Walks G1-continuous tangent edges starting from the edge nearest `seed`,
@@ -803,9 +897,17 @@ mod imp {
         pub fn tangent_chain(&self, seed: [f64; 3]) -> Vec<[f64; 3]> {
             let mut ptr: *mut f64 = std::ptr::null_mut();
             let mut count: usize = 0;
+            let turn = turn();
             // SAFETY: live shape and valid out-pointers.
             let ok = unsafe {
-                kocc_tangent_chain(self.0, seed[0], seed[1], seed[2], &mut ptr, &mut count)
+                kocc_tangent_chain(
+                    self.at(&turn),
+                    seed[0],
+                    seed[1],
+                    seed[2],
+                    &mut ptr,
+                    &mut count,
+                )
             };
             if ok == 0 || ptr.is_null() || count == 0 {
                 if !ptr.is_null() {
@@ -828,8 +930,9 @@ mod imp {
         pub fn to_brep_bytes(&self) -> Option<Vec<u8>> {
             let mut ptr: *mut c_char = std::ptr::null_mut();
             let mut len: usize = 0;
+            let turn = turn();
             // SAFETY: live shape and valid out-pointers.
-            let ok = unsafe { kocc_to_brep(self.0, &mut ptr, &mut len) };
+            let ok = unsafe { kocc_to_brep(self.at(&turn), &mut ptr, &mut len) };
             if ok == 0 || ptr.is_null() || len == 0 {
                 if !ptr.is_null() {
                     unsafe { kocc_bytes_free(ptr) };
@@ -846,6 +949,7 @@ mod imp {
             if bytes.is_empty() {
                 return None;
             }
+            let _turn = turn();
             // SAFETY: valid slice pointer and length, read only.
             own(unsafe { kocc_from_brep(bytes.as_ptr() as *const c_char, bytes.len()) })
         }
@@ -854,6 +958,7 @@ mod imp {
     /// Reads a STEP AP203/AP214/AP242 file into an exact B-rep shape (in metres).
     pub fn read_step(path: &std::path::Path) -> Option<Shape> {
         let path = path.to_str().and_then(|p| CString::new(p).ok())?;
+        let _file = file_turn();
         // SAFETY: NUL-terminated path string, read only.
         own(unsafe { kocc_read_step(path.as_ptr()) })
     }
@@ -864,8 +969,10 @@ mod imp {
         let Some(path) = path.to_str().and_then(|p| CString::new(p).ok()) else {
             return false;
         };
-        let ptrs: Vec<*const KShape> = shapes.iter().map(|s| s.0 as *const KShape).collect();
-        // SAFETY: live shapes and a NUL-terminated path, read only.
+        let _file = file_turn();
+        let turn = turn();
+        let ptrs: Vec<*const KShape> = shapes.iter().map(|s| s.at(&turn)).collect();
+        // SAFETY: live shapes and a NUL-terminated path.
         unsafe {
             kocc_write_step(
                 ptrs.as_ptr(),
@@ -891,9 +998,10 @@ mod imp {
             .map(|(n, _)| CString::new(n.replace('\0', "_")).unwrap_or_default())
             .collect();
         let name_ptrs: Vec<*const c_char> = c_names.iter().map(|c| c.as_ptr()).collect();
-        let shape_ptrs: Vec<*const KShape> =
-            shapes.iter().map(|(_, s)| s.0 as *const KShape).collect();
-        // SAFETY: live shapes, NUL-terminated names & path, read only.
+        let _file = file_turn();
+        let turn = turn();
+        let shape_ptrs: Vec<*const KShape> = shapes.iter().map(|(_, s)| s.at(&turn)).collect();
+        // SAFETY: live shapes, NUL-terminated names & path.
         unsafe {
             kocc_write_step_named(
                 shape_ptrs.as_ptr(),
@@ -924,11 +1032,13 @@ mod imp {
             .iter()
             .map(|n| CString::new(n.name.replace('\0', "_")).unwrap_or_default())
             .collect();
+        let _file = file_turn();
+        let turn = turn();
         let raw: Vec<KXdeWriteNode> = nodes
             .iter()
             .zip(c_names.iter())
             .map(|(n, cn)| KXdeWriteNode {
-                shape: n.shape.map_or(std::ptr::null(), |s| s.0 as *const KShape),
+                shape: n.shape.map_or(std::ptr::null(), |s| s.at(&turn)),
                 name: cn.as_ptr(),
                 parent_index: n.parent.map_or(-1, |p| p as i32),
                 has_color: c_int::from(n.color.is_some()),
@@ -954,6 +1064,7 @@ mod imp {
         let path = path.to_str().and_then(|p| CString::new(p).ok())?;
         let mut ptr: *mut KXdeReadPart = std::ptr::null_mut();
         let mut count: usize = 0;
+        let _file = file_turn();
         // SAFETY: NUL-terminated path and valid out-pointers.
         let ok = unsafe { kocc_read_step_xde(path.as_ptr(), &mut ptr, &mut count) };
         if ok == 0 || ptr.is_null() || count == 0 {
@@ -1452,5 +1563,104 @@ mod tests {
         assert!((s_col[0] - 0.9).abs() < 0.02 && (s_col[1] - 0.2).abs() < 0.02);
         let s_vol = shaft.shape.as_ref().unwrap().volume();
         assert!((s_vol - pin.volume()).abs() < 1e-8);
+    }
+
+    const HERE: [[f64; 4]; 3] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+    ];
+
+    /// A block 40 mm wide with a hole through it.
+    fn drilled(radius: f64) -> Shape {
+        let hole = Piece::Circle {
+            centre: [0.02, 0.015],
+            radius,
+        };
+        Shape::face(&rect(0.0, 0.0, 0.04, 0.03), &[vec![hole]])
+            .unwrap()
+            .extrude([0.0, 0.0, 0.01])
+            .unwrap()
+    }
+
+    /// The same solid is given to everyone who asks for the same body, on
+    /// whichever thread. Its triangles are written into the solid itself:
+    /// two threads that meshed it at once freed the same memory twice, and
+    /// the program was gone.
+    #[test]
+    fn one_solid_is_used_by_several_threads_at_once() {
+        let first = drilled(0.004);
+        let triangles = first.mesh(1e-5, 0.2).unwrap().triangles.len();
+        for _ in 0..40 {
+            // Not meshed yet: every thread finds nothing there, and writes.
+            let solid = first.transformed(HERE).unwrap();
+            std::thread::scope(|threads| {
+                for _ in 0..8 {
+                    threads.spawn(|| {
+                        let mesh = solid.mesh(1e-5, 0.2).unwrap();
+                        assert_eq!(mesh.triangles.len(), triangles);
+                        assert!(solid.is_valid());
+                        assert_eq!(solid.face_count(), 7);
+                    });
+                }
+            });
+        }
+    }
+
+    /// What a body is made with, on several threads at once and each with
+    /// solids of its own: the same as one after the other. The kernel keeps
+    /// what it is working on in places of the whole program — a fillet's
+    /// maps, a file's units.
+    #[test]
+    fn several_threads_build_at_once() {
+        let build = |i: usize| -> Vec<f64> {
+            let block = drilled(0.004 + i as f64 * 5e-4);
+            let up = [[0.0, 0.0, 0.005], [0.04, 0.03, 0.005]];
+            let rounded = block.fillet(0.003, &up).unwrap();
+            let cut = block.chamfer(0.002, &[[0.02, 0.0, 0.01]]).unwrap();
+            let tray = block.shell(0.001, &[], Some([0.0, 0.0, 1.0])).unwrap();
+            let raised = [HERE[0], HERE[1], [0.0, 0.0, 1.0, 0.005]];
+            let both = rounded
+                .boolean(&cut.transformed(raised).unwrap(), Boolean::Join)
+                .unwrap();
+            let seen = both.project_hlr([0.0, -1.0, 0.0], [1.0, 0.0, 0.0]).unwrap();
+            let file = std::env::temp_dir().join(format!(
+                "kreate-occt-at-once-{}-{i}.step",
+                std::process::id()
+            ));
+            assert!(write_step_named(
+                &[("Block", &both)],
+                &file,
+                i.is_multiple_of(2),
+                true
+            ));
+            let read = read_step_xde(&file).expect("the file as it was written");
+            let again = read_step(&file).expect("the file once more");
+            let _ = std::fs::remove_file(&file);
+            let part = read.iter().find_map(|p| p.shape.as_ref()).unwrap();
+            let kept = Shape::from_brep_bytes(&both.to_brep_bytes().unwrap()).unwrap();
+            vec![
+                rounded.volume(),
+                cut.volume(),
+                tray.volume(),
+                both.volume(),
+                part.volume(),
+                again.volume(),
+                kept.volume(),
+                seen.len() as f64,
+                both.mesh(1e-5, 0.2).unwrap().triangles.len() as f64,
+            ]
+        };
+        let alone: Vec<Vec<f64>> = (0..6).map(build).collect();
+        for _ in 0..4 {
+            let together: Vec<Vec<f64>> = std::thread::scope(|threads| {
+                let running: Vec<_> = (0..6).map(|i| threads.spawn(move || build(i))).collect();
+                running.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            for (a, b) in alone.iter().zip(&together) {
+                let same = |(a, b): (&f64, &f64)| (a - b).abs() <= a.abs() * 1e-9;
+                assert!(a.iter().zip(b).all(same), "{a:?} {b:?}");
+            }
+        }
     }
 }

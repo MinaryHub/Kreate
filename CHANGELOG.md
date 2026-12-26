@@ -10,6 +10,10 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Kreate no longer closes by itself while exact bodies or STEP files are worked on in two places at once**: two STEP files being read together, or one while a body was being built. It did not happen every time, and there was no message.
+
 ## [0.29.1] - 2026-12-26
 
 ### Fixed
