@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-27
+
 ### Added
 
 - **People**: Add ▸ Person puts one in, standing in a plain suit, with eyes, lashes, teeth and tongue. The Person panel sets age from 1 to 90, height, weight, muscle and build, the face with sliders for the head, eyes, nose, mouth, jaw and ears, and the colours of skin, lips, hair and eyes, with cropped hair, eyebrows and a beard. What is sculpted on a person, its pose and its place stay when a slider moves.
@@ -2152,7 +2154,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.30.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.31.0
 [0.30.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.30.0
 [0.29.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.2
 [0.29.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.1
