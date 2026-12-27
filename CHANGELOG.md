@@ -10,6 +10,10 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A damaged STEP file could be read without end**, now and then, when two things in it had the same number. It is read as far as it can be, or refused with the reason.
+
 ## [0.31.0] - 2026-12-27
 
 ### Added

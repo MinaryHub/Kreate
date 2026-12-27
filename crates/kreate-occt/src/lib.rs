@@ -1030,8 +1030,38 @@ mod imp {
         String::from_utf8(text).ok()
     }
 
+    /// Whether every entity of a STEP file has a number of its own, as the
+    /// standard has it.
+    ///
+    /// Where one is there twice, OCCT (7.9 and 8.0) looks the numbers up in a
+    /// table longer than what it wrote to it, and follows what the memory held
+    /// before: now and then in a ring, and the read never ends. A number too
+    /// long for an `int` becomes another's there.
+    pub(crate) fn numbered_once(step: &[u8]) -> bool {
+        let mut ids = Vec::new();
+        for (at, _) in step.iter().enumerate().filter(|(_, b)| **b == b'#') {
+            let rest = &step[at + 1..];
+            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            let mut after = rest[digits..].iter();
+            // As its scanner tells an entity from a reference to one.
+            if digits == 0 || after.find(|b| !matches!(b, b' ' | b'\t')) != Some(&b'=') {
+                continue;
+            }
+            let id = std::str::from_utf8(&rest[..digits]).map(str::parse::<i32>);
+            let Ok(Ok(id)) = id else {
+                return false;
+            };
+            ids.push(id);
+        }
+        ids.sort_unstable();
+        ids.windows(2).all(|w| w[0] != w[1])
+    }
+
     /// Reads a STEP AP203/AP214/AP242 file into an exact B-rep shape (in metres).
     pub fn read_step(path: &std::path::Path) -> Option<Shape> {
+        if !numbered_once(&std::fs::read(path).ok()?) {
+            return None;
+        }
         let path = path.to_str().and_then(|p| CString::new(p).ok())?;
         let _file = file_turn();
         // SAFETY: NUL-terminated path string, read only.
@@ -1040,6 +1070,9 @@ mod imp {
 
     /// [`read_step`] for a file that is not on the disk, by its text.
     pub fn read_step_text(text: &str) -> Option<Shape> {
+        if !numbered_once(text.as_bytes()) {
+            return None;
+        }
         let _file = file_turn();
         // SAFETY: the text and its length, read only.
         own(unsafe { kocc_read_step_text(text.as_ptr().cast(), text.len()) })
@@ -1143,6 +1176,9 @@ mod imp {
     /// Reads a STEP AP203/AP214/AP242 file via `STEPCAFControl_Reader` (XDE),
     /// returning the assembly tree with real names, RGB colors, and exact B-rep solids.
     pub fn read_step_xde(path: &std::path::Path) -> Option<Vec<XdeReadPart>> {
+        if !numbered_once(&std::fs::read(path).ok()?) {
+            return None;
+        }
         let path = path.to_str().and_then(|p| CString::new(p).ok())?;
         let mut ptr: *mut KXdeReadPart = std::ptr::null_mut();
         let mut count: usize = 0;
@@ -1333,6 +1369,23 @@ mod tests {
                 b: c[(i + 1) % 4],
             })
             .collect()
+    }
+
+    /// A number that two entities have is one the kernel can look for without
+    /// end: such a file is not given to it.
+    #[test]
+    fn a_step_file_with_a_number_twice_is_left_alone() {
+        let once = imp::numbered_once;
+        assert!(once(b"#1=A(#2,#2);\n#2 = B('#');\n#3\t=(C()D(#1));"));
+        assert!(!once(b"#1=A();\n#2=B();\n#1 =C();"));
+        assert!(!once(b"#4294967297=A();"));
+        let plate = Shape::face(&rect(0.0, 0.0, 0.1, 0.06), &[]);
+        let text = step_text(&plate.expect("a face")).expect("a file");
+        assert!(read_step_text(&text).is_some());
+        let line = text.lines().find(|l| l.starts_with('#')).expect("one");
+        let twice = text.replacen("DATA;", &format!("DATA;\n{line}"), 1);
+        assert_ne!(twice, text);
+        assert!(read_step_text(&twice).is_none());
     }
 
     /// The spike's first test through the crate: a plate with four holes
