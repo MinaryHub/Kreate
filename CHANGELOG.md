@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-27
+
 ### Fixed
 
 - **A damaged STEP file could be read without end**, now and then, when two things in it had the same number. It is read as far as it can be, or refused with the reason.
@@ -2158,7 +2160,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.31.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.31.1...HEAD
+[0.31.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.31.1
 [0.31.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.31.0
 [0.30.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.30.0
 [0.29.2]: https://github.com/MinaryHub/Kreate/releases/tag/v0.29.2
