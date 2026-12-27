@@ -1,5 +1,6 @@
-//! Reads `human.bin`: a header of JSON and the arrays it names, deflated.
-//! `tools/build_data.py` says what is in it and writes it.
+//! Reads `human.bin` and `scan.bin`: each a header of JSON and the arrays it
+//! names, deflated. `tools/build_data.py` and `tools/build_scan.py` say what is
+//! in them and write them.
 
 use std::io::Read;
 use std::sync::OnceLock;
@@ -7,9 +8,7 @@ use std::sync::OnceLock;
 use glam::{Vec2, Vec3};
 use serde::Deserialize;
 
-use crate::Slider;
-
-static PACKED: &[u8] = include_bytes!("human.bin");
+use crate::{Model, Slider};
 
 #[derive(Deserialize)]
 struct Array {
@@ -38,6 +37,9 @@ struct Header {
     eyes: Vec<Eye>,
     masks: Masks,
     arrays: Vec<Array>,
+    /// The face stands upright in the skin's picture rather than on its side.
+    #[serde(default)]
+    upright: bool,
 }
 
 /// A bone, its ends places among the points after the mesh's.
@@ -113,6 +115,17 @@ pub struct Blob {
     pub mask_names: Vec<String>,
     /// 0 to 31, one mask after another.
     pub masks: Vec<u8>,
+    /// Whether the face stands upright in the skin's picture. In `human.bin`'s
+    /// it lies on its side.
+    pub upright: bool,
+    /// How people differ in build: shapes as `shapes` are, each as far as one
+    /// person in three goes.
+    pub builds: Vec<i16>,
+    /// How they differ in the face: of `face_points` alone, both sides of
+    /// them, for no face is even. In steps of `detail_step`.
+    pub faces_differ: Vec<i16>,
+    pub face_points: Vec<u16>,
+    pub detail_step: f64,
 }
 
 /// The arrays, taken out by name.
@@ -128,13 +141,21 @@ impl Arrays<'_> {
             .at
             .iter()
             .find(|(a, _)| a.name == name)
-            .unwrap_or_else(|| panic!("human.bin has no `{name}`"));
+            .unwrap_or_else(|| panic!("the figure's data has no `{name}`"));
         assert_eq!(array.kind, kind, "{name}");
         let n = array.count;
         let raw = &self.body[*start..start + n * N];
         (0..n)
             .map(|i| of(std::array::from_fn(|byte| raw[byte * n + i])))
             .collect()
+    }
+    /// One array's values, or none where the file has no such array.
+    fn i16_if_any(&self, name: &str) -> Vec<i16> {
+        if self.at.iter().any(|(a, _)| a.name == name) {
+            self.i16(name)
+        } else {
+            Vec::new()
+        }
     }
     fn u8(&self, name: &str) -> Vec<u8> {
         self.take(name, "u8", |[b]| b)
@@ -154,17 +175,23 @@ impl Arrays<'_> {
 ///
 /// It is part of the program, not a file from anywhere: what does not read is
 /// a build gone wrong, and every test here reads it.
-pub fn get() -> &'static Blob {
-    static BLOB: OnceLock<Blob> = OnceLock::new();
-    BLOB.get_or_init(|| {
-        let packed = PACKED.strip_prefix(b"KHUMAN1\n").expect("human.bin");
-        let (size, packed) = packed.split_first_chunk::<4>().expect("its size");
-        let mut body = Vec::with_capacity(u32::from_le_bytes(*size) as usize);
-        flate2::read::ZlibDecoder::new(packed)
-            .read_to_end(&mut body)
-            .expect("human.bin unpacks");
-        read(&body)
-    })
+pub fn get(model: Model) -> &'static Blob {
+    static DRAWN: OnceLock<Blob> = OnceLock::new();
+    static SCANNED: OnceLock<Blob> = OnceLock::new();
+    match model {
+        Model::Drawn => DRAWN.get_or_init(|| unpack(include_bytes!("human.bin"))),
+        Model::Scanned => SCANNED.get_or_init(|| unpack(include_bytes!("scan.bin"))),
+    }
+}
+
+fn unpack(packed: &[u8]) -> Blob {
+    let packed = packed.strip_prefix(b"KHUMAN1\n").expect("a figure's data");
+    let (size, packed) = packed.split_first_chunk::<4>().expect("its size");
+    let mut body = Vec::with_capacity(u32::from_le_bytes(*size) as usize);
+    flate2::read::ZlibDecoder::new(packed)
+        .read_to_end(&mut body)
+        .expect("a figure's data unpacks");
+    read(&body)
 }
 
 fn read(body: &[u8]) -> Blob {
@@ -205,7 +232,9 @@ fn read(body: &[u8]) -> Blob {
         })
         .collect();
     let part = arrays.u8("part");
-    spread_lashes(&mut corner_uvs, &part);
+    if !h.upright {
+        spread_lashes(&mut corner_uvs, &part);
+    }
 
     Blob {
         points: h.points,
@@ -231,6 +260,15 @@ fn read(body: &[u8]) -> Blob {
         mask_size: h.masks.size,
         mask_names: h.masks.names,
         masks: arrays.u8("masks"),
+        upright: h.upright,
+        builds: arrays.i16_if_any("modes_body"),
+        faces_differ: arrays.i16_if_any("modes_face"),
+        face_points: if h.upright {
+            arrays.u16("mode_points")
+        } else {
+            Vec::new()
+        },
+        detail_step: h.detail_step,
     }
 }
 

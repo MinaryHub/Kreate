@@ -22,7 +22,9 @@
 //! [`Detail::of`]'s `protected` flag rather than by a threshold, because the
 //! failure is not a slow frame — it is a user who selected something and
 //! cannot see what they selected. An editor may lie about how *much* detail it
-//! draws; it may never lie about *what is there*.
+//! draws; it may never lie about *what is there*. One thing does thin out on
+//! what is selected: the lines over its surface, while the outline round it
+//! says that it is. They hid the very thing that was selected.
 //!
 //! Picking is unaffected either way: it reads an id buffer rendered from the
 //! same geometry, so what looks clickable is clickable, and the CPU BVH that
@@ -176,6 +178,13 @@ pub struct Budget {
     pub wire_full_px2: f32,
     /// Square pixels per edge at which it is gone.
     pub wire_none_px2: f32,
+    /// The same two for an edge of a smooth surface, neither a corner of the
+    /// shape nor marked: a line of the net the surface is made of.
+    pub line_full_px2: f32,
+    pub line_none_px2: f32,
+    /// How long such an edge is in the picture, in widths of its line, for it to be
+    /// drawn at full alpha. A shorter one is as much fainter as it is shorter.
+    pub edge_full_widths: f32,
 }
 
 impl Default for Budget {
@@ -225,6 +234,21 @@ impl Default for Budget {
             // got this backwards and the sweep is what said so.
             wire_full_px2: 2.0,
             wire_none_px2: 0.25,
+            // Those are for the lines a shape is told by. The lines between
+            // them, over a smooth surface, are of use only while they are lines:
+            // at two square pixels an edge they are as wide as what is between
+            // them, and a person seen whole, who has three, was a flat orange
+            // figure while selected. Still below half the dots' figures.
+            line_full_px2: 12.0,
+            line_none_px2: 3.0,
+            // All these are of a mesh as a whole, and no mesh is as dense
+            // everywhere: a person's face has as many edges as the rest of
+            // them, and was a flat fill where the legs were lines still. So each
+            // edge is asked too. Lines ten widths apart leave four fifths of the
+            // surface bare. Twice as many, half as strong each, colour it no
+            // more than that, and so on down: a dense part is a light tint, the
+            // same however dense it is, and never a blot or a hole among lines.
+            edge_full_widths: 10.0,
         }
     }
 }
@@ -236,6 +260,8 @@ pub struct Detail {
     pub draw: bool,
     /// Multiplier on the wireframe's alpha. Zero means skip the draw.
     pub wire_alpha: f32,
+    /// Multiplier on the alpha of its lines over smooth surfaces, on top.
+    pub line_alpha: f32,
     /// Multiplier on the vertex points' alpha. Zero means skip the draw.
     pub point_alpha: f32,
 }
@@ -283,6 +309,7 @@ impl Detail {
     pub const HIDDEN: Self = Self {
         draw: false,
         wire_alpha: 0.0,
+        line_alpha: 0.0,
         point_alpha: 0.0,
     };
 
@@ -290,8 +317,18 @@ impl Detail {
     pub const FULL: Self = Self {
         draw: true,
         wire_alpha: 1.0,
+        line_alpha: 1.0,
         point_alpha: 1.0,
     };
+
+    /// [`Detail::line_alpha`] alone, which what is selected has too.
+    pub fn line_alpha_of(size: ViewSize, counts: MeshCounts, budget: &Budget) -> f32 {
+        fade(
+            per_element(size.area_px2, counts.edges),
+            budget.line_none_px2,
+            budget.line_full_px2,
+        )
+    }
 
     /// Decides what one object gets.
     ///
@@ -306,6 +343,7 @@ impl Detail {
             return Self {
                 draw: false,
                 wire_alpha: 0.0,
+                line_alpha: 0.0,
                 point_alpha: 0.0,
             };
         }
@@ -316,6 +354,7 @@ impl Detail {
                 budget.wire_none_px2,
                 budget.wire_full_px2,
             ),
+            line_alpha: Self::line_alpha_of(size, counts, budget),
             point_alpha: fade(
                 per_element(size.area_px2, counts.verts),
                 budget.point_none_px2,

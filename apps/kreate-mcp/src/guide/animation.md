@@ -75,7 +75,7 @@ for i in range(5):
 kreate.ops.physics.world_set(frame_start=1, frame_end=96)
 kreate.ops.physics.bake()
 ```
-What a body falls into (a bowl, a room, terrain) needs shape="mesh", or its hollow is filled. Bake once everything is set, and again after a change. physics.bake_to_keys turns bodies into keys; physics.fluid_set makes liquid, smoke and fire, physics.particles_add sparks or hair.
+What a body falls into (a bowl, a room, terrain) needs shape="mesh", or its hollow is filled. Bake once everything is set, and again after a change. physics.bake_to_keys turns bodies into keys; physics.fluid_set makes liquid, smoke and fire, physics.particles_add sparks or hair. Machines with motors: guide("robots").
 
 ## Looking at it
 run_script(…, look=["user"], frames=[1, 24, 48]) and capture_viewport(frames=…) show several moments at once: the first, the middle, the extremes. timeline(frame=24) goes to a frame, timeline(play=True) plays it for the user, who makes the film with Render > Render Animation.

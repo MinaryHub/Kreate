@@ -93,7 +93,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "guide",
-            "description": "How a kind of work is done well in Kreate, with scripts that run as they stand. Read the topic before the first script of its kind; it saves more calls than it costs. Topics: script (the language), modelling (furniture, products, props), cad (parts to measure, drawings, features), architecture (rooms, walls, openings, stairs), materials (library, textures, UVs), lighting (lamps, sun, camera, rendering), sculpting (creatures, cloth, rocks), rigging (bones, posing, weights), animation (keys, drivers, physics), assets (free models, AI models, files).",
+            "description": "How a kind of work is done well in Kreate, with scripts that run as they stand. Read the topic before the first script of its kind; it saves more calls than it costs. Topics: script (the language), modelling (furniture, products, props), cad (parts to measure, drawings, features), architecture (rooms, walls, openings, stairs), materials (library, textures, UVs), lighting (lamps, sun, camera, rendering), sculpting (creatures, cloth, rocks), rigging (bones, posing, weights), animation (keys, drivers, physics), motion (people who move and speak: words, motion capture, a voice), robots (joints, motors, simulators), assets (free models, AI models, files).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -333,6 +333,21 @@ pub fn tools() -> Value {
             }
         },
         {
+            "name": "generate_motion",
+            "description": "Makes a movement for a person and gives its file; it changes nothing by itself. prompt: a body's, out of words, in half a minute or so, by NVIDIA's Kimodo on Hugging Face's free computers, for anim.motion(object=..., path=...). voice: the face that says what is in a recording, worked out on this computer in about the time it lasts, for anim.face_motion(object=..., path=...); the user has to have installed that once. Told that it is still being made, ask again with the same arguments. guide(\"motion\") has more.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "In English, a sentence for each thing done, six at most: \"A person walks forward. They stop and wave.\"" },
+                    "seconds": { "type": "number", "minimum": 1, "maximum": 10, "description": "How long each sentence takes. Left out: 5." },
+                    "seed": { "type": "integer", "description": "Another number, another movement for the same words." },
+                    "voice": { "type": "string", "description": "Or a recording of speech: an absolute path (.wav, .mp3, .flac, .ogg)." },
+                    "speaker": { "type": "string", "enum": ["Claire", "James", "Mark"], "description": "Whose way of speaking." },
+                    "mood": { "type": "string", "enum": ["amazement", "anger", "cheekiness", "disgust", "fear", "grief", "joy", "outofbreath", "pain", "sadness"], "description": "Left out: what is in the voice." }
+                }
+            }
+        },
+        {
             "name": "environment",
             "description": "The studio that lights and backs the preview, the rendered view and render_image while the scene has no lamp and no sky picture of its own: studio (softboxes, light grey), bright (near white), grey_room (soft, mid grey), outdoor (sun and sky), sunset. Without a name it says which it is. It is the user's setting and not part of the document.",
             "inputSchema": {
@@ -467,6 +482,7 @@ pub fn method_of(tool: &str) -> Option<&'static str> {
         "compare_silhouette" => "silhouette",
         "analyze_mesh" => "analyze_mesh",
         "generate_height_map" => "height_map",
+        "generate_motion" => "motion",
         "check_rig" => "rig_check",
         "generate_model" => "generate",
         "mhub.info" => "mhub_info",

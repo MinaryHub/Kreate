@@ -17,6 +17,7 @@ use crate::OpParams;
 pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<SetJoint>();
     registry.register::<ResetPose>();
+    registry.register::<JointProperties>();
     registry.register::<RigRobot>();
     registry.register::<AddJoint>();
     registry.register::<MotionCheck>();
@@ -224,6 +225,123 @@ impl Operator for SetJoint {
         } else {
             Ok(OpResult::Cancelled)
         }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, OpParams)]
+pub struct JointPropertiesParams {
+    /// The joint's object, by name; empty for the active object.
+    pub joint: String,
+    /// What it moves between, radians or metres; both nought for all the way
+    /// round, or as far as it goes.
+    #[param(unit = "measure")]
+    pub lower: f64,
+    #[param(unit = "measure")]
+    pub upper: f64,
+    /// The most its motor pushes when the robot is simulated: newton metres
+    /// for a joint that turns, newtons for one that slides. Nought for as much
+    /// as it takes.
+    #[param(min = 0.0, soft_max = 200.0)]
+    pub effort: f64,
+    /// The fastest its motor goes, radians or metres a second. Nought for as
+    /// fast as it takes.
+    #[param(min = 0.0, soft_max = 10.0)]
+    pub velocity: f64,
+    /// How much it is held back for each radian or metre a second it moves.
+    #[param(min = 0.0, soft_max = 10.0)]
+    pub damping: f64,
+    /// What it takes to move it at all: newton metres, or newtons.
+    #[param(min = 0.0, soft_max = 10.0)]
+    pub friction: f64,
+    /// No motor: it swings as it will when the robot is simulated, as a castor
+    /// or a chain does.
+    pub loose: bool,
+}
+
+/// Every setting of a joint but its kind and its place.
+pub fn joint_params(name: &str, j: &Joint) -> JointPropertiesParams {
+    JointPropertiesParams {
+        joint: name.to_string(),
+        lower: j.lower,
+        upper: j.upper,
+        effort: j.effort,
+        velocity: j.velocity,
+        damping: j.damping,
+        friction: j.friction,
+        loose: j.loose,
+    }
+}
+
+/// Changes how far a joint goes, how strong and how fast its motor is, and what
+/// holds it back.
+pub struct JointProperties;
+
+impl Operator for JointProperties {
+    type Params = JointPropertiesParams;
+    fn id() -> &'static str {
+        "robot.joint_properties"
+    }
+    fn label() -> &'static str {
+        "Joint Properties"
+    }
+    fn poll(ctx: &Context, doc: &Document) -> bool {
+        SetJoint::poll(ctx, doc)
+    }
+    const KEEPS: bool = true;
+    fn current(_ctx: &Context, doc: &Document, given: &crate::PropertyMap) -> Option<Self::Params> {
+        let name = match given.get("joint") {
+            Some(crate::property::PropertyValue::Text(t)) => t.clone(),
+            _ => String::new(),
+        };
+        let id = find_joint(doc, &name)?;
+        Some(joint_params(&name, &joint_of(doc, id)?))
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let Some(id) = find_joint(doc.document(), &params.joint) else {
+            return Err(OpError::Failed(if params.joint.is_empty() {
+                "the active object is not a joint".into()
+            } else {
+                format!("no joint called `{}`", params.joint)
+            }));
+        };
+        if params.lower > params.upper {
+            return Err(OpError::Failed(
+                "a joint's lower limit is above its upper one".into(),
+            ));
+        }
+        let Some(j) = joint_of(doc.document(), id) else {
+            return Ok(OpResult::Cancelled);
+        };
+        let next = Joint {
+            lower: params.lower,
+            upper: params.upper,
+            effort: params.effort.max(0.0),
+            velocity: params.velocity.max(0.0),
+            damping: params.damping.max(0.0),
+            friction: params.friction.max(0.0),
+            loose: params.loose,
+            ..j.clone()
+        };
+        if next == j {
+            return Ok(OpResult::Cancelled);
+        }
+        // Where it stands, held to what it may do now.
+        let d = doc.document_mut();
+        if let Some(o) = d.object_mut(id) {
+            let mut at = next.positions_of(&o.transform);
+            for (i, p) in at.iter_mut().enumerate() {
+                *p = next.clamp_at(i, *p);
+            }
+            if !next.kind.dofs().is_empty() {
+                o.transform = next.place_all(&at);
+            }
+            o.robot = Some(RobotPart::Joint(next));
+        }
+        Ok(OpResult::Finished)
     }
 }
 

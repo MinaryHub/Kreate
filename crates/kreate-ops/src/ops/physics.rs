@@ -11,8 +11,8 @@ use kreate_math::DVec3;
 use kreate_scene::animation::{self, Interpolation};
 use kreate_scene::physics::{
     BodyKind, Collision, CollisionShape, DomainKind, FlowKind, Fluid, FluidDomain, FluidFlow,
-    ObjectPhysics, ParticleKind, ParticleSettings, PhysicsCache, PhysicsWorld, RigidBody, SoftBody,
-    SoftKind, Substance,
+    ObjectPhysics, ParticleKind, ParticleSettings, PhysicsCache, PhysicsWorld, RigidBody,
+    RobotBody, SoftBody, SoftKind, Substance,
 };
 use kreate_scene::{DocMut, Document, ObjectId};
 
@@ -32,6 +32,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<Bake>();
     registry.register::<FreeBake>();
     registry.register::<BakeToKeys>();
+    registry.register::<RobotSet>();
 }
 
 /// The selected objects with a mesh: what physics settings go on.
@@ -210,6 +211,110 @@ impl Operator for RigidBodySet {
             gravity: params.gravity.clamp(-10.0, 10.0),
         });
         Ok(on_selected(doc, params.active_only, |p| p.rigid = body))
+    }
+}
+
+// --- robot -------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, OpParams)]
+pub struct RobotBodyParams {
+    /// Whether the robot is simulated at all.
+    pub enabled: bool,
+    /// Fixed goes where its base object goes; free stands on what it touches,
+    /// and falls.
+    #[param(variants("fixed", "free"))]
+    pub base: u32,
+    /// Motors take the joints where they are meant to be; without, the robot
+    /// hangs loose.
+    pub motors: bool,
+    /// How stiffly the motors hold: how fast they answer, in cycles a second.
+    /// No joint pushes harder than its effort, where it has one.
+    #[param(min = 0.01, max = 1000.0, soft_min = 1.0, soft_max = 50.0)]
+    pub stiffness: f64,
+    /// How much its parts resist sliding, but for those with a rigid body's
+    /// friction of their own.
+    #[param(min = 0.0, max = 1.0)]
+    pub friction: f64,
+    /// Its parts hit one another.
+    pub self_collision: bool,
+}
+
+impl Default for RobotBodyParams {
+    fn default() -> Self {
+        robot_params(None)
+    }
+}
+
+pub fn robot_params(r: Option<&RobotBody>) -> RobotBodyParams {
+    let d = r.copied().unwrap_or_default();
+    RobotBodyParams {
+        enabled: r.is_some(),
+        base: u32::from(d.free),
+        motors: d.motors,
+        stiffness: d.stiffness,
+        friction: d.friction,
+        self_collision: d.self_collision,
+    }
+}
+
+/// The part the active object's robot, or whatever else its joints hold
+/// together, hangs from.
+fn active_robot(doc: &Document) -> Option<ObjectId> {
+    doc.machine_root(doc.selection.active?)
+}
+
+/// Makes the robot — or any assembly with joints — the active object is part
+/// of something the physics moves, or not.
+pub struct RobotSet;
+
+impl Operator for RobotSet {
+    type Params = RobotBodyParams;
+    fn id() -> &'static str {
+        "physics.robot_set"
+    }
+    fn label() -> &'static str {
+        "Robot Physics"
+    }
+    fn poll(_ctx: &Context, doc: &Document) -> bool {
+        active_robot(doc).is_some()
+    }
+    const KEEPS: bool = true;
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        _given: &crate::PropertyMap,
+    ) -> Option<Self::Params> {
+        let root = doc.object(active_robot(doc)?)?;
+        Some(RobotBodyParams {
+            enabled: true,
+            ..robot_params(root.physics.robot.as_ref())
+        })
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let Some(root) = active_robot(doc.document()) else {
+            return Err(OpError::Failed(
+                "the active object is not part of anything with joints".into(),
+            ));
+        };
+        let robot = params.enabled.then(|| RobotBody {
+            free: params.base == 1,
+            motors: params.motors,
+            stiffness: params.stiffness.clamp(0.01, 1000.0),
+            friction: params.friction.clamp(0.0, 1.0),
+            self_collision: params.self_collision,
+        });
+        let has = doc.document().object(root).map(|o| o.physics.robot);
+        if has == Some(robot) {
+            return Ok(OpResult::Cancelled);
+        }
+        if let Some(o) = doc.document_mut().object_mut(root) {
+            o.physics.robot = robot;
+        }
+        Ok(OpResult::Finished)
     }
 }
 
@@ -1176,7 +1281,7 @@ impl Operator for Bake {
         };
         if !only.made_any(&summary) {
             return Err(OpError::Failed(
-                "nothing to bake: no active rigid body, cloth, soft body, emitter or liquid domain"
+                "nothing to bake: no active rigid body, robot, cloth, soft body, emitter or liquid domain"
                     .into(),
             ));
         }
@@ -1255,8 +1360,8 @@ impl Operator for FreeBake {
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct BakeToKeysParams {}
 
-/// Turns the baked rigid bodies into keyframes — a key every frame — and
-/// stops them being rigid bodies, as Blender's Bake To Keyframes does: what
+/// Turns the baked rigid bodies and robots into keyframes — a key every frame
+/// — and stops them being either, as Blender's Bake To Keyframes does: what
 /// reads curves (glTF, the graph editor) then has the motion.
 pub struct BakeToKeys;
 
@@ -1310,6 +1415,18 @@ impl Operator for BakeToKeys {
             }
             if let Some(o) = d.object_mut(id) {
                 o.physics.rigid = None;
+            }
+            // A robot's joints have the keys now: neither the physics nor an
+            // armature is to move them after.
+            if let Some(root) = d.machine_root(id) {
+                if d.object(root).is_some_and(|o| o.physics.robot.is_some()) {
+                    if let Some(o) = d.object_mut(root) {
+                        o.physics.robot = None;
+                    }
+                }
+                if let Some(o) = d.robot_rig(root).and_then(|rig| d.object_mut(rig)) {
+                    o.robot = None;
+                }
             }
         }
         let mut rest = (*cache).clone();

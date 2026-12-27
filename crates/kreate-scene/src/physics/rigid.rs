@@ -8,6 +8,9 @@
 //! friction never more than the friction coefficient times the push — and the
 //! bodies move. A small velocity bias pushes overlapping bodies apart.
 //!
+//! A robot's parts are bodies too, moved by its joints: see [`super::limbs`]. A
+//! push on one is a push on all of its joints at once.
+//!
 //! # The contacts
 //!
 //! A convex body is held two ways at once: as the planes bounding it, and as
@@ -26,9 +29,14 @@
 //! surface: a point is in contact when it is behind the triangle nearest it,
 //! as seen from the moving body's middle.
 
-use kreate_math::{DQuat, DVec3, Vec3};
+use std::collections::HashMap;
+
+use kreate_math::{DMat3, DQuat, DVec3, Vec3};
+use rayon::prelude::*;
 
 use super::collide::Collider;
+use super::limbs::{Frame, Machine};
+use super::CollisionShape;
 
 /// A body's shape, in its own frame — its centre at the origin.
 #[derive(Clone, Debug)]
@@ -72,9 +80,20 @@ pub struct Body {
     pub gravity: f64,
     /// A ball round the shape, for a quick "can these two touch".
     reach: f64,
-    /// Resting dynamic bodies sleep until disturbed by an awake contact or joint motor.
+    /// Resting dynamic bodies sleep until something moving touches them.
     pub sleeping: bool,
     sleep_timer: f64,
+    /// The machine's limb it is a shape of: that moves it, not the pushes on
+    /// it.
+    held: Option<Held>,
+}
+
+/// Which limb of which machine a body is a shape of, and where on it.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    machine: usize,
+    limb: usize,
+    at: Frame,
 }
 
 /// The 26 directions of a k-DOP: the axes, and the diagonals of the faces and
@@ -164,6 +183,29 @@ impl Body {
     /// turned as `rot` says, and centred on the middle of the points' box in
     /// that frame.
     pub fn hull(points: &[DVec3], rot: DQuat, mass: f64) -> Self {
+        Self::hull_by(points, rot, mass, 0)
+    }
+
+    /// The shape an object is said to collide as, round its points in the
+    /// world, turned as `rot` says. A hull with enough corners round each of
+    /// its axes for a wheel to roll.
+    pub fn shaped(shape: CollisionShape, points: &[DVec3], rot: DQuat, mass: f64) -> Self {
+        if shape == CollisionShape::ConvexHull || shape == CollisionShape::Mesh {
+            return Self::hull_by(points, rot, mass, 48);
+        }
+        let inv = rot.inverse();
+        let (lo, hi) = points.iter().map(|p| inv * *p).fold(
+            (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)),
+            |(lo, hi), p| (lo.min(p), hi.max(p)),
+        );
+        let (centre, half) = (rot * ((lo + hi) * 0.5), (hi - lo) * 0.5);
+        match shape {
+            CollisionShape::Sphere => Self::ball(centre, half.max_element(), mass),
+            _ => Self::cuboid(centre, rot, half, mass),
+        }
+    }
+
+    fn hull_by(points: &[DVec3], rot: DQuat, mass: f64, round: usize) -> Self {
         let inv = rot.inverse();
         let local: Vec<DVec3> = points.iter().map(|p| inv * *p).collect();
         let (lo, hi) = local.iter().fold(
@@ -193,6 +235,18 @@ impl Body {
                 r * (golden * i as f64).sin(),
                 z,
             ));
+        }
+        for i in 0..round {
+            let a = std::f64::consts::TAU * i as f64 / round as f64;
+            let (s, c) = a.sin_cos();
+            // A little to either side of straight out, for the rim on each.
+            for tilt in [-0.1, 0.1] {
+                sample.extend([
+                    DVec3::new(c, s, tilt),
+                    DVec3::new(tilt, c, s),
+                    DVec3::new(s, tilt, c),
+                ]);
+            }
         }
         for d in sample {
             let best = local
@@ -315,6 +369,7 @@ impl Body {
             reach,
             sleeping: false,
             sleep_timer: 0.0,
+            held: None,
         }
     }
 
@@ -363,17 +418,8 @@ impl Body {
         }
     }
 
-    fn inv_inertia_world(&self, v: DVec3) -> DVec3 {
-        self.rot * ((self.rot.inverse() * v) * self.inv_inertia)
-    }
-
     fn velocity_at(&self, r: DVec3) -> DVec3 {
         self.vel + self.spin.cross(r)
-    }
-
-    fn apply(&mut self, impulse: DVec3, r: DVec3) {
-        self.vel += impulse * self.inv_mass;
-        self.spin += self.inv_inertia_world(r.cross(impulse));
     }
 }
 
@@ -401,20 +447,10 @@ struct Contact {
     depth: f64,
 }
 
-/// How far `p` is inside a hull body, and the face it is nearest leaving by.
-fn inside_hull(body: &Body, planes: &[(DVec3, f64)], p: DVec3) -> Option<(DVec3, f64)> {
+/// Whether `p` is inside a hull body, or no further out of it than `near`.
+fn inside_hull(body: &Body, planes: &[(DVec3, f64)], p: DVec3, near: f64) -> bool {
     let local = body.rot.inverse() * (p - body.pos);
-    let mut best = (DVec3::Z, f64::MIN);
-    for (n, d) in planes {
-        let s = n.dot(local) - d;
-        if s >= 0.0 {
-            return None;
-        }
-        if s > best.1 {
-            best = (*n, s);
-        }
-    }
-    Some((body.rot * best.0, -best.1))
+    planes.iter().all(|(n, d)| n.dot(local) - d < near)
 }
 
 /// How far a sphere's centre `c` is outside a hull, and the face it is over.
@@ -432,18 +468,35 @@ fn hull_distance(body: &Body, planes: &[(DVec3, f64)], c: DVec3) -> (DVec3, f64)
 
 /// A point of a moving body against a passive surface: the normal turned to
 /// face the body's middle, and how deep the point is behind it.
-fn against_mesh(collider: &Collider, centre: DVec3, p: DVec3, reach: f64) -> Option<(DVec3, f64)> {
+fn against_mesh(
+    collider: &Collider,
+    centre: DVec3,
+    p: DVec3,
+    reach: f64,
+    near: f64,
+) -> Option<(DVec3, f64)> {
     let (q, n) = collider.nearest(p.as_vec3(), reach as f32)?;
     let (q, mut n) = (q.as_dvec3(), n.as_dvec3());
     if (centre - q).dot(n) < 0.0 {
         n = -n;
     }
     let s = (p - q).dot(n);
-    (s < 0.0).then_some((n, -s))
+    (s < near).then_some((n, -s))
+}
+
+/// How far one of two bodies is let sink into the other, which keeps it from
+/// trembling: two millimetres of a crate; of a die or a coin as much less as it
+/// is smaller.
+fn let_in(a: &Body, b: &Body) -> f64 {
+    (a.thickness().min(b.thickness()) * 0.04).min(0.002)
 }
 
 fn contacts_between(bodies: &[Body], a: usize, b: usize, out: &mut Vec<Contact>) {
     let (ba, bb) = (&bodies[a], &bodies[b]);
+    // A little before they touch: a corner that lifts by a hair and comes back
+    // is one contact all along, and what it held is not lost in between. Its
+    // depth is below nought, by how far there is still to go.
+    let near = let_in(ba, bb) * 0.5;
     let mut push = |point: DVec3, normal: DVec3, depth: f64| {
         out.push(Contact {
             a,
@@ -457,21 +510,21 @@ fn contacts_between(bodies: &[Body], a: usize, b: usize, out: &mut Vec<Contact>)
         (Shape::Sphere { radius: ra }, Shape::Sphere { radius: rb }) => {
             let d = ba.pos - bb.pos;
             let dist = d.length();
-            if dist < ra + rb {
+            if dist < ra + rb + near {
                 let n = if dist > 1e-9 { d / dist } else { DVec3::Z };
                 push(ba.pos - n * *ra, n, ra + rb - dist);
             }
         }
         (Shape::Sphere { radius }, Shape::Hull { planes, .. }) => {
             let (n, s) = hull_distance(bb, planes, ba.pos);
-            if s < *radius {
+            if s < *radius + near {
                 push(ba.pos - n * *radius, n, radius - s);
             }
         }
         (Shape::Hull { planes, .. }, Shape::Sphere { radius }) => {
             let (n, s) = hull_distance(ba, planes, bb.pos);
-            if s < *radius {
-                push(bb.pos + n * *radius, -n, radius - s);
+            if s < *radius + near {
+                push(bb.pos - n * *radius, -n, radius - s);
             }
         }
         (
@@ -531,8 +584,8 @@ fn contacts_between(bodies: &[Body], a: usize, b: usize, out: &mut Vec<Contact>)
             {
                 let (alo, ahi) = along(&wa, n);
                 let (blo, bhi) = along(&wb, n);
-                let overlap = (ahi.min(bhi) - alo.max(blo)).max(0.0);
-                if ahi.min(bhi) < alo.max(blo) {
+                let overlap = ahi.min(bhi) - alo.max(blo);
+                if overlap < -near {
                     return;
                 }
                 // Turned to point from b to a.
@@ -552,14 +605,14 @@ fn contacts_between(bodies: &[Body], a: usize, b: usize, out: &mut Vec<Contact>)
             let mut found = false;
             if !edge_axis {
                 for w in &wa {
-                    if inside_hull(bb, qb, *w).is_some() {
-                        push(*w, n, (b_top - w.dot(n)).max(0.0));
+                    if inside_hull(bb, qb, *w, near) {
+                        push(*w, n, b_top - w.dot(n));
                         found = true;
                     }
                 }
                 for w in &wb {
-                    if inside_hull(ba, qa, *w).is_some() {
-                        push(*w, n, (w.dot(n) - a_bottom).max(0.0));
+                    if inside_hull(ba, qa, *w, near) {
+                        push(*w, n, w.dot(n) - a_bottom);
                         found = true;
                     }
                 }
@@ -572,7 +625,7 @@ fn contacts_between(bodies: &[Body], a: usize, b: usize, out: &mut Vec<Contact>)
                     for [r, s] in &web {
                         let (x, y) = closest_on_segments(*p, *q, *r, *s);
                         let d = x.distance(y);
-                        if d <= overlap + 1e-6 && nearest.is_none_or(|(b, _)| d < b) {
+                        if d <= overlap.abs() + 1e-6 && nearest.is_none_or(|(b, _)| d < b) {
                             nearest = Some((d, (x + y) * 0.5));
                         }
                     }
@@ -585,7 +638,7 @@ fn contacts_between(bodies: &[Body], a: usize, b: usize, out: &mut Vec<Contact>)
         (Shape::Hull { points, .. }, Shape::Mesh(m)) => {
             for p in points {
                 let w = ba.pos + ba.rot * *p;
-                if let Some((n, depth)) = against_mesh(m, ba.pos, w, ba.reach * 0.5) {
+                if let Some((n, depth)) = against_mesh(m, ba.pos, w, ba.reach * 0.5, near) {
                     push(w, n, depth);
                 }
             }
@@ -593,13 +646,13 @@ fn contacts_between(bodies: &[Body], a: usize, b: usize, out: &mut Vec<Contact>)
         (Shape::Mesh(m), Shape::Hull { points, .. }) => {
             for p in points {
                 let w = bb.pos + bb.rot * *p;
-                if let Some((n, depth)) = against_mesh(m, bb.pos, w, bb.reach * 0.5) {
+                if let Some((n, depth)) = against_mesh(m, bb.pos, w, bb.reach * 0.5, near) {
                     push(w, -n, depth);
                 }
             }
         }
         (Shape::Sphere { radius }, Shape::Mesh(m)) => {
-            if let Some((q, n)) = m.nearest(ba.pos.as_vec3(), *radius as f32) {
+            if let Some((q, n)) = m.nearest(ba.pos.as_vec3(), (*radius + near) as f32) {
                 let (q, n) = (q.as_dvec3(), n.as_dvec3());
                 let d = ba.pos - q;
                 let dist = d.length();
@@ -614,7 +667,7 @@ fn contacts_between(bodies: &[Body], a: usize, b: usize, out: &mut Vec<Contact>)
             }
         }
         (Shape::Mesh(m), Shape::Sphere { radius }) => {
-            if let Some((q, n)) = m.nearest(bb.pos.as_vec3(), *radius as f32) {
+            if let Some((q, n)) = m.nearest(bb.pos.as_vec3(), (*radius + near) as f32) {
                 let (q, n) = (q.as_dvec3(), n.as_dvec3());
                 let d = bb.pos - q;
                 let dist = d.length();
@@ -662,148 +715,44 @@ fn closest_on_segments(p: DVec3, q: DVec3, r: DVec3, s: DVec3) -> (DVec3, DVec3)
     (p + d1 * sc, r + d2 * tc)
 }
 
-/// PD servo motor driving a hinge (radians) or slider (metres) joint toward a target.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct JointMotor {
-    /// Target angle (radians) for a hinge, or travel offset (metres) for a slider.
-    pub target: f64,
-    /// Proportional gain (N·m/rad or N/m).
-    pub stiffness: f64,
-    /// Derivative damping gain (N·m·s/rad or N·s/m).
-    pub damping: f64,
-    /// Maximum torque (N·m) or force (N) the actuator can exert.
-    pub max_force: f64,
-}
-
-/// Degree-of-freedom kind of an articulated rigid-body joint.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RigidJointKind {
-    /// Welds body `b` rigidly to body `a`.
-    Fixed,
-    /// Revolute hinge rotating about `axis` with optional `[lower, upper]` limits (radians).
-    Hinge {
-        lower: Option<f64>,
-        upper: Option<f64>,
-    },
-    /// Prismatic slider translating along `axis` with optional `[lower, upper]` travel limits (metres).
-    Slider {
-        lower: Option<f64>,
-        upper: Option<f64>,
-    },
-}
-
-/// An articulated constraint connecting two bodies in a [`RigidWorld`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RigidJoint {
-    pub body_a: usize,
-    pub body_b: usize,
-    /// Joint anchor point in body `a`'s local frame.
-    pub anchor_a: DVec3,
-    /// Joint anchor point in body `b`'s local frame.
-    pub anchor_b: DVec3,
-    /// Joint axis in body `a`'s local frame (unit vector).
-    pub axis_a: DVec3,
-    /// Joint axis in body `b`'s local frame (unit vector).
-    pub axis_b: DVec3,
-    /// Relative orientation of body `b` in body `a`'s frame at zero hinge angle.
-    pub rest_rot: DQuat,
-    pub kind: RigidJointKind,
-    pub motor: Option<JointMotor>,
-}
-
-impl RigidJoint {
-    /// A fixed weld joint between `body_a` and `body_b` at their respective local anchors.
-    pub fn fixed(body_a: usize, body_b: usize, anchor_a: DVec3, anchor_b: DVec3) -> Self {
-        Self {
-            body_a,
-            body_b,
-            anchor_a,
-            anchor_b,
-            axis_a: DVec3::Z,
-            axis_b: DVec3::Z,
-            rest_rot: DQuat::IDENTITY,
-            kind: RigidJointKind::Fixed,
-            motor: None,
-        }
-    }
-
-    /// A revolute hinge joint rotating about `axis` (expressed in both local frames).
-    pub fn hinge(
-        body_a: usize,
-        body_b: usize,
-        anchor_a: DVec3,
-        anchor_b: DVec3,
-        axis: DVec3,
-        lower: Option<f64>,
-        upper: Option<f64>,
-    ) -> Self {
-        let u = axis.normalize_or_zero();
-        let u = if u.length_squared() > 0.5 {
-            u
-        } else {
-            DVec3::Z
-        };
-        Self {
-            body_a,
-            body_b,
-            anchor_a,
-            anchor_b,
-            axis_a: u,
-            axis_b: u,
-            rest_rot: DQuat::IDENTITY,
-            kind: RigidJointKind::Hinge { lower, upper },
-            motor: None,
-        }
-    }
-
-    /// A prismatic slider joint translating along `axis` (expressed in both local frames).
-    pub fn slider(
-        body_a: usize,
-        body_b: usize,
-        anchor_a: DVec3,
-        anchor_b: DVec3,
-        axis: DVec3,
-        lower: Option<f64>,
-        upper: Option<f64>,
-    ) -> Self {
-        let u = axis.normalize_or_zero();
-        let u = if u.length_squared() > 0.5 {
-            u
-        } else {
-            DVec3::Z
-        };
-        Self {
-            body_a,
-            body_b,
-            anchor_a,
-            anchor_b,
-            axis_a: u,
-            axis_b: u,
-            rest_rot: DQuat::IDENTITY,
-            kind: RigidJointKind::Slider { lower, upper },
-            motor: None,
-        }
-    }
-}
-
-/// The bodies, articulated joints, and what pulls them.
+/// The bodies, the machines some of them are parts of, and what pulls them.
 #[derive(Clone, Debug)]
 pub struct RigidWorld {
     pub bodies: Vec<Body>,
-    pub joints: Vec<RigidJoint>,
+    pub machines: Vec<Machine>,
     pub gravity: DVec3,
     pub iterations: u32,
+    /// The last step's contacts: what held a stack up a moment ago is where
+    /// the next step begins, so that a few rounds are enough.
+    last: HashMap<(usize, usize), Vec<Was>>,
 }
 
 /// A contact made ready to solve.
 struct Prepared {
-    c: Contact,
-    ra: DVec3,
-    rb: DVec3,
+    normal: DVec3,
+    one: Side,
+    other: Side,
+    /// How fast the two part for a push of one between them.
+    gives: DMat3,
     normal_mass: f64,
+    soft: f64,
     target: f64,
     friction: f64,
+    /// All the push so far this step, and all the rubbing.
     pushed: f64,
+    rubbed: DVec3,
+    /// Which bodies, and where it is on each: what it is known by in the next
+    /// step.
+    pair: (usize, usize),
+    on: [DVec3; 2],
+}
+
+/// What a contact came to in the step before, as pushes a second.
+#[derive(Clone, Copy, Debug)]
+struct Was {
+    on: [DVec3; 2],
+    pushed: f64,
+    rubbed: DVec3,
 }
 
 const SLEEP_LIN_SPEED: f64 = 0.03;
@@ -812,142 +761,196 @@ const SLEEP_TIME: f64 = 0.5;
 const WAKE_LIN_SPEED: f64 = 0.06;
 const WAKE_ANG_SPEED: f64 = 0.1;
 
-fn ortho_basis(n: DVec3) -> (DVec3, DVec3) {
-    let ref_axis = if n.x.abs() < 0.8 { DVec3::X } else { DVec3::Y };
-    let t1 = n.cross(ref_axis).normalize_or_zero();
-    let t2 = n.cross(t1).normalize_or_zero();
-    (t1, t2)
+/// One side of a contact: what a push there moves.
+enum Side {
+    /// Nothing: both sides were one machine's, and the first says all.
+    None,
+    Body {
+        i: usize,
+        r: DVec3,
+    },
+    /// A part of a machine: how the point moves with each of its joints, how
+    /// it moves with none, and what a push does to them.
+    Limb {
+        machine: usize,
+        moves: Vec<DVec3>,
+        drift: DVec3,
+        answers: Vec<DVec3>,
+    },
 }
 
-fn effective_inv_mass(b: &Body) -> f64 {
-    if b.is_dynamic() && !b.sleeping {
-        b.inv_mass
-    } else {
-        0.0
-    }
+/// What a body does when pushed, for a step: nothing, when it is passive or
+/// asleep.
+#[derive(Clone, Copy)]
+struct Answer {
+    inv_mass: f64,
+    inv_inertia: DMat3,
 }
 
-fn effective_inv_inertia_world(b: &Body, v: DVec3) -> DVec3 {
-    if b.is_dynamic() && !b.sleeping {
-        b.inv_inertia_world(v)
-    } else {
-        DVec3::ZERO
+impl Answer {
+    fn of(b: &Body) -> Self {
+        if !b.is_dynamic() || b.sleeping || b.held.is_some() {
+            return Self {
+                inv_mass: 0.0,
+                inv_inertia: DMat3::ZERO,
+            };
+        }
+        let turn = DMat3::from_quat(b.rot);
+        Self {
+            inv_mass: b.inv_mass,
+            inv_inertia: turn * DMat3::from_diagonal(b.inv_inertia) * turn.transpose(),
+        }
     }
-}
 
-fn apply_awake(b: &mut Body, impulse: DVec3, r: DVec3) {
-    if b.is_dynamic() && !b.sleeping {
-        b.apply(impulse, r);
+    /// The speed of the point `r` from the centre for a push of one there.
+    fn at(&self, r: DVec3) -> DMat3 {
+        if self.inv_mass == 0.0 {
+            return DMat3::ZERO;
+        }
+        let column = |p: DVec3| p * self.inv_mass + (self.inv_inertia * r.cross(p)).cross(r);
+        DMat3::from_cols(column(DVec3::X), column(DVec3::Y), column(DVec3::Z))
     }
-}
-
-fn solve_linear_axis(
-    bodies: &mut [Body],
-    pair: (usize, usize),
-    arms: (DVec3, DVec3),
-    dir: DVec3,
-    target_rel_vel: f64,
-    limits: (f64, f64),
-) {
-    let (ia, ib) = pair;
-    let (ra, rb) = arms;
-    let (min_impulse, max_impulse) = limits;
-    let (ba, bb) = (&bodies[ia], &bodies[ib]);
-    let rel_v = (bb.velocity_at(rb) - ba.velocity_at(ra)).dot(dir);
-    let k = effective_inv_mass(ba)
-        + effective_inv_mass(bb)
-        + effective_inv_inertia_world(ba, ra.cross(dir))
-            .cross(ra)
-            .dot(dir)
-        + effective_inv_inertia_world(bb, rb.cross(dir))
-            .cross(rb)
-            .dot(dir);
-    if k <= 1e-12 {
-        return;
-    }
-    let lambda = ((target_rel_vel - rel_v) / k).clamp(min_impulse, max_impulse);
-    apply_awake(&mut bodies[ia], -dir * lambda, ra);
-    apply_awake(&mut bodies[ib], dir * lambda, rb);
-}
-
-fn solve_angular_axis(
-    bodies: &mut [Body],
-    ia: usize,
-    ib: usize,
-    axis: DVec3,
-    target_rel_omega: f64,
-    min_impulse: f64,
-    max_impulse: f64,
-) {
-    let (ba, bb) = (&bodies[ia], &bodies[ib]);
-    let rel_w = (bb.spin - ba.spin).dot(axis);
-    let k = effective_inv_inertia_world(ba, axis).dot(axis)
-        + effective_inv_inertia_world(bb, axis).dot(axis);
-    if k <= 1e-12 {
-        return;
-    }
-    let lambda = ((target_rel_omega - rel_w) / k).clamp(min_impulse, max_impulse);
-    if bodies[ia].is_dynamic() && !bodies[ia].sleeping {
-        let dw = bodies[ia].inv_inertia_world(axis * lambda);
-        bodies[ia].spin -= dw;
-    }
-    if bodies[ib].is_dynamic() && !bodies[ib].sleeping {
-        let dw = bodies[ib].inv_inertia_world(axis * lambda);
-        bodies[ib].spin += dw;
-    }
-}
-
-fn joint_hinge_angle(ba: &Body, bb: &Body, j: &RigidJoint) -> f64 {
-    let q_rel = (ba.rot * j.rest_rot).inverse() * bb.rot;
-    let proj = q_rel.xyz().dot(j.axis_a);
-    let angle = 2.0 * proj.atan2(q_rel.w);
-    // Normalize to [-PI, PI].
-    if angle > std::f64::consts::PI {
-        angle - std::f64::consts::TAU
-    } else if angle < -std::f64::consts::PI {
-        angle + std::f64::consts::TAU
-    } else {
-        angle
-    }
-}
-
-fn joint_slider_offset(ba: &Body, bb: &Body, j: &RigidJoint) -> f64 {
-    let pa = ba.pos + ba.rot * j.anchor_a;
-    let pb = bb.pos + bb.rot * j.anchor_b;
-    let axis = (ba.rot * j.axis_a).normalize_or_zero();
-    (pb - pa).dot(axis)
 }
 
 impl RigidWorld {
     pub fn new(gravity: DVec3, iterations: u32) -> Self {
         Self {
             bodies: Vec::new(),
-            joints: Vec::new(),
+            machines: Vec::new(),
             gravity,
             iterations: iterations.max(1),
+            last: HashMap::new(),
         }
     }
 
-    /// Current hinge angle (radians) of joint `index`, or `0.0` if out of range.
-    pub fn joint_angle(&self, index: usize) -> f64 {
-        let Some(j) = self.joints.get(index) else {
-            return 0.0;
-        };
-        let (Some(ba), Some(bb)) = (self.bodies.get(j.body_a), self.bodies.get(j.body_b)) else {
-            return 0.0;
-        };
-        joint_hinge_angle(ba, bb, j)
+    /// Puts a machine in the world, its limbs' shapes given as bodies standing
+    /// where they are now, each with the limb it is part of. Limbs hit one
+    /// another only if `hits` says so — and not those a joint joins, nor any
+    /// that touch as it stands: their shapes, rounder than what they stand
+    /// for, would fight from the first step.
+    pub fn add_machine(&mut self, mut machine: Machine, shapes: Vec<(usize, Body)>, hits: bool) {
+        let m = self.machines.len();
+        let mut touching = Vec::new();
+        if hits {
+            let pieces: Vec<Body> = shapes.iter().map(|(_, b)| b.clone()).collect();
+            for i in 0..pieces.len() {
+                for j in i + 1..pieces.len() {
+                    let (a, b) = (shapes[i].0, shapes[j].0);
+                    if a == b {
+                        continue;
+                    }
+                    touching.clear();
+                    let near =
+                        pieces[i].pos.distance(pieces[j].pos) <= pieces[i].reach + pieces[j].reach;
+                    if near {
+                        contacts_between(&pieces, i, j, &mut touching);
+                    }
+                    if touching.is_empty() {
+                        continue;
+                    }
+                    machine.set_hits(a, b, true);
+                }
+            }
+            // Marked above are those that touch now: the rest are the ones that
+            // may hit.
+            for a in 0..machine.len() {
+                for b in 0..machine.len() {
+                    if a < b {
+                        let now = machine.hits(a, b);
+                        machine.set_hits(a, b, !now && !machine.joined(a, b));
+                    }
+                }
+            }
+        }
+        for (limb, mut body) in shapes {
+            let place = machine.place(limb);
+            body.held = Some(Held {
+                machine: m,
+                limb,
+                at: place.inverse().then(&Frame::new(body.pos, body.rot)),
+            });
+            // Only whether it can be moved is read of this: how it moves is
+            // the machine's to say.
+            body.inv_mass = if machine.is_moved(limb) {
+                1.0 / machine.limb(limb).mass.max(1e-3)
+            } else {
+                0.0
+            };
+            self.bodies.push(body);
+        }
+        self.machines.push(machine);
+        self.carry();
     }
 
-    /// Current slider travel offset (metres) of joint `index`, or `0.0` if out of range.
-    pub fn joint_offset(&self, index: usize) -> f64 {
-        let Some(j) = self.joints.get(index) else {
-            return 0.0;
-        };
-        let (Some(ba), Some(bb)) = (self.bodies.get(j.body_a), self.bodies.get(j.body_b)) else {
-            return 0.0;
-        };
-        joint_slider_offset(ba, bb, j)
+    /// Puts the shapes that are parts of machines where those are.
+    fn carry(&mut self) {
+        for b in &mut self.bodies {
+            let Some(held) = b.held else { continue };
+            let machine = &self.machines[held.machine];
+            let now = machine.place(held.limb).then(&held.at);
+            (b.pos, b.rot) = (now.pos, now.rot);
+            (b.vel, b.spin) = machine.speed_at(held.limb, b.pos);
+        }
+    }
+
+    /// Whether two bodies are looked at together at all.
+    fn may_touch(&self, a: &Body, b: &Body) -> bool {
+        match (a.held, b.held) {
+            (Some(x), Some(y)) if x.machine == y.machine => {
+                self.machines[x.machine].hits(x.limb, y.limb)
+            }
+            _ => true,
+        }
+    }
+
+    fn side(&self, i: usize, point: DVec3) -> Side {
+        let b = &self.bodies[i];
+        match b.held {
+            Some(held) if b.is_dynamic() => {
+                let machine = &self.machines[held.machine];
+                let (moves, drift) = machine.point_moves(held.limb, point);
+                Side::Limb {
+                    machine: held.machine,
+                    answers: machine.answers(&moves),
+                    moves,
+                    drift,
+                }
+            }
+            _ => Side::Body {
+                i,
+                r: point - b.pos,
+            },
+        }
+    }
+
+    fn speed(&self, side: &Side) -> DVec3 {
+        match side {
+            Side::None => DVec3::ZERO,
+            Side::Body { i, r } => self.bodies[*i].velocity_at(*r),
+            Side::Limb {
+                machine,
+                moves,
+                drift,
+                ..
+            } => *drift + self.machines[*machine].speed_of(moves),
+        }
+    }
+
+    fn push(&mut self, answers: &[Answer], side: &Side, by: DVec3) {
+        match side {
+            Side::None => {}
+            Side::Body { i, r } => {
+                let a = &answers[*i];
+                if a.inv_mass > 0.0 {
+                    let b = &mut self.bodies[*i];
+                    b.vel += by * a.inv_mass;
+                    b.spin += a.inv_inertia * r.cross(by);
+                }
+            }
+            Side::Limb {
+                machine, answers, ..
+            } => self.machines[*machine].push(answers, by),
+        }
     }
 
     /// One frame of `dt` seconds, in `substeps` steps: in more of them when
@@ -983,7 +986,7 @@ impl RigidWorld {
             .collect();
         entries.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
 
-        let mut out = Vec::new();
+        let mut pairs = Vec::new();
         for i in 0..n {
             let (ia, lo_a, hi_a) = entries[i];
             let ba = &self.bodies[ia];
@@ -1002,24 +1005,58 @@ impl RigidWorld {
                     continue;
                 }
                 let (first, second) = if ia < ib { (ia, ib) } else { (ib, ia) };
-                if self.joints.iter().any(|j| {
-                    (j.body_a == first && j.body_b == second)
-                        || (j.body_a == second && j.body_b == first)
-                }) {
+                let (bf, bs) = (&self.bodies[first], &self.bodies[second]);
+                if !self.may_touch(bf, bs) {
                     continue;
                 }
-                let (bf, bs) = (&self.bodies[first], &self.bodies[second]);
                 let near = match (&bf.shape, &bs.shape) {
                     (Shape::Mesh(m), _) => overlaps_box(m, bs.pos, bs.reach),
                     (_, Shape::Mesh(m)) => overlaps_box(m, bf.pos, bf.reach),
-                    _ => bf.pos.distance(bs.pos) <= bf.reach + bs.reach,
+                    _ => bf.pos.distance(bs.pos) <= bf.reach + bs.reach + 0.001,
                 };
                 if near {
-                    contacts_between(&self.bodies, first, second, &mut out);
+                    pairs.push((first, second));
                 }
             }
         }
-        out
+        let touching = |pairs: &[(usize, usize)]| {
+            let mut out = Vec::new();
+            for (a, b) in pairs {
+                contacts_between(&self.bodies, *a, *b, &mut out);
+            }
+            out
+        };
+        // On every core where there are enough to be worth it, in the same
+        // order on any number of them.
+        if pairs.len() < 64 {
+            return touching(&pairs);
+        }
+        let each: Vec<Vec<Contact>> = pairs.par_chunks(16).map(touching).collect();
+        each.concat()
+    }
+
+    /// Gives each contact that was there in the last step — the same place on
+    /// either body — the push it had then.
+    fn begin_where_it_was(&mut self, answers: &[Answer], prepared: &mut [Prepared], dt: f64) {
+        for p in prepared {
+            let Some(was) = self.last.get(&p.pair) else {
+                continue;
+            };
+            let near = |b: usize| (self.bodies[b].thickness().min(1.0) * 0.02).powi(2);
+            let near = near(p.pair.0).min(near(p.pair.1));
+            let same = was.iter().find(|w| {
+                let off = |k: usize| w.on[k].distance_squared(p.on[k]);
+                off(0).min(off(1)) < near
+            });
+            let Some(same) = same.copied() else { continue };
+            p.pushed = same.pushed * dt;
+            let along = same.rubbed * dt;
+            let along = along - p.normal * along.dot(p.normal);
+            p.rubbed = along.clamp_length_max(p.friction * p.pushed);
+            let by = p.normal * p.pushed + p.rubbed;
+            self.push(answers, &p.one, by);
+            self.push(answers, &p.other, -by);
+        }
     }
 
     /// One step of `dt` seconds.
@@ -1027,361 +1064,71 @@ impl RigidWorld {
         if dt <= 0.0 {
             return;
         }
-        let n_bodies = self.bodies.len();
-        let mut motor_active = vec![false; n_bodies];
-        // Wake bodies driven by active joint motors or linked to fast-moving bodies.
-        for j in &self.joints {
-            if j.body_a >= n_bodies || j.body_b >= n_bodies || j.body_a == j.body_b {
-                continue;
-            }
-            if j.motor.is_some() {
-                if self.bodies[j.body_a].is_dynamic() {
-                    self.bodies[j.body_a].wake();
-                    motor_active[j.body_a] = true;
-                }
-                if self.bodies[j.body_b].is_dynamic() {
-                    self.bodies[j.body_b].wake();
-                    motor_active[j.body_b] = true;
-                }
-            } else {
-                let a_fast = self.bodies[j.body_a].is_dynamic()
-                    && !self.bodies[j.body_a].sleeping
-                    && (self.bodies[j.body_a].vel.length() > WAKE_LIN_SPEED
-                        || self.bodies[j.body_a].spin.length() > WAKE_ANG_SPEED);
-                let b_fast = self.bodies[j.body_b].is_dynamic()
-                    && !self.bodies[j.body_b].sleeping
-                    && (self.bodies[j.body_b].vel.length() > WAKE_LIN_SPEED
-                        || self.bodies[j.body_b].spin.length() > WAKE_ANG_SPEED);
-                if a_fast && self.bodies[j.body_b].is_dynamic() {
-                    self.bodies[j.body_b].wake();
-                }
-                if b_fast && self.bodies[j.body_a].is_dynamic() {
-                    self.bodies[j.body_a].wake();
-                }
-            }
-        }
-
         for b in self
             .bodies
             .iter_mut()
-            .filter(|b| b.is_dynamic() && !b.sleeping)
+            .filter(|b| b.is_dynamic() && !b.sleeping && b.held.is_none())
         {
             b.vel += self.gravity * b.gravity * dt;
             b.vel *= (1.0 - b.linear_damping.clamp(0.0, 1.0)).powf(dt);
             b.spin *= (1.0 - b.angular_damping.clamp(0.0, 1.0)).powf(dt);
         }
 
-        // Apply PD servo motor forces/torques once per substep (with implicit damping stabilization).
-        for j in &self.joints {
-            let Some(motor) = j.motor else { continue };
-            if j.body_a >= n_bodies || j.body_b >= n_bodies || j.body_a == j.body_b {
-                continue;
-            }
-            match j.kind {
-                RigidJointKind::Hinge { .. } => {
-                    let (ba, bb) = (&self.bodies[j.body_a], &self.bodies[j.body_b]);
-                    let axis = (ba.rot * j.axis_a).normalize_or_zero();
-                    if axis.length_squared() < 0.5 {
-                        continue;
-                    }
-                    let angle = joint_hinge_angle(ba, bb, j);
-                    let rel_w = (bb.spin - ba.spin).dot(axis);
-                    let k = effective_inv_inertia_world(ba, axis).dot(axis)
-                        + effective_inv_inertia_world(bb, axis).dot(axis);
-                    let denom = 1.0 + motor.damping * dt * k;
-                    let tau = ((motor.stiffness * (motor.target - angle) - motor.damping * rel_w)
-                        / denom)
-                        .clamp(-motor.max_force, motor.max_force);
-                    let imp = axis * (tau * dt);
-                    if self.bodies[j.body_a].is_dynamic() && !self.bodies[j.body_a].sleeping {
-                        let dw = self.bodies[j.body_a].inv_inertia_world(imp);
-                        self.bodies[j.body_a].spin -= dw;
-                    }
-                    if self.bodies[j.body_b].is_dynamic() && !self.bodies[j.body_b].sleeping {
-                        let dw = self.bodies[j.body_b].inv_inertia_world(imp);
-                        self.bodies[j.body_b].spin += dw;
-                    }
-                }
-                RigidJointKind::Slider { .. } => {
-                    let (ba, bb) = (&self.bodies[j.body_a], &self.bodies[j.body_b]);
-                    let axis = (ba.rot * j.axis_a).normalize_or_zero();
-                    if axis.length_squared() < 0.5 {
-                        continue;
-                    }
-                    let ra = ba.rot * j.anchor_a;
-                    let rb = bb.rot * j.anchor_b;
-                    let offset = joint_slider_offset(ba, bb, j);
-                    let rel_v = (bb.velocity_at(rb) - ba.velocity_at(ra)).dot(axis);
-                    let k = effective_inv_mass(ba) + effective_inv_mass(bb);
-                    let denom = 1.0 + motor.damping * dt * k;
-                    let force = ((motor.stiffness * (motor.target - offset)
-                        - motor.damping * rel_v)
-                        / denom)
-                        .clamp(-motor.max_force, motor.max_force);
-                    let imp = axis * (force * dt);
-                    apply_awake(&mut self.bodies[j.body_a], -imp, ra);
-                    apply_awake(&mut self.bodies[j.body_b], imp, rb);
-                }
-                RigidJointKind::Fixed => {}
-            }
-        }
-
         let raw_contacts = self.contacts();
-        // Wake sleeping bodies struck by a moving awake dynamic body.
+        // Wake what is asleep when something moving strikes it — and whenever
+        // a machine touches it: what lies in a gripper is not at rest because
+        // the gripper is slow.
+        let fast = |b: &Body| b.vel.length() > WAKE_LIN_SPEED || b.spin.length() > WAKE_ANG_SPEED;
+        let mut kept_awake = vec![false; self.bodies.len()];
         for c in &raw_contacts {
-            let a_awake_fast = self.bodies[c.a].is_dynamic()
-                && !self.bodies[c.a].sleeping
-                && (self.bodies[c.a].vel.length() > WAKE_LIN_SPEED
-                    || self.bodies[c.a].spin.length() > WAKE_ANG_SPEED);
-            let b_awake_fast = self.bodies[c.b].is_dynamic()
-                && !self.bodies[c.b].sleeping
-                && (self.bodies[c.b].vel.length() > WAKE_LIN_SPEED
-                    || self.bodies[c.b].spin.length() > WAKE_ANG_SPEED);
-            if a_awake_fast && self.bodies[c.b].is_dynamic() && self.bodies[c.b].sleeping {
-                self.bodies[c.b].wake();
-            }
-            if b_awake_fast && self.bodies[c.a].is_dynamic() && self.bodies[c.a].sleeping {
-                self.bodies[c.a].wake();
+            for (one, other) in [(c.a, c.b), (c.b, c.a)] {
+                let (by, on) = (&self.bodies[one], &self.bodies[other]);
+                if !on.is_dynamic() || on.held.is_some() {
+                    continue;
+                }
+                let machine = by.held.is_some() && by.is_dynamic();
+                kept_awake[other] |= machine;
+                let struck = by.is_dynamic() && !by.sleeping && (machine || fast(by));
+                if on.sleeping && struck {
+                    self.bodies[other].wake();
+                }
             }
         }
 
-        let mut prepared: Vec<Prepared> = raw_contacts
-            .into_iter()
-            .map(|c| {
-                let (a, b) = (&self.bodies[c.a], &self.bodies[c.b]);
-                let ra = c.point - a.pos;
-                let rb = c.point - b.pos;
-                let n = c.normal;
-                let k = effective_inv_mass(a)
-                    + effective_inv_mass(b)
-                    + effective_inv_inertia_world(a, ra.cross(n)).cross(ra).dot(n)
-                    + effective_inv_inertia_world(b, rb.cross(n)).cross(rb).dot(n);
-                let vn = (a.velocity_at(ra) - b.velocity_at(rb)).dot(n);
-                let bounce = a.bounciness.max(b.bounciness).clamp(0.0, 1.0);
-                // Coming in fast enough to bounce; slower is resting, and a
-                // resting contact that bounced would never settle.
-                let rebound = if vn < -0.5 { -bounce * vn } else { 0.0 };
-                // Two millimetres of a crate are let sink in, which keeps it
-                // from trembling; of a die or a coin as much less as it is
-                // smaller.
-                let sunk = (a.thickness().min(b.thickness()) * 0.04).min(0.002);
-                let push_out = (0.2 / dt * (c.depth - sunk).max(0.0)).min(2.0);
-                Prepared {
-                    c,
-                    ra,
-                    rb,
-                    normal_mass: if k > 1e-12 { 1.0 / k } else { 0.0 },
-                    target: rebound.max(push_out),
-                    friction: (a.friction * b.friction).max(0.0).sqrt(),
-                    pushed: 0.0,
-                }
-            })
-            .collect();
-
-        let joints_snapshot = self.joints.clone();
-        let baumgarte = 0.25 / dt;
-        for _ in 0..self.iterations {
-            for p in prepared.iter_mut() {
-                let (ia, ib) = (p.c.a, p.c.b);
-                let n = p.c.normal;
-                let rel = self.bodies[ia].velocity_at(p.ra) - self.bodies[ib].velocity_at(p.rb);
-                let vn = rel.dot(n);
-                let total = (p.pushed + (p.target - vn) * p.normal_mass).max(0.0);
-                let dl = total - p.pushed;
-                p.pushed = total;
-                apply_awake(&mut self.bodies[ia], n * dl, p.ra);
-                apply_awake(&mut self.bodies[ib], -n * dl, p.rb);
-                // Friction, against the sliding, no more than μ times the push.
-                let rel = self.bodies[ia].velocity_at(p.ra) - self.bodies[ib].velocity_at(p.rb);
-                let tangential = rel - n * rel.dot(n);
-                let speed = tangential.length();
-                if speed > 1e-9 {
-                    let t = tangential / speed;
-                    let (a, b) = (&self.bodies[ia], &self.bodies[ib]);
-                    let k = effective_inv_mass(a)
-                        + effective_inv_mass(b)
-                        + effective_inv_inertia_world(a, p.ra.cross(t))
-                            .cross(p.ra)
-                            .dot(t)
-                        + effective_inv_inertia_world(b, p.rb.cross(t))
-                            .cross(p.rb)
-                            .dot(t);
-                    if k > 1e-12 {
-                        let jt = (speed / k).min(p.friction * p.pushed);
-                        apply_awake(&mut self.bodies[ia], -t * jt, p.ra);
-                        apply_awake(&mut self.bodies[ib], t * jt, p.rb);
-                    }
-                }
+        for m in &mut self.machines {
+            m.start(dt);
+        }
+        // Once, unless a motor turns out to have been counted on for more than
+        // it can do.
+        let speeds: Vec<(DVec3, DVec3)> = match self.machines.is_empty() {
+            true => Vec::new(),
+            false => self.bodies.iter().map(|b| (b.vel, b.spin)).collect(),
+        };
+        let mut prepared = self.solve(dt, &raw_contacts);
+        for _ in 0..4 {
+            let mut again = false;
+            for m in &mut self.machines {
+                again |= m.overdone(dt);
             }
-
-            // Solve articulated joint constraints (position, orientation alignment, and travel limits).
-            for j in &joints_snapshot {
-                let (ia, ib) = (j.body_a, j.body_b);
-                if ia >= n_bodies || ib >= n_bodies || ia == ib {
-                    continue;
-                }
-                if !self.bodies[ia].is_dynamic() && !self.bodies[ib].is_dynamic() {
-                    continue;
-                }
-                let ra = self.bodies[ia].rot * j.anchor_a;
-                let rb = self.bodies[ib].rot * j.anchor_b;
-                let pa = self.bodies[ia].pos + ra;
-                let pb = self.bodies[ib].pos + rb;
-                let pos_err = pb - pa;
-
-                match j.kind {
-                    RigidJointKind::Fixed => {
-                        for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
-                            let target_v = -baumgarte * pos_err.dot(axis);
-                            solve_linear_axis(
-                                &mut self.bodies,
-                                (ia, ib),
-                                (ra, rb),
-                                axis,
-                                target_v,
-                                (f64::NEG_INFINITY, f64::INFINITY),
-                            );
-                        }
-                        let ref_rot = self.bodies[ia].rot * j.rest_rot;
-                        let q_err = ref_rot.inverse() * self.bodies[ib].rot;
-                        let sign = if q_err.w < 0.0 { -1.0 } else { 1.0 };
-                        let ang_err = ref_rot * (q_err.xyz() * (2.0 * sign));
-                        for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
-                            let target_w = -baumgarte * ang_err.dot(axis);
-                            solve_angular_axis(
-                                &mut self.bodies,
-                                ia,
-                                ib,
-                                axis,
-                                target_w,
-                                f64::NEG_INFINITY,
-                                f64::INFINITY,
-                            );
-                        }
-                    }
-                    RigidJointKind::Hinge { lower, upper } => {
-                        for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
-                            let target_v = -baumgarte * pos_err.dot(axis);
-                            solve_linear_axis(
-                                &mut self.bodies,
-                                (ia, ib),
-                                (ra, rb),
-                                axis,
-                                target_v,
-                                (f64::NEG_INFINITY, f64::INFINITY),
-                            );
-                        }
-                        let axis_a_w = (self.bodies[ia].rot * j.axis_a).normalize_or_zero();
-                        let axis_b_w = (self.bodies[ib].rot * j.axis_b).normalize_or_zero();
-                        if axis_a_w.length_squared() > 0.5 && axis_b_w.length_squared() > 0.5 {
-                            let perp_err = axis_a_w.cross(axis_b_w);
-                            let (u1, u2) = ortho_basis(axis_a_w);
-                            for perp in [u1, u2] {
-                                let target_w = -baumgarte * perp_err.dot(perp);
-                                solve_angular_axis(
-                                    &mut self.bodies,
-                                    ia,
-                                    ib,
-                                    perp,
-                                    target_w,
-                                    f64::NEG_INFINITY,
-                                    f64::INFINITY,
-                                );
-                            }
-                            let angle = joint_hinge_angle(&self.bodies[ia], &self.bodies[ib], j);
-                            if let Some(lo) = lower {
-                                if angle < lo {
-                                    solve_angular_axis(
-                                        &mut self.bodies,
-                                        ia,
-                                        ib,
-                                        axis_a_w,
-                                        baumgarte * (lo - angle),
-                                        0.0,
-                                        f64::INFINITY,
-                                    );
-                                }
-                            }
-                            if let Some(hi) = upper {
-                                if angle > hi {
-                                    solve_angular_axis(
-                                        &mut self.bodies,
-                                        ia,
-                                        ib,
-                                        axis_a_w,
-                                        baumgarte * (hi - angle),
-                                        f64::NEG_INFINITY,
-                                        0.0,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    RigidJointKind::Slider { lower, upper } => {
-                        let axis_w = (self.bodies[ia].rot * j.axis_a).normalize_or_zero();
-                        if axis_w.length_squared() > 0.5 {
-                            let (u1, u2) = ortho_basis(axis_w);
-                            for perp in [u1, u2] {
-                                let target_v = -baumgarte * pos_err.dot(perp);
-                                solve_linear_axis(
-                                    &mut self.bodies,
-                                    (ia, ib),
-                                    (ra, rb),
-                                    perp,
-                                    target_v,
-                                    (f64::NEG_INFINITY, f64::INFINITY),
-                                );
-                            }
-                            let offset = pos_err.dot(axis_w);
-                            if let Some(lo) = lower {
-                                if offset < lo {
-                                    solve_linear_axis(
-                                        &mut self.bodies,
-                                        (ia, ib),
-                                        (ra, rb),
-                                        axis_w,
-                                        baumgarte * (lo - offset),
-                                        (0.0, f64::INFINITY),
-                                    );
-                                }
-                            }
-                            if let Some(hi) = upper {
-                                if offset > hi {
-                                    solve_linear_axis(
-                                        &mut self.bodies,
-                                        (ia, ib),
-                                        (ra, rb),
-                                        axis_w,
-                                        baumgarte * (hi - offset),
-                                        (f64::NEG_INFINITY, 0.0),
-                                    );
-                                }
-                            }
-                        }
-                        // Lock relative rotation on a prismatic slider.
-                        let ref_rot = self.bodies[ia].rot * j.rest_rot;
-                        let q_err = ref_rot.inverse() * self.bodies[ib].rot;
-                        let sign = if q_err.w < 0.0 { -1.0 } else { 1.0 };
-                        let ang_err = ref_rot * (q_err.xyz() * (2.0 * sign));
-                        for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
-                            let target_w = -baumgarte * ang_err.dot(axis);
-                            solve_angular_axis(
-                                &mut self.bodies,
-                                ia,
-                                ib,
-                                axis,
-                                target_w,
-                                f64::NEG_INFINITY,
-                                f64::INFINITY,
-                            );
-                        }
-                    }
-                }
+            if !again {
+                break;
             }
+            for (b, (vel, spin)) in self.bodies.iter_mut().zip(&speeds) {
+                (b.vel, b.spin) = (*vel, *spin);
+            }
+            prepared = self.solve(dt, &raw_contacts);
+        }
+        self.last.clear();
+        for p in prepared.iter().filter(|p| p.pushed > 0.0) {
+            self.last.entry(p.pair).or_default().push(Was {
+                on: p.on,
+                pushed: p.pushed / dt,
+                rubbed: p.rubbed / dt,
+            });
         }
 
         for (idx, b) in self.bodies.iter_mut().enumerate() {
-            if !b.is_dynamic() || b.sleeping {
+            if !b.is_dynamic() || b.sleeping || b.held.is_some() {
                 continue;
             }
             b.pos += b.vel * dt;
@@ -1395,7 +1142,7 @@ impl RigidWorld {
             )
             .normalize();
 
-            if !motor_active[idx]
+            if !kept_awake[idx]
                 && b.vel.length_squared() < SLEEP_LIN_SPEED * SLEEP_LIN_SPEED
                 && b.spin.length_squared() < SLEEP_ANG_SPEED * SLEEP_ANG_SPEED
             {
@@ -1409,6 +1156,141 @@ impl RigidWorld {
                 b.sleep_timer = 0.0;
             }
         }
+        if !self.machines.is_empty() {
+            for m in &mut self.machines {
+                m.finish(dt);
+            }
+            self.carry();
+        }
+    }
+
+    /// The pushes of a step of `dt` seconds at these contacts, and the speeds
+    /// they leave everything with.
+    fn solve(&mut self, dt: f64, raw_contacts: &[Contact]) -> Vec<Prepared> {
+        for m in &mut self.machines {
+            m.begin(dt, self.gravity);
+        }
+        let answers: Vec<Answer> = self.bodies.iter().map(Answer::of).collect();
+        let mut prepared: Vec<Prepared> = raw_contacts
+            .iter()
+            .map(|c| {
+                let (a, b) = (&self.bodies[c.a], &self.bodies[c.b]);
+                let n = c.normal;
+                let (mut one, mut other) = (self.side(c.a, c.point), self.side(c.b, c.point));
+                // Two parts of one machine: the push on both is one push on it.
+                if let (
+                    Side::Limb {
+                        machine: x,
+                        moves,
+                        drift,
+                        answers,
+                    },
+                    Side::Limb {
+                        machine: y,
+                        moves: away,
+                        drift: along,
+                        answers: back,
+                    },
+                ) = (&mut one, &other)
+                {
+                    if x == y {
+                        for (m, o) in moves.iter_mut().zip(away) {
+                            *m -= *o;
+                        }
+                        for (m, o) in answers.iter_mut().zip(back) {
+                            *m -= *o;
+                        }
+                        *drift -= *along;
+                        other = Side::None;
+                    }
+                }
+                let gives = |side: &Side| match side {
+                    Side::None => DMat3::ZERO,
+                    Side::Body { i, r } => answers[*i].at(*r),
+                    Side::Limb { moves, answers, .. } => {
+                        let each = moves.iter().zip(answers);
+                        each.fold(DMat3::ZERO, |sum, (m, a)| {
+                            sum + DMat3::from_cols(*m * a.x, *m * a.y, *m * a.z)
+                        })
+                    }
+                };
+                let gives = gives(&one) + gives(&other);
+                let k = n.dot(gives * n);
+                let vn = (self.speed(&one) - self.speed(&other)).dot(n);
+                let bounce = a.bounciness.max(b.bounciness).clamp(0.0, 1.0);
+                // Coming in fast enough to bounce; slower is resting, and a
+                // resting contact that bounced would never settle.
+                let rebound = if vn < -0.5 { -bounce * vn } else { 0.0 };
+                // The corners of a face share what it carries: whichever is
+                // solved first would take it all, and a box held by one corner
+                // of a gripper's pad swings round it. One that carries more
+                // gives by a little more, which evens them out.
+                let gives_way = if rebound > 0.0 { 0.0 } else { 0.02 };
+                let push_out = if c.depth < 0.0 {
+                    // Not touching yet: on until it does, in this step.
+                    c.depth / dt
+                } else {
+                    (0.2 / dt * (c.depth - let_in(a, b)).max(0.0)).min(2.0)
+                };
+                Prepared {
+                    normal: n,
+                    one,
+                    other,
+                    gives,
+                    normal_mass: if k > 1e-12 {
+                        1.0 / (k * (1.0 + gives_way))
+                    } else {
+                        0.0
+                    },
+                    soft: k * gives_way,
+                    target: rebound.max(push_out),
+                    friction: (a.friction * b.friction).max(0.0).sqrt(),
+                    pushed: 0.0,
+                    rubbed: DVec3::ZERO,
+                    pair: (c.a, c.b),
+                    on: [a, b].map(|b| b.rot.inverse() * (c.point - b.pos)),
+                }
+            })
+            .collect();
+        self.begin_where_it_was(&answers, &mut prepared, dt);
+
+        for _ in 0..self.iterations {
+            for m in &mut self.machines {
+                m.hold();
+            }
+            for p in prepared.iter_mut() {
+                let n = p.normal;
+                let vn = (self.speed(&p.one) - self.speed(&p.other)).dot(n);
+                let short = p.target - vn - p.soft * p.pushed;
+                let total = (p.pushed + short * p.normal_mass).max(0.0);
+                let by = n * (total - p.pushed);
+                p.pushed = total;
+                self.push(&answers, &p.one, by);
+                self.push(&answers, &p.other, -by);
+                // Friction, against the sliding, and all of it together no more
+                // than μ times the push.
+                let rel = self.speed(&p.one) - self.speed(&p.other);
+                let along = rel - n * rel.dot(n);
+                let speed = along.length();
+                let most = p.friction * p.pushed;
+                let mut rubbed = p.rubbed;
+                if speed > 1e-9 {
+                    let t = along / speed;
+                    let k = t.dot(p.gives * t);
+                    if k > 1e-12 {
+                        rubbed -= t * (speed / k);
+                    }
+                }
+                rubbed = rubbed.clamp_length_max(most);
+                let by = rubbed - p.rubbed;
+                if by != DVec3::ZERO {
+                    p.rubbed = rubbed;
+                    self.push(&answers, &p.one, by);
+                    self.push(&answers, &p.other, -by);
+                }
+            }
+        }
+        prepared
     }
 }
 
@@ -1623,6 +1505,56 @@ mod tests {
         assert!(slid > 1.0, "slid: {slid}");
     }
 
+    /// A box on a slope steeper than its friction holds goes down it as fast as
+    /// what is left of its weight takes it: g (sin a - u cos a).
+    #[test]
+    fn a_box_slides_as_fast_as_its_friction_lets_it() {
+        let (a, u) = (0.5f64, 0.3);
+        let mut w = world();
+        let slope = DQuat::from_rotation_y(a);
+        let mut ground = Body::cuboid(DVec3::ZERO, slope, DVec3::new(50.0, 5.0, 0.5), 0.0).fixed();
+        ground.friction = u;
+        w.bodies.push(ground);
+        let mut b = Body::cuboid(
+            slope * DVec3::new(0.0, 0.0, 0.7),
+            slope,
+            DVec3::new(0.5, 0.5, 0.2),
+            1.0,
+        );
+        (b.friction, b.linear_damping, b.angular_damping) = (u, 0.0, 0.0);
+        w.bodies.push(b);
+        run(&mut w, 1.0);
+        let speed = w.bodies[1].vel.length();
+        let should = 9.81 * (a.sin() - u * a.cos());
+        assert!(
+            (speed - should).abs() < 0.05 * should,
+            "{speed} against {should}"
+        );
+    }
+
+    /// A ball let go on a slope rolls down it, turning as it goes: 5/7 of what
+    /// it would slide.
+    #[test]
+    fn a_ball_rolls_down_a_slope() {
+        let a = 0.2f64;
+        let mut w = world();
+        let slope = DQuat::from_rotation_y(a);
+        let ground = Body::cuboid(DVec3::ZERO, slope, DVec3::new(50.0, 5.0, 0.5), 0.0).fixed();
+        w.bodies.push(ground);
+        let mut ball = Body::ball(slope * DVec3::new(0.0, 0.0, 0.7), 0.2, 1.0);
+        (ball.linear_damping, ball.angular_damping) = (0.0, 0.0);
+        w.bodies.push(ball);
+        run(&mut w, 1.0);
+        let b = &w.bodies[1];
+        let should = 9.81 * a.sin() * 5.0 / 7.0;
+        let speed = b.vel.dot(slope * DVec3::X);
+        assert!(
+            (speed - should).abs() < 0.03 * should,
+            "{speed} against {should}"
+        );
+        assert!((b.spin.y * 0.2 - speed).abs() < 0.03 * should, "{}", b.spin);
+    }
+
     #[test]
     fn broadphase_and_sleeping_settle_many_bodies() {
         let mut w = world();
@@ -1656,91 +1588,5 @@ mod tests {
             );
             assert!(b.sleeping, "box {idx} should have fallen asleep");
         }
-    }
-
-    #[test]
-    fn hinge_joint_motor_drives_link_to_target_angle() {
-        let mut w = RigidWorld::new(DVec3::ZERO, 12);
-        // Static base at origin, arm link hinged about Z at (0, 0, 0) with arm centre at (0.5, 0, 0).
-        w.bodies
-            .push(Body::cuboid(DVec3::ZERO, DQuat::IDENTITY, DVec3::splat(0.2), 0.0).fixed());
-        w.bodies.push(Body::cuboid(
-            DVec3::new(0.5, 0.0, 0.0),
-            DQuat::IDENTITY,
-            DVec3::new(0.5, 0.1, 0.1),
-            1.0,
-        ));
-        let mut hinge = RigidJoint::hinge(
-            0,
-            1,
-            DVec3::ZERO,
-            DVec3::new(-0.5, 0.0, 0.0),
-            DVec3::Z,
-            Some(-1.5),
-            Some(1.5),
-        );
-        let target = std::f64::consts::FRAC_PI_3;
-        hinge.motor = Some(JointMotor {
-            target,
-            stiffness: 40.0,
-            damping: 8.0,
-            max_force: 50.0,
-        });
-        w.joints.push(hinge);
-
-        run(&mut w, 2.0);
-        let angle = w.joint_angle(0);
-        assert!(
-            (angle - target).abs() < 0.05,
-            "hinge angle {angle:.4} did not reach target {target:.4}"
-        );
-        // Anchor must remain attached to the origin.
-        let anchor_world = w.bodies[1].pos + w.bodies[1].rot * DVec3::new(-0.5, 0.0, 0.0);
-        assert!(
-            anchor_world.length() < 0.03,
-            "hinge anchor drifted: {anchor_world:?}"
-        );
-    }
-
-    #[test]
-    fn slider_joint_constrains_motion_to_axis() {
-        let mut w = RigidWorld::new(DVec3::new(0.0, 0.0, -9.81), 12);
-        // Static rail + dynamic carriage constrained to slide along +X in [-0.2, 0.6].
-        w.bodies
-            .push(Body::cuboid(DVec3::ZERO, DQuat::IDENTITY, DVec3::splat(0.2), 0.0).fixed());
-        w.bodies.push(Body::cuboid(
-            DVec3::ZERO,
-            DQuat::IDENTITY,
-            DVec3::splat(0.2),
-            1.0,
-        ));
-        let mut slider = RigidJoint::slider(
-            0,
-            1,
-            DVec3::ZERO,
-            DVec3::ZERO,
-            DVec3::X,
-            Some(-0.2),
-            Some(0.6),
-        );
-        slider.motor = Some(JointMotor {
-            target: 0.45,
-            stiffness: 60.0,
-            damping: 12.0,
-            max_force: 80.0,
-        });
-        w.joints.push(slider);
-
-        run(&mut w, 2.0);
-        let pos = w.bodies[1].pos;
-        let offset = w.joint_offset(0);
-        assert!(
-            (offset - 0.45).abs() < 0.03,
-            "slider offset {offset:.4} did not reach 0.45"
-        );
-        assert!(
-            pos.y.abs() < 0.03 && pos.z.abs() < 0.05,
-            "slider drifted off X axis under gravity: {pos:?}"
-        );
     }
 }

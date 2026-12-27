@@ -192,6 +192,9 @@ fn permissive() -> Budget {
         point_none_px2: -1.0,
         wire_full_px2: 0.0,
         wire_none_px2: -1.0,
+        line_full_px2: 0.0,
+        line_none_px2: -1.0,
+        edge_full_widths: 0.0,
     }
 }
 
@@ -280,6 +283,61 @@ fn a_dense_wireframe_fades_and_a_looser_budget_brings_it_back() {
         "the control frame lit {control_wire} pixels, so the wireframe was \
          never being drawn"
     );
+}
+
+/// A selected object is told by its outline: its edges, orange then, are lines
+/// where they are far enough apart to be, and no flat fill over a dense
+/// surface. The test above counts pale pixels, and the edges are dark: it said
+/// nothing of a fade that never reached the shader.
+#[test]
+fn a_dense_selected_mesh_is_not_painted_over_by_its_edges() {
+    let selected = |cells: u32| {
+        let mut scene = Scene::new(kreate_mesh::primitives::grid(2.0, cells, cells));
+        scene.wireframe = true;
+        scene.elements = false;
+        scene.selected = true;
+        scene
+    };
+    // Orange, and how strongly, in the middle of the picture: the outline is
+    // round it.
+    let orange = |scene: &Scene| {
+        let pixels = render(scene)?;
+        let size = SIZE as usize;
+        let middle = (size / 4..size * 3 / 4).flat_map(|y| {
+            pixels[y * size + size / 4..y * size + size * 3 / 4]
+                .iter()
+                .map(|p| p[0].saturating_sub(p[2]) as usize)
+        });
+        Some(middle.sum::<usize>() / (size / 2).pow(2))
+    };
+    let of = |cells: u32, budget: Budget| {
+        let mut scene = selected(cells);
+        scene.budget = budget;
+        orange(&scene)
+    };
+    let Some(all) = of(100, permissive()) else {
+        eprintln!("no adapter; skipping");
+        return;
+    };
+    assert!(all > 120, "every line at full strength is a fill: {all}");
+    // Edges of 5 pixels, of 2.5 and of 1.5, none thinned out for the mesh as a
+    // whole: a tint, and the same one.
+    let each = Budget {
+        edge_full_widths: Budget::default().edge_full_widths,
+        ..permissive()
+    };
+    let tints = [30, 60, 100].map(|cells| of(cells, each).unwrap());
+    let (least, most) = (tints.iter().min().unwrap(), tints.iter().max().unwrap());
+    assert!(
+        *least > all / 10 && *most < all * 3 / 5 && *most < least * 8 / 5,
+        "{tints:?} of {all}"
+    );
+    // Denser still, and it is the outline alone.
+    assert_eq!(of(300, Budget::default()), Some(0));
+    // What is being edited shows every edge it has.
+    let mut edited = selected(100);
+    edited.editing = true;
+    assert!(orange(&edited).unwrap() > 120);
 }
 
 #[test]

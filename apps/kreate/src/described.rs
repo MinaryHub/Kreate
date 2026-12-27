@@ -271,6 +271,10 @@ fn simulated(registry: &OperatorRegistry, doc: &Document, o: &Object) -> Option<
         let params = physics::fluid_params(Some(fluid)).to_map();
         all.push(line(registry, "physics.fluid_set", params));
     }
+    if let Some(robot) = &p.robot {
+        let params = physics::robot_params(Some(robot)).to_map();
+        all.push(line(registry, "physics.robot_set", params));
+    }
     for (i, particles) in p.particles.iter().enumerate() {
         let params = physics::particle_params(doc, i as u32, particles).to_map();
         all.push(line(registry, "physics.particles_set", params));
@@ -290,7 +294,8 @@ fn curved(registry: &OperatorRegistry, c: &kreate_scene::curve::Curve) -> Option
     Some(json!(format!("curve.{set}: {}", runs.join("; "))))
 }
 
-/// How a joint moves, and where it stands: what `robot.set_joint` sets.
+/// How a joint moves, and where it stands: what `robot.set_joint` and
+/// `robot.joint_properties` set.
 fn joint(o: &Object) -> Option<Value> {
     let Some(RobotPart::Joint(j)) = &o.robot else {
         return None;
@@ -305,6 +310,19 @@ fn joint(o: &Object) -> Option<Value> {
     }
     if let Some(m) = &j.mimic {
         said["follows"] = json!(m.joint);
+    }
+    for (name, value) in [
+        ("effort", j.effort),
+        ("velocity", j.velocity),
+        ("damping", j.damping),
+        ("friction", j.friction),
+    ] {
+        if value != 0.0 {
+            said[name] = json!(value);
+        }
+    }
+    if j.loose {
+        said["loose"] = json!(true);
     }
     Some(said)
 }

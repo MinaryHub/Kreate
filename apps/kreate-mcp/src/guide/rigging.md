@@ -11,9 +11,10 @@ kreate.ops.object.shape_key_set(object="Ann", name="mouthSmileLeft", value=0.7)
 kreate.ops.object.human_set(object="Ann", call="object.add_human(gender=0, age=60, skeleton=True, expressions=True)")
 ```
 - gender, weight, muscle and proportions go from 0 to 1, age is in years, height in metres (0 for what comes with the rest). The face and the build have a hundred sliders more, mostly −1 to 1: list_operators tells them.
-- human_set changes the person that is there; its pose, its place and what was sculpted on it stay. The line it takes is the whole one: get_scene gives it as made_by, and what is left out goes back to the default.
+- model="scanned" is a finer adult measured from people, 18 or older: a better face, hands and expressions for a close picture. individual=1, 2, 3, ... are different people of the same sliders, for a crowd that is not one face; difference=0 to 2 is how much they differ. It takes the same sliders, bones and expressions. The default, "drawn", is any age from 1.
+- human_set changes the person that is there; its pose, its place and what was sculpted on it stay (another model keeps all but what was sculpted or painted). The line it takes is the whole one: get_scene gives it as made_by, and what is left out goes back to the default.
 - It stands on the floor in a plain suit, faces −Y, arms out. The bones are the 19 below, and Toe, and Thumb1 to Thumb3, Index1 and so on, each with .L and .R. The expressions are the 52 of ARKit: jawOpen, eyeBlinkLeft, browInnerUp, ...
-- modifier_add(object="Ann", kind="subdivide", levels=1) rounds it for a close picture.
+- modifier_add(object="Ann", kind="subdivide", levels=1) rounds it for a close picture. It walks and speaks out of words, files and voices: guide("motion").
 
 ## A figure of your own
 The figure stands on the floor, faces −Y (its left is +X), arms out to the sides or hanging, one closed skin:

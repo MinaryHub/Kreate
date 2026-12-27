@@ -17,6 +17,8 @@
 //!   [`crate::document::Document::animate`] — exactly as an action's is. Bake
 //!   to Keyframes turns it into an action for anything that reads curves
 //!   (glTF).
+//! - A **robot**'s is the same, of its joints: where each was turned or slid
+//!   to, and where its base went if that is free. See [`limbs`].
 //! - **Cloth** and **soft bodies** change shape, so theirs is the vertices per
 //!   frame, laid over the evaluated mesh — see
 //!   [`crate::modifier::ModifierCache`].
@@ -38,11 +40,14 @@
 //! carries what it touches.
 
 pub mod bake;
+pub mod cloth;
 pub mod collide;
 pub mod fluid;
 pub mod gas;
+pub mod limbs;
 pub mod particles;
 pub mod rigid;
+mod robots;
 pub mod soft;
 
 use std::sync::Arc;
@@ -107,6 +112,39 @@ impl Default for RigidBody {
             linear_damping: 0.04,
             angular_damping: 0.1,
             gravity: 1.0,
+        }
+    }
+}
+
+/// A robot, or anything put together with joints, as what the simulation
+/// moves: on the part the rest hangs from. Its parts are one machine, each
+/// moving only as its joints let it, with a motor in every joint that takes it
+/// where its keys — or the sliders, or its armature — mean it to be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RobotBody {
+    /// Its base stands on nothing but what it touches, and falls: a rover, a
+    /// legged robot. Bolted down otherwise, going where its object goes.
+    pub free: bool,
+    /// Its joints have motors; without, it hangs loose.
+    pub motors: bool,
+    /// How stiffly the motors hold, as how fast they answer: cycles a second.
+    /// No harder than each joint's effort, where it has one.
+    pub stiffness: f64,
+    /// How much it resists sliding, where its parts do not say themselves.
+    pub friction: f64,
+    /// Its parts hit one another, but for those a joint joins and those that
+    /// touch to begin with.
+    pub self_collision: bool,
+}
+
+impl Default for RobotBody {
+    fn default() -> Self {
+        Self {
+            free: false,
+            motors: true,
+            stiffness: 10.0,
+            friction: 0.5,
+            self_collision: false,
         }
     }
 }
@@ -414,6 +452,8 @@ pub struct ObjectPhysics {
     pub soft: Option<SoftBody>,
     pub particles: Vec<ParticleSettings>,
     pub fluid: Option<Fluid>,
+    /// The robot that hangs from it.
+    pub robot: Option<RobotBody>,
 }
 
 impl ObjectPhysics {
@@ -423,6 +463,7 @@ impl ObjectPhysics {
             && self.soft.is_none()
             && self.particles.is_empty()
             && self.fluid.is_none()
+            && self.robot.is_none()
     }
 }
 

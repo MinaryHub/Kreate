@@ -8,6 +8,7 @@
 
 pub mod archive;
 pub mod build;
+pub mod bvh;
 pub mod clipboard;
 pub mod container;
 pub mod dae;
@@ -29,6 +30,7 @@ pub mod kmesh;
 pub mod ktile;
 pub mod library;
 pub mod migrate;
+pub mod motion;
 pub mod mtl;
 pub mod obj;
 pub mod off;

@@ -5,7 +5,7 @@ use glam::{Vec2, Vec3};
 use kreate_math::linear_to_srgb;
 use rayon::prelude::*;
 
-use crate::{blob, eyes};
+use crate::{blob, eyes, Model};
 
 /// A picture, sRGB, four bytes a pixel, from its top row down.
 pub struct Picture {
@@ -16,6 +16,8 @@ pub struct Picture {
 /// What a figure's skin and eyes are painted from. Colours are linear.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Look {
+    /// Whose picture it is: the two models' lie differently on them.
+    pub model: Model,
     pub skin: [f64; 3],
     pub lips: [f64; 3],
     pub hair: [f64; 3],
@@ -29,7 +31,6 @@ pub struct Look {
     pub blush: f64,
 }
 
-const SKIN: usize = 1024;
 const EYE: usize = 512;
 const LASHES: usize = 512;
 
@@ -87,15 +88,22 @@ fn paint(size: usize, at: impl Fn(usize, usize) -> (Vec3, f32) + Sync) -> Pictur
 }
 
 pub fn skin_picture(look: &Look) -> Picture {
-    let b = blob::get();
+    let b = blob::get(look.model);
     let n = b.mask_size;
+    // The scans have as many points in a face as the other has in all, and a
+    // picture to go with them.
+    let fine = match look.model {
+        Model::Drawn => 1,
+        Model::Scanned => 2,
+    };
+    let size = 1024 * fine;
     let masks: Vec<&[u8]> = b.masks.chunks_exact(n * n).collect();
     let [lips, lids, nails, mouth, blush, brows, scalp, beard] = [
         "lips", "eyelids", "nails", "mouth", "blush", "brows", "scalp", "beard",
     ]
     .map(|name| {
         let i = b.mask_names.iter().position(|m| m == name);
-        masks[i.unwrap_or_else(|| panic!("human.bin has no mask `{name}`"))]
+        masks[i.unwrap_or_else(|| panic!("the figure's data has no mask `{name}`"))]
     });
     let (skin, lip, hair) = (colour(look.skin), colour(look.lips), colour(look.hair));
     let unit = |x: f64| crate::held(x, 0.0, 1.0) as f32;
@@ -103,23 +111,27 @@ pub fn skin_picture(look: &Look) -> Picture {
     let red = unit(look.blush);
     // Blood under the skin: it takes the green and the blue.
     let warm = |c: Vec3, by: f32| c * (Vec3::ONE - Vec3::new(0.04, 0.50, 0.45) * by);
-    let nail = skin.lerp(Vec3::new(0.75, 0.42, 0.36), 0.3) * 1.08;
+    let pink = if b.upright { 0.45 } else { 0.3 };
+    let nail = skin.lerp(Vec3::new(0.75, 0.42, 0.36), pink) * 1.08;
     let gum = Vec3::new(0.28, 0.05, 0.045).lerp(skin * Vec3::new(0.8, 0.25, 0.22), 0.3);
     // Where in the masks, which are smaller, a pixel's middle is.
     let place = |p: usize| {
-        let at = (p as f32 + 0.5) * n as f32 / SKIN as f32 - 0.5;
+        let at = (p as f32 + 0.5) * n as f32 / size as f32 - 0.5;
         let at = at.clamp(0.0, (n - 1) as f32);
         let i = (at as usize).min(n - 2);
         (i, at - i as f32)
     };
-    paint(SKIN, |x, y| {
+    paint(size, |x, y| {
         let ((ix, fx), (iy, fy)) = (place(x), place(y));
         let ask = |m: &[u8]| {
             let row = |i: usize| m[i] as f32 * (1.0 - fx) + m[i + 1] as f32 * fx;
             let i = iy * n + ix;
             (row(i) * (1.0 - fy) + row(i + n) * fy) / 31.0
         };
-        let (px, py) = (x as f32, y as f32);
+        // Along the picture's rows is down the face: turned, where the face
+        // stands upright in it.
+        let (px, py) = if b.upright { (y, x) } else { (x, y) };
+        let (px, py) = (px as f32 / fine as f32, py as f32 / fine as f32);
         // Skin is not one colour: darker and redder here and there.
         let lump = noise(px / 41.0, py / 41.0, 1) * 0.6 + noise(px / 13.0, py / 13.0, 2) * 0.4;
         let grain = noise(px / 2.3, py / 2.3, 3) - 0.5;
@@ -129,7 +141,13 @@ pub fn skin_picture(look: &Look) -> Picture {
         );
         c = warm(c, ask(blush) * red);
         c = warm(c * (1.0 - 0.12 * ask(lids)), 0.35 * ask(lids));
-        c = c.lerp(nail, ask(nails));
+        let on = ask(nails);
+        c = c.lerp(nail, on);
+        if b.upright {
+            // The fold of skin round a nail, which no point of the mesh is fine
+            // enough to be.
+            c *= 1.0 - 1.4 * on * (1.0 - on);
+        }
         let creased = 0.9 + 0.2 * noise(px / 9.0, py / 1.6, 4);
         c = c.lerp(lip * creased, ask(lips) * 0.85);
         c = c.lerp(gum, ask(mouth));
@@ -187,12 +205,20 @@ pub fn eye_picture(look: &Look) -> Picture {
 
 /// The lashes, where the strips they are on have them in the picture: dark
 /// hairs standing on the lid's edge, clear between.
-pub fn lash_picture() -> Picture {
-    let b = blob::get();
+pub fn lash_picture(model: Model) -> Picture {
+    let b = blob::get(model);
     // How far out along its lash each pixel is, one more than that, and zero
     // where there is no lash.
     let mut out = vec![0.0f32; LASHES * LASHES];
-    for f in (0..b.faces).filter(|f| b.part[*f] == 4) {
+    if b.upright {
+        // Out from the middle: the upper lid's above it, the lower's below.
+        for (y, row) in out.as_chunks_mut::<LASHES>().0.iter_mut().enumerate() {
+            let middle = LASHES as f32 / 2.0;
+            row.fill(1.0 + ((y as f32 + 0.5 - middle).abs() / middle / 0.98).min(1.0));
+        }
+    }
+    let strips = (0..b.faces).filter(|f| !b.upright && b.part[*f] == 4);
+    for f in strips {
         let uv = &b.corner_uvs[f * 4..f * 4 + 4];
         let far: [f32; 4] = std::array::from_fn(|k| reach(b, b.base[b.quads[f * 4 + k] as usize]));
         for t in [[0, 1, 2], [0, 2, 3]] {

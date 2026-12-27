@@ -32,6 +32,22 @@
 //! The `<gazebo>` and `<transmission>` blocks are not read, and said. A mesh
 //! that cannot be found is a note, not a failure: the rest of the robot
 //! still comes in.
+//!
+//! # What goes out is to be simulated
+//!
+//! The file is for something that moves the robot — ROS, Newton, MuJoCo,
+//! Isaac — and says what those need, whether or not the robot came from one:
+//!
+//! - an assembly put together with joints is a robot too, each joint carrying
+//!   a link of what is under it;
+//! - a link with no inertia said has it measured;
+//! - a motor nobody gave an effort is written with [`NO_BOUND`], for an effort
+//!   of nought is a motor that does nothing, and reads back as not said;
+//! - a joint that moves more ways than a URDF joint can — a shaft in its bore,
+//!   a pin in a slot, a ball — is as many joints one after another, with links
+//!   of next to no weight between;
+//! - a robot simulated here with no collision shapes hits with what is seen of
+//!   it, there as here.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +59,10 @@ use crate::ir::{
 };
 use crate::xml::{self, Element};
 use kreate_scene::robot::{Inertial, Joint, JointKind, Mimic, RobotPart};
+
+/// What is written for an effort, a speed or a limit that is not said, and at
+/// or above which one read is as good as none.
+pub const NO_BOUND: f64 = 1e6;
 
 /// Why a robot description could not be read at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +190,12 @@ pub fn parse_urdf(text: &str, base: &Path, load: &LoadPart<'_>) -> Result<Import
                     .and_then(|v| v.trim().parse::<f64>().ok())
                     .unwrap_or(0.0)
             };
+            // Said to be more than anything pushes: not said.
+            let most = |name: &str| Some(attr(name)).filter(|v| *v < NO_BOUND).unwrap_or(0.0);
+            let (lower, upper) = match (attr("lower"), attr("upper")) {
+                (l, u) if l <= -NO_BOUND && u >= NO_BOUND => (0.0, 0.0),
+                held => held,
+            };
             let dynamics = j.child("dynamics");
             let dyn_attr = |name: &str| {
                 dynamics
@@ -179,10 +205,10 @@ pub fn parse_urdf(text: &str, base: &Path, load: &LoadPart<'_>) -> Result<Import
             };
             joint.robot = Some(RobotPart::Joint(Joint {
                 kind: JointKind::from_tag(kind).unwrap_or_default(),
-                lower: attr("lower"),
-                upper: attr("upper"),
-                effort: attr("effort"),
-                velocity: attr("velocity"),
+                lower,
+                upper,
+                effort: most("effort"),
+                velocity: most("velocity"),
                 damping: dyn_attr("damping"),
                 friction: dyn_attr("friction"),
                 mimic: j.child("mimic").and_then(|m| {
@@ -583,13 +609,89 @@ pub fn extract_urdf_extras(text: &str) -> Vec<String> {
     out
 }
 
+/// One way a joint moves, as a URDF joint.
+struct Step {
+    /// What is added to the joint's name for it.
+    called: &'static str,
+    kind: &'static str,
+    /// Where it goes or what it turns about, in the joint's own space.
+    along: kreate_math::DVec3,
+    slides: bool,
+    /// Which of the joint's ways of moving it is.
+    index: usize,
+}
+
+/// The URDF joints a joint is, from the parent's end to the child's.
+fn steps_of(j: &Joint) -> Vec<Step> {
+    use kreate_math::DVec3;
+    let turn = |called, along, index| Step {
+        called,
+        kind: match j.limits(index) {
+            (Some(_), Some(_)) => "revolute",
+            _ => "continuous",
+        },
+        along,
+        slides: false,
+        index,
+    };
+    let slide = |along| Step {
+        called: "_slide",
+        kind: "prismatic",
+        along,
+        slides: true,
+        index: 1,
+    };
+    let (x, y, z) = (DVec3::X, DVec3::Y, DVec3::Z);
+    match j.kind {
+        JointKind::Cylindrical => vec![slide(z), turn("", z, 0)],
+        JointKind::PinSlot => vec![slide(x), turn("", z, 0)],
+        // As its three angles are taken: about Z, then X, then Y.
+        JointKind::Ball => vec![turn("", z, 0), turn("_x", x, 1), turn("_y", y, 2)],
+        JointKind::Revolute => vec![turn("", z, 0)],
+        kind => vec![Step {
+            called: "",
+            kind: kind.tag(),
+            along: z,
+            slides: kind.slides(),
+            index: 0,
+        }],
+    }
+}
+
+/// How a body resists turning about the way it turns easiest, or some less: a
+/// rod's is next to nothing beside its others.
+fn least([xx, xy, xz, yy, yz, zz]: [f64; 6]) -> f64 {
+    let det = xx * (yy * zz - yz * yz) - xy * (xy * zz - yz * xz) + xz * (xy * yz - yy * xz);
+    let half = (xx + yy + zz) * 0.5;
+    // The other two together are no more than twice this.
+    if half > 0.0 {
+        (det / (half * half)).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// The inertia of a link that is only there to be between two joints: a
+/// thousandth of what hangs from it, or a gram.
+fn next_to_nothing(beside: Option<(f64, f64)>) -> String {
+    let (mass, about) = beside
+        .filter(|(mass, about)| *mass > 0.0 && *about > 0.0)
+        .unwrap_or((1.0, 1e-3));
+    let (mass, about) = ((mass * 1e-3) as f32, (about * 1e-3) as f32);
+    format!(
+        "    <inertial>\n      <origin xyz=\"0 0 0\" rpy=\"0 0 0\"/>\n      <mass value=\"{mass}\"/>\n      <inertia ixx=\"{about}\" ixy=\"0\" ixz=\"0\" iyy=\"{about}\" iyz=\"0\" izz=\"{about}\"/>\n    </inertial>\n"
+    )
+}
+
 /// The document as a robot description.
 ///
 /// A robot that came in from one goes back out as it was — its links, its
 /// joints with their limits, dynamics, and mimic links, its links' inertia,
 /// visual and collision meshes with their colours — at rest, whatever pose
-/// it is in now. A document that is not a robot is written as one: every
-/// object a link, fixed to its parent, under one `base_link`.
+/// it is in now. An assembly with joints goes out as the robot it is, each
+/// joint carrying what is under it, and what hangs from no joint is left out.
+/// A document with neither is written as one: every object a link, fixed to
+/// its parent, under one `base_link`.
 pub fn write_urdf(doc: &kreate_scene::Document, robot_name: &str) -> WrittenRobot {
     write_urdf_with_options(doc, robot_name, &UrdfExportOptions::default())
 }
@@ -608,28 +710,13 @@ pub fn write_urdf_with_options(
     let mut notes = Vec::new();
     let objects: Vec<ObjectId> = doc.objects().map(|(id, _)| id).collect();
     let part = |id: ObjectId| doc.object(id).and_then(|o| o.robot.clone());
-    // Where an object would be with every joint at rest.
-    let rest_world = |id: ObjectId| -> kreate_math::DAffine3 {
-        let mut chain = Vec::new();
-        let mut at = Some(id);
-        while let Some(i) = at {
-            if chain.len() > objects.len() {
-                break;
-            }
-            chain.push(i);
-            at = doc.object(i).and_then(|o| o.parent);
-        }
-        let mut world = kreate_math::DAffine3::IDENTITY;
-        for i in chain.into_iter().rev() {
-            let Some(o) = doc.object(i) else { continue };
-            let local = match &o.robot {
-                Some(RobotPart::Joint(j)) => j.rest,
-                _ => o.transform,
-            };
-            world = world * o.parent_inverse * local.to_affine();
-        }
-        world
+    let joint_part = |id: ObjectId| match part(id) {
+        Some(RobotPart::Joint(j)) => Some(j),
+        _ => None,
     };
+    let named = |id: ObjectId| doc.object(id).map(|o| o.name.clone()).unwrap_or_default();
+    // Where an object would be with every joint at rest.
+    let rest_world = |id: ObjectId| doc.robot_rest_world(id);
     // A link's or a joint's frame: where it is and how it is turned. URDF has
     // nowhere to put a scale but on a mesh, so a link's own is left out of its
     // frame and lands there.
@@ -640,10 +727,34 @@ pub fn write_urdf_with_options(
     let robot_doc = objects
         .iter()
         .any(|id| matches!(part(*id), Some(RobotPart::Link { .. })));
-    // The links, and each object's link: the nearest link at or above it.
+    let machine = robot_doc || objects.iter().any(|id| joint_part(*id).is_some());
+    let mut under: std::collections::HashMap<ObjectId, Vec<ObjectId>> =
+        std::collections::HashMap::new();
+    for &id in &objects {
+        if let Some(p) = doc.object(id).and_then(|o| o.parent) {
+            under.entry(p).or_default().push(id);
+        }
+    }
+    let under = |id: ObjectId| under.get(&id).map_or(&[][..], Vec::as_slice);
+    // What an assembly's joints hang from, where that is no link already.
+    let tops: std::collections::HashSet<ObjectId> = objects
+        .iter()
+        .filter(|id| joint_part(**id).is_some())
+        .filter_map(|id| doc.machine_root(*id))
+        .filter(|top| doc.robot_root(*top).is_none())
+        .collect();
+    // The links, and each object's link: the nearest link at or above it. A
+    // joint with one link right under it and nothing else is what moves that
+    // link; any other is a link itself, of all it carries.
     let is_link = |id: ObjectId| {
-        if robot_doc {
-            matches!(part(id), Some(RobotPart::Link { .. }))
+        if machine {
+            match part(id) {
+                Some(RobotPart::Link { .. }) => true,
+                Some(RobotPart::Joint(_)) => {
+                    !matches!(under(id), [one] if matches!(part(*one), Some(RobotPart::Link { .. })))
+                }
+                _ => tops.contains(&id),
+            }
         } else {
             !matches!(
                 doc.object(id).map(|o| &o.data),
@@ -693,10 +804,20 @@ pub fn write_urdf_with_options(
     let link_name: std::collections::HashMap<ObjectId, String> = links
         .iter()
         .map(|id| {
-            (
-                *id,
-                unique(&doc.object(*id).map(|o| o.name.clone()).unwrap_or_default()),
-            )
+            // A joint that is a link itself is called after what it carries:
+            // its own name is the joint's.
+            let own = named(*id);
+            let called = match joint_part(*id) {
+                None => own,
+                Some(_) => {
+                    let mut parts = under(*id).iter().filter(|i| joint_part(**i).is_none());
+                    match (parts.next(), parts.next()) {
+                        (Some(one), None) => named(*one),
+                        _ => format!("{own}_link"),
+                    }
+                }
+            };
+            (*id, unique(&called))
         })
         .collect();
     let parent_link = |id: ObjectId| doc.object(id).and_then(|o| o.parent).and_then(link_of);
@@ -705,23 +826,36 @@ pub fn write_urdf_with_options(
         .copied()
         .filter(|l| parent_link(*l).is_none())
         .collect();
-    let base = if roots.len() == 1 {
-        None
-    } else {
-        Some(unique("base_link"))
-    };
     // The joint object between a link and the one above it, if the robot has
-    // one.
+    // one: the link itself, or one over it.
     let joint_of = |link: ObjectId| -> Option<ObjectId> {
         let parent = parent_link(link);
-        let mut at = doc.object(link).and_then(|o| o.parent);
+        let mut at = Some(link);
         while let Some(i) = at.filter(|i| Some(*i) != parent) {
-            if matches!(part(i), Some(RobotPart::Joint(_))) {
+            if joint_part(i).is_some() {
                 return Some(i);
             }
             at = doc.object(i).and_then(|o| o.parent);
         }
         None
+    };
+    let base = match roots[..] {
+        [one] if joint_of(one).is_none() => None,
+        _ => Some(unique("base_link")),
+    };
+    // A link's frame as it is written: a URDF joint turns its link about the
+    // link's own origin, so that is where the joint is.
+    let link_frame = |link: ObjectId| -> kreate_math::DAffine3 {
+        let mut frame = rest_frame(link);
+        let joint = joint_of(link).filter(|i| {
+            joint_part(*i).is_some_and(|j| j.kind != kreate_scene::robot::JointKind::Fixed)
+        });
+        if let Some(at) = joint.map(|i| rest_world(i).translation) {
+            if at.distance(frame.translation) > 1e-9 {
+                frame.translation = at;
+            }
+        }
+        frame
     };
     // Every joint named before any is written: one may follow a joint that
     // comes after it, by the name it goes out under.
@@ -729,76 +863,75 @@ pub fn write_urdf_with_options(
         .iter()
         .filter(|link| parent_link(**link).is_some() || base.is_some())
         .filter_map(|link| joint_of(*link))
-        .map(|id| {
-            (
-                id,
-                unique(&doc.object(id).map(|o| o.name.clone()).unwrap_or_default()),
-            )
-        })
+        .map(|id| (id, unique(&named(id))))
         .collect();
 
-    // A link's mass, centre of mass and inertia about it in the link's
-    // frame, from the closed visual meshes it holds and their densities:
-    // each one's about its own centre, moved to the whole's (the parallel
-    // axis theorem). `None` when it holds no closed mesh.
-    let measured_inertial = |link: ObjectId,
-                             to_link: kreate_math::DAffine3|
-     -> Option<(f64, kreate_math::DVec3, [f64; 6])> {
-        let mut pieces = Vec::new();
-        for &id in &objects {
-            let Some(o) = doc.object(id) else { continue };
-            let ObjectData::Mesh(mesh) = o.data else {
-                continue;
-            };
-            if link_of(id) != Some(link) || (robot_doc && is_link(id) && id != link) {
-                continue;
+    // Whether a mesh of a link is there to be hit, not to be seen.
+    let is_collision = |id: ObjectId, link: ObjectId| {
+        let mut at = Some(id);
+        while let Some(i) = at.filter(|i| *i != link) {
+            if matches!(part(i), Some(RobotPart::Collision)) {
+                return true;
             }
-            let mut at = Some(id);
-            let mut collision = false;
-            while let Some(i) = at.filter(|i| *i != link) {
-                collision |= matches!(part(i), Some(RobotPart::Collision));
-                at = doc.object(i).and_then(|o| o.parent);
-            }
-            let Some(data) = doc.mesh(mesh) else { continue };
-            if collision {
-                continue;
-            }
-            let into = to_link * rest_world(id);
-            let mut m = kreate_mesh::measure::mass_properties(data, |p| into.transform_point3(p));
-            // A mirrored part is wound inside out and measures a volume
-            // below nothing: it weighs what it weighs all the same.
-            m.volume = m.volume.abs();
-            if m.closed && m.volume > 0.0 {
-                pieces.push((m, doc.density_of(id)));
-            }
+            at = doc.object(i).and_then(|o| o.parent);
         }
-        let mass: f64 = pieces.iter().map(|(m, d)| m.volume * d).sum();
-        if pieces.is_empty() || mass.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return None;
-        }
-        let centre = pieces
-            .iter()
-            .map(|(m, d)| m.centroid * (m.volume * d))
-            .sum::<kreate_math::DVec3>()
-            / mass;
-        let mut i = [0.0f64; 6];
-        for (m, d) in &pieces {
-            let w = m.volume * d;
-            let r = m.centroid - centre;
-            let shift = [
-                w * (r.y * r.y + r.z * r.z),
-                w * (r.x * r.x + r.z * r.z),
-                w * (r.x * r.x + r.y * r.y),
-                -w * r.x * r.y,
-                -w * r.x * r.z,
-                -w * r.y * r.z,
-            ];
-            for k in 0..6 {
-                i[k] += m.inertia[k] * d + shift[k];
-            }
-        }
-        Some((mass, centre, i))
+        false
     };
+    let mesh_of = |id: ObjectId| match doc.object(id).map(|o| &o.data) {
+        Some(ObjectData::Mesh(m)) => Some(*m),
+        _ => None,
+    };
+    // The links of a robot simulated here that have no collision shape: they
+    // hit with what is seen of them.
+    let shaped: std::collections::HashSet<ObjectId> = objects
+        .iter()
+        .filter(|id| mesh_of(**id).is_some())
+        .filter_map(|id| link_of(*id).filter(|l| is_collision(*id, *l)))
+        .collect();
+    let simulated = |link: ObjectId| {
+        let root = doc.machine_root(link).and_then(|r| doc.object(r));
+        root.is_some_and(|o| o.physics.robot.is_some())
+    };
+    if machine {
+        let left = objects
+            .iter()
+            .filter(|id| mesh_of(**id).is_some() && link_of(**id).is_none())
+            .count();
+        if left > 0 {
+            notes.push(LossyNote::Unsupported {
+                what: format!("{left} object(s) that hang from no joint were left out"),
+            });
+        }
+    }
+
+    // A link's mass, centre of mass and inertia about it in the link's
+    // frame, from the visual meshes it holds and what they are made of: what
+    // the physics here takes it to weigh too. `None` when it holds no mesh.
+    let measured_inertial =
+        |link: ObjectId, to_link: kreate_math::DAffine3| -> Option<kreate_scene::robot::Heft> {
+            let mut pieces = Vec::new();
+            for &id in &objects {
+                let Some(o) = doc.object(id) else { continue };
+                let ObjectData::Mesh(mesh) = o.data else {
+                    continue;
+                };
+                if link_of(id) != Some(link) {
+                    continue;
+                }
+                let Some(data) = doc.mesh(mesh) else { continue };
+                if is_collision(id, link) || (!o.visible && machine) {
+                    continue;
+                }
+                let into = to_link * rest_world(id);
+                let heft = kreate_scene::robot::Heft::of(data, doc.density_of(id), into);
+                // One given a mass weighs that.
+                pieces.push(match o.physics.rigid {
+                    Some(r) => heft.weighing(r.mass),
+                    None => heft,
+                });
+            }
+            kreate_scene::robot::Heft::joined(&pieces)
+        };
 
     let mut out = String::new();
     let _ = writeln!(out, "<?xml version=\"1.0\"?>");
@@ -818,7 +951,10 @@ pub fn write_urdf_with_options(
         )
     };
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut mesh_file: std::collections::HashMap<kreate_scene::MeshId, String> =
+    let mut mesh_file: std::collections::HashMap<(kreate_scene::MeshId, bool), String> =
+        std::collections::HashMap::new();
+    // What each link weighs, and how it resists turning the way it does least.
+    let mut weights: std::collections::HashMap<ObjectId, (f64, f64)> =
         std::collections::HashMap::new();
     let mut materials_written = std::collections::HashSet::new();
     if let Some(b) = &base {
@@ -826,12 +962,18 @@ pub fn write_urdf_with_options(
     }
     for &link in &links {
         let name = &link_name[&link];
-        let inverse = rest_frame(link).inverse();
+        let inverse = link_frame(link).inverse();
         let _ = writeln!(out, "  <link name=\"{}\">", escape(name));
-        if let Some(RobotPart::Link { inertial: Some(i) }) = part(link) {
-            let mut t = i.origin.to_affine();
+        let said = match part(link) {
+            Some(RobotPart::Link { inertial }) => inertial.filter(|i| i.mass > 0.0),
+            _ => None,
+        };
+        if let Some(i) = said {
+            weights.insert(link, (i.mass, least(i.inertia)));
             // Given in the link's space, scale and all.
+            let mut t = i.origin.to_affine();
             t.translation *= rest_world(link).to_scale_rotation_translation().0;
+            let t = inverse * rest_frame(link) * t;
             let [ixx, ixy, ixz, iyy, iyz, izz] = i.inertia.map(tidy);
             let _ = writeln!(out, "    <inertial>");
             let _ = writeln!(out, "      {}", origin(&t));
@@ -841,9 +983,25 @@ pub fn write_urdf_with_options(
                 "      <inertia ixx=\"{ixx}\" ixy=\"{ixy}\" ixz=\"{ixz}\" iyy=\"{iyy}\" iyz=\"{iyz}\" izz=\"{izz}\"/>"
             );
             let _ = writeln!(out, "    </inertial>");
-        } else if let Some((mass, centre, i)) = measured_inertial(link, inverse) {
-            // None given: measured from its closed meshes and what they are
-            // made of, so a simulator has a body to move.
+        } else if let Some(heft) = measured_inertial(link, inverse) {
+            // None given: measured from its meshes and what they are made of,
+            // so a simulator has a body to move.
+            if !heft.sure {
+                notes.push(LossyNote::Unsupported {
+                    what: format!(
+                        "the mass of `{name}` is a guess: a mesh of it is open, and was weighed as half of the box round it"
+                    ),
+                });
+            }
+            let m = heft.inertia;
+            let (mass, centre) = (heft.mass, heft.centre);
+            let six = [
+                m.x_axis.x, m.x_axis.y, m.x_axis.z, m.y_axis.y, m.y_axis.z, m.z_axis.z,
+            ];
+            weights.insert(link, (mass, least(six)));
+            let i = [
+                m.x_axis.x, m.y_axis.y, m.z_axis.z, m.x_axis.y, m.x_axis.z, m.y_axis.z,
+            ];
             // In full: a part of a few millimetres has moments of 1e-10,
             // which rounded as a pose is were written as zero beside a mass
             // that was not — a body a simulator refuses, or throws.
@@ -869,33 +1027,32 @@ pub fn write_urdf_with_options(
                 "      <inertia ixx=\"{ixx}\" ixy=\"{ixy}\" ixz=\"{ixz}\" iyy=\"{iyy}\" iyz=\"{iyz}\" izz=\"{izz}\"/>"
             );
             let _ = writeln!(out, "    </inertial>");
+        } else if joint_part(link).is_some() || (simulated(link) && joint_of(link).is_some()) {
+            // A joint on a joint, with nothing between: simulators refuse
+            // what moves and weighs nothing.
+            out.push_str(&next_to_nothing(None));
         }
-        // Its meshes: visual, or under a collision shape.
+        // Its meshes: visual, or under a collision shape, or both.
+        let hits = simulated(link) && !shaped.contains(&link);
+        let mut meshes: Vec<(ObjectId, kreate_scene::MeshId, bool)> = Vec::new();
         for &id in &objects {
-            let Some(o) = doc.object(id) else { continue };
-            let ObjectData::Mesh(mesh) = o.data else {
+            let Some(mesh) = mesh_of(id).filter(|_| link_of(id) == Some(link)) else {
                 continue;
             };
-            if link_of(id) != Some(link) || (robot_doc && is_link(id) && id != link) {
+            let collision = is_collision(id, link);
+            if !collision && machine && !doc.object(id).is_some_and(|o| o.visible) {
                 continue;
             }
-            // Under a collision shape?
-            let mut collision = false;
-            let mut at = Some(id);
-            while let Some(i) = at.filter(|i| *i != link) {
-                if matches!(part(i), Some(RobotPart::Collision)) {
-                    collision = true;
-                    break;
-                }
-                at = doc.object(i).and_then(|o| o.parent);
+            meshes.push((id, mesh, collision));
+            if hits {
+                meshes.push((id, mesh, true));
             }
-            if !collision && !o.visible && robot_doc {
-                continue;
-            }
+        }
+        for (id, mesh, collision) in meshes {
             let Some(data) = doc.mesh(mesh) else { continue };
             let use_glb = opts.visual_as_glb && !collision;
             let file = mesh_file
-                .entry(mesh)
+                .entry((mesh, use_glb))
                 .or_insert_with(|| {
                     let tag = if collision { "collision" } else { "visual" };
                     let (rel_path, bytes) = if use_glb {
@@ -970,56 +1127,114 @@ pub fn write_urdf_with_options(
     }
     // The joints: between each link and the one above it.
     for &link in &links {
-        let parent = parent_link(link).or(None);
+        let parent = parent_link(link);
         let parent_name = match (parent, &base) {
             (Some(p), _) => link_name[&p].clone(),
             (None, Some(b)) => b.clone(),
             (None, None) => continue,
         };
-        let joint_obj = joint_of(link).and_then(|i| match part(i) {
-            Some(RobotPart::Joint(j)) => Some((i, j)),
-            _ => None,
-        });
+        let joint = joint_of(link).and_then(|i| Some((i, joint_part(i)?)));
         let parent_frame = parent
-            .map(rest_frame)
+            .map(link_frame)
             .unwrap_or(kreate_math::DAffine3::IDENTITY);
-        let child_frame = rest_frame(link);
-        let relative = parent_frame.inverse() * child_frame;
-        let (name, kind, joint) = match &joint_obj {
-            Some((i, j)) => (
-                joint_name.get(i).cloned().unwrap_or_default(),
-                j.kind.urdf_tag(),
-                Some(j.clone()),
-            ),
-            None => (
-                unique(&format!("{parent_name}_to_{}", link_name[&link])),
-                "fixed",
-                None,
-            ),
+        let child_frame = link_frame(link);
+        let child_name = &link_name[&link];
+        let place = origin(&(parent_frame.inverse() * child_frame));
+        let Some((id, j)) = joint else {
+            let name = unique(&format!("{parent_name}_to_{child_name}"));
+            let _ = writeln!(out, "  <joint name=\"{}\" type=\"fixed\">", escape(&name));
+            let _ = writeln!(out, "    <parent link=\"{}\"/>", escape(&parent_name));
+            let _ = writeln!(out, "    <child link=\"{}\"/>", escape(child_name));
+            let _ = writeln!(out, "    {place}");
+            let _ = writeln!(out, "  </joint>");
+            continue;
         };
-        let _ = writeln!(out, "  <joint name=\"{}\" type=\"{kind}\">", escape(&name));
-        let _ = writeln!(out, "    <parent link=\"{}\"/>", escape(&parent_name));
-        let _ = writeln!(out, "    <child link=\"{}\"/>", escape(&link_name[&link]));
-        let _ = writeln!(out, "    {}", origin(&relative));
-        if let (Some((i, _)), Some(j)) = (&joint_obj, &joint) {
-            if j.kind != kreate_scene::robot::JointKind::Fixed {
-                // The joint's Z, in the child link's frame.
-                let along = rest_world(*i).matrix3 * kreate_math::DVec3::Z;
-                let axis = (child_frame.matrix3.inverse() * along).normalize_or_zero();
-                // A unit axis with single precision's dust swept off it.
-                let axis = axis
-                    .map(|c| if c.abs() < 1e-6 { 0.0 } else { c })
-                    .normalize_or_zero();
-                let _ = writeln!(out, "    <axis xyz=\"{}\"/>", fmt3(axis));
+        let name = joint_name.get(&id).cloned().unwrap_or_default();
+        let steps = steps_of(&j);
+        if steps.len() > 1 {
+            notes.push(LossyNote::Unsupported {
+                what: format!(
+                    "the joint `{name}` moves more ways than a URDF joint can: it was written as {} joints, one after another",
+                    steps.len()
+                ),
+            });
+        }
+        if j.loose && j.kind != JointKind::Fixed {
+            notes.push(LossyNote::Unsupported {
+                what: format!("the joint `{name}` has no motor: it was given an effort of 0"),
+            });
+        }
+        let at = rest_world(id);
+        let above = doc
+            .object(id)
+            .and_then(|o| Some(rest_world(o.parent?) * o.parent_inverse))
+            .unwrap_or(kreate_math::DAffine3::IDENTITY);
+        let mut from = parent_name.clone();
+        for (k, step) in steps.iter().enumerate() {
+            let last = k + 1 == steps.len();
+            let to = if last {
+                child_name.clone()
+            } else {
+                let between = unique(&format!("{name}{}_link", step.called));
+                let _ = writeln!(out, "  <link name=\"{}\">", escape(&between));
+                out.push_str(&next_to_nothing(weights.get(&link).copied()));
+                let _ = writeln!(out, "  </link>");
+                between
+            };
+            let called = match step.called {
+                "" => name.clone(),
+                more => unique(&format!("{name}{more}")),
+            };
+            let kind = step.kind;
+            let _ = writeln!(
+                out,
+                "  <joint name=\"{}\" type=\"{kind}\">",
+                escape(&called)
+            );
+            let _ = writeln!(out, "    <parent link=\"{}\"/>", escape(&from));
+            let _ = writeln!(out, "    <child link=\"{}\"/>", escape(&to));
+            // Each stands where the one before it does.
+            let nowhere = origin(&kreate_math::DAffine3::IDENTITY);
+            let _ = writeln!(out, "    {}", if k == 0 { &place } else { &nowhere });
+            from = to;
+            if j.kind == JointKind::Fixed {
+                let _ = writeln!(out, "  </joint>");
+                continue;
             }
-            if j.kind.limited() || j.effort != 0.0 || j.velocity != 0.0 {
+            // The way it moves, in the child link's frame.
+            let along = at.matrix3 * step.along;
+            let axis = (child_frame.matrix3.inverse() * along).normalize_or_zero();
+            // A unit axis with single precision's dust swept off it.
+            let axis = axis
+                .map(|c| if c.abs() < 1e-6 { 0.0 } else { c })
+                .normalize_or_zero();
+            let _ = writeln!(out, "    <axis xyz=\"{}\"/>", fmt3(axis));
+            // A metre of a slide is as long as its parent is large.
+            let stretch = if step.slides {
+                (above.matrix3 * (j.rest.rotation * step.along)).length()
+            } else {
+                1.0
+            };
+            let most = |v: f64| tidy(if v > 0.0 { v } else { NO_BOUND });
+            let effort = if j.loose { "0".into() } else { most(j.effort) };
+            let velocity = most(j.velocity * stretch);
+            let held = match j.limits(step.index) {
+                (Some(lower), Some(upper)) => Some((lower * stretch, upper * stretch)),
+                // A slide has to say; what does not turn all the way round
+                // was made one that does.
+                _ => (kind == "prismatic").then_some((-NO_BOUND, NO_BOUND)),
+            };
+            if let Some((lower, upper)) = held {
                 let _ = writeln!(
                     out,
-                    "    <limit lower=\"{}\" upper=\"{}\" effort=\"{}\" velocity=\"{}\"/>",
-                    tidy(j.lower),
-                    tidy(j.upper),
-                    tidy(j.effort),
-                    tidy(j.velocity)
+                    "    <limit lower=\"{}\" upper=\"{}\" effort=\"{effort}\" velocity=\"{velocity}\"/>",
+                    tidy(lower),
+                    tidy(upper),
+                );
+            } else if j.effort > 0.0 || j.velocity > 0.0 || j.loose {
+                let _ = writeln!(
+                    out,
+                    "    <limit effort=\"{effort}\" velocity=\"{velocity}\"/>"
                 );
             }
             if j.damping != 0.0 || j.friction != 0.0 {
@@ -1030,7 +1245,7 @@ pub fn write_urdf_with_options(
                     tidy(j.friction)
                 );
             }
-            if let Some(m) = &j.mimic {
+            if let Some(m) = j.mimic.as_ref().filter(|_| last) {
                 let follows = joint_name
                     .iter()
                     .find(|(id, _)| doc.object(**id).is_some_and(|o| o.name == m.joint))
@@ -1040,11 +1255,11 @@ pub fn write_urdf_with_options(
                     "    <mimic joint=\"{}\" multiplier=\"{}\" offset=\"{}\"/>",
                     escape(follows),
                     tidy(m.multiplier),
-                    tidy(m.offset)
+                    tidy(m.offset * stretch)
                 );
             }
+            let _ = writeln!(out, "  </joint>");
         }
-        let _ = writeln!(out, "  </joint>");
     }
     for block in &opts.extra_xml {
         let trimmed = block.trim();
@@ -1053,7 +1268,7 @@ pub fn write_urdf_with_options(
         }
     }
     let _ = writeln!(out, "</robot>");
-    if !robot_doc {
+    if !machine {
         notes.push(LossyNote::Unsupported {
             what: "the document is not a robot: every object was written as a link fixed to its parent".into(),
         });

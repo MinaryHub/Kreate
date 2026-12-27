@@ -467,3 +467,118 @@ fn keyed_bones_play_the_robot_in_time_and_in_a_gltf() {
         "{turned:?}"
     );
 }
+
+/// Runs lines as a script does, what each leaves out filled in from what is
+/// there.
+fn lines(registry: &OperatorRegistry, history: &mut History, doc: &mut Document, script: &str) {
+    for ran in history.run_script(registry, doc, None, &Context::default(), script) {
+        let done = Ok(kreate_ops::OpResult::Finished);
+        assert_eq!(ran.result, done, "{}", ran.text);
+    }
+}
+
+fn joint_of(doc: &Document, name: &str) -> kreate_scene::robot::Joint {
+    match &doc.object(named(doc, name)).unwrap().robot {
+        Some(RobotPart::Joint(j)) => j.clone(),
+        _ => panic!("{name} is not a joint"),
+    }
+}
+
+/// A joint's line changes what it says and leaves the rest; one that brings a
+/// limit in takes the joint inside it.
+#[test]
+fn a_joints_properties_are_set_one_at_a_time() {
+    let mut doc = robot();
+    let (registry, mut history) = wired();
+    lines(
+        &registry,
+        &mut history,
+        &mut doc,
+        "kreate.ops.robot.set_joint(joint=\"shoulder\", position=1.2)\n\
+         kreate.ops.robot.joint_properties(joint=\"shoulder\", effort=20, damping=0.5)\n\
+         kreate.ops.robot.joint_properties(joint=\"shoulder\", upper=0.8, loose=True)",
+    );
+    let j = joint_of(&doc, "shoulder");
+    assert_eq!((j.lower, j.upper), (-1.5, 0.8));
+    assert_eq!((j.effort, j.velocity, j.damping), (20.0, 1.0, 0.5));
+    assert!(j.loose && j.kind == JointKind::Revolute);
+    assert!((position(&doc, "shoulder") - 0.8).abs() < 1e-9);
+
+    let mut p = PropertyMap::new();
+    p.set("joint", PropertyValue::Text("shoulder".into()));
+    p.set("lower", PropertyValue::Float(1.0));
+    let op = "robot.joint_properties";
+    let said = history.dispatch(&registry, &mut doc, &Context::default(), op, &p);
+    assert!(said.is_err(), "above the upper one: {said:?}");
+    assert_eq!(joint_of(&doc, "shoulder"), j);
+}
+
+/// Physics is the whole robot's, whichever part of it is active: switched on,
+/// baked, turned to keys, and undone.
+#[test]
+fn a_robot_is_simulated_by_operators() {
+    let (mut doc, rig, registry, mut history) = rigged();
+    doc.physics.frame_end = 48;
+    let base = named(&doc, "base");
+    let fore = named(&doc, "fore");
+    doc.selection.clear();
+    doc.selection.add(fore);
+    doc.selection.active = Some(fore);
+    lines(
+        &registry,
+        &mut history,
+        &mut doc,
+        "kreate.ops.robot.set_joint(joint=\"shoulder\", position=0.4)\n\
+         kreate.ops.robot.joint_properties(joint=\"shoulder\", loose=True, damping=0.2)\n\
+         kreate.ops.robot.joint_properties(joint=\"elbow\", effort=0)\n\
+         kreate.ops.physics.robot_set(stiffness=20)",
+    );
+    let set = doc.object(base).unwrap().physics.robot.expect("on");
+    assert_eq!((set.stiffness, set.free, set.motors), (20.0, false, true));
+    assert!(doc.object(fore).unwrap().physics.robot.is_none());
+
+    lines(
+        &registry,
+        &mut history,
+        &mut doc,
+        "kreate.ops.physics.bake()",
+    );
+    doc.animate(48.0);
+    let fell = position(&doc, "shoulder");
+    assert!((fell - 1.5).abs() < 0.02, "down to its limit: {fell}");
+    let held = position(&doc, "elbow");
+    assert!(held.abs() < 0.01, "held by its motor: {held}");
+    let follows = position(&doc, "wave") - 0.5 * position(&doc, "yaw");
+    assert!((follows - 0.1).abs() < 1e-6, "{follows}");
+
+    // Freed, it is where its armature has it again.
+    lines(
+        &registry,
+        &mut history,
+        &mut doc,
+        "kreate.ops.physics.free_bake()",
+    );
+    doc.animate(48.0);
+    assert!((position(&doc, "shoulder") - 0.4).abs() < 1e-6);
+    history.undo(&mut doc);
+
+    // As keys it does the same with neither the bake nor the armature.
+    lines(
+        &registry,
+        &mut history,
+        &mut doc,
+        "kreate.ops.physics.bake_to_keys()",
+    );
+    assert!(doc.physics_cache.rigid.is_empty());
+    assert!(doc.object(base).unwrap().physics.robot.is_none());
+    for (frame, should) in [(1.0, 0.4), (48.0, fell)] {
+        doc.playback.frame = frame;
+        doc.animate(frame);
+        doc.sync_robot_rigs();
+        let at = position(&doc, "shoulder");
+        assert!((at - should).abs() < 1e-3, "{at} at {frame}");
+    }
+    assert!(doc.object(rig).is_some(), "the armature is kept");
+    history.undo(&mut doc);
+    assert!(doc.object(base).unwrap().physics.robot.is_some());
+}

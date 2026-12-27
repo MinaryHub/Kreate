@@ -49,9 +49,11 @@ use winit::window::{Window, WindowId};
 use kreate::android::{arboard, rfd};
 
 mod approval;
+mod cloth_card;
 mod collab;
 mod connector;
 mod headless;
+mod moving;
 mod panels;
 mod render_jobs;
 mod scripting;
@@ -1290,6 +1292,10 @@ struct App {
     /// Android: what asked for a file when the system's picker was opened
     /// for it — asked again once the file has come. See `kreate::android`.
     pending_pick: Option<Command>,
+    /// Makes movements out of words and voices. See `moving`.
+    maker: kreate::movement::Maker,
+    /// Whom what it makes is for, and the frame it is to begin in.
+    made_for: Option<(kreate_scene::Uid, f64)>,
     /// The sketch the camera was last turned to face, so entering turns it
     /// once and leaves the user's own orbit alone after.
     sketch_faced: Option<kreate_scene::Uid>,
@@ -1621,6 +1627,8 @@ impl App {
             text_place: false,
             touches: kreate::touch::Touches::new(),
             pending_pick: None,
+            maker: kreate::movement::Maker::new(|| {}),
+            made_for: None,
             sketch_faced: None,
             sketch_prev_camera: None,
             sketch_pinned: (0, Vec::new()),
@@ -2606,6 +2614,12 @@ impl App {
                     .collect();
                 let other = vec![
                     row(self, t("menu-add-person"), "object.add_human", &[]),
+                    row(
+                        self,
+                        t("menu-add-scanned-person"),
+                        "object.add_human",
+                        &[("model", PropertyValue::Enum(1))],
+                    ),
                     row(self, t("menu-add-camera"), "object.add_camera", &[]),
                     row(self, t("menu-add-empty"), "object.add_empty", &[]),
                     row(self, t("menu-add-text"), "app.place_text", &[]),
@@ -7180,6 +7194,7 @@ impl App {
         self.serve_resolved_assets();
         self.serve_assets();
         self.serve_imports();
+        self.serve_motion();
     }
 
     /// Lets go of what is selected in a sketch, before the drawing changes
@@ -11107,6 +11122,11 @@ impl App {
                         self.set_brush_image_from(&path);
                     }
                 }
+                Command::PickMotionFile { slot } => self.pick_motion_file(slot),
+                Command::MakeMotion => self.make_motion(),
+                Command::StopMotion => self.stop_motion(),
+                Command::InstallVoice => self.install_voice(),
+                Command::RemoveVoice => self.remove_voice(),
                 Command::NewMaterial => {
                     let params = self.material_slot_param();
                     self.run_op("material.new", params)
@@ -16524,6 +16544,7 @@ impl App {
             || self.ui.export_dialog.is_some()
             || self.ui.sheet.open
             || self.ui.fits.open
+            || self.ui.make_motion.open
             || self.ui.contact.open
             || self.ui.collab.open
             || self.ui.feature_edit.is_some()
@@ -21368,6 +21389,8 @@ fn main() {
         kreate::crashreport::crash_on_purpose();
     }
 
+    cloth_card::install();
+
     // Without a window: a script, an export, a render. See `headless`.
     if headless {
         let code = headless::run(&args);
@@ -21474,6 +21497,12 @@ pub fn run(event_loop: EventLoop<()>, args: Vec<String>) {
         }
     }));
     app.ui.asset_folders = kreate::assets::load_folders();
+    let maker_proxy = std::sync::Mutex::new(event_loop.create_proxy());
+    app.maker = kreate::movement::Maker::new(move || {
+        if let Ok(proxy) = maker_proxy.lock() {
+            let _ = proxy.send_event(());
+        }
+    });
     #[cfg(not(target_os = "android"))]
     {
         let proxy = std::sync::Mutex::new(event_loop.create_proxy());

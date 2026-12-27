@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use kreate_human::{Body, Figure, Look, Picture};
+use kreate_human::{Body, Figure, Look, Model, Picture};
 use kreate_math::{DVec3, SceneRgb};
 use kreate_mesh::attribute::{AttrData, Domain};
 use kreate_mesh::MeshData;
@@ -33,9 +33,22 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
 
 const ADD: &str = "object.add_human";
 
+/// Where the lashes are in [`kreate_human::SLOTS`].
+const LASHES: usize = 5;
+
 impl AddHumanParams {
+    fn model(&self) -> Model {
+        match self.model {
+            0 => Model::Drawn,
+            _ => Model::Scanned,
+        }
+    }
+
     fn body(&self) -> Body {
         Body {
+            model: self.model(),
+            individual: self.individual,
+            difference: self.difference,
             gender: self.gender,
             age: self.age,
             height: self.height,
@@ -50,6 +63,7 @@ impl AddHumanParams {
 
     fn look(&self) -> Look {
         Look {
+            model: self.model(),
             skin: self.skin_color,
             lips: self.lip_color,
             hair: self.hair_color,
@@ -133,8 +147,15 @@ pub fn untell_height(params: &mut PropertyMap, told: Option<f64>) {
 
 /// Whether a person's mesh still has the points it was made with: remeshed,
 /// decimated or cut, the numbers have nothing left to move.
-pub fn is_whole(mesh: &MeshData) -> bool {
-    mesh.num_verts() as usize == kreate_human::point_count()
+pub fn is_whole(mesh: &MeshData, person: &AddHumanParams) -> bool {
+    mesh.num_verts() as usize == kreate_human::point_count(person.model())
+}
+
+/// Whether a parameter does anything for such a person, or a panel is to leave
+/// it out: only a scanned one is somebody.
+pub fn answers(params: &PropertyMap, name: &str) -> bool {
+    !matches!(name, "individual" | "difference")
+        || AddHumanParams::from_map(params).model() == Model::Scanned
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -185,20 +206,19 @@ fn wear(d: &mut Document, id: MaterialId, image: Image) {
         .materials()
         .filter(|(_, m)| worn.is_some() && m.base_color_image == worn)
         .count();
-    let size = (image.width(), image.height());
+    // A scanned person's skin is twice as fine as a drawn one's, and a drawn
+    // one may just have become that.
+    let near = |a: u32, b: u32| a == b || a == 2 * b || b == 2 * a;
+    let (across, down) = (image.width(), image.height());
     let old = worn.filter(|_| shown == 1).and_then(|i| d.image_mut(i));
     let ours = |old: &&mut Image| {
         old.source == kreate_scene::image::Source::Painted
-            && (old.width(), old.height()) == size
+            && near(old.width(), across)
+            && near(old.height(), down)
             && old.format == image.format
     };
     if let Some(old) = old.filter(ours) {
-        let (across, down) = image.tile_counts();
-        for y in 0..down {
-            for x in 0..across {
-                old.set_tile(x, y, image.tile_handle(x, y));
-            }
-        }
+        old.take_pixels(&image);
         return;
     }
     let image = d.add_image(image);
@@ -278,20 +298,29 @@ fn materials(d: &mut Document, look: &Look) -> Result<Vec<Option<MaterialId>>, O
         m.base_color = SceneRgb::new(0.72, 0.67, 0.56);
         m.roughness = 0.2;
     });
-    let lashes = material(d, "Lashes", |m| {
+    let lashes = lashes(d, look.model)?;
+    Ok([skin, suit, eyes, mouth, teeth, lashes].map(Some).to_vec())
+}
+
+/// The lashes everybody of a model has.
+fn lashes(d: &mut Document, model: Model) -> Result<MaterialId, OpError> {
+    let name = match model {
+        Model::Drawn => "Lashes",
+        // On strips of another shape, so with another picture.
+        Model::Scanned => "Fine Lashes",
+    };
+    let id = material(d, name, |m| {
         m.base_color = SceneRgb::new(1.0, 1.0, 1.0);
         m.roughness = 0.6;
         m.double_sided = true;
         // Hairs drawn on a strip, clear between.
         m.alpha_clip = Some(0.4);
     });
-    if d.material(lashes)
-        .is_some_and(|m| m.base_color_image.is_none())
-    {
-        let image = picture("Lashes", None, kreate_human::lash_picture)?;
-        wear(d, lashes, image);
+    if d.material(id).is_some_and(|m| m.base_color_image.is_none()) {
+        let image = picture(name, None, || kreate_human::lash_picture(model))?;
+        wear(d, id, image);
     }
-    Ok([skin, suit, eyes, mouth, teeth, lashes].map(Some).to_vec())
+    Ok(id)
 }
 
 /// A person: a figure standing in a plain suit, whose age, build and face
@@ -352,6 +381,8 @@ pub struct HumanSetParams {
 /// Changes the active person, or the one whose skeleton is active, to a line
 /// with other parameters. Its points are moved rather than made again: what
 /// was sculpted or painted on it, its pose, its place and its materials stay.
+/// Only another `model` has other points: what was sculpted or painted on it
+/// goes then, and its pose, its place and its materials still stay.
 pub struct HumanSet;
 
 impl Operator for HumanSet {
@@ -387,6 +418,24 @@ impl Operator for HumanSet {
     }
 }
 
+/// Gives the active person what `how` turns on, and says who it is; `None`
+/// when no person is active.
+pub(super) fn give(
+    d: &mut Document,
+    how: impl Fn(&mut AddHumanParams),
+) -> Result<Option<ObjectId>, OpError> {
+    let Some((id, line)) = d.selection.active.and_then(|id| person(d, id)) else {
+        return Ok(None);
+    };
+    let old = read_line(line)?;
+    let mut new = old.clone();
+    how(&mut new);
+    if new != old {
+        change(d, id, &old, &new)?;
+    }
+    Ok(Some(id))
+}
+
 fn change(
     d: &mut Document,
     id: ObjectId,
@@ -397,7 +446,7 @@ fn change(
         .object(id)
         .and_then(|o| o.mesh())
         .ok_or_else(|| OpError::Failed("the person has no mesh".into()))?;
-    if !d.mesh(mesh_id).is_some_and(is_whole) {
+    if !d.mesh(mesh_id).is_some_and(|m| is_whole(m, old)) {
         return Err(OpError::Failed(
             "this person's mesh has been cut or remeshed: its points are no longer those \
              the numbers move. Undo that, or add a new person"
@@ -405,10 +454,26 @@ fn change(
         ));
     }
     let (before, after) = (old.figure(), new.figure());
-    if before.points != after.points {
+    let other_model = before.model != after.model;
+    if other_model {
+        if let Some(mesh) = d.mesh_mut(mesh_id) {
+            *mesh = kreate_human::mesh(&after, kreate_scene::skin::weight_layer);
+        }
+        // The shapes made by hand were of the points that are gone. The
+        // expressions are given again below, and keep how far they are pulled.
+        drop_shapes(d, mesh_id, |name| {
+            kreate_human::expressions().iter().any(|e| e == name)
+        });
+        let lashes = lashes(d, after.model)?;
+        let mut slots = d.mesh_slots(mesh_id).to_vec();
+        if let Some(slot) = slots.get_mut(LASHES) {
+            *slot = Some(lashes);
+        }
+        d.set_mesh_slots(mesh_id, slots);
+    } else if before.points != after.points {
         reshape(d, mesh_id, &before, &after);
     }
-    if old.expressions != new.expressions {
+    if old.expressions != new.expressions || other_model {
         if new.expressions {
             give_expressions(d, id, mesh_id, &after);
         } else {
@@ -531,6 +596,11 @@ fn take_expressions(d: &mut Document, mesh_id: MeshId) {
                 .remove(&kreate_scene::shape::layer(name));
         }
     }
+    drop_shapes(d, mesh_id, |name| !names.iter().any(|n| n == name));
+}
+
+/// Takes the shape keys `keep` says no to off every object showing a mesh.
+fn drop_shapes(d: &mut Document, mesh_id: MeshId, keep: impl Fn(&str) -> bool) {
     let sharing: Vec<ObjectId> = d
         .objects()
         .filter(|(_, o)| o.mesh() == Some(mesh_id))
@@ -538,15 +608,15 @@ fn take_expressions(d: &mut Document, mesh_id: MeshId) {
         .collect();
     for id in sharing {
         let Some(o) = d.object_mut(id) else { continue };
-        o.shape_keys.retain(|k| !names.contains(&k.name));
-        if o.active_shape.as_ref().is_some_and(|n| names.contains(n)) {
+        o.shape_keys.retain(|k| keep(&k.name));
+        if o.active_shape.as_ref().is_some_and(|n| !keep(n)) {
             o.active_shape = None;
         }
     }
 }
 
 /// The armature object a person's skin follows.
-fn skeleton_of(d: &Document, id: ObjectId) -> Option<ObjectId> {
+pub(super) fn skeleton_of(d: &Document, id: ObjectId) -> Option<ObjectId> {
     let rig = d.object_by_uid(d.object(id)?.skin?)?;
     d.armature_of(rig).map(|_| rig)
 }
@@ -884,6 +954,93 @@ mod tests {
             s.doc.mesh_slots(first_mesh)[4],
             s.doc.mesh_slots(second_mesh)[4]
         );
+    }
+
+    /// Another model is another mesh on the same object: where it stands, its
+    /// skeleton with its pose, its expressions with how far they are pulled and
+    /// its materials stay; and an undo takes it back.
+    #[test]
+    fn a_person_of_another_model_is_the_same_object() {
+        let mut s = Scene::new();
+        s.run(
+            "kreate.ops.object.add_human(skeleton=True, expressions=True, height=1.7, \
+             location=(2, 0, 0))",
+        )
+        .unwrap();
+        let (id, mesh_id) = s.person();
+        let rig = skeleton_of(&s.doc, id).expect("its skeleton");
+        let o = s.doc.object_mut(id).unwrap();
+        let key = o.shape_keys.iter_mut().find(|k| k.name == "jawOpen");
+        key.expect("a jaw").value = 0.5;
+        o.shape_keys.push(ShapeKey {
+            name: "By Hand".into(),
+            value: 1.0,
+        });
+        let (materials, images) = (s.doc.materials().count(), s.doc.images().count());
+        let skin = s.doc.mesh_slots(mesh_id)[0];
+        s.set("model=\"scanned\", skeleton=True, expressions=True, height=1.7");
+        assert_eq!(s.person(), (id, mesh_id));
+        assert_eq!(skeleton_of(&s.doc, id), Some(rig));
+        s.mesh().assert_valid();
+        assert_eq!(
+            s.mesh().num_verts() as usize,
+            kreate_human::point_count(Model::Scanned)
+        );
+        assert!((s.tall() - 1.7).abs() < 1e-3);
+        assert!((s.doc.world_transform(id).translation.x - 2.0).abs() < 1e-9);
+        let o = s.doc.object(id).unwrap();
+        assert_eq!(o.shape_keys.len(), 52);
+        assert!(o
+            .shape_keys
+            .iter()
+            .any(|k| k.name == "jawOpen" && k.value == 0.5));
+        let layer = kreate_scene::shape::layer("jawOpen");
+        assert!(s.mesh().attributes().contains(&layer));
+        // Its joints are the new figure's.
+        let made = read_line(o.generator.as_deref().unwrap()).unwrap().figure();
+        let (_, a) = s.doc.armature_of(rig).unwrap();
+        for joint in &made.bones {
+            let bone = &a.bones[a.bone_index(joint.name).expect("the same bones")];
+            assert!((bone.head - joint.head).length() < 1e-9, "{}", joint.name);
+        }
+        // Its skin is painted on the material it had, in the picture it had;
+        // the lashes alone are others.
+        assert_eq!(s.doc.mesh_slots(mesh_id)[0], skin);
+        assert_eq!(s.doc.materials().count(), materials + 1);
+        assert_eq!(s.doc.images().count(), images + 1);
+        let shown = s.doc.material(skin.unwrap()).unwrap().base_color_image;
+        assert_eq!(s.doc.image(shown.unwrap()).unwrap().width(), 2048);
+        assert!(s.h.undo(&mut s.doc));
+        assert_eq!(
+            s.mesh().num_verts() as usize,
+            kreate_human::point_count(Model::Drawn)
+        );
+        assert_eq!(s.doc.object(id).unwrap().shape_keys.len(), 53);
+    }
+
+    /// One scanned person after another: the same mesh moved, each somebody
+    /// else, and the panel offers the number to scanned ones alone.
+    #[test]
+    fn an_individual_is_a_number_of_a_scanned_person() {
+        let mut s = Scene::new();
+        s.run("kreate.ops.object.add_human(model=\"scanned\", height=1.7)")
+            .unwrap();
+        let (_, mesh_id) = s.person();
+        let dent = Vec3::new(0.0, 0.004, 0.0);
+        s.doc.mesh_mut(mesh_id).unwrap().positions_mut()[100] += dent;
+        let middle = s.mesh().positions().to_vec();
+        s.set("model=\"scanned\", height=1.7, individual=7");
+        let seventh = s.mesh().positions().to_vec();
+        assert!(seventh != middle && (s.tall() - 1.7).abs() < 1e-3);
+        let made =
+            read_line("kreate.ops.object.add_human(model=\"scanned\", height=1.7, individual=7)");
+        let made = made.unwrap();
+        assert!((seventh[100] - dent - made.figure().points[100]).length() < 1e-5);
+        assert!(answers(&made.to_map(), "individual"));
+        assert!(answers(&made.to_map(), "age"));
+        let drawn = AddHumanParams::default().to_map();
+        assert!(!answers(&drawn, "individual") && !answers(&drawn, "difference"));
+        assert!(answers(&drawn, "model"));
     }
 
     /// A mesh with other points is refused, in words, and a line that is not

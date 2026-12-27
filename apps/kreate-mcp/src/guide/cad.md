@@ -59,7 +59,7 @@ assembly.joint puts a point of one part onto a point of another and holds it the
 kreate.ops.object.add_primitive(shape="cylinder", name="Axle", dimensions=(12mm, 12mm, 60mm), location=(0.4, 0, 0), material="steel")
 kreate.ops.assembly.joint(uid="Axle", target="Base", kind="revolute", from=(0.4, 0, -30mm), from_normal=(0, 0, -1), to=(0, 0, 0), to_normal=(0, 0, 1))
 ```
-robot.set_joint(joint=, position=) moves it within lower and upper; assembly.motion_link couples two; object.check_interference and check_overlaps find collisions; assembly.explode_view(factor=0.5) spreads the parts for a look.
+robot.set_joint(joint=, position=) moves it within lower and upper; assembly.motion_link couples two; object.check_interference and check_overlaps find collisions; assembly.explode_view(factor=0.5) spreads the parts for a look. An assembly moves with weight and motors as a robot does: guide("robots").
 
 ## Checks and files
 measure gives volume, mass (scene.density_set or the material), gaps and wall thickness. export_file writes .step for machining (bodies and STEP parts exactly, other meshes as flat faces), .3mf or .stl for printing, .dxf for a drawing. Printing: walls of 1.2 mm or more, 0.2 to 0.3 mm of play between parts that move.

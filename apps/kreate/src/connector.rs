@@ -71,6 +71,14 @@ impl App {
                 });
                 continue;
             }
+            // And a movement up to minutes: the same way.
+            if request.method == "motion" {
+                std::thread::spawn(move || {
+                    let made = kreate::movement::asked(&request.params);
+                    request.answer(made);
+                });
+                continue;
+            }
             // Which operators there are has nothing to do with the document.
             if request.method == "operators" {
                 let registry = self.registry.clone();

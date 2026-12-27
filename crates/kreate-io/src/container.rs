@@ -201,6 +201,9 @@ pub enum RobotRecord {
         damping: f64,
         #[serde(default, skip_serializing_if = "is_zero_f64")]
         friction: f64,
+        /// No motor holds it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        loose: bool,
     },
     Collision,
     /// An armature posing the robot: each bone and the identity of the
@@ -240,6 +243,7 @@ impl RobotRecord {
                 contact: j.contact,
                 damping: j.damping,
                 friction: j.friction,
+                loose: j.loose,
             },
             RobotPart::Collision => RobotRecord::Collision,
             RobotPart::Rig { joints } => RobotRecord::Rig {
@@ -280,6 +284,7 @@ impl RobotRecord {
                 contact,
                 damping,
                 friction,
+                loose,
             } => RobotPart::Joint(Joint {
                 kind: JointKind::from_tag(kind).unwrap_or_default(),
                 rest: kreate_math::DTransform {
@@ -301,6 +306,7 @@ impl RobotRecord {
                 contact: *contact,
                 damping: *damping,
                 friction: *friction,
+                loose: *loose,
             }),
             RobotRecord::Collision => RobotPart::Collision,
             RobotRecord::Rig { joints } => RobotPart::Rig {

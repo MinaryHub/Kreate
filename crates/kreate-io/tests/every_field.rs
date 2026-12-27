@@ -161,6 +161,7 @@ fn every_field_of_an_object_is_saved() {
                 kreate_scene::physics::ParticleKind::Hair,
             )],
             fluid: Some(kreate_scene::physics::Fluid::Domain(Default::default())),
+            robot: Some(Default::default()),
         },
         robot: Some(robot::RobotPart::Joint(robot::Joint {
             kind: robot::JointKind::Prismatic,
@@ -182,6 +183,7 @@ fn every_field_of_an_object_is_saved() {
             contact: true,
             damping: 0.1,
             friction: 0.2,
+            loose: true,
         })),
         curve: Some(curve::Curve {
             splines: vec![curve::Spline {

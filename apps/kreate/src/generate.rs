@@ -137,11 +137,7 @@ pub fn height_map(words: &str, progress: &dyn Fn(String)) -> Result<PathBuf, Str
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let space = Space {
-        url: ZIMAGE,
-        token: token(),
-        session: format!("kreate{stamp}"),
-    };
+    let space = Space::new(ZIMAGE, format!("kreate{stamp}"));
     progress("asset-gen-drawing".into());
     // Asked for as a photograph of the surface itself: a model told
     // "tileable" draws tiles, and one told "height map" draws a lit relief.
@@ -231,7 +227,7 @@ fn as_height(photo: &image::ImageBuffer<image::Luma<f32>, Vec<f32>>) -> image::G
 }
 
 /// A name for a file, from words.
-fn slug(words: &str) -> String {
+pub(crate) fn slug(words: &str) -> String {
     let mut out: String = words
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '-' })
@@ -256,13 +252,21 @@ fn slug(words: &str) -> String {
 }
 
 /// One Space, asked as one visitor.
-struct Space {
+pub(crate) struct Space {
     url: &'static str,
     token: Option<String>,
     session: String,
 }
 
 impl Space {
+    pub(crate) fn new(url: &'static str, session: String) -> Self {
+        Self {
+            url,
+            token: token(),
+            session,
+        }
+    }
+
     fn auth_header(&self) -> Option<String> {
         self.token.as_ref().map(|t| format!("Bearer {t}"))
     }
@@ -339,7 +343,7 @@ impl Space {
     }
 
     /// Runs a function, reading its queue until it is done; its outputs.
-    fn run(
+    pub(crate) fn run(
         &self,
         api_name: &str,
         inputs: serde_json::Value,
@@ -414,7 +418,7 @@ impl Space {
     }
 
     /// A file a function made, onto the disk.
-    fn download(&self, file: &serde_json::Value, dest: &Path) -> Result<(), String> {
+    pub(crate) fn download(&self, file: &serde_json::Value, dest: &Path) -> Result<(), String> {
         let url = file["url"]
             .as_str()
             .map(str::to_string)

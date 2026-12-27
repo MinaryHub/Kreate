@@ -97,17 +97,6 @@ impl JointKind {
         }
     }
 
-    /// What a robot description calls it: those it has no word for, by
-    /// the nearest it has — a cylindrical or a pin-slot joint's turn, a
-    /// ball's freedom.
-    pub fn urdf_tag(self) -> &'static str {
-        match self {
-            Self::Cylindrical | Self::PinSlot => "continuous",
-            Self::Ball => "floating",
-            other => other.tag(),
-        }
-    }
-
     /// The ways it moves, in the order its positions are given: the
     /// first is the one its limits hold.
     pub fn dofs(self) -> &'static [Dof] {
@@ -161,8 +150,8 @@ pub struct Joint {
     /// Radians or metres.
     pub lower: f64,
     pub upper: f64,
-    /// What the description says it can push and how fast: kept to be
-    /// written back, not used here.
+    /// What the description says it can push and how fast, nought for not
+    /// said: what its motor does when the robot is simulated.
     pub effort: f64,
     pub velocity: f64,
     pub mimic: Option<Mimic>,
@@ -177,6 +166,9 @@ pub struct Joint {
     /// URDF `<dynamics damping="..." friction="..."/>` parameters.
     pub damping: f64,
     pub friction: f64,
+    /// No motor holds it when the robot is simulated: a castor, a chain, a
+    /// door left to swing.
+    pub loose: bool,
 }
 
 impl Default for Joint {
@@ -194,6 +186,7 @@ impl Default for Joint {
             contact: false,
             damping: 0.0,
             friction: 0.0,
+            loose: false,
         }
     }
 }
@@ -212,6 +205,14 @@ impl Joint {
     /// first by the joint's own, the second by `lower2`/`upper2`, a
     /// turn of a joint that turns all the way round not at all.
     pub fn clamp_at(&self, index: usize, position: f64) -> f64 {
+        match self.limits(index) {
+            (Some(lower), Some(upper)) => position.clamp(lower, upper),
+            _ => position,
+        }
+    }
+
+    /// What position `index` of its ways of moving is held between, if it is.
+    pub fn limits(&self, index: usize) -> (Option<f64>, Option<f64>) {
         match index {
             0 if matches!(
                 self.kind,
@@ -222,10 +223,10 @@ impl Joint {
             ) && self.lower <= self.upper
                 && (self.lower != 0.0 || self.upper != 0.0) =>
             {
-                position.clamp(self.lower, self.upper)
+                (Some(self.lower), Some(self.upper))
             }
-            1 if self.lower2 < self.upper2 => position.clamp(self.lower2, self.upper2),
-            _ => position,
+            1 if self.lower2 < self.upper2 => (Some(self.lower2), Some(self.upper2)),
+            _ => (None, None),
         }
     }
 
@@ -329,6 +330,116 @@ pub struct Inertial {
     pub inertia: [f64; 6],
 }
 
+/// What a part weighs, where its middle is and how it resists turning, in
+/// some frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Heft {
+    /// Kilograms.
+    pub mass: f64,
+    pub centre: DVec3,
+    /// About the centre.
+    pub inertia: DMat3,
+    /// Whether it was measured or said, rather than guessed of a mesh that
+    /// holds no volume.
+    pub sure: bool,
+}
+
+impl Heft {
+    /// As a description says it, its link placed by `into`.
+    pub fn said(i: &Inertial, into: DAffine3) -> Self {
+        let (_, turn, _) = into.to_scale_rotation_translation();
+        let turn = DMat3::from_quat((turn * i.origin.rotation).normalize());
+        let [xx, xy, xz, yy, yz, zz] = i.inertia;
+        let own = DMat3::from_cols(
+            DVec3::new(xx, xy, xz),
+            DVec3::new(xy, yy, yz),
+            DVec3::new(xz, yz, zz),
+        );
+        Self {
+            mass: i.mass,
+            centre: into.transform_point3(i.origin.translation),
+            inertia: turn * own * turn.transpose(),
+            sure: true,
+        }
+    }
+
+    /// Of a solid of this shape and density, kilograms a cubic metre, placed
+    /// by `into`. An open mesh has no inside to weigh: it is taken for half of
+    /// the box round it.
+    pub fn of(mesh: &kreate_mesh::MeshData, density: f64, into: DAffine3) -> Self {
+        let m = kreate_mesh::measure::mass_properties(mesh, |p| into.transform_point3(p));
+        // A mirrored part is wound inside out and measures a volume below
+        // nothing: it weighs what it weighs all the same.
+        let volume = m.volume.abs();
+        if m.closed && volume > 0.0 {
+            let [xx, yy, zz, xy, xz, yz] = m.inertia;
+            return Self {
+                mass: volume * density,
+                centre: m.centroid,
+                inertia: DMat3::from_cols(
+                    DVec3::new(xx, xy, xz),
+                    DVec3::new(xy, yy, yz),
+                    DVec3::new(xz, yz, zz),
+                ) * density,
+                sure: true,
+            };
+        }
+        let b = mesh.bounds();
+        let (lo, hi) = match b.is_empty() {
+            true => (DVec3::ZERO, DVec3::ZERO),
+            false => (b.min.as_dvec3(), b.max.as_dvec3()),
+        };
+        let (scale, turn, _) = into.to_scale_rotation_translation();
+        let size = ((hi - lo) * scale.abs()).max(DVec3::splat(1e-3));
+        let mass = 0.5 * density * size.x * size.y * size.z;
+        let s = size * size;
+        let own = DVec3::new(s.y + s.z, s.x + s.z, s.x + s.y) * (mass / 12.0);
+        let turn = DMat3::from_quat(turn);
+        Self {
+            mass,
+            centre: into.transform_point3((lo + hi) * 0.5),
+            inertia: turn * DMat3::from_diagonal(own) * turn.transpose(),
+            sure: false,
+        }
+    }
+
+    /// The same shape weighing `mass`.
+    pub fn weighing(self, mass: f64) -> Self {
+        let by = if self.mass > 0.0 {
+            mass / self.mass
+        } else {
+            0.0
+        };
+        Self {
+            mass,
+            inertia: self.inertia * by,
+            ..self
+        }
+    }
+
+    /// Several, as one: each one's inertia moved to the middle of them all.
+    /// `None` when they weigh nothing.
+    pub fn joined(parts: &[Heft]) -> Option<Heft> {
+        let mass: f64 = parts.iter().map(|p| p.mass).sum();
+        if !(mass > 0.0 && mass.is_finite()) {
+            return None;
+        }
+        let centre = parts.iter().map(|p| p.centre * p.mass).sum::<DVec3>() / mass;
+        let inertia = parts.iter().fold(DMat3::ZERO, |sum, p| {
+            let r = p.centre - centre;
+            let along = DMat3::from_cols(r * r.x, r * r.y, r * r.z);
+            let off = DMat3::from_diagonal(DVec3::splat(r.length_squared())) - along;
+            sum + p.inertia + off * p.mass
+        });
+        Some(Heft {
+            mass,
+            centre,
+            inertia,
+            sure: parts.iter().all(|p| p.sure),
+        })
+    }
+}
+
 /// What an object is to a robot.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RobotPart {
@@ -401,6 +512,27 @@ impl Document {
                 root = Some(i);
             }
             at = o.parent;
+        }
+        root
+    }
+
+    /// The part everything `id` is joined to hangs from, a robot's or any
+    /// assembly's: the highest object at or above it with a joint right under
+    /// it. `None` when there is no joint about it.
+    pub fn machine_root(&self, id: ObjectId) -> Option<ObjectId> {
+        let bears: std::collections::HashSet<ObjectId> = self
+            .objects()
+            .filter(|(_, o)| matches!(o.robot, Some(RobotPart::Joint(_))))
+            .filter_map(|(_, o)| o.parent)
+            .collect();
+        let mut at = Some(id);
+        let mut root = None;
+        for _ in 0..=self.object_count() {
+            let Some(i) = at else { break };
+            if bears.contains(&i) {
+                root = Some(i);
+            }
+            at = self.object(i)?.parent;
         }
         root
     }
@@ -873,6 +1005,11 @@ impl Document {
                         pose_changed = true;
                     }
                 }
+                // One that was simulated is where the simulation had it, not
+                // where its bone means it to be.
+                if self.is_baked(r.joint) {
+                    continue;
+                }
                 if let Some(o) = self.object_untouched_mut(r.joint) {
                     if !close(&o.transform, &r.placed) {
                         o.transform = r.placed;
@@ -894,6 +1031,14 @@ impl Document {
         moved
     }
 
+    /// Whether the physics bake says where `id` is.
+    fn is_baked(&self, id: ObjectId) -> bool {
+        !self.physics_cache.rigid.is_empty()
+            && self
+                .object(id)
+                .is_some_and(|o| self.physics_cache.rigid_of(o.uid).is_some())
+    }
+
     /// Every joint no rig poses, held to what a joint can do however it was
     /// moved — the move and turn tools included: a turning joint turns only
     /// about its own Z and a sliding one slides only along it, within its
@@ -907,7 +1052,7 @@ impl Document {
                 Some(RobotPart::Joint(j)) => Some((id, o.name.clone(), j.clone(), o.transform)),
                 _ => None,
             })
-            .filter(|(id, ..)| self.robot_rig(*id).is_none())
+            .filter(|(id, ..)| self.robot_rig(*id).is_none() && !self.is_baked(*id))
             .collect();
         if free.is_empty() {
             return 0;

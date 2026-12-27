@@ -207,6 +207,23 @@ impl Bvh {
         }
     }
 
+    /// [`Bvh::refit`] for primitives that take up what `boxes` says, one for
+    /// each: triangles that are on their way somewhere, say.
+    pub fn refit_boxes(&mut self, boxes: &[Aabb]) {
+        for i in (0..self.nodes.len()).rev() {
+            let node = self.nodes[i];
+            let first = node.first as usize;
+            self.nodes[i].bounds = if node.is_leaf() {
+                self.order[first..first + node.count as usize]
+                    .iter()
+                    .filter_map(|prim| boxes.get(*prim as usize))
+                    .fold(Aabb::EMPTY, |a, b| a.union(*b))
+            } else {
+                self.nodes[first].bounds.union(self.nodes[first + 1].bounds)
+            };
+        }
+    }
+
     #[inline]
     /// Every node, flattened for a GPU walk: its bounds, then the first
     /// index into [`Bvh::order`] for a leaf or the left child for an interior
@@ -326,21 +343,25 @@ impl Bvh {
     /// miss a triangle that really overlaps.
     pub fn overlaps(&self, query: &Aabb, out: &mut Vec<u32>) {
         out.clear();
+        self.each_overlap(query, &mut Vec::new(), |prim| out.push(prim));
+    }
+
+    /// [`Bvh::overlaps`] for a caller with a great many to ask: `stack` is a
+    /// list to use, whatever is in it, and `met` is told of each.
+    pub fn each_overlap(&self, query: &Aabb, stack: &mut Vec<u32>, mut met: impl FnMut(u32)) {
+        stack.clear();
         if self.nodes.is_empty() {
             return;
         }
-        let mut stack = vec![0u32];
+        stack.push(0);
         while let Some(index) = stack.pop() {
             let node = self.nodes[index as usize];
             if !node.bounds.intersects(query) {
                 continue;
             }
             if node.is_leaf() {
-                out.extend(
-                    self.order[node.first as usize..(node.first + node.count) as usize]
-                        .iter()
-                        .copied(),
-                );
+                let run = node.first as usize..(node.first + node.count) as usize;
+                self.order[run].iter().for_each(|prim| met(*prim));
             } else {
                 stack.push(node.first);
                 stack.push(node.first + 1);

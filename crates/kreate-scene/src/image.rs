@@ -434,6 +434,16 @@ impl Image {
         }
     }
 
+    /// Another image's pixels in place of its own, at that one's size: it is
+    /// the same image to everything that shows it.
+    pub fn take_pixels(&mut self, from: &Image) {
+        self.width = from.width;
+        self.height = from.height;
+        self.format = from.format;
+        self.tiles.clone_from(&from.tiles);
+        self.revision = self.revision.max(from.revision) + 1;
+    }
+
     /// Which tiles a rectangle of pixels touches.
     ///
     /// The rectangle is clipped to the image first, so a brush that runs off
@@ -598,6 +608,21 @@ mod tests {
 
         assert!(image.set_tile(0, 0, before));
         assert_eq!(image.resident_tiles(), 0, "an empty tile was left behind");
+    }
+
+    /// An image given another's pixels is that size and has written to its own.
+    #[test]
+    fn an_image_can_take_the_pixels_of_a_larger_one() {
+        let mut small = Image::new("a", 64, 64, PixelFormat::Rgba8);
+        let mut large = Image::new("b", TILE * 2, TILE, PixelFormat::Rgba8);
+        large.tile_mut(1, 0).expect("in range").bytes_mut()[0] = 9;
+        let (uid, before) = (small.uid, small.revision());
+        small.take_pixels(&large);
+        assert!(small.shares_pixels(&large) && small.revision() > before);
+        assert_eq!((small.name.as_str(), small.uid), ("a", uid));
+        // The two are apart again with the next stroke.
+        small.tile_mut(1, 0).expect("in range").bytes_mut()[0] = 1;
+        assert_eq!(large.tile(1, 0).expect("still there").bytes()[0], 9);
     }
 
     #[test]

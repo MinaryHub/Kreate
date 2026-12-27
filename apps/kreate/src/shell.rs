@@ -555,6 +555,8 @@ pub struct ShellState {
     pub pattern_dialog: PatternDialog,
     /// The ISO 286 fit calculator, when open.
     pub fits: FitsDialog,
+    /// Object ▸ Animation ▸ Make Motion.
+    pub make_motion: crate::make_motion::MakeMotion,
     pub sheet: SheetDialog,
     /// The feature list: every sketch and feature, in the order made.
     pub features: Vec<FeatureRow>,
@@ -1301,6 +1303,7 @@ impl Default for ShellState {
             solid_dialog: SolidDialog::default(),
             pattern_dialog: PatternDialog::default(),
             fits: FitsDialog::default(),
+            make_motion: Default::default(),
             sheet: SheetDialog::default(),
             features: Vec::new(),
             feature_edit: None,
@@ -1462,6 +1465,7 @@ impl ShellState {
             || self.preferences_open
             || self.sheet.open
             || self.fits.open
+            || self.make_motion.open
             || self.update_check.is_some()
             || self.export_dialog.is_some()
             || self.render_result.is_some()
@@ -2411,6 +2415,7 @@ struct Labels {
     /// One per entry of `ADD_ARCHITECTURE`.
     add_arch: [String; ADD_ARCHITECTURE.len()],
     add_person: String,
+    add_scanned_person: String,
     add_text: String,
     add_path3d: String,
     /// The Mechanical menu's names, by their catalogue key.
@@ -2510,6 +2515,8 @@ struct Labels {
     physics_smoke: String,
     physics_fire: String,
     physics_collision: String,
+    physics_robot: String,
+    make_motion: String,
     physics_particles: String,
     physics_bake_menu: String,
     physics_free_menu: String,
@@ -2838,6 +2845,7 @@ impl Labels {
             add_architecture: t("menu-add-architecture"),
             add_arch: ADD_ARCHITECTURE.map(|(_, key)| t(key)),
             add_person: t("menu-add-person"),
+            add_scanned_person: t("menu-add-scanned-person"),
             add_text: t("menu-add-text"),
             add_path3d: t("menu-add-path3d"),
             shading_studio: t("shading-studio"),
@@ -2932,6 +2940,8 @@ impl Labels {
             physics_smoke: t("menu-physics-smoke"),
             physics_fire: t("menu-physics-fire"),
             physics_collision: t("menu-physics-collision"),
+            physics_robot: t("menu-physics-robot"),
+            make_motion: t("op-anim-make-motion"),
             physics_particles: t("physics-add-emitter"),
             physics_bake_menu: t("menu-physics-bake"),
             physics_free_menu: t("physics-free-bake"),
@@ -3163,6 +3173,7 @@ pub fn draw(
         draw_preferences_window(ui.ctx(), state, keymap, preset, overrides);
         draw_export_dialog(ui.ctx(), state, doc);
         draw_object_pick(ui.ctx(), state, doc, &l);
+        draw_make_motion(ui.ctx(), state, doc);
         draw_welcome(
             ui,
             state,
@@ -3742,6 +3753,7 @@ pub fn draw(
     draw_preferences_window(ui.ctx(), state, keymap, preset, overrides);
     draw_export_dialog(ui.ctx(), state, doc);
     draw_object_pick(ui.ctx(), state, doc, &l);
+    draw_make_motion(ui.ctx(), state, doc);
     draw_rename(ui, state);
     draw_welcome(
         ui,
@@ -4060,6 +4072,11 @@ fn physics_node(l: &Labels) -> MenuNode {
                 "physics.collision_set",
                 &l.physics_collision,
                 op("physics.collision_set", &[("enabled", V::Bool(true))]),
+            )),
+            MenuNode::Entry(MenuEntry::new(
+                "physics.robot_set",
+                &l.physics_robot,
+                op("physics.robot_set", &[("enabled", V::Bool(true))]),
             )),
             MenuNode::Entry(MenuEntry::new(
                 "physics.particles_add",
@@ -5709,6 +5726,8 @@ enum Run {
     Fits,
     /// Opens the drawing sheet's dialog, a window of the shell's own.
     Sheet,
+    /// Opens the Make Motion window, the shell's own too.
+    MakeMotion,
 }
 
 /// One entry.
@@ -5750,7 +5769,7 @@ impl MenuEntry {
     pub fn runs(&self) -> Option<&'static str> {
         match &self.run {
             Run::Op(id, _) | Run::Dispatch(id, _) => Some(id),
-            Run::Command(_) | Run::Fits | Run::Sheet => None,
+            Run::Command(_) | Run::Fits | Run::Sheet | Run::MakeMotion => None,
         }
     }
 }
@@ -6498,6 +6517,7 @@ fn run_entry(state: &mut ShellState, entry: &MenuEntry) {
         Run::Command(command) => state.queue.push(command.clone()),
         Run::Fits => state.fits.open = true,
         Run::Sheet => state.sheet.open = true,
+        Run::MakeMotion => state.make_motion.show(),
     }
 }
 
@@ -6628,6 +6648,7 @@ fn pose_nodes(l: &Labels) -> Vec<MenuNode> {
         ),
         MenuNode::Separator,
         entry("pose.ik_add", &l.pose_ik_add, op("pose.ik_add", &[])),
+        entry("anim.make_motion", &l.make_motion, Run::MakeMotion),
         MenuNode::Separator,
     ];
     out.extend(
@@ -6760,6 +6781,14 @@ fn add_nodes(l: &Labels) -> Vec<MenuNode> {
             "object.add_human",
             &l.add_person,
             op("object.add_human", &[]),
+        ),
+        MenuNode::Entry(
+            MenuEntry::new(
+                "object.add_human",
+                &l.add_scanned_person,
+                op("object.add_human", &[("model", V::Enum(1))]),
+            )
+            .variant("model", V::Enum(1)),
         ),
         entry(
             "app.place_text",
@@ -7234,6 +7263,8 @@ fn object_nodes(l: &Labels) -> Vec<MenuNode> {
                     &l.anim_delete,
                     dispatch("anim.keyframe_delete"),
                 ),
+                MenuNode::Separator,
+                entry("anim.make_motion", &l.make_motion, Run::MakeMotion),
             ],
         ),
         // Blender's Parent menu, its armature half: select the meshes, then
@@ -9076,7 +9107,7 @@ fn draw_person_panel(
         .object(body)
         .and_then(|o| o.mesh())
         .and_then(|m| doc.mesh(m))
-        .is_some_and(human::is_whole);
+        .is_some_and(|m| human::is_whole(m, &made));
     let title = state.catalog.get("panel-person");
     if !whole {
         // Sliders that nothing answers to would be worse than none.
@@ -9090,13 +9121,14 @@ fn draw_person_panel(
     let mut changed = false;
     let mut fields = |ui: &mut Ui, key: &str, names: &[&str]| {
         ui.push_id(key, |ui| {
+            let shown = params.clone();
             changed |= kreate_ui::property_editor_where(
                 ui,
                 &state.catalog,
                 info.id,
                 info.schema,
                 &mut params,
-                |name| names.contains(&name),
+                |name| names.contains(&name) && human::answers(&shown, name),
             );
         });
     };
@@ -10053,6 +10085,13 @@ fn draw_shortcuts_window(ctx: &egui::Context, state: &mut ShellState) {
     if !open {
         state.shortcuts_open = false;
     }
+}
+
+/// Object ▸ Animation ▸ Make Motion.
+fn draw_make_motion(ctx: &egui::Context, state: &mut ShellState, doc: &Document) {
+    let window = &mut state.make_motion;
+    let drawn = crate::make_motion::draw(ctx, window, doc, &state.catalog, &mut state.queue);
+    state.viewport_blockers.extend(drawn);
 }
 
 /// Help ▸ Check for Updates: the version running, and what the look for a
@@ -11284,7 +11323,7 @@ fn bake_row(ui: &mut Ui, state: &mut ShellState, doc: &Document, only: u32, with
     let cache = &doc.physics_cache;
     let mut which = PropertyMap::new();
     which.set("only", kreate_reflect::PropertyValue::Enum(only));
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if let Some((done, total)) = state.bake_progress {
             // A bake is running: how far, and a way to stop it.
             ui.add(
@@ -11373,12 +11412,23 @@ fn draw_physics_tab(
     use kreate_reflect::OpParams as _;
     use kreate_reflect::PropertyValue as V;
     let active = doc.selection.active.and_then(|id| doc.object(id));
+    // The robot it is part of, as in the Robot panel: a joint is an empty, and
+    // is part of one all the same.
+    let robot = doc.selection.active.and_then(|id| {
+        doc.machine_root(id)?;
+        let title = state.catalog.get("panel-robot");
+        kreate_ui::panel::section(ui, &title, true, |ui| {
+            draw_robot_physics(ui, state, doc, registry, id);
+        });
+        Some(())
+    });
     match active {
         None => {
             ui.weak(state.catalog.get("physics-nothing-selected"));
         }
         // Simulations act on meshes: an empty, a camera, a light or an
         // armature has none to take part in.
+        Some(o) if o.mesh().is_none() && robot.is_some() => {}
         Some(o) if o.mesh().is_none() => {
             ui.weak(state.catalog.get("physics-not-applicable"));
         }
@@ -16423,6 +16473,7 @@ fn draw_adjust_fields(
     // A person has a hundred sliders more: those are the Person panel's.
     let person = info.id == "object.add_human";
     let told = person.then(|| kreate_ops::ops::human::tell_height(params));
+    let shown = person.then(|| params.clone());
     let changed = kreate_ui::property_editor::property_editor_where(
         ui,
         &state.catalog,
@@ -16431,9 +16482,9 @@ fn draw_adjust_fields(
         params,
         |name| {
             use kreate_ops::ops::human_params::{BODY, OPTIONS};
-            !person
-                || matches!(name, "location" | "rotation")
-                || BODY.contains(&name)
+            let Some(shown) = &shown else { return true };
+            matches!(name, "location" | "rotation")
+                || (BODY.contains(&name) && kreate_ops::ops::human::answers(shown, name))
                 || OPTIONS.contains(&name)
         },
     );
@@ -16679,6 +16730,10 @@ pub fn available_tabs(doc: &Document) -> Vec<PropertiesTab> {
         .selection
         .active
         .is_some_and(|id| active_bone(doc, id).is_some());
+    let in_robot = doc
+        .selection
+        .active
+        .is_some_and(|id| doc.machine_root(id).is_some());
     [
         PropertiesTab::Render,
         PropertiesTab::Scene,
@@ -16703,7 +16758,7 @@ pub fn available_tabs(doc: &Document) -> Vec<PropertiesTab> {
         PropertiesTab::Data => has_data,
         PropertiesTab::Bone => has_bone,
         PropertiesTab::Material => has_mesh,
-        PropertiesTab::Physics => has_mesh,
+        PropertiesTab::Physics => has_mesh || in_robot,
         PropertiesTab::Inspect => active.is_some(),
     })
     .collect()
@@ -16865,7 +16920,7 @@ fn draw_inspect_tab(
     if active.mesh().is_some() {
         draw_mesh_check_panel(ui, state, doc, object);
     }
-    draw_robot_panel(ui, state, doc, object);
+    draw_robot_panel(ui, state, doc, registry, object);
     draw_korchestra_panel(ui, state, object, active);
 }
 
@@ -17217,7 +17272,13 @@ fn draw_korchestra_panel(
 /// held to the joint's limits — what a robot description's joint state
 /// publisher is, in a panel. A joint that mimics another follows it and is
 /// shown, not set.
-fn draw_robot_panel(ui: &mut Ui, state: &mut ShellState, doc: &Document, active: ObjectId) {
+fn draw_robot_panel(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    doc: &Document,
+    registry: &OperatorRegistry,
+    active: ObjectId,
+) {
     use kreate_scene::robot::RobotPart;
     // The robot: everything under the top of the active object's tree, if
     // anything there is a joint.
@@ -17357,7 +17418,108 @@ fn draw_robot_panel(ui: &mut Ui, state: &mut ShellState, doc: &Document, active:
                     }
                 }
             });
+        // With its joint's settings, once it is simulated: said once.
+        let root = doc.machine_root(active).and_then(|r| doc.object(r));
+        if root.is_none_or(|r| r.physics.robot.is_none()) {
+            draw_joint_properties(ui, state, doc, registry, active);
+        }
+        ui.separator();
+        draw_robot_physics(ui, state, doc, registry, active);
     });
+}
+
+/// How far the joint `active` is goes, how strong its motor is, and what holds
+/// it back; nothing for what is no joint.
+fn draw_joint_properties(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    doc: &Document,
+    registry: &OperatorRegistry,
+    active: ObjectId,
+) {
+    use kreate_reflect::OpParams as _;
+    use kreate_scene::robot::RobotPart;
+    let Some(o) = doc.object(active) else { return };
+    let Some(RobotPart::Joint(joint)) = &o.robot else {
+        return;
+    };
+    if joint.kind.dofs().is_empty() {
+        return;
+    }
+    ui.separator();
+    ui.strong(state.catalog.get("robot-joint"));
+    let mut params = kreate_ops::ops::robot::joint_params(&o.name, joint).to_map();
+    // In degrees where it turns, as its slider is; both nought is no limit.
+    if joint.limits(0).0.is_some() || joint.kind.limited() {
+        let slides = joint.kind.slides();
+        let shown = |v: f64| if slides { v } else { v.to_degrees() };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(state.catalog.get("robot-limits"));
+            for (name, value) in [("lower", joint.lower), ("upper", joint.upper)] {
+                let mut v = shown(value);
+                let field = egui::DragValue::new(&mut v)
+                    .speed(if slides { 0.005 } else { 1.0 })
+                    .suffix(if slides { " m" } else { "°" })
+                    .max_decimals(if slides { 4 } else { 2 });
+                if ui.add(field).changed() {
+                    let v = if slides { v } else { v.to_radians() };
+                    let v = match name {
+                        "lower" => v.min(joint.upper),
+                        _ => v.max(joint.lower),
+                    };
+                    params.set(name, kreate_reflect::PropertyValue::Float(v));
+                    changed = true;
+                }
+            }
+        });
+        if changed {
+            let dragging = ui.ctx().input(|i| i.pointer.any_down());
+            send_edit(state, "robot.joint_properties", params.clone(), dragging);
+        }
+    }
+    physics_fields(ui, state, registry, "robot.joint_properties", params, |n| {
+        !matches!(n, "joint" | "lower" | "upper")
+    });
+}
+
+/// Whether the physics moves the robot — or whatever else is held together by
+/// joints — that `active` is part of, how, and its bake.
+fn draw_robot_physics(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    doc: &Document,
+    registry: &OperatorRegistry,
+    active: ObjectId,
+) {
+    use kreate_ops::ops::physics as ph;
+    use kreate_reflect::OpParams as _;
+    let Some(root) = doc.machine_root(active) else {
+        return;
+    };
+    let robot = doc.object(root).and_then(|o| o.physics.robot);
+    let mut on = robot.is_some();
+    if ui
+        .checkbox(&mut on, state.catalog.get("robot-physics"))
+        .on_hover_text(state.catalog.get("op-physics-robot-set-desc"))
+        .changed()
+    {
+        let mut p = ph::robot_params(robot.as_ref()).to_map();
+        p.set("enabled", kreate_reflect::PropertyValue::Bool(on));
+        state.queue.run("physics.robot_set", p);
+    }
+    if robot.is_some() {
+        physics_fields(
+            ui,
+            state,
+            registry,
+            "physics.robot_set",
+            ph::robot_params(robot.as_ref()).to_map(),
+            |n| n != "enabled",
+        );
+        bake_row(ui, state, doc, 1, true);
+        draw_joint_properties(ui, state, doc, registry, active);
+    }
 }
 
 /// The object's NLA: Push Down for its action, and each strip's place,

@@ -22,14 +22,16 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
   Remesh and dynamic topology.
 - **People** — a person from the Add menu, with sliders for age, height, build
   and every part of the face, ready to sculpt, to pose on a 51-bone skeleton
-  and to animate with the 52 expressions of face tracking.
+  and to animate with the 52 expressions of face tracking. They move from motion
+  capture files or from words, and speak a recording with an optional download.
 - **Shade & Path-Traced Render** — procedural shader node graphs, a physical
   material library with real densities and surface finishes, real-time studio
   HDRI reflections, and a GPU compute path tracer with denoising that runs the
   exact same node graphs as the viewport.
 - **Rig & Animate** — armatures, IK, bone constraints, Dope Sheet, timeline
-  with custom FPS and rigid-body physics. Robots imported from URDF can be
-  posed with an armature and exported moving.
+  with custom FPS, and physics for rigid bodies, cloth and fluids. Robots from
+  URDF, and assemblies with joints, are posed with an armature, simulated with
+  their motors, and written to URDF for robot simulators.
 - **Built-in AI Assistant & MCP** — chat directly inside Kreate with **Claude**,
   **Gemini**, **ChatGPT**, **EXAONE**, or local **Ollama** (with in-UI API key
   management, tool-call traces, `@Selection` context, and one-click turn undo),
@@ -70,6 +72,7 @@ queue of jobs or a computer nobody sits at:
 kreate scene.kreate --render picture.png --size 1920x1080 --samples 128
 kreate scene.kreate --render shot.mp4 --frames 1-120
 kreate scene.kreate --script changes.txt --save result.glb
+kreate --voice line.wav --save face.csv    # a face that says it
 kreate --help                      # every option
 ```
 

@@ -29,6 +29,15 @@ with --render:
                     or all in one video
   --no-denoise      leave the grain in
 
+a voice made into a face's movement, once what that needs is installed
+(Object, Animation, Make Motion in the window):
+  --voice FILE      what is said: .wav, .mp3, .flac or .ogg
+  --save FILE       the table, .csv, which anim.face_motion puts on a face
+  --speaker NAME    whose way of speaking: Claire, James or Mark
+  --mood NAME       joy, anger, sadness, fear, ... instead of what is heard
+  --mood-strength N how much of it, 0 to 1
+  --no-blinks       leave the eyes open
+
   --version         which version this is
   --help            this";
 
@@ -75,7 +84,7 @@ pub(super) fn asked(args: &[String]) -> bool {
     args.iter().any(|arg| {
         matches!(
             arg.as_str(),
-            "--headless" | "--script" | "--save" | "--render"
+            "--headless" | "--script" | "--save" | "--render" | "--voice"
         )
     })
 }
@@ -93,6 +102,9 @@ pub(super) struct Orders {
     bounces: Option<u32>,
     frames: Option<(i32, i32)>,
     raw: bool,
+    voice: Option<PathBuf>,
+    /// How it is to be made into a face.
+    speech: kreate_voice::Wish,
 }
 
 impl Orders {
@@ -146,8 +158,22 @@ impl Orders {
                     orders.frames = Some((first, last));
                 }
                 "--no-denoise" => orders.raw = true,
+                "--voice" => orders.voice = Some(value()?.into()),
+                "--speaker" => orders.speech.speaker = value()?,
+                "--mood" => orders.speech.mood = value()?,
+                "--mood-strength" => orders.speech.much = number(arg, &value()?)?,
+                "--no-blinks" => orders.speech.blinks = false,
                 other if !other.starts_with('-') => orders.scene = Some(other.into()),
                 other => return Err(format!("unknown headless argument: {other}")),
+            }
+        }
+        if orders.voice.is_some() {
+            let kind = orders.save.as_ref().and_then(|path| path.extension());
+            if !kind.is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+                return Err("--voice wants a --save with a .csv file".into());
+            }
+            if orders.scene.is_some() || orders.script.is_some() || orders.render.is_some() {
+                return Err("--voice goes with a --save alone".into());
             }
         }
         if orders.script.is_none() && orders.save.is_none() && orders.render.is_none() {
@@ -177,6 +203,9 @@ pub(super) fn run(args: &[String]) -> i32 {
 }
 
 fn carry_out(orders: &Orders) -> Result<(), String> {
+    if let (Some(voice), Some(table)) = (&orders.voice, &orders.save) {
+        return hear(voice, &orders.speech, table);
+    }
     let (doc, file) = match &orders.scene {
         Some(path) => open(path)?,
         // What a new document in the window has: a sky to set, and nothing
@@ -216,6 +245,26 @@ fn carry_out(orders: &Orders) -> Result<(), String> {
         0 => Ok(()),
         n => Err(format!("{n} line(s) of the script did not run")),
     }
+}
+
+/// A voice into a face's movement, saying how far it is a percent at a time.
+/// `kreate::movement` runs this and reads that.
+fn hear(voice: &Path, wish: &kreate_voice::Wish, table: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let mut said = 0;
+    kreate::movement::hear(voice, wish, table, &mut |done| {
+        let now = (done * 100.0) as u32;
+        if now > said {
+            said = now;
+            // Who asked may be gone, and then nobody wants the rest.
+            let mut out = std::io::stdout();
+            if writeln!(out, "{now}%").and_then(|()| out.flush()).is_err() {
+                std::process::exit(1);
+            }
+        }
+    })?;
+    println!("saved {}", table.display());
+    Ok(())
 }
 
 /// A document, or what another program wrote, as File ▸ Open takes them.
@@ -491,6 +540,7 @@ mod tests {
         assert!(asks("--headless a.kreate --render a.png"));
         assert!(asks("a.kreate --render a.png --size 640x360"));
         assert!(asks("--script a.txt --save b.glb"));
+        assert!(asks("--voice a.wav --save a.csv"));
         assert!(!asks("a.kreate"));
         assert!(!asks("a.kreate --lang ko"));
         assert!(!asks(""));
@@ -505,6 +555,13 @@ mod tests {
             ("--render a.png --samples many", "wants a number"),
             ("--render a.png --frames 9-3", "comes before"),
             ("--render a.png --fast", "unknown"),
+            ("--voice a.wav", "--save with a .csv"),
+            ("--voice a.wav --save a.glb", "--save with a .csv"),
+            ("--voice a.wav --save a.csv --script b.txt", "alone"),
+            (
+                "--voice a.wav --save a.csv --mood-strength much",
+                "a number",
+            ),
         ] {
             let said = read(line).unwrap_err();
             assert!(said.contains(why), "{line}: {said}");

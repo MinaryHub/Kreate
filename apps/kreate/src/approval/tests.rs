@@ -1418,7 +1418,7 @@ fn only_what_changes_something_is_asked_about() {
             Err("only the method is wanted".into())
         }
     }
-    const LOOK: [&str; 21] = [
+    const LOOK: [&str; 22] = [
         "guide",
         "get_scene",
         "list_operators",
@@ -1436,6 +1436,7 @@ fn only_what_changes_something_is_asked_about() {
         "check_rig",
         "search_assets",
         "generate_height_map",
+        "generate_motion",
         "render_image",
         "mhub.info",
         "mhub.artifact_export",

@@ -8,18 +8,20 @@
 
 use std::sync::Arc;
 
-use kreate_math::{DAffine3, DQuat, DTransform, DVec3};
+use kreate_math::{DAffine3, DQuat, DTransform, DVec3, Vec3};
 use kreate_reflect::Uid;
 
+use super::cloth::{self, ClothSim};
 use super::collide::Collider;
 use super::fluid::{world_triangles, LiquidSim};
 use super::gas::{Emission, GasSettings, GasSim};
 use super::particles::{HairSim, ParticleSim};
 use super::rigid::{Body, RigidWorld};
+use super::robots;
 use super::soft::SoftSim;
 use super::{
     BodyKind, CollisionShape, FluidTrack, GasFrame, GasTrack, ParticleKind, ParticleTrack,
-    PhysicsCache, RigidTrack, SoftTrack, Substance,
+    PhysicsCache, RigidTrack, SoftKind, SoftTrack, Substance,
 };
 use crate::document::{Document, ObjectId};
 use crate::modifier::{EvalCtx, ModifierCache};
@@ -63,7 +65,7 @@ struct Kinematic {
 /// Baked frames of vertices, and of particles.
 type Frames<T> = Vec<Arc<[T]>>;
 /// A cloth or soft body being baked.
-type Baking = (ObjectId, Uid, SoftSim, Frames<kreate_math::Vec3>);
+type Baking<S> = (ObjectId, Uid, S, Frames<Vec3>);
 /// A particle system being baked: its object, which system, the sim.
 type Emitting<S> = (ObjectId, Uid, usize, S, Frames<super::Particle>);
 
@@ -109,7 +111,7 @@ fn moved(tris: &[[kreate_math::Vec3; 3]], by: DAffine3) -> Vec<[kreate_math::Vec
 }
 
 /// The object's transform that puts it at `world`, given its parent.
-fn local_for(doc: &Document, id: ObjectId, world: DAffine3) -> DTransform {
+pub(super) fn local_for(doc: &Document, id: ObjectId, world: DAffine3) -> DTransform {
     if doc.object(id).is_none() {
         return DTransform::from_affine(world);
     }
@@ -245,6 +247,7 @@ pub fn bake_only_with(
             let p = &mut o.physics;
             if only != BakeOnly::Rigid {
                 p.rigid = None;
+                p.robot = None;
             }
             if only != BakeOnly::Soft {
                 p.soft = None;
@@ -278,6 +281,7 @@ pub fn bake_with(
     let dt = 1.0 / doc.playback.fps.max(1.0);
     let substeps = settings.substeps.clamp(1, 100);
     let soft_iterations = (settings.iterations / 5).clamp(1, 20);
+    let cloth_steps = (substeps, settings.iterations.div_ceil(4).clamp(1, 25));
 
     let mut scene = doc.clone();
     to_first_frames(&mut scene);
@@ -298,12 +302,18 @@ pub fn bake_with(
         .collect();
 
     // What collides with cloth, soft bodies and particles.
-    let mut colliders: Vec<(ObjectId, Collider)> = Vec::new();
+    let mut colliders: Vec<Collider> = Vec::new();
+    // Whose each is, and the shape it has.
+    let mut solids: Vec<(ObjectId, Arc<kreate_mesh::MeshData>)> = Vec::new();
     // Rigid bodies.
     let mut world = RigidWorld::new(settings.gravity, settings.iterations);
     let mut tracked: Vec<Tracked> = Vec::new();
     let mut kinematic: Vec<Kinematic> = Vec::new();
-    let mut softs: Vec<Baking> = Vec::new();
+    // Robots, whose parts are theirs to move, rigid bodies or not.
+    let theirs = robots::parts(&scene);
+    let mut machines = robots::gather(&scene, &mut eval, &ctx, &mut world);
+    let mut cloths: Vec<Baking<ClothSim>> = Vec::new();
+    let mut softs: Vec<Baking<SoftSim>> = Vec::new();
     let mut emitters: Vec<Emitting<ParticleSim>> = Vec::new();
     let mut hairs: Vec<Emitting<HairSim>> = Vec::new();
 
@@ -315,12 +325,16 @@ pub fn bake_with(
         let w = scene.world_transform(id);
         let p = o.physics.clone();
         if let Some(c) = p.collision {
-            colliders.push((
-                id,
-                Collider::new(&mesh, w, c.thickness, c.friction, c.bounciness),
+            colliders.push(Collider::new(
+                &mesh,
+                w,
+                c.thickness,
+                c.friction,
+                c.bounciness,
             ));
+            solids.push((id, mesh.clone()));
         }
-        if let Some(r) = p.rigid {
+        if let Some(r) = p.rigid.filter(|_| !theirs.contains(&id)) {
             let (_, turn, _) = w.to_scale_rotation_translation();
             let points: Vec<DVec3> = mesh
                 .positions()
@@ -387,9 +401,19 @@ pub fn bake_with(
             }
         }
         if let Some(s) = &p.soft {
-            let sim = SoftSim::new(&mesh, w, s);
-            let first: Arc<[kreate_math::Vec3]> = sim.local(w).into();
-            softs.push((id, o.uid, sim, vec![first]));
+            let first: Arc<[Vec3]> = mesh.positions().into();
+            match s.kind {
+                SoftKind::Cloth => {
+                    let mut sim = ClothSim::new(&mesh, w, s);
+                    if let Some(engine) = cloth::away::engine() {
+                        sim.hand_to(engine);
+                    }
+                    cloths.push((id, o.uid, sim, vec![first]));
+                }
+                SoftKind::Soft => {
+                    softs.push((id, o.uid, SoftSim::new(&mesh, w, s), vec![first]));
+                }
+            }
         }
         for (i, s) in p.particles.iter().enumerate() {
             match s.kind {
@@ -412,16 +436,12 @@ pub fn bake_with(
 
     // Liquids: each domain with every flow in the scene, and every collision
     // object but itself for its obstacles.
-    let mut obstacles: Vec<(ObjectId, Arc<kreate_mesh::MeshData>)> = Vec::new();
     let mut flows: Vec<(super::FluidFlow, Vec<[kreate_math::Vec3; 3]>)> = Vec::new();
     for &id in &ids {
         let Some(o) = scene.object(id) else { continue };
         let Some(mesh) = eval.evaluated_base(&scene, id, &ctx) else {
             continue;
         };
-        if o.physics.collision.is_some() {
-            obstacles.push((id, mesh.clone()));
-        }
         if let Some(super::Fluid::Flow(flow)) = o.physics.fluid {
             flows.push((flow, world_triangles(&mesh, scene.world_transform(id))));
         }
@@ -445,7 +465,7 @@ pub fn bake_with(
         if bounds.is_empty() {
             continue;
         }
-        let walls: Vec<Vec<[kreate_math::Vec3; 3]>> = obstacles
+        let walls: Vec<Vec<[kreate_math::Vec3; 3]>> = solids
             .iter()
             .filter(|(o, _)| *o != id)
             .map(|(o, m)| world_triangles(m, scene.world_transform(*o)))
@@ -563,7 +583,13 @@ pub fn bake_with(
         if !progress((frame - start - 1) as usize, total) {
             return None;
         }
+        for m in &machines {
+            m.before_keys(&mut scene);
+        }
         scene.animate(frame as f64);
+        for m in &mut machines {
+            m.after_keys(&scene, &mut world, dt);
+        }
         // A simulated body's keys are not where it is: what hangs from it
         // hangs from where the simulation left it.
         for t in &tracked {
@@ -593,7 +619,7 @@ pub fn bake_with(
                 c.place(w);
             }
         }
-        if !tracked.is_empty() {
+        if !tracked.is_empty() || !machines.is_empty() {
             world.advance(dt, substeps);
             for i in &order {
                 let t = &mut tracked[*i];
@@ -608,24 +634,69 @@ pub fn bake_with(
                     o.transform = local;
                 }
             }
+            for m in &mut machines {
+                m.write(&mut scene, &mut world);
+            }
         }
-        // Colliders where they are this frame: a collider that is also a
-        // simulated rigid body where the simulation has it, so cloth lands
-        // on a box that is still falling.
-        for (id, c) in colliders.iter_mut() {
+        // Colliders where they are this frame, in the shape they have in it:
+        // a body that walks, a cloth that has fallen. One that is also a
+        // simulated rigid body is where the simulation has it, so cloth
+        // lands on a box that is still falling.
+        for (c, (id, mesh)) in colliders.iter_mut().zip(&mut solids) {
+            let baked = cloths
+                .iter()
+                .map(|(id, _, _, frames)| (id, frames))
+                .chain(softs.iter().map(|(id, _, _, frames)| (id, frames)))
+                .find(|(of, _)| *of == id)
+                .and_then(|(_, frames)| frames.last());
+            if let Some(shape) = baked {
+                c.bend(shape);
+            } else if let Some(now) = eval.evaluated_base(&scene, *id, &ctx) {
+                if !Arc::ptr_eq(&now, mesh) {
+                    if now.num_faces() == mesh.num_faces() && c.bend(now.positions()) {
+                        *mesh = now;
+                    } else {
+                        // Another mesh altogether: it is just there.
+                        let (gap, grip) = (f64::from(c.thickness), f64::from(c.friction));
+                        let w = scene.world_transform(*id);
+                        *c = Collider::new(&now, w, gap, grip, f64::from(c.bounciness));
+                        *mesh = now;
+                    }
+                }
+            }
             let w = tracked
                 .iter()
                 .find(|t| t.object == *id)
                 .map_or_else(|| scene.world_transform(*id), |t| t.now);
-            c.place(w);
+            if cloths.is_empty() {
+                c.place(w);
+            } else {
+                c.head_for(w);
+            }
         }
-        let near: Vec<&Collider> = colliders.iter().map(|(_, c)| c).collect();
+        // A cloth that is also a collider does not collide with itself.
+        let own = |id: ObjectId| solids.iter().position(|(of, _)| *of == id);
+        if !cloths.is_empty() {
+            for (id, _, sim, _) in cloths.iter_mut() {
+                if let Some(mesh) = eval.evaluated_base(&scene, *id, &ctx) {
+                    sim.begin(&mesh, scene.world_transform(*id));
+                }
+            }
+            let mut all: Vec<(&mut ClothSim, Option<usize>)> = cloths
+                .iter_mut()
+                .map(|(id, _, sim, _)| (sim, own(*id)))
+                .collect();
+            cloth::frame(&mut all, &mut colliders, dt, cloth_steps, settings.gravity);
+            for (id, _, sim, frames) in cloths.iter_mut() {
+                frames.push(sim.local(scene.world_transform(*id)).into());
+            }
+        }
+        let near: Vec<&Collider> = colliders.iter().collect();
         for (id, _, sim, frames) in softs.iter_mut() {
-            // Each collider but itself: a cloth that is also a collider does
-            // not collide with its own rest shape.
-            let others: Vec<&Collider> = colliders
-                .iter()
-                .filter(|(c, _)| c != id)
+            let own = own(*id);
+            let others = colliders.iter().enumerate();
+            let others: Vec<&Collider> = others
+                .filter(|(k, _)| Some(*k) != own)
                 .map(|(_, c)| c)
                 .collect();
             let w = scene.world_transform(*id);
@@ -651,7 +722,7 @@ pub fn bake_with(
         }
         for liquid in liquids.iter_mut() {
             // Obstacles where they are this frame: a paddle sweeps.
-            let walls: Vec<Vec<[kreate_math::Vec3; 3]>> = obstacles
+            let walls: Vec<Vec<[kreate_math::Vec3; 3]>> = solids
                 .iter()
                 .filter(|(o, _)| *o != liquid.object)
                 .map(|(o, m)| {
@@ -672,7 +743,7 @@ pub fn bake_with(
                 .push(surface_of(&liquid.sim, w.inverse() * liquid.into.inverse()));
         }
         for gas in gases.iter_mut() {
-            let walls: Vec<Vec<[kreate_math::Vec3; 3]>> = obstacles
+            let walls: Vec<Vec<[kreate_math::Vec3; 3]>> = solids
                 .iter()
                 .filter(|(o, _)| *o != gas.object)
                 .map(|(o, m)| {
@@ -697,8 +768,8 @@ pub fn bake_with(
 
     let summary = BakeSummary {
         frames: (end - start + 1) as usize,
-        rigid: tracked.len(),
-        soft: softs.len(),
+        rigid: tracked.len() + machines.len(),
+        soft: cloths.len() + softs.len(),
         particles: emitters.len() + hairs.len(),
         fluid: liquids.len() + gases.len(),
     };
@@ -710,13 +781,13 @@ pub fn bake_with(
                 object: t.uid,
                 frames: t.frames,
             })
+            .chain(machines.into_iter().flat_map(|m| m.tracks()))
             .collect(),
-        soft: softs
+        soft: cloths
             .into_iter()
-            .map(|(_, uid, _, frames)| SoftTrack {
-                object: uid,
-                frames,
-            })
+            .map(|(_, uid, _, frames)| (uid, frames))
+            .chain(softs.into_iter().map(|(_, uid, _, frames)| (uid, frames)))
+            .map(|(object, frames)| SoftTrack { object, frames })
             .collect(),
         particles: emitters
             .into_iter()
@@ -1018,13 +1089,13 @@ mod tests {
             &mut doc,
             "Holder",
             kreate_mesh::primitives::cube(0.1),
-            DVec3::new(5.0, 0.0, 0.0),
+            DVec3::new(4.0, 0.0, 0.0),
         );
         let cube = add(
             &mut doc,
             "Cube",
             kreate_mesh::primitives::cube(1.0),
-            DVec3::new(5.0, 0.0, 2.0),
+            DVec3::new(4.0, 0.0, 2.0),
         );
         doc.set_parent(cube, Some(holder)).unwrap();
         doc.object_mut(cube).unwrap().physics.rigid = Some(RigidBody {
@@ -1036,7 +1107,7 @@ mod tests {
         doc.animate(48.0);
         let at = doc.world_transform(cube).translation;
         assert!(
-            (at.z - 0.5).abs() < 0.05 && (at.x - 5.0).abs() < 0.05,
+            (at.z - 0.5).abs() < 0.05 && (at.x - 4.0).abs() < 0.05,
             "{at:?}"
         );
     }
@@ -1194,6 +1265,112 @@ mod tests {
         // The same frame again is the same mesh: nothing is redone.
         let again = eval.evaluated(&doc, cloth, &EvalCtx::still()).unwrap();
         assert!(Arc::ptr_eq(&mesh, &again));
+    }
+
+    /// Puts a shape key on an object that moves all its vertices up by `by`,
+    /// turned up from the first frame to the last.
+    fn rises(doc: &mut Document, id: ObjectId, by: f32, frames: f64) {
+        let mesh = doc.object(id).unwrap().mesh().unwrap();
+        let mesh = doc.mesh_mut(mesh).unwrap();
+        let up = vec![Vec3::Z * by; mesh.num_verts() as usize];
+        mesh.attributes_mut().insert(
+            &crate::shape::layer("Up"),
+            kreate_mesh::attribute::Domain::Point,
+            kreate_mesh::attribute::AttrData::F32x3(Arc::new(up)),
+        );
+        let mut action = crate::animation::Action::new("Rise");
+        let curve = action.curve_mut(&crate::animation::shape_path("Up"), 0);
+        for (frame, value) in [(1.0, 0.0), (frames, 1.0)] {
+            curve.insert(frame, value, crate::animation::Interpolation::Linear);
+        }
+        let action = doc.add_action(action);
+        let o = doc.object_mut(id).unwrap();
+        o.shape_keys.push(crate::shape::ShapeKey {
+            name: "Up".into(),
+            value: 0.0,
+        });
+        o.action = Some(action);
+    }
+
+    /// A body in a pose is what its bones make of it, not what it was on the
+    /// first frame: what it wears has to follow.
+    #[test]
+    fn cloth_is_lifted_by_a_body_that_changes_its_shape() {
+        use kreate_mesh::primitives::{cube, grid};
+        let mut doc = Document::new();
+        short(&mut doc, 36);
+        let body = add(&mut doc, "Body", cube(1.0), DVec3::ZERO);
+        rises(&mut doc, body, 1.0, 36.0);
+        doc.object_mut(body).unwrap().physics.collision = Some(Collision::default());
+        let cloth = add(
+            &mut doc,
+            "Cloth",
+            grid(2.0, 12, 12),
+            DVec3::new(0.0, 0.0, 0.6),
+        );
+        doc.object_mut(cloth).unwrap().physics.soft = Some(SoftBody::new(SoftKind::Cloth));
+        let (cache, _) = bake(&doc);
+        let last = cache.soft[0].frames.last().unwrap();
+        let middle = last.iter().filter(|p| p.x.abs().max(p.y.abs()) < 0.2);
+        let middle = middle.map(|p| p.z + 0.6).fold(f32::MAX, f32::min);
+        assert!((middle - 1.52).abs() < 0.05, "on the lid at 1.5: {middle}");
+    }
+
+    /// The waist of a skirt is pinned to the body the skirt is on.
+    #[test]
+    fn a_pinned_edge_follows_the_shape_of_its_own_mesh() {
+        let mut doc = Document::new();
+        short(&mut doc, 24);
+        let mut mesh = kreate_mesh::primitives::grid(1.0, 8, 8);
+        let held = mesh.positions().iter();
+        let held: Vec<f32> = held.map(|p| f32::from(u8::from(p.y > 0.49))).collect();
+        mesh.attributes_mut().insert(
+            &crate::skin::weight_layer("Pin"),
+            kreate_mesh::attribute::Domain::Point,
+            kreate_mesh::attribute::AttrData::F32(Arc::new(held.clone())),
+        );
+        let cloth = add(&mut doc, "Cloth", mesh, DVec3::ZERO);
+        rises(&mut doc, cloth, 0.5, 24.0);
+        doc.object_mut(cloth).unwrap().physics.soft = Some(SoftBody {
+            pin_group: Some("Pin".into()),
+            ..SoftBody::new(SoftKind::Cloth)
+        });
+        let (cache, _) = bake(&doc);
+        let last = cache.soft[0].frames.last().unwrap();
+        for (p, held) in last.iter().zip(&held) {
+            assert!(*held < 0.5 || (p.z - 0.5).abs() < 1e-5, "{p}");
+        }
+        let low = last.iter().map(|p| p.z).fold(f32::MAX, f32::min);
+        assert!(low < 0.3, "and the rest hangs from it: {low}");
+    }
+
+    /// One cloth on another, which has itself fallen onto a box.
+    #[test]
+    fn a_cloth_lies_on_a_cloth_that_has_moved() {
+        use kreate_mesh::primitives::{cube, grid};
+        let mut doc = Document::new();
+        short(&mut doc, 60);
+        let lid = add(&mut doc, "Lid", cube(1.0), DVec3::ZERO);
+        doc.object_mut(lid).unwrap().physics.collision = Some(Collision::default());
+        let mut lay = |name: &str, size: f32, z: f64| {
+            let at = DVec3::new(0.0, 0.0, z);
+            let id = add(&mut doc, name, grid(size, 12, 12), at);
+            let o = doc.object_mut(id).unwrap();
+            o.physics.soft = Some(SoftBody::new(SoftKind::Cloth));
+            o.physics.collision = Some(Collision::default());
+        };
+        lay("Under", 0.9, 0.8);
+        lay("Over", 0.6, 1.0);
+        let (cache, _) = bake(&doc);
+        let middle = |track: usize, from: f32| {
+            let last = cache.soft[track].frames.last().unwrap();
+            let inner = last.iter().filter(|p| p.x.abs().max(p.y.abs()) < 0.2);
+            let (sum, n) = inner.fold((0.0, 0.0), |(s, n), p| (s + p.z + from, n + 1.0));
+            sum / n
+        };
+        let (under, over) = (middle(0, 0.8), middle(1, 1.0));
+        assert!((under - 0.52).abs() < 0.015, "on the lid: {under}");
+        assert!((over - under - 0.02).abs() < 0.015, "on the cloth: {over}");
     }
 
     #[test]

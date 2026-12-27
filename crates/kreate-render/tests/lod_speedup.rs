@@ -129,6 +129,9 @@ fn permissive() -> Budget {
         point_none_px2: -1.0,
         wire_full_px2: 0.0,
         wire_none_px2: -1.0,
+        line_full_px2: 0.0,
+        line_none_px2: -1.0,
+        edge_full_widths: 0.0,
     }
 }
 

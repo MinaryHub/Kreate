@@ -1,21 +1,20 @@
-//! Cloth and soft bodies: a mesh's vertices as particles held by its edges.
+//! Soft bodies: a mesh's vertices as particles held by its edges. Cloth is
+//! worked out by [`super::cloth`].
 //!
 //! # The method
 //!
 //! Position-based dynamics in small steps (Macklin et al., *Small Steps in
 //! Physics Simulation*): each step moves every vertex by its velocity, then
 //! pulls the positions back toward what the constraints want, then takes the
-//! velocity from how far each vertex actually went. Stable at any stiffness,
-//! which is what lets a slider go from silk to plywood without the bake
-//! exploding.
+//! velocity from how far each vertex actually went. Stable at any stiffness.
 //!
 //! The constraints:
 //! - **edges** keep their rest length — stretch;
 //! - across each pair of triangles sharing an edge, the two far corners keep
 //!   their distance — bending;
-//! - a soft body's vertices are drawn toward its rest shape, turned and moved
-//!   to fit where it is (shape matching, Müller et al. 2005) — springing back;
-//! - a closed soft body keeps its volume, times one plus the pressure.
+//! - the vertices are drawn toward the rest shape, turned and moved to fit
+//!   where it is (shape matching, Müller et al. 2005) — springing back;
+//! - a closed body keeps its volume, times one plus the pressure.
 //!
 //! Pinned vertices are not simulated: they are where the object, as animated,
 //! puts them.
@@ -26,9 +25,9 @@ use kreate_mesh::attribute::{AttrData, Domain};
 use kreate_mesh::MeshData;
 
 use super::collide::Collider;
-use super::{SoftBody, SoftKind};
+use super::SoftBody;
 
-/// One cloth or soft body being simulated.
+/// One soft body being simulated.
 #[derive(Clone, Debug)]
 pub struct SoftSim {
     /// Positions in the world.
@@ -111,7 +110,6 @@ impl SoftSim {
                 }
             }
         }
-        let soft = settings.kind == SoftKind::Soft;
         // Of what is free to move, as `match_shape` measures it each step: a
         // centre that counted the pinned too was off from that one while the
         // body was still at rest, and it stretched away from its pins.
@@ -139,16 +137,8 @@ impl SoftSim {
             stretch: settings.stiffness.clamp(0.0, 1.0),
             bend: settings.bending.clamp(0.0, 1.0),
             damping: settings.damping.clamp(0.0, 1.0),
-            shape: if soft {
-                settings.shape_stiffness.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
-            pressure: if soft {
-                settings.pressure.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            },
+            shape: settings.shape_stiffness.clamp(0.0, 1.0),
+            pressure: settings.pressure.clamp(-1.0, 1.0),
             keep_apart: None,
         };
         if settings.self_collision && settings.self_distance > 0.0 {
@@ -164,7 +154,7 @@ impl SoftSim {
                 .collect();
             sim.keep_apart = Some((settings.self_distance, joined));
         }
-        if soft && closed {
+        if closed {
             sim.volume = Some(sim.current_volume());
         }
         sim
@@ -407,48 +397,13 @@ fn rotation_of(a: DMat3, guess: DQuat) -> DQuat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::physics::SoftKind;
 
     const G: DVec3 = DVec3::new(0.0, 0.0, -9.81);
-
-    fn cloth(divs: u32) -> MeshData {
-        kreate_mesh::primitives::grid(2.0, divs, divs)
-    }
 
     fn run(sim: &mut SoftSim, frames: usize, world: DAffine3, colliders: &[&Collider]) {
         for _ in 0..frames {
             sim.advance(1.0 / 24.0, 10, 2, G, world, colliders);
-        }
-    }
-
-    #[test]
-    fn cloth_pinned_along_one_edge_hangs_from_it() {
-        let mut mesh = cloth(10);
-        // Pin the row along y = +1.
-        let w: Vec<f32> = mesh
-            .positions()
-            .iter()
-            .map(|p| if p.y > 0.99 { 1.0 } else { 0.0 })
-            .collect();
-        mesh.attributes_mut().insert(
-            &crate::skin::weight_layer("Pin"),
-            Domain::Point,
-            AttrData::F32(std::sync::Arc::new(w)),
-        );
-        // Damped hard, so it has stopped swinging when it is looked at.
-        let settings = SoftBody {
-            pin_group: Some("Pin".into()),
-            damping: 0.9,
-            ..SoftBody::new(SoftKind::Cloth)
-        };
-        let mut sim = SoftSim::new(&mesh, DAffine3::IDENTITY, &settings);
-        run(&mut sim, 144, DAffine3::IDENTITY, &[]);
-        let lowest = sim.x.iter().map(|p| p.z).fold(f64::MAX, f64::min);
-        assert!(lowest < -1.5, "it hangs: {lowest}");
-        assert!(lowest > -2.3, "and does not stretch far: {lowest}");
-        for (p, r) in sim.x.iter().zip(&sim.rest) {
-            if r.y > 0.99 {
-                assert!(p.distance(*r) < 1e-9, "a pinned vertex stays");
-            }
         }
     }
 
@@ -482,26 +437,6 @@ mod tests {
     }
 
     #[test]
-    fn cloth_falls_onto_a_box_and_drapes_over_it() {
-        let mesh = cloth(16);
-        let lift = DAffine3::from_translation(DVec3::new(0.0, 0.0, 1.5));
-        let mut sim = SoftSim::new(&mesh, lift, &SoftBody::new(SoftKind::Cloth));
-        let cube = kreate_mesh::primitives::cube(1.0);
-        let box_ = Collider::new(&cube, DAffine3::IDENTITY, 0.02, 0.5, 0.0);
-        run(&mut sim, 48, lift, &[&box_]);
-        // The middle rests on the lid, the corners hang past the sides.
-        let middle = sim
-            .x
-            .iter()
-            .filter(|p| p.x.abs() < 0.2 && p.y.abs() < 0.2)
-            .map(|p| p.z)
-            .fold(f64::MAX, f64::min);
-        assert!(middle > 0.45, "held up by the lid: {middle}");
-        let lowest = sim.x.iter().map(|p| p.z).fold(f64::MAX, f64::min);
-        assert!(lowest < 0.0, "the edges fall past it: {lowest}");
-    }
-
-    #[test]
     fn a_soft_cube_lands_and_keeps_its_shape() {
         let cube = kreate_mesh::primitives::cube(1.0);
         let lift = DAffine3::from_translation(DVec3::new(0.0, 0.0, 2.0));
@@ -521,46 +456,6 @@ mod tests {
         });
         assert!(lo > -0.05, "on the floor: {lo}");
         assert!(hi - lo > 0.7, "still a cube, not a puddle: {}", hi - lo);
-    }
-
-    #[test]
-    fn cloth_folded_onto_itself_keeps_its_layers_apart() {
-        // A long strip dropped across a thin bar: both halves hang, and
-        // where they meet below it they stay apart.
-        let mesh = kreate_mesh::primitives::grid(2.0, 20, 4);
-        let lift = DAffine3::from_translation(DVec3::new(0.0, 0.0, 0.3));
-        let bar = Collider::new(
-            &kreate_mesh::primitives::cube(0.1),
-            DAffine3::IDENTITY,
-            0.01,
-            0.8,
-            0.0,
-        );
-        let floor = Collider::new(
-            &kreate_mesh::primitives::plane(6.0),
-            DAffine3::from_translation(DVec3::new(0.0, 0.0, -0.4)),
-            0.01,
-            0.8,
-            0.0,
-        );
-        let settings = SoftBody {
-            self_collision: true,
-            self_distance: 0.03,
-            ..SoftBody::new(SoftKind::Cloth)
-        };
-        let mut sim = SoftSim::new(&mesh, lift, &settings);
-        run(&mut sim, 60, lift, &[&bar, &floor]);
-        // No two vertices that no edge joins are nearer than most of the gap.
-        let mut nearest = f64::MAX;
-        let (_, joined) = sim.keep_apart.as_ref().unwrap();
-        for i in 0..sim.x.len() {
-            for j in i + 1..sim.x.len() {
-                if !joined.contains(&(i as u32, j as u32)) {
-                    nearest = nearest.min(sim.x[i].distance(sim.x[j]));
-                }
-            }
-        }
-        assert!(nearest > 0.015, "layers kept apart: {nearest}");
     }
 
     #[test]

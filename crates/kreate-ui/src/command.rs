@@ -167,6 +167,21 @@ pub enum Command {
     /// Ask for an image file and stamp it through the sculpt brush. A command
     /// for the reason `PickMaterialImage` is: the brush only names the image.
     PickBrushImage,
+    /// Ask for one of the files the Make Motion window makes a movement out
+    /// of, by the window's own number for it.
+    PickMotionFile {
+        slot: u32,
+    },
+    /// Make the movement the window describes, and put it on the active
+    /// object. A command because the making takes seconds to minutes, on a
+    /// thread; what puts it on is an operator.
+    MakeMotion,
+    /// Give up the movement, or the fetching, under way.
+    StopMotion,
+    /// Fetch what makes a voice into a face, its licence accepted.
+    InstallVoice,
+    /// Delete what was fetched for it.
+    RemoveVoice,
     /// Give the active object a material, so that there is one to edit.
     ///
     /// A command rather than a menu entry wired straight to the operator

@@ -27,6 +27,7 @@ pub mod marker;
 pub mod mech;
 pub mod mesh;
 pub mod modifier;
+pub mod motion;
 pub mod node;
 pub mod object;
 pub mod origin;
@@ -131,6 +132,7 @@ pub fn register_builtin(registry: &mut crate::operator::OperatorRegistry) {
     mech::register(registry);
     mesh::register(registry);
     modifier::register(registry);
+    motion::register(registry);
     node::register(registry);
     object::register(registry);
     origin::register(registry);

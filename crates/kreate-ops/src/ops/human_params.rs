@@ -167,7 +167,10 @@ pub const GROUPS: [(&str, &[&str]); 9] = [
 ];
 
 /// The body as a whole.
-pub const BODY: [&str; 9] = [
+pub const BODY: [&str; 12] = [
+    "model",
+    "individual",
+    "difference",
     "gender",
     "age",
     "height",
@@ -196,10 +199,24 @@ pub const OPTIONS: [&str; 2] = ["skeleton", "expressions"];
 
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct AddHumanParams {
+    /// What it is shaped from. `drawn`: made by hand, of any age from a baby
+    /// up. `scanned`: measured from people, all of them grown, with a finer
+    /// face and hands, and the only one with `individual`s.
+    #[param(variants("drawn", "scanned"))]
+    pub model: u32,
+    /// Which person, of a scanned one: each number is somebody else, with a
+    /// face and a build of their own. Zero is the middle of them all.
+    #[param(max = 9999)]
+    pub individual: u32,
+    /// How far an individual is from the middle: nothing of their own at 0, as
+    /// people differ at 1, a caricature at 2.
+    #[param(min = 0.0, max = 2.0)]
+    pub difference: f64,
     /// A woman's build at 0, a man's at 1, and everything between.
     #[param(min = 0.0, max = 1.0)]
     pub gender: f64,
-    /// Years: a baby at 1, a child, grown at 25, old at 90.
+    /// Years: a baby at 1, a child, grown at 25, old at 90. A scanned one is 18
+    /// or older.
     #[param(min = 1.0, max = 90.0, step = 1.0)]
     pub age: f64,
     /// From the ground to the crown. Zero is as tall as people of that age
@@ -605,6 +622,9 @@ pub struct AddHumanParams {
 impl Default for AddHumanParams {
     fn default() -> Self {
         Self {
+            model: 0,
+            individual: 0,
+            difference: 1.0,
             gender: 0.5,
             age: 25.0,
             height: 0.0,

@@ -228,6 +228,10 @@ struct EdgeObject {
     flags_params: [f32; 4],
     /// x: only the selected edges (see [`EdgeShow::Selected`]).
     show: [f32; 4],
+    /// x: the density fade of the draw as a whole. y: that of its lines over
+    /// smooth surfaces, on top. z: how long one of them is on screen, in widths
+    /// of its line, when it is all there; 0 for however long.
+    fade: [f32; 4],
 }
 
 /// Which of a draw's edges the wireframe pass draws.
@@ -3739,6 +3743,10 @@ impl Viewport {
                 self.render_size.1,
             );
             draw.detail = Detail::of(size, draw.mesh.counts, &self.lod_budget, draw.protected());
+            if self.wire_fades(draw) {
+                draw.detail.line_alpha =
+                    Detail::line_alpha_of(size, draw.mesh.counts, &self.lod_budget);
+            }
         }
         let draws: &[Draw] = draws;
 
@@ -4266,10 +4274,7 @@ impl Viewport {
                         },
                         selected_color: selected_color(),
                         flags_params: [
-                            // The wireframe's base alpha, scaled by the density
-                            // fade. Folded in here rather than in the shader so the
-                            // shader keeps one alpha and not two to multiply.
-                            0.55 * wire_alpha(self.mode(), draw.wire_only, draw.detail),
+                            0.55,
                             1.0,
                             edge_selection_tint(show, draw.selected),
                             f32::from(u8::from(draw.preview)),
@@ -4280,6 +4285,7 @@ impl Viewport {
                             0.0,
                             0.0,
                         ],
+                        fade: self.edge_fade(draw, show),
                     },
                 );
             }
@@ -6131,6 +6137,28 @@ impl Viewport {
         }
     }
 
+    /// How `draw`'s edges thin out where they are too dense to be read as
+    /// lines (see [`EdgeObject::fade`]).
+    fn edge_fade(&self, draw: &Draw, show: EdgeShow) -> [f32; 4] {
+        let whole = match show {
+            EdgeShow::All => wire_alpha(self.mode(), draw.wire_only, draw.detail),
+            _ => 1.0,
+        };
+        if self.mode() != ShadingMode::Wireframe && self.wire_fades(draw) {
+            let long = self.lod_budget.edge_full_widths;
+            [whole, draw.detail.line_alpha, long, 0.0]
+        } else {
+            [whole, 1.0, 0.0, 0.0]
+        }
+    }
+
+    /// Whether the lines over `draw` may thin out: where a surface is under
+    /// them to be seen, and nobody is editing them; and on what is selected,
+    /// only while the outline says that it is.
+    fn wire_fades(&self, draw: &Draw) -> bool {
+        !draw.wire_only && !draw.editing && (!draw.selected || self.show_outline)
+    }
+
     /// Draws every overlay: selected faces, the wireframe, vertex points, grid.
     ///
     /// Split out of [`Self::render`] so the two-pass scheme can draw them once,
@@ -6206,7 +6234,7 @@ impl Viewport {
                 // A fully faded wireframe is skipped rather than drawn
                 // transparent: at that density the draw is millions of
                 // instances, and the point of the fade is not to pay for them.
-                // A selection does not fade.
+                // Edges selected by themselves do not fade.
                 let faded = show == EdgeShow::All
                     && wire_alpha(self.mode(), draw.wire_only, draw.detail) <= 0.0;
                 show != EdgeShow::None
@@ -8169,6 +8197,7 @@ mod tests {
         let far = crate::lod::Detail {
             draw: true,
             wire_alpha: 0.0,
+            line_alpha: 0.0,
             point_alpha: 0.0,
         };
         assert_eq!(wire_alpha(ShadingMode::Studio, false, far), 0.0);

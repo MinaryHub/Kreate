@@ -56,6 +56,11 @@ ahash.workspace = true
 rayon.workspace = true
 ureq.workspace = true
 kreate-occt.workspace = true
+# A voice made into a face. What does it is fetched by those who want it: see
+# `movement`, and the crate.
+kreate-voice.workspace = true
+# Whether what was fetched is what it should be. In the tree already, with TLS.
+ring = "0.17"
 
 # A file dialog and the clipboard: neither crate builds for Android, where
 # `kreate::android` stands in for them.

@@ -37,6 +37,10 @@ struct EdgeObject {
     // mesh is being edited. y: draw only the shape's edges, and the selected
     // ones — the material preview, drawn as a CAD program draws a part.
     show: vec4<f32>,
+    // How dense lines thin out. x: the draw as a whole. y: its lines over
+    // smooth surfaces, on top. z: how long one of them is on screen, in widths
+    // of the line, when it is all there; 0 for however long.
+    fade: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: EdgeGlobals;
@@ -119,6 +123,7 @@ struct VsOut {
     // coverage along an edge whose two ends are at very different depths.
     @location(0) @interpolate(linear) across_px: f32,
     @location(1) @interpolate(flat) flags: u32,
+    @location(2) @interpolate(flat) fade: f32,
 };
 
 @vertex
@@ -127,6 +132,7 @@ fn vs_main(
     @builtin(instance_index) ei: u32,
 ) -> VsOut {
     var out: VsOut;
+    out.fade = object.fade.x;
     out.flags = edge_flags[ei];
     // Hidden in edit mode: every corner at one point, so nothing rasterises.
     if ((out.flags & FLAG_HIDDEN) != 0u) {
@@ -186,6 +192,17 @@ fn vs_main(
 
     var along = b_screen - a_screen;
     let length_px = length(along);
+    // Lines closer together than they are wide are no lines but a fill over
+    // the surface. How far apart they are is not known here; how long this one
+    // is says it, for a dense mesh's edges are short every way. As much
+    // fainter as they are closer, they tint it the same however close they
+    // are. What a colour of its own marks is few, and stays; and so do the
+    // edges of the shape itself, which a part is told by.
+    let lasting = FLAG_SELECTED | FLAG_NON_MANIFOLD | FLAG_SEAM | FLAG_SHARP | FLAG_FEATURE;
+    if ((out.flags & lasting) == 0u) {
+        out.fade *= object.fade.y
+            * clamp(length_px / max(g.params.z * object.fade.z, 1e-3), 0.0, 1.0);
+    }
     // An edge shorter than a pixel has no direction to expand along; picking one
     // keeps it visible as a dot rather than collapsing it.
     along = select(vec2<f32>(1.0, 0.0), along / length_px, length_px > 1e-5);
@@ -256,5 +273,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let color = edge_color(in.flags);
-    return vec4<f32>(color.rgb, color.a * coverage);
+    return vec4<f32>(color.rgb, color.a * coverage * in.fade);
 }

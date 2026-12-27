@@ -1890,6 +1890,47 @@ fn shot_physics_tab() {
     shot.dump("tab-physics");
 }
 
+/// A joint of a simulated robot: its slider and its settings in the Inspect
+/// tab, and what moves the whole in the Physics tab, which an empty has none of
+/// otherwise.
+#[test]
+fn shot_robot_physics() {
+    use kreate::shell::PropertiesTab;
+    use kreate_scene::robot::{Joint, JointKind, RobotPart};
+    let mut doc = doc_with_cube();
+    let cube = doc.objects().map(|(id, _)| id).next().unwrap();
+    let mut o = Object::new("Knee", ObjectData::Empty);
+    o.robot = Some(RobotPart::Joint(Joint {
+        kind: JointKind::Revolute,
+        lower: -1.0,
+        upper: 1.0,
+        effort: 20.0,
+        ..Joint::default()
+    }));
+    let knee = doc.add_object(o);
+    doc.set_parent(knee, Some(cube)).unwrap();
+    doc.object_mut(cube).unwrap().physics.robot = Some(Default::default());
+    doc.selection.clear();
+    doc.selection.add(knee);
+    doc.selection.active = Some(knee);
+    assert!(kreate::shell::available_tabs(&doc).contains(&PropertiesTab::Physics));
+    for (tab, label) in [
+        (PropertiesTab::Inspect, "robot-joint"),
+        (PropertiesTab::Physics, "robot-physics"),
+    ] {
+        let Some(shot) = composite_with(&doc, "en", false, |state| {
+            let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
+            for area in areas {
+                state.set_properties_tab(area, tab);
+            }
+        }) else {
+            eprintln!("no GPU; skipping");
+            return;
+        };
+        shot.dump(label);
+    }
+}
+
 /// A cube with a point light in frame beside it, shown or hidden.
 fn doc_with_lamp(visible: bool) -> (Document, glam::DVec3) {
     let mut doc = doc_with_cube();
@@ -3575,5 +3616,68 @@ fn shot_revolve_an_open_profile() {
             dir.join("composite-scene-ko-KR.png"),
             dir.join("composite-revolve-2-solid.png"),
         );
+    }
+}
+
+/// Object ▸ Animation ▸ Make Motion beside a person: words, a voice before
+/// and after what it needs is fetched, and one being heard. Writes
+/// `target/composite-motion-{1-words,2-install,3-voice,4-listening}.png`.
+#[test]
+#[ignore]
+fn shot_make_motion() {
+    use kreate::make_motion::{MakeMotion, Said, Slot};
+    use kreate_ops::{History, OperatorRegistry, PropertyMap, PropertyValue as V};
+    let mut r = OperatorRegistry::new();
+    kreate_ops::register_builtin(&mut r);
+    let mut doc = Document::new();
+    let ctx = kreate_ops::operator::Context::default();
+    let mut p = PropertyMap::new();
+    p.set("skeleton", V::Bool(true));
+    History::new()
+        .dispatch(&r, &mut doc, &ctx, "object.add_human", &p)
+        .expect("a person");
+    let words = MakeMotion {
+        open: true,
+        words: "A person walks forward. They stop and wave with the right hand.".into(),
+        ..MakeMotion::default()
+    };
+    let voice = MakeMotion {
+        open: true,
+        face: true,
+        ..MakeMotion::default()
+    };
+    let mut heard = voice.clone();
+    heard.files[Slot::Voice as usize] = Some("C:/Recordings/welcome-to-the-museum.wav".into());
+    heard.wish.mood = "joy".into();
+    let states = [
+        ("1-words", words, "en-US"),
+        (
+            "2-install",
+            MakeMotion {
+                to_fetch: 853,
+                ..voice
+            },
+            "en-US",
+        ),
+        ("3-voice", heard.clone(), "ko-KR"),
+        (
+            "4-listening",
+            MakeMotion {
+                said: Said::Going("Listening: 42%".into()),
+                ..heard
+            },
+            "en-US",
+        ),
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    for (name, window, locale) in states {
+        let mode = kreate_ops::operator::Mode::Object;
+        let shot = composite_in_mode(&doc, locale, mode, |state| state.make_motion = window);
+        if shot.is_some() {
+            let _ = std::fs::copy(
+                dir.join(format!("composite-scene-{locale}.png")),
+                dir.join(format!("composite-motion-{name}.png")),
+            );
+        }
     }
 }

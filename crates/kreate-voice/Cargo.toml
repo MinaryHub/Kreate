@@ -1,0 +1,22 @@
+[package]
+name = "kreate-voice"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Sound files: WAV, MP3, FLAC and Ogg, in Rust.
+symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "flac", "ogg", "vorbis", "id3v2"] }
+serde_json.workspace = true
+# The model's tables come as a zip of arrays.
+zip.workspace = true
+# And ONNX Runtime as a `.tar.gz`, off Windows. In the tree already.
+flate2 = "1"
+
+# ONNX Runtime runs the network. It is no part of Kreate: the library is
+# loaded when a voice is first asked for, from where the user had it put.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17", "api-18", "api-19", "api-20", "api-21", "api-22", "api-23"] }

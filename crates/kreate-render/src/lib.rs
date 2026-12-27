@@ -10,6 +10,7 @@ pub mod bloom;
 pub mod brdf;
 pub mod camera;
 pub mod capability;
+pub mod cloth;
 pub mod cluster;
 pub mod cluster_cull;
 pub mod deform;

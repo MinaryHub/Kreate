@@ -328,6 +328,72 @@ pub fn download_to_file_with_headers(
     })
 }
 
+/// Fetches a file of `size` bytes into `dest`, however long that takes, going
+/// on from what an earlier try left there. `heard` is told how much of it is
+/// there as it comes, and ends it by saying false: what is there stays.
+pub fn fetch_large(
+    url: &str,
+    dest: &Path,
+    size: u64,
+    heard: &mut dyn FnMut(u64) -> bool,
+) -> Result<(), String> {
+    let mut there = std::fs::metadata(dest).map_or(0, |m| m.len());
+    if there == size {
+        return Ok(());
+    }
+    if there > size {
+        there = 0;
+    }
+    static AGENT: OnceLock<Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| {
+        // Between reads, not for the whole: a slow line is no broken one.
+        stream_agent(Duration::from_secs(20), Duration::from_secs(60))
+    });
+    // As it is: a squeezed one has no middle to go on from.
+    let mut req = agent.get(url).header("Accept-Encoding", "identity");
+    if there > 0 {
+        req = req.header("Range", format!("bytes={there}-"));
+    }
+    let resp = req.call().map_err(|e| format_error(url, e))?;
+    // Whoever does not know how to go on sends all of it again.
+    if resp.status().as_u16() != 206 {
+        there = 0;
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(there > 0)
+        .write(true)
+        .truncate(there == 0)
+        .open(dest)
+        .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+    let (_, body) = resp.into_parts();
+    let mut body = body.into_reader();
+    let mut piece = vec![0; 256 * 1024];
+    loop {
+        let n = match body.read(&mut piece) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("downloading {url}: {e}")),
+        };
+        if n == 0 {
+            break;
+        }
+        there += n as u64;
+        if there > size {
+            return Err(format!("{url} is longer than it should be"));
+        }
+        out.write_all(&piece[..n])
+            .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;
+        if !heard(there) {
+            return Err("stopped".into());
+        }
+    }
+    if there < size {
+        return Err(format!("{url} ended early"));
+    }
+    Ok(())
+}
+
 fn read_capped(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     reader

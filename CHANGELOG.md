@@ -10,6 +10,34 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **Scanned people** (Add ▸ Scanned Person): a second model for a person, made from Google's GNM, which was measured from scans of adults. The face, the lids, the ears, the teeth and the hands are finer, and the 52 expressions are the scans' own. It stands dressed, and has the sliders, the skeleton, the materials and the expression names a drawn person has. It is always an adult; for a child, and for all people so far, the drawn model stays.
+- **Individuals**: each Individual number of a scanned person is somebody else, with a face and a build of their own, and Difference says how far from the average, up to a caricature. The same number is always the same person.
+- **Model** in the Person panel turns a drawn person into a scanned one and back. The pose, the place, the expressions and the materials stay; what was sculpted or painted on the old mesh does not.
+- **Robots and assemblies move by their own strength**: Object ▸ Physics ▸ Simulate Robot, or the Robot section of the Physics tab, gives every joint a motor that follows its keys or its pose as hard as its effort and velocity allow, and every part its weight. A weak arm sags, a fast one overshoots, and a hand picks a thing up by friction alone. The base is fixed or free, a joint can be left without a motor, and Bake to Keys keeps what came out. It works for a robot from a URDF file and for any parts joined in Kreate.
+- **A joint's properties** can be changed in the Inspect tab: its limits, the strength and speed of its motor, damping, friction, and Loose for a joint that swings.
+- **An assembly with joints is written to URDF as a robot**, with its weights, limits, motors and collision shapes, so that it can be simulated in Newton, MuJoCo, Isaac or ROS. In Newton, test machines written this way move as they do in Kreate. Cylindrical, pin-slot and ball joints are written as several simple ones, and what URDF cannot say is noted.
+- **Motion from a file**: Object ▸ Animation ▸ Make Motion puts a recorded movement on a person, or on a skeleton of your own. It takes motion capture (.bvh) and any FBX, glTF, COLLADA, USD or Kreate file in which a skeleton moves. The joints are matched by their names, the steps are as long as the legs, and what lands on the bones is ordinary keys to edit. It can go on from where the person stands, or stay on the spot.
+- **Motion from words**: write "A person walks forward. They stop and wave." in the same window. The words go to a free Hugging Face Space that runs NVIDIA's Kimodo, when you press Make and not before, and the movement comes back in half a minute or so. Another Variation is another movement for the same words.
+- **A face that speaks a recording**: choose a .wav, .mp3, .flac or .ogg file, and a person's face says what is in it, in the mood that is heard or one you choose. This is done on your computer by NVIDIA's Audio2Face-3D, which is not part of Kreate: the window fetches it once, some 850 MB, when you have accepted its license, and removes it again when you ask. The table that face capture on a phone writes works too, with nothing to fetch. Kreate plays no sound; add the recording to the finished video.
+- **`kreate --voice line.wav --save face.csv`** does the same without the window.
+- **AI assistants and scripts** have `physics.robot_set`, `robot.joint_properties`, `anim.motion` and `anim.face_motion`, assistants a tool to make movements with, `generate_motion`, and there are two new guides, for robots and for people who move and speak.
+
+### Changed
+
+- **Cloth is worked out anew.** It keeps its size where it used to stretch, badly so when it hung from its corners; it comes to rest, where it used to tremble for ever; it is carried along by what moves under it; and with Self Collision on, its folds lie on one another and hardly ever go through. How stiff it is hardly depends on how fine its mesh is any more. A cloth baked before looks as it did until it is baked again, and then hangs a little differently.
+- **A large cloth is baked on the graphics card**, whoever made it, and a small one on all cores of the processor. A cloth of 40,000 points is done in a third of the time, and with Self Collision in less than a tenth. Where the card cannot, the processor does it.
+- **Cloth and soft bodies touch a body as it is posed**, walking or changing its shape, and a cloth that has moved. They used to touch it as it was at rest. A pinned edge follows the pose as well.
+- **Rigid bodies are baked about twice as fast** when there are many of them: 1,000 falling boxes in 8 seconds, where it took 15.
+
+### Fixed
+
+- **A dense model is not hidden by its own edge lines**: with the wireframe overlay on, a person or a scan seen from a few metres was a flat dark figure, and a flat orange one while selected. The lines of a smooth surface now thin out as they crowd together and come back as you move in; a part's own edges and the outline of what is selected stay. In Edit Mode every edge shows, as before.
+- **Friction between rigid bodies was up to ten times too strong**, so that boxes stuck to slopes they should slide down. A simulation that leaned on that needs a higher Friction now.
+- **A ball on a box rolled backwards**, because it was held at its top.
+- **Joints made in Kreate were lost in a URDF file**, where every part was written as fixed to the next. A joint without a stated strength was written as one with none, which a simulator takes for a dead motor, and a slide without limits as one that is locked.
+
 ## [0.32.0] - 2026-12-27
 
 ### Added

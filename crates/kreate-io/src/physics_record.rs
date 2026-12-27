@@ -10,8 +10,8 @@
 
 use kreate_scene::physics::{
     BodyKind, Collision, CollisionShape, DomainKind, FlowKind, Fluid, FluidDomain, FluidFlow,
-    ObjectPhysics, ParticleKind, ParticleSettings, PhysicsWorld, RigidBody, SoftBody, SoftKind,
-    Substance,
+    ObjectPhysics, ParticleKind, ParticleSettings, PhysicsWorld, RigidBody, RobotBody, SoftBody,
+    SoftKind, Substance,
 };
 use serde::{Deserialize, Serialize};
 
@@ -137,6 +137,15 @@ pub struct FluidRecord {
     pub temperature: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RobotBodyRecord {
+    pub free: bool,
+    pub motors: bool,
+    pub stiffness: f64,
+    pub friction: f64,
+    pub self_collision: bool,
+}
+
 /// An object's physics; absent from the file when it has none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PhysicsRecord {
@@ -150,6 +159,8 @@ pub struct PhysicsRecord {
     pub particles: Vec<ParticleRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fluid: Option<FluidRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub robot: Option<RobotBodyRecord>,
 }
 
 /// The scene's physics world; absent when it is the default.
@@ -167,6 +178,13 @@ pub fn write(p: &ObjectPhysics) -> Option<PhysicsRecord> {
         return None;
     }
     Some(PhysicsRecord {
+        robot: p.robot.map(|r| RobotBodyRecord {
+            free: r.free,
+            motors: r.motors,
+            stiffness: r.stiffness,
+            friction: r.friction,
+            self_collision: r.self_collision,
+        }),
         rigid: p.rigid.map(|r| RigidRecord {
             kind: match r.kind {
                 BodyKind::Active => "active",
@@ -300,6 +318,17 @@ pub fn write(p: &ObjectPhysics) -> Option<PhysicsRecord> {
 
 pub fn read(r: &PhysicsRecord) -> ObjectPhysics {
     ObjectPhysics {
+        robot: r.robot.as_ref().map(|b| RobotBody {
+            free: b.free,
+            motors: b.motors,
+            stiffness: if b.stiffness.is_finite() {
+                b.stiffness.clamp(0.01, 1000.0)
+            } else {
+                RobotBody::default().stiffness
+            },
+            friction: b.friction.clamp(0.0, 1.0),
+            self_collision: b.self_collision,
+        }),
         rigid: r.rigid.as_ref().map(|b| RigidBody {
             kind: if b.kind == "passive" {
                 BodyKind::Passive
@@ -500,6 +529,13 @@ mod tests {
                 velocity: kreate_math::DVec3::new(0.5, 0.0, -2.0),
                 temperature: 1.5,
             })),
+            robot: Some(RobotBody {
+                free: true,
+                motors: false,
+                stiffness: 25.0,
+                friction: 0.75,
+                self_collision: true,
+            }),
         };
         let domain = ObjectPhysics {
             fluid: Some(Fluid::Domain(FluidDomain {

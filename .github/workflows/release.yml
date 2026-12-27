@@ -257,7 +257,9 @@ jobs:
           mkdir -p dist
           cp target/${{ matrix.target }}/release/${{ matrix.exe }} dist/
           cp target/${{ matrix.target }}/release/${{ matrix.mcp }} dist/
-          # Third-party licence notices (OIDN Apache-2.0, OCCT LGPL-2.1).
+          # Kreate's own licences, and the third parties' notices (OIDN and the
+          # GNM figure Apache-2.0, OCCT LGPL-2.1).
+          cp LICENSE-APACHE LICENSE-MIT dist/
           if [ -f THIRD_PARTY.md ]; then cp THIRD_PARTY.md dist/; fi
           # Bundle dynamically-linked OpenCASCADE libraries and their transitive
           # non-system dependencies beside the executable (LGPL-2.1 compliance +

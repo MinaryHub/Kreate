@@ -81,6 +81,19 @@ fn shaders() -> Vec<(&'static str, std::borrow::Cow<'static, str>)> {
             include_str!("../src/shaders/hiz_build.wgsl").into(),
         ),
         ("deform", include_str!("../src/shaders/deform.wgsl").into()),
+        ("cloth", include_str!("../src/shaders/cloth.wgsl").into()),
+        (
+            "cloth_touch",
+            include_str!("../src/shaders/cloth_touch.wgsl").into(),
+        ),
+        (
+            "cloth_layers",
+            include_str!("../src/shaders/cloth_layers.wgsl").into(),
+        ),
+        (
+            "cloth_count",
+            include_str!("../src/shaders/cloth_count.wgsl").into(),
+        ),
         ("skin", include_str!("../src/shaders/skin.wgsl").into()),
         ("agx", include_str!("../src/shaders/agx.wgsl").into()),
         ("fxaa", kreate_render::fxaa::source().into()),
