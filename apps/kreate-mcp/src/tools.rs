@@ -153,7 +153,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "get_mesh",
-            "description": "The vertices of a mesh object, [index, x, y, z], and with faces=true its faces: index, vertices, normal and centre. mesh.select_set takes the indices; but mesh.select_where (by direction and box) and mesh.select_named (top, front, largest, sharp, ...) mostly do without them. selected=true gives what is selected in edit mode.",
+            "description": "The vertices of a mesh object, each its index and position, and with faces=true its faces: index, vertices, normal and centre. Of a posed body, or one with shape keys on, position is where it is seen, for sculpt lines, and rest where mesh lines find it. mesh.select_set takes the indices; but mesh.select_where (by direction and box) and mesh.select_named (top, front, largest, sharp, ...) mostly do without them. selected=true gives what is selected in edit mode.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

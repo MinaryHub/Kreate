@@ -164,6 +164,9 @@ pub enum Command {
         slot: u32,
         node: u32,
     },
+    /// Ask for an image file and stamp it through the sculpt brush. A command
+    /// for the reason `PickMaterialImage` is: the brush only names the image.
+    PickBrushImage,
     /// Give the active object a material, so that there is one to edit.
     ///
     /// A command rather than a menu entry wired straight to the operator

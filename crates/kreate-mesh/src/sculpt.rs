@@ -20,6 +20,13 @@
 //!   through): never moved.
 //! - With **front faces only**, vertices whose normal faces away from the view.
 //!
+//! # A body in a pose
+//!
+//! A stroke works on the surface as it is seen, which for a body in a pose is
+//! not the shape its two sides are alike in. Symmetry is about that shape, so
+//! a mirrored dab is taken back to it, mirrored there, and put where the pose
+//! has the other side: see [`Posed`].
+//!
 //! # Cost
 //!
 //! A dab touches the vertices under it, found through a grid over the
@@ -30,7 +37,7 @@
 
 use std::sync::Arc;
 
-use kreate_math::{Quat, Vec3};
+use kreate_math::{DAffine3, DMat3, Mat3, Quat, Vec3};
 
 use crate::attribute::{names, AttrData, Domain};
 use crate::MeshData;
@@ -150,17 +157,19 @@ impl Falloff {
 }
 
 /// A grey picture stamped through the brush: where it is dark the brush does
-/// less. Sampled with wrapping, across the brush's width, square to the view.
+/// less. Sampled with wrapping, across the brush's width, square to the view
+/// and upright in it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Alpha {
     pub width: u32,
     pub height: u32,
-    /// Row by row, 0 to 1.
+    /// Row by row from the top, 0 to 1.
     pub values: Vec<f32>,
 }
 
 impl Alpha {
-    /// The value at `(u, v)`, both 0 to 1 across the picture, bilinear.
+    /// The value at `(u, v)`, both 0 to 1 across the picture from its top
+    /// left, bilinear.
     pub fn sample(&self, u: f32, v: f32) -> f32 {
         let (w, h) = (self.width.max(1) as usize, self.height.max(1) as usize);
         if self.values.len() < w * h {
@@ -217,6 +226,9 @@ pub struct Stroke {
     pub falloff: Falloff,
     /// The way the view looks, in the mesh's space; zero when unknown.
     pub view: Vec3,
+    /// The way up of the view, in the mesh's space: the way a picture stands.
+    /// Zero for the mesh's own.
+    pub up: Vec3,
     /// Only what faces the view is touched.
     pub front_only: bool,
     /// How much each dab also smooths what it touched, 0 to 1.
@@ -238,6 +250,7 @@ impl Default for Stroke {
             radial: 1,
             falloff: Falloff::Smooth,
             view: Vec3::ZERO,
+            up: Vec3::ZERO,
             front_only: false,
             auto_smooth: 0.0,
             alpha: None,
@@ -259,6 +272,7 @@ impl PartialEq for Stroke {
             && self.radial == other.radial
             && self.falloff == other.falloff
             && self.view == other.view
+            && self.up == other.up
             && self.front_only == other.front_only
             && self.auto_smooth == other.auto_smooth
             && self.face_set == other.face_set
@@ -299,16 +313,82 @@ impl Stroke {
         }
         out
     }
+
+    /// Where each copy of a dab at `at` goes, and what takes a direction
+    /// there to the copy's: the dab itself first, exactly as it is, then what
+    /// the symmetry makes of it — on a body in a pose, by way of its rest.
+    pub fn copies_at(&self, at: Vec3, posed: Option<&Posed>) -> Vec<(Vec3, Mat3)> {
+        self.copies()
+            .into_iter()
+            .enumerate()
+            .map(|(k, (sign, turn))| {
+                if k == 0 {
+                    return (at, Mat3::IDENTITY);
+                }
+                match posed.and_then(|p| p.copy(at, sign, turn)) {
+                    Some(copy) => copy,
+                    None => (
+                        turn * (at * sign),
+                        Mat3::from_quat(turn) * Mat3::from_diagonal(sign),
+                    ),
+                }
+            })
+            .collect()
+    }
+}
+
+/// A body in a pose: what a stroke's symmetry goes through.
+///
+/// Blender's strokes mirror across the object's axes whatever the pose, so
+/// with one arm raised the other gets nothing. Here the place is taken back
+/// to the rest shape by the map of the vertex nearest it, mirrored, and put
+/// in the pose by the map of the vertex nearest that.
+#[derive(Clone, Debug)]
+pub struct Posed {
+    /// Each vertex at rest.
+    pub rest: Arc<Vec<Vec3>>,
+    /// Each vertex where the pose has it.
+    pub stands: Arc<Vec<Vec3>>,
+    /// What takes each from the one to the other.
+    pub maps: Arc<Vec<DAffine3>>,
+}
+
+impl Posed {
+    fn copy(&self, at: Vec3, sign: Vec3, turn: Quat) -> Option<(Vec3, Mat3)> {
+        let from = self.maps.get(nearest(&self.stands, at)?)?;
+        let size = from.matrix3.determinant();
+        if size == 0.0 || !size.is_finite() {
+            return None;
+        }
+        let back = from.inverse();
+        let rest = back.transform_point3(at.as_dvec3()).as_vec3();
+        let other = turn * (rest * sign);
+        let to = self.maps.get(nearest(&self.rest, other)?)?;
+        let centre = to.transform_point3(other.as_dvec3()).as_vec3();
+        let flip = DMat3::from_quat(turn.as_dquat()) * DMat3::from_diagonal(sign.as_dvec3());
+        let turned = (to.matrix3 * flip * back.matrix3).as_mat3();
+        (centre.is_finite() && turned.is_finite()).then_some((centre, turned))
+    }
+}
+
+/// The point nearest `at`, by index.
+fn nearest(points: &[Vec3], at: Vec3) -> Option<usize> {
+    use rayon::prelude::*;
+    let far = |p: &Vec3| p.distance_squared(at);
+    if points.len() >= 16_384 {
+        let all = points.par_iter().enumerate();
+        all.min_by(|a, b| far(a.1).total_cmp(&far(b.1)))
+            .map(|(i, _)| i)
+    } else {
+        let all = points.iter().enumerate();
+        all.min_by(|a, b| far(a.1).total_cmp(&far(b.1)))
+            .map(|(i, _)| i)
+    }
 }
 
 /// A falloff's weight at `distance` in a brush of `radius`.
 pub(crate) fn falloff_of(f: Falloff, distance: f32, radius: f32) -> f32 {
     f.weight(distance, radius)
-}
-
-/// The copies a stroke's symmetry makes of each dab.
-pub(crate) fn copies_of(stroke: &Stroke) -> Vec<(Vec3, Quat)> {
-    stroke.copies()
 }
 
 /// Area-weighted vertex normals.
@@ -502,12 +582,19 @@ impl Grid {
     }
 }
 
-/// Two axes square to `n`.
-fn basis(n: Vec3) -> (Vec3, Vec3) {
-    let n = n.normalize_or(Vec3::Z);
-    let other = if n.z.abs() < 0.9 { Vec3::Z } else { Vec3::X };
-    let u = other.cross(n).normalize();
-    (u, n.cross(u))
+/// The right and the up of a view along `view` with `up` upward in it. Not
+/// said, it looks down on the mesh, and up is the mesh's own Z — or its Y,
+/// looked at from above or below.
+fn right_and_up(view: Vec3, up: Vec3) -> (Vec3, Vec3) {
+    let n = view.normalize_or(-Vec3::Z);
+    let own = if n.z.abs() < 0.9 { Vec3::Z } else { Vec3::Y };
+    let right = [up, own]
+        .iter()
+        .map(|up| n.cross(up.normalize_or_zero()))
+        .find(|r| r.length_squared() > 1e-6)
+        .unwrap_or(Vec3::X)
+        .normalize_or(Vec3::X);
+    (right, right.cross(n))
 }
 
 /// A stroke part-way through: the mesh as it found it, what it has done so
@@ -543,6 +630,8 @@ pub struct StrokeCache {
     moved: bool,
     masked: bool,
     painted_sets: bool,
+    /// The pose the mesh stands in, when it stands in one.
+    posed: Option<Posed>,
 }
 
 impl StrokeCache {
@@ -575,7 +664,14 @@ impl StrokeCache {
             moved: false,
             masked: false,
             painted_sets: false,
+            posed: None,
         }
+    }
+
+    /// The same stroke on a mesh that is a body in a pose.
+    pub fn posed(mut self, posed: Option<Posed>) -> Self {
+        self.posed = posed;
+        self
     }
 
     /// What keeps vertices from a brush: the mask, the hidden ones, and the
@@ -675,18 +771,20 @@ impl StrokeCache {
             self.grab(dabs[0], stroke);
         } else {
             let start = self.applied.len().min(dabs.len());
-            let copies = stroke.copies();
-            for (k, d) in dabs.iter().enumerate().skip(start) {
-                let before = k.checked_sub(1).map(|p| dabs[p]);
-                for (sign, turn) in &copies {
-                    let place = |p: Vec3| *turn * (p * *sign);
+            let mut before = start
+                .checked_sub(1)
+                .map(|p| stroke.copies_at(dabs[p].centre, self.posed.as_ref()));
+            for d in &dabs[start..] {
+                let copies = stroke.copies_at(d.centre, self.posed.as_ref());
+                for (k, (centre, turn)) in copies.iter().enumerate() {
                     let dab = Dab {
-                        centre: place(d.centre),
+                        centre: *centre,
                         ..*d
                     };
-                    let from = before.map(|b| place(b.centre));
-                    self.dab(dab, from, stroke, *sign, *turn);
+                    let from = before.as_ref().map(|b| b[k].0);
+                    self.dab(dab, from, stroke, *turn);
                 }
+                before = Some(copies);
             }
             self.applied = dabs.to_vec();
         }
@@ -746,7 +844,7 @@ impl StrokeCache {
     /// How much vertex `i` takes of a dab that reaches it with falloff `w`:
     /// none if it is hidden, masked, facing away, or under a dark stretch of
     /// the alpha.
-    fn reach(&self, i: usize, w: f32, dab: &Dab, stroke: &Stroke, sign: Vec3, turn: Quat) -> f32 {
+    fn reach(&self, i: usize, w: f32, dab: &Dab, stroke: &Stroke, turn: Mat3) -> f32 {
         if self.hidden[i] {
             return 0.0;
         }
@@ -754,50 +852,30 @@ impl StrokeCache {
         if stroke.brush != Brush::Mask {
             w *= 1.0 - self.mask[i].clamp(0.0, 1.0);
         }
-        if stroke.front_only && stroke.view != Vec3::ZERO {
-            let view = turn * (stroke.view * sign);
-            if self.normal[i].dot(view) > 0.0 {
-                return 0.0;
-            }
-        }
-        if let Some(alpha) = &stroke.alpha {
-            let view = if stroke.view == Vec3::ZERO {
-                Vec3::Z
-            } else {
-                turn * (stroke.view * sign)
-            };
-            let (u, v) = basis(view);
-            let d = self.original[i] - dab.centre;
-            let size = 2.0 * dab.radius.max(1e-6);
-            w *= alpha.sample(d.dot(u) / size + 0.5, d.dot(v) / size + 0.5);
-        }
-        w
+        w * seen(
+            stroke,
+            turn,
+            self.normal[i],
+            self.original[i] - dab.centre,
+            dab.radius,
+        )
     }
 
     /// One grab: what was under the first dab, carried by the drag.
     fn grab(&mut self, first: Dab, stroke: &Stroke) {
         self.current.copy_from_slice(&self.original);
         self.moved = false;
-        for (sign, turn) in stroke.copies() {
-            let dab = Dab {
-                centre: turn * (first.centre * sign),
-                ..first
-            };
-            let delta = turn * (stroke.grab * sign);
+        for (centre, turn) in stroke.copies_at(first.centre, self.posed.as_ref()) {
+            let dab = Dab { centre, ..first };
+            let delta = turn * stroke.grab;
             let mut under = Vec::new();
             self.grid
                 .within(&self.original, dab.centre, dab.radius, |i, d| {
                     under.push((i, d))
                 });
             for (i, d) in under {
-                let w = self.reach(
-                    i,
-                    stroke.falloff.weight(d, dab.radius),
-                    &dab,
-                    stroke,
-                    sign,
-                    turn,
-                );
+                let w = stroke.falloff.weight(d, dab.radius);
+                let w = self.reach(i, w, &dab, stroke, turn);
                 if w > 0.0 {
                     self.current[i] += delta * w;
                     self.moved = true;
@@ -806,7 +884,7 @@ impl StrokeCache {
         }
     }
 
-    fn dab(&mut self, dab: Dab, from: Option<Vec3>, stroke: &Stroke, sign: Vec3, turn: Quat) {
+    fn dab(&mut self, dab: Dab, from: Option<Vec3>, stroke: &Stroke, turn: Mat3) {
         let strength = stroke.strength.clamp(0.0, 1.0);
         let invert = if stroke.invert { -1.0 } else { 1.0 };
         // Who is under the brush, and how much. The snake hook takes hold of
@@ -865,7 +943,7 @@ impl StrokeCache {
             under
                 .into_par_iter()
                 .filter_map(|(i, w)| {
-                    let rw = self.reach(i, w, &dab, stroke, sign, turn);
+                    let rw = self.reach(i, w, &dab, stroke, turn);
                     (rw > 0.0).then_some((i, rw))
                 })
                 .collect()
@@ -873,7 +951,7 @@ impl StrokeCache {
             under
                 .drain(..)
                 .filter_map(|(i, w)| {
-                    let rw = self.reach(i, w, &dab, stroke, sign, turn);
+                    let rw = self.reach(i, w, &dab, stroke, turn);
                     (rw > 0.0).then_some((i, rw))
                 })
                 .collect()
@@ -916,6 +994,28 @@ impl StrokeCache {
             }
         }
     }
+}
+
+/// How much of a dab the view lets a vertex take: nothing with its back to it
+/// when only the front is touched, and as much as the alpha has at `from`, how
+/// far the vertex lies from the dab's middle. `turn` takes the stroke's own
+/// view to that of the copy the symmetry made, and the picture with it: what
+/// is stamped on the other side is its mirror image.
+pub(crate) fn seen(stroke: &Stroke, turn: Mat3, normal: Vec3, from: Vec3, radius: f32) -> f32 {
+    let faces_away = || normal.dot(turn * stroke.view) > 0.0;
+    if stroke.front_only && stroke.view != Vec3::ZERO && faces_away() {
+        return 0.0;
+    }
+    let Some(alpha) = &stroke.alpha else {
+        return 1.0;
+    };
+    let (right, up) = right_and_up(stroke.view, stroke.up);
+    let (right, up) = (
+        (turn * right).normalize_or_zero(),
+        (turn * up).normalize_or_zero(),
+    );
+    let size = 2.0 * radius.max(1e-6);
+    alpha.sample(0.5 + from.dot(right) / size, 0.5 - from.dot(up) / size)
 }
 
 /// What a shaping brush does to the vertices `under` it — each with how much
@@ -1267,6 +1367,75 @@ mod tests {
                 at(&m, x, y).z
             );
         }
+    }
+
+    /// A picture stands on the surface as it is seen: its left at the view's
+    /// left, its top at the top.
+    #[test]
+    fn a_picture_stands_as_it_is_seen() {
+        let half = |x: u32, y: u32| Alpha {
+            width: 16,
+            height: 16,
+            values: (0..256)
+                .map(|i| {
+                    let (px, py) = (i % 16, i / 16);
+                    f32::from(u8::from(px / 8 == x && py / 8 == y))
+                })
+                .collect(),
+        };
+        // From the front, from above, and tilted a quarter turn: each view's
+        // way in, its right and its up.
+        let views = [
+            (Vec3::Y, Vec3::Z, Vec3::X),
+            (-Vec3::Z, Vec3::Y, Vec3::X),
+            (Vec3::Y, Vec3::X, -Vec3::Z),
+        ];
+        for (view, up, right) in views {
+            let s = Stroke {
+                alpha: Some(Arc::new(half(0, 0))),
+                view,
+                up,
+                ..Stroke::default()
+            };
+            let at = |x: f32, y: f32| {
+                let from = right * x + up * y;
+                seen(&s, Mat3::IDENTITY, -view, from, 1.0)
+            };
+            assert_eq!(at(-0.5, 0.5), 1.0, "the top left, looking along {view}");
+            for (x, y) in [(0.5, 0.5), (-0.5, -0.5), (0.5, -0.5)] {
+                assert_eq!(at(x, y), 0.0, "{x} {y}, looking along {view}");
+            }
+        }
+        // Said nothing of, the view is the front's when level.
+        let (right, up) = right_and_up(Vec3::Y, Vec3::ZERO);
+        assert_eq!((right, up), (Vec3::X, Vec3::Z));
+        assert_eq!(right_and_up(Vec3::ZERO, Vec3::ZERO), (Vec3::X, Vec3::Y));
+    }
+
+    /// A picture stamped on one side comes out mirrored on the other: a
+    /// wrinkle that runs outward runs outward on both cheeks.
+    #[test]
+    fn a_picture_is_mirrored_with_the_dab() {
+        let mut m = grid();
+        let ramp = Alpha {
+            width: 16,
+            height: 1,
+            values: (0..16).map(|i| i as f32 / 15.0).collect(),
+        };
+        let s = Stroke {
+            alpha: Some(Arc::new(ramp)),
+            view: -Vec3::Z,
+            mirror: [true, false, false],
+            ..stroke(Brush::Draw)
+        };
+        assert!(apply(&mut m, &[dab(1.0, 0.0, 0.8)], &s));
+        assert!(top(&m) > 0.0);
+        for p in m.positions() {
+            let twin = at(&m, -p.x, p.y);
+            assert!((twin.z - p.z).abs() < 1e-6, "{p} and {twin}");
+        }
+        let (inner, outer) = (at(&m, 0.75, 0.0).z, at(&m, 1.25, 0.0).z);
+        assert!((inner - outer).abs() > 0.01, "the picture shows: {inner}");
     }
 
     #[test]

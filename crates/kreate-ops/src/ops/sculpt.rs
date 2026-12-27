@@ -1,17 +1,21 @@
 //! Sculpting: one operator per stroke of the brush, and the mask and face set
 //! operators around it.
 //!
-//! The dabs ride in the parameters — where the brush touched, in the mesh's
+//! The dabs ride in the parameters — where the brush touched, in the object's
 //! own space, how wide, and how hard the pen pressed — so a stroke replays
 //! without the pointer and the whole of it is one step to undo. See
 //! `kreate_mesh::sculpt`.
+//!
+//! What is touched is what is seen: a body in its pose, a face with its shape
+//! keys mixed in. What is changed is what is stored, or the active shape key:
+//! see `kreate_scene::stance`.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use kreate_math::{DMat3, DVec3, Vec3};
+use kreate_math::{DMat3, DVec3, Mat3, Vec3};
 use kreate_mesh::sculpt::{self, Alpha, Brush, Dab, Falloff, MaskAction, Stroke, StrokeCache};
-use kreate_scene::{DocMut, Document};
+use kreate_scene::stance::{Bearing, Stance};
+use kreate_scene::{DocMut, Document, MeshId};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
 use crate::OpParams;
@@ -20,18 +24,32 @@ use crate::OpParams;
 /// its starting mesh with one more dab each time; the cache lets that run do
 /// only the new dab. It checks it was given the mesh it began on, so a stale
 /// one is never used — at worst it is rebuilt.
-static STROKE: Mutex<Option<StrokeCache>> = Mutex::new(None);
+static STROKE: Mutex<Option<(StrokeCache, Stood)>> = Mutex::new(None);
 
 /// The same, for a stroke with dynamic topology.
-static DYN: Mutex<Option<kreate_mesh::dyntopo::DynCache>> = Mutex::new(None);
+static DYN: Mutex<Option<(kreate_mesh::dyntopo::DynCache, Stood)>> = Mutex::new(None);
 
-/// Alpha pictures made so far, by what named them and the image's revision:
-/// the same `Arc` frame after frame, which is what lets a stroke's cache see
-/// the same brush.
-static ALPHAS: Mutex<Option<Alphas>> = Mutex::new(None);
+/// How the active mesh stands, kept from one frame of a stroke to the next:
+/// worked out again only when its pose, its keys or the mesh change.
+static STANCE: Mutex<Stood> = Mutex::new(None);
 
-/// Alphas by the name that asked for them and the image's revision.
-type Alphas = HashMap<(String, u64), Arc<Alpha>>;
+/// The same for the marks of a brush's symmetry, which are asked for between
+/// a stroke's runs, of the mesh as the last one left it.
+static MARKED: Mutex<Stood> = Mutex::new(None);
+
+/// How a mesh stands when it is not simply as it is stored.
+type Stood = Option<Arc<Stance>>;
+
+/// The alpha made last: the same `Arc` frame after frame, which is what lets
+/// a stroke's cache see the same brush.
+static ALPHA: Mutex<Option<MadeAlpha>> = Mutex::new(None);
+
+/// An alpha, what named it, and the image it was made of, if one was.
+struct MadeAlpha {
+    name: String,
+    of: Option<kreate_scene::Image>,
+    alpha: Arc<Alpha>,
+}
 
 pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<SculptStroke>();
@@ -45,11 +63,107 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<DisplaceImage>();
 }
 
-fn active_mesh(doc: &Document) -> Option<kreate_scene::MeshId> {
+fn active_mesh(doc: &Document) -> Option<MeshId> {
     doc.selection
         .active
         .and_then(|a| doc.object(a))
         .and_then(|o| o.mesh())
+}
+
+/// How the active mesh stands: posed, with its keys mixed in. `None` when it
+/// is seen as it is stored.
+fn active_stance(doc: &Document) -> Stood {
+    stance_in(&STANCE, doc)
+}
+
+fn stance_in(kept: &Mutex<Stood>, doc: &Document) -> Stood {
+    let id = doc.selection.active?;
+    let bearing = Bearing::of(doc, id)?;
+    let stored = doc.mesh(doc.object(id)?.mesh()?)?;
+    let mut held = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(stance) = held.as_ref().filter(|s| s.fits(&bearing, stored)) {
+        return Some(stance.clone());
+    }
+    *held = Stance::with(doc, id, bearing).map(Arc::new);
+    held.clone()
+}
+
+/// Whether two strokes began on a mesh standing the same way.
+fn same_stance(a: &Stood, b: &Stood) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+/// Puts vertices seen to change by so much where that takes them, in what is
+/// stored: the mesh, or the shape key that is active.
+fn put_changes(
+    doc: &mut DocMut<'_>,
+    mesh: MeshId,
+    stance: &Stance,
+    changes: impl Iterator<Item = (u32, DVec3)>,
+) -> Result<OpResult, OpError> {
+    let changes: Vec<(u32, Vec3)> = changes
+        .filter_map(|(v, change)| Some((v, stance.back(v as usize, change)?.as_vec3())))
+        .filter(|(_, change)| *change != Vec3::ZERO && change.is_finite())
+        .collect();
+    if changes.is_empty() {
+        return Ok(OpResult::Cancelled);
+    }
+    if stance.key().is_some() {
+        let wrote = doc
+            .document_mut()
+            .mesh_mut(mesh)
+            .is_some_and(|m| stance.write_key(m, &changes));
+        return Ok(if wrote {
+            OpResult::Finished
+        } else {
+            OpResult::Cancelled
+        });
+    }
+    let indices: Vec<u32> = changes.iter().map(|(v, _)| *v).collect();
+    let mut next = changes.iter();
+    doc.edit_positions(mesh, &indices, |_, slot| {
+        // Called once an index, in their order.
+        if let Some((_, change)) = next.next() {
+            *slot += *change;
+        }
+    })
+    .map_err(|e| OpError::Failed(e.to_string()))?;
+    Ok(OpResult::Finished)
+}
+
+/// Where a place on the active mesh, in its object's space, comes out on the
+/// other sides a symmetry works on: a brush's marks, on the hand it will work
+/// on as well as the one it is over.
+pub fn mirrored_places(doc: &Document, at: Vec3, mirror: [bool; 3], radial: u32) -> Vec<Vec3> {
+    let stroke = Stroke {
+        mirror,
+        radial: radial.clamp(1, 64),
+        ..Stroke::default()
+    };
+    let posed = stance_in(&MARKED, doc).and_then(|s| s.posed());
+    let copies = stroke.copies_at(at, posed.as_ref());
+    copies.into_iter().skip(1).map(|(at, _)| at).collect()
+}
+
+/// Cutting a surface anew leaves nothing of a shape key: refused while one is
+/// being shaped, rather than made the shape for good.
+fn no_key(doc: &Document) -> Result<(), OpError> {
+    let object = doc.selection.active.and_then(|id| doc.object(id));
+    let key = object.and_then(|o| o.editing_shape.clone()).or_else(|| {
+        let stance = active_stance(doc)?;
+        stance.key().map(str::to_string)
+    });
+    match key {
+        Some(key) => Err(OpError::Failed(format!(
+            "the shape key \"{key}\" is being shaped, and a surface cut anew cannot keep its \
+             keys: make the basis active first (object.shape_key_set_active with no name)"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn has_mesh(_ctx: &Context, doc: &Document) -> bool {
@@ -75,7 +189,8 @@ pub struct StrokeParams {
         "face_set"
     ))]
     pub brush: u32,
-    /// Where the brush touched: x, y, z and radius per dab, in the mesh's space.
+    /// Where the brush touched: x, y, z and radius per dab, in the object's
+    /// space, on the mesh as it is seen — posed, and with its shape keys.
     #[param(unit = "length")]
     pub dabs: Vec<f64>,
     /// How hard the pen pressed at each dab, 0 to 1. Missing ones are 1.
@@ -84,7 +199,7 @@ pub struct StrokeParams {
     pub strength: f64,
     /// Carve instead of raise; shrink instead of swell.
     pub invert: bool,
-    /// For a grab, how far it was dragged, in the mesh's space.
+    /// For a grab, how far it was dragged, in the object's space.
     #[param(unit = "length")]
     pub grab: [f64; 3],
     /// Mirrored across X.
@@ -99,15 +214,19 @@ pub struct StrokeParams {
     /// How the brush fades to its rim.
     #[param(variants("smooth", "sphere", "root", "sharp", "linear", "constant"))]
     pub falloff: u32,
-    /// The way the view looked, in the mesh's space.
+    /// The way the view looked, in the object's space.
     pub view: [f64; 3],
+    /// The way up of the view, in the object's space: how an alpha stands.
+    /// Zero for the object's own.
+    pub view_up: [f64; 3],
     /// Only what faces the view.
     pub front_only: bool,
     /// How much each dab also smooths, 0 to 1.
     #[param(min = 0.0, max = 1.0)]
     pub auto_smooth: f64,
     /// A picture stamped through the brush: `noise`, `stripes`, `dots`, or
-    /// an image by name or uid. Empty for none.
+    /// an image by name or uid, white where the brush does most. Empty for
+    /// none.
     pub alpha: String,
     /// The face set the face set brush paints.
     pub face_set: i32,
@@ -133,6 +252,7 @@ impl Default for StrokeParams {
             radial: 1,
             falloff: 0,
             view: [0.0; 3],
+            view_up: [0.0; 3],
             front_only: false,
             auto_smooth: 0.0,
             alpha: String::new(),
@@ -188,17 +308,49 @@ fn builtin_alpha(name: &str) -> Option<Alpha> {
     }
 }
 
-/// An image as an alpha: its brightness, at most 256 across.
+/// An image as an alpha: its brightness, at most [`ALPHA_ACROSS`] across. A
+/// larger one is averaged down, so that a fine line of it is still a line,
+/// fainter, where every other pixel left out would have broken it up.
 fn image_alpha(image: &kreate_scene::Image) -> Alpha {
-    use kreate_scene::PixelFormat;
     let (w, h) = (image.width().max(1), image.height().max(1));
-    let step = (w.max(h) as f32 / 256.0).max(1.0);
-    let (aw, ah) = (
-        ((w as f32 / step) as u32).max(1),
-        ((h as f32 / step) as u32).max(1),
-    );
+    let across = w.max(h).min(ALPHA_ACROSS);
+    let scaled = |n: u32| ((n as u64 * across as u64 / w.max(h) as u64) as u32).max(1);
+    let (aw, ah) = (scaled(w), scaled(h));
+    // The pixels from which one of `n` is made, of `of` there are.
+    let block = |k: u32, n: u32, of: u32| {
+        let at = |k: u32| (k as u64 * of as u64 / n as u64) as u32;
+        at(k)..at(k + 1).max(at(k) + 1).min(of)
+    };
+    let values = (0..aw * ah)
+        .map(|i| {
+            let (xs, ys) = (block(i % aw, aw, w), block(i / aw, ah, h));
+            let count = (xs.len() * ys.len()).max(1) as f32;
+            let all = ys.flat_map(|y| xs.clone().map(move |x| (x, y)));
+            let sum: f32 = all
+                .map(|(x, y)| luminance(image, x, y).clamp(0.0, 1.0))
+                .sum();
+            sum / count
+        })
+        .collect();
+    Alpha {
+        width: aw,
+        height: ah,
+        values,
+    }
+}
+
+/// How many pixels across an alpha made of an image is at most: about what a
+/// brush covers of the screen, and more than most meshes can carry.
+const ALPHA_ACROSS: u32 = 512;
+
+/// An image's brightness at a pixel, as the eye weighs its colours. A tile
+/// not loaded reads as nothing.
+fn luminance(image: &kreate_scene::Image, x: u32, y: u32) -> f32 {
+    use kreate_scene::PixelFormat;
     let tile = kreate_scene::TILE;
-    let bpp = image.format.bytes_per_pixel();
+    let Some(t) = image.tile(x / tile, y / tile) else {
+        return 0.0;
+    };
     let half = |b: [u8; 2]| -> f32 {
         let bits = u16::from_le_bytes(b);
         let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
@@ -210,40 +362,47 @@ fn image_alpha(image: &kreate_scene::Image) -> Alpha {
             e => (1.0 + frac / 1024.0) * 2f32.powi(e - 15),
         }
     };
-    let mut values = Vec::with_capacity((aw * ah) as usize);
-    for ay in 0..ah {
-        for ax in 0..aw {
-            let x = ((ax as f32 + 0.5) * step) as u32;
-            let y = ((ay as f32 + 0.5) * step) as u32;
-            let (x, y) = (x.min(w - 1), y.min(h - 1));
-            let value = image
-                .tile(x / tile, y / tile)
-                .map(|t| {
-                    let at = (((y % tile) * tile + (x % tile)) as usize) * bpp;
-                    let b = t.bytes();
-                    match image.format {
-                        PixelFormat::R8 => b[at] as f32 / 255.0,
-                        PixelFormat::Rgba8 => {
-                            (0.2126 * b[at] as f32
-                                + 0.7152 * b[at + 1] as f32
-                                + 0.0722 * b[at + 2] as f32)
-                                / 255.0
-                        }
-                        PixelFormat::Rgba16F => {
-                            let c = |k: usize| half([b[at + 2 * k], b[at + 2 * k + 1]]);
-                            0.2126 * c(0) + 0.7152 * c(1) + 0.0722 * c(2)
-                        }
-                    }
-                })
-                .unwrap_or(0.0);
-            values.push(value.clamp(0.0, 1.0));
+    let at = (((y % tile) * tile + (x % tile)) as usize) * image.format.bytes_per_pixel();
+    let b = t.bytes();
+    match image.format {
+        PixelFormat::R8 => b[at] as f32 / 255.0,
+        PixelFormat::Rgba8 => {
+            (0.2126 * b[at] as f32 + 0.7152 * b[at + 1] as f32 + 0.0722 * b[at + 2] as f32) / 255.0
+        }
+        PixelFormat::Rgba16F => {
+            let c = |k: usize| half([b[at + 2 * k], b[at + 2 * k + 1]]);
+            0.2126 * c(0) + 0.7152 * c(1) + 0.0722 * c(2)
         }
     }
-    Alpha {
-        width: aw,
-        height: ah,
-        values,
-    }
+}
+
+/// The pictures a brush can stamp with no image in the document.
+pub const BUILTIN_ALPHAS: [&str; 3] = ["noise", "stripes", "dots"];
+
+/// The image a stroke's alpha names: by its name, or by its uid.
+pub fn alpha_image<'d>(doc: &'d Document, name: &str) -> Option<&'d kreate_scene::Image> {
+    let named = doc.images().find(|(_, image)| image.name == name);
+    let found = named.or_else(|| {
+        doc.images().find(|(id, _)| {
+            doc.image_uid(*id)
+                .is_some_and(|u| u.raw().to_string() == name)
+        })
+    });
+    found.map(|(_, image)| image)
+}
+
+/// Whether two images are the same pixels, told by their tiles' handles.
+fn same_pixels(a: &kreate_scene::Image, b: &kreate_scene::Image) -> bool {
+    let tile = kreate_scene::TILE;
+    let shape = |i: &kreate_scene::Image| (i.width(), i.height(), i.format);
+    shape(a) == shape(b)
+        && (0..a.height().div_ceil(tile)).all(|y| {
+            (0..a.width().div_ceil(tile)).all(|x| match (a.tile(x, y), b.tile(x, y)) {
+                (Some(a), Some(b)) => std::ptr::eq(a, b),
+                (None, None) => true,
+                _ => false,
+            })
+        })
 }
 
 /// The alpha a stroke names, made once and kept.
@@ -252,20 +411,20 @@ fn alpha_for(doc: &Document, name: &str) -> Result<Option<Arc<Alpha>>, OpError> 
     if name.is_empty() {
         return Ok(None);
     }
-    let image = doc.images().find(|(id, img)| {
-        img.name == name
-            || doc
-                .image_uid(*id)
-                .is_some_and(|u| u.raw().to_string() == name)
-    });
-    let revision = image.map_or(0, |(_, img)| img.revision());
-    let mut held = ALPHAS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = held.get_or_insert_with(HashMap::new);
-    if let Some(a) = map.get(&(name.to_string(), revision)) {
-        return Ok(Some(a.clone()));
+    let image = alpha_image(doc, name);
+    let mut held = ALPHA.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(made) = held.as_ref().filter(|made| {
+        made.name == name
+            && match (&made.of, image) {
+                (None, None) => true,
+                (Some(was), Some(is)) => same_pixels(was, is),
+                _ => false,
+            }
+    }) {
+        return Ok(Some(made.alpha.clone()));
     }
     let alpha = match image {
-        Some((_, img)) => image_alpha(img),
+        Some(image) => image_alpha(image),
         None => builtin_alpha(name).ok_or_else(|| {
             OpError::Failed(format!(
                 "no alpha called \"{name}\": use noise, stripes, dots, or an image's name"
@@ -273,9 +432,11 @@ fn alpha_for(doc: &Document, name: &str) -> Result<Option<Arc<Alpha>>, OpError> 
         })?,
     };
     let alpha = Arc::new(alpha);
-    // One picture per name: an edited image replaces the old one.
-    map.retain(|(n, _), _| n != name);
-    map.insert((name.to_string(), revision), alpha.clone());
+    *held = Some(MadeAlpha {
+        name: name.to_string(),
+        of: image.cloned(),
+        alpha: alpha.clone(),
+    });
     Ok(Some(alpha))
 }
 
@@ -308,6 +469,9 @@ pub fn stroke_of(doc: &Document, params: &StrokeParams) -> Result<(Stroke, Vec<D
         radial: params.radial.clamp(1, 64),
         falloff: Falloff::from_index(params.falloff),
         view: kreate_math::DVec3::from_array(params.view)
+            .as_vec3()
+            .normalize_or_zero(),
+        up: kreate_math::DVec3::from_array(params.view_up)
             .as_vec3()
             .normalize_or_zero(),
         front_only: params.front_only,
@@ -344,34 +508,56 @@ impl Operator for SculptStroke {
         if dabs.is_empty() {
             return Ok(OpResult::Cancelled);
         }
+        // The brush works on the mesh as it is seen.
+        let stance = active_stance(doc.document());
+        let posed = || stance.as_ref().and_then(|s| s.posed());
         // Dynamic topology re-cuts the surface; a grab, the mask and face
         // sets need the surface to stay as it is, as in Blender.
         if params.dyntopo && !matches!(stroke.brush, Brush::Grab | Brush::Mask | Brush::FaceSet) {
+            no_key(doc.document())?;
             let Some(m) = doc.document_mut().mesh_mut(mesh) else {
                 return Ok(OpResult::Cancelled);
             };
+            // Cut anew, the surface has no weights and no keys left to move
+            // it: it stays as it was seen.
+            let mut seen = stance.as_ref().map(|s| s.mesh().clone());
+            let seen = seen.as_mut().unwrap_or(m);
             let detail = (params.detail.clamp(0.01, 1.0) as f32) * dabs[0].radius;
             let mut held = DYN.lock().unwrap_or_else(|e| e.into_inner());
             let cache = match held.take() {
-                Some(cache) if cache.fits(m, &stroke, detail, &dabs) => cache,
-                _ => kreate_mesh::dyntopo::DynCache::new(m, &stroke, detail),
+                Some((cache, was))
+                    if same_stance(&was, &stance) && cache.fits(seen, &stroke, detail, &dabs) =>
+                {
+                    cache
+                }
+                _ => kreate_mesh::dyntopo::DynCache::new(seen, &stroke, detail).posed(posed()),
             };
-            let cache = held.insert(cache);
-            return Ok(if cache.run(m, &dabs, &stroke, detail) {
-                OpResult::Finished
-            } else {
-                OpResult::Cancelled
-            });
+            let (cache, _) = held.insert((cache, stance.clone()));
+            if !cache.run(seen, &dabs, &stroke, detail) {
+                return Ok(OpResult::Cancelled);
+            }
+            if stance.is_some() {
+                let cut = std::mem::take(seen);
+                if let Some(m) = doc.document_mut().mesh_mut(mesh) {
+                    *m = cut;
+                }
+            }
+            return Ok(OpResult::Finished);
         }
-        let Some(current_mesh) = doc.document().mesh(mesh) else {
+        let Some(stored) = doc.document().mesh(mesh) else {
             return Ok(OpResult::Cancelled);
         };
+        let seen = stance.as_ref().map_or(stored, |s| s.mesh());
         let mut held = STROKE.lock().unwrap_or_else(|e| e.into_inner());
         let cache = match held.take() {
-            Some(cache) if cache.fits(current_mesh, &stroke, &dabs) => cache,
-            _ => StrokeCache::new(current_mesh, &stroke, dabs[0].radius),
+            Some((cache, was))
+                if same_stance(&was, &stance) && cache.fits(seen, &stroke, &dabs) =>
+            {
+                cache
+            }
+            _ => StrokeCache::new(seen, &stroke, dabs[0].radius).posed(posed()),
         };
-        let cache = held.insert(cache);
+        let (cache, _) = held.insert((cache, stance.clone()));
         if !cache.step(&dabs, &stroke) {
             return Ok(OpResult::Cancelled);
         }
@@ -379,6 +565,14 @@ impl Operator for SculptStroke {
             let (indices, current) = cache.changed_positions();
             if indices.is_empty() {
                 return Ok(OpResult::Cancelled);
+            }
+            if let Some(stance) = &stance {
+                let was = stance.mesh().positions();
+                let changes = indices.iter().map(|v| {
+                    let i = *v as usize;
+                    (*v, (current[i] - was[i]).as_dvec3())
+                });
+                return put_changes(doc, mesh, stance, changes);
             }
             doc.edit_positions(mesh, &indices, |idx, slot| {
                 *slot = current[idx as usize];
@@ -607,6 +801,7 @@ impl Operator for VoxelRemesh {
         let Some(mesh) = active_mesh(doc.document()) else {
             return Ok(OpResult::Cancelled);
         };
+        no_key(doc.document())?;
         let Some(m) = doc.document().mesh(mesh) else {
             return Ok(OpResult::Cancelled);
         };
@@ -654,6 +849,7 @@ impl Operator for QuadRemesh {
         let Some(mesh) = active_mesh(doc.document()) else {
             return Ok(OpResult::Cancelled);
         };
+        no_key(doc.document())?;
         let Some(m) = doc.document().mesh(mesh) else {
             return Ok(OpResult::Cancelled);
         };
@@ -683,7 +879,7 @@ fn fade(t: f64, curve: u32) -> f64 {
 
 /// The active mesh as it stands in the scene: its vertices in the world's
 /// directions and metres, measured from the object's origin, so that nothing
-/// is lost of a small thing far away.
+/// is lost of a small thing far away. In its pose, and with its shape keys.
 ///
 /// Shaping by number is said in the scene's coordinates, as is everything an
 /// assistant reads of it: a vertex's place, a bump's, where a picture's
@@ -692,6 +888,7 @@ struct Standing {
     origin: DVec3,
     out: DMat3,
     back: DMat3,
+    stance: Stood,
 }
 
 impl Standing {
@@ -708,6 +905,7 @@ impl Standing {
             origin: world.translation,
             out: world.matrix3,
             back: world.matrix3.inverse(),
+            stance: active_stance(doc),
         })
     }
 
@@ -716,26 +914,64 @@ impl Standing {
         (DVec3::from_array(at) - self.origin).as_vec3()
     }
 
-    /// The same on the other side of the object's own X.
-    fn across(&self, v: Vec3) -> Vec3 {
-        let own = self.back * v.as_dvec3();
-        (self.out * DVec3::new(-own.x, own.y, own.z)).as_vec3()
+    /// The place on the other side of the object's own X from `at`, and what
+    /// takes a direction at `at` to the same one there. On a body in a pose,
+    /// the other hand, wherever that is.
+    fn across(&self, at: Vec3) -> (Vec3, DMat3) {
+        let own = self.back * at.as_dvec3();
+        let posed = self.stance.as_ref().and_then(|s| s.posed());
+        let other = posed.and_then(|posed| {
+            let stroke = Stroke {
+                mirror: [true, false, false],
+                ..Stroke::default()
+            };
+            stroke.copies_at(own.as_vec3(), Some(&posed)).pop()
+        });
+        let (place, turn): (DVec3, Mat3) = match other {
+            Some((place, turn)) => (place.as_dvec3(), turn),
+            None => (
+                DVec3::new(-own.x, own.y, own.z),
+                Mat3::from_diagonal(Vec3::new(-1.0, 1.0, 1.0)),
+            ),
+        };
+        (
+            (self.out * place).as_vec3(),
+            self.out * turn.as_dmat3() * self.back,
+        )
     }
 
     fn vertices(&self, mesh: &kreate_mesh::MeshData) -> Vec<Vec3> {
+        let mesh = self.stance.as_ref().map_or(mesh, |s| s.mesh());
         let all = mesh.positions().iter();
         all.map(|p| (self.out * p.as_dvec3()).as_vec3()).collect()
     }
 
     /// Puts the vertices that moved where they went, and leaves the others as
     /// they are to the last bit.
-    fn put(&self, mesh: &mut kreate_mesh::MeshData, before: &[Vec3], after: &[Vec3]) {
+    fn put(
+        &self,
+        doc: &mut DocMut<'_>,
+        mesh: MeshId,
+        before: &[Vec3],
+        after: &[Vec3],
+    ) -> Result<OpResult, OpError> {
         let moved = before.iter().zip(after);
-        for (own, (from, to)) in mesh.positions_mut().iter_mut().zip(moved) {
+        if let Some(stance) = &self.stance {
+            let changes = moved
+                .enumerate()
+                .filter(|(_, (from, to))| from != to)
+                .map(|(v, (from, to))| (v as u32, self.back * (*to - *from).as_dvec3()));
+            return put_changes(doc, mesh, stance, changes);
+        }
+        let Some(m) = doc.document_mut().mesh_mut(mesh) else {
+            return Ok(OpResult::Cancelled);
+        };
+        for (own, (from, to)) in m.positions_mut().iter_mut().zip(moved) {
             if from != to {
                 *own = (self.back * to.as_dvec3()).as_vec3();
             }
         }
+        Ok(OpResult::Finished)
     }
 
     /// Says that nothing lies within `radius` of any of `places`, and where
@@ -882,19 +1118,16 @@ impl Operator for DeformRegion {
         let before = standing.vertices(m);
         let normals = vertex_normals(m, &before, standing.out.determinant() < 0.0);
         let mut after = before.clone();
-        let centers: Vec<Vec3> = {
-            let c = standing.place(params.center);
-            let other = standing.across(c);
-            if params.mirror_x && c.distance(other) > 2e-6 {
-                vec![c, other]
-            } else {
-                vec![c]
+        let mut sides = vec![(standing.place(params.center), DMat3::IDENTITY)];
+        if params.mirror_x {
+            let other = standing.across(sides[0].0);
+            if sides[0].0.distance(other.0) > 2e-6 {
+                sides.push(other);
             }
-        };
+        }
         let radius = params.radius as f32;
         let mut touched = 0;
-        for (side, center) in centers.iter().enumerate() {
-            let mirrored = side == 1;
+        for (center, turn) in &sides {
             // How much of the change each vertex takes.
             let share: Vec<f32> = before
                 .iter()
@@ -932,10 +1165,7 @@ impl Operator for DeformRegion {
                     }
                 }
                 2 => {
-                    let mut o = DVec3::from_array(params.offset).as_vec3();
-                    if mirrored {
-                        o = standing.across(o);
-                    }
+                    let o = (*turn * DVec3::from_array(params.offset)).as_vec3();
                     for &v in &inside {
                         after[v] += o * share[v];
                     }
@@ -979,13 +1209,10 @@ impl Operator for DeformRegion {
             }
         }
         if touched == 0 {
-            return Err(standing.missed(&before, &centers, radius));
+            let places: Vec<Vec3> = sides.iter().map(|(at, _)| *at).collect();
+            return Err(standing.missed(&before, &places, radius));
         }
-        let Some(m) = doc.document_mut().mesh_mut(mesh) else {
-            return Ok(OpResult::Cancelled);
-        };
-        standing.put(m, &before, &after);
-        Ok(OpResult::Finished)
+        standing.put(doc, mesh, &before, &after)
     }
 }
 
@@ -1062,7 +1289,7 @@ impl Operator for CreasePath {
         let power = 1.0 + params.sharpness.clamp(0.0, 1.0) as f32 * 4.0;
         let mut paths = vec![path.clone()];
         if params.mirror_x {
-            paths.push(path.iter().map(|p| standing.across(*p)).collect());
+            paths.push(path.iter().map(|p| standing.across(*p).0).collect());
         }
         let mut touched = 0;
         for path in &paths {
@@ -1094,11 +1321,7 @@ impl Operator for CreasePath {
         if touched == 0 {
             return Err(standing.missed(&before, &paths.concat(), radius));
         }
-        let Some(m) = doc.document_mut().mesh_mut(mesh) else {
-            return Ok(OpResult::Cancelled);
-        };
-        standing.put(m, &before, &after);
-        Ok(OpResult::Finished)
+        standing.put(doc, mesh, &before, &after)
     }
 }
 
@@ -1264,7 +1487,17 @@ impl Operator for DisplaceImage {
         let radius = params.radius as f32;
         let scale = params.tiles_per_metre.max(0.0) as f32;
         // The picture is laid along the object's own axes, so that it turns
-        // with it, and repeats by the metre however the object is scaled.
+        // with it, and repeats by the metre however the object is scaled. On
+        // a body in a pose it is laid on the body at rest, and is the same on
+        // a raised arm as on a hanging one.
+        let laid = standing.stance.is_some().then(|| {
+            let own = m.positions().iter();
+            let own: Vec<Vec3> = own
+                .map(|p| (standing.out * p.as_dvec3()).as_vec3())
+                .collect();
+            vertex_normals(m, &own, standing.out.determinant() < 0.0)
+        });
+        let laid = laid.as_ref().unwrap_or(&normals);
         let axes = [
             standing.out.x_axis,
             standing.out.y_axis,
@@ -1292,7 +1525,7 @@ impl Operator for DisplaceImage {
                     // Three projections, weighted by how squarely the
                     // surface faces each axis.
                     let p = m.positions()[v] * size;
-                    let facing = Vec3::from_array(axes.map(|a| a.dot(normals[v])));
+                    let facing = Vec3::from_array(axes.map(|a| a.dot(laid[v])));
                     let w = facing.abs().powf(4.0);
                     let total = (w.x + w.y + w.z).max(1e-6);
                     (sample(image, p.y, p.z) * w.x
@@ -1311,11 +1544,7 @@ impl Operator for DisplaceImage {
                 false => OpError::Failed("the sculpt mask holds every vertex".into()),
             });
         }
-        let Some(m) = doc.document_mut().mesh_mut(mesh) else {
-            return Ok(OpResult::Cancelled);
-        };
-        standing.put(m, &before, &after);
-        Ok(OpResult::Finished)
+        standing.put(doc, mesh, &before, &after)
     }
 }
 
@@ -1473,6 +1702,41 @@ mod tests {
         );
         let held = nearest(&d, mesh, Vec3::new(0.0, 1.2, 0.0));
         assert!((held.y - 1.0).abs() < 1e-5, "held by the mask: {held}");
+    }
+
+    #[test]
+    fn a_large_picture_is_averaged_down_for_the_brush() {
+        use kreate_scene::image::{Image, PixelFormat, Tile, TILE};
+        // Four across for every pixel of the alpha's: a line one pixel wide,
+        // where looking at one pixel in four would find nothing of it.
+        let size = ALPHA_ACROSS * 4;
+        let mut image = Image::new("Wrinkle", size, size / 2, PixelFormat::R8);
+        let line = size / 2 + 1;
+        for ty in 0..size / 2 / TILE {
+            let mut tile = Tile::blank(PixelFormat::R8);
+            for y in 0..TILE {
+                tile.bytes_mut()[(y * TILE + line % TILE) as usize] = 255;
+            }
+            image.set_tile(line / TILE, ty, Some(Arc::new(tile)));
+        }
+        let alpha = image_alpha(&image);
+        assert_eq!(
+            (alpha.width, alpha.height),
+            (ALPHA_ACROSS, ALPHA_ACROSS / 2)
+        );
+        for row in alpha.values.chunks(alpha.width as usize) {
+            for (x, v) in row.iter().enumerate() {
+                let on = x as u32 == line / 4;
+                assert!((v - if on { 0.25 } else { 0.0 }).abs() < 1e-6, "{x}: {v}");
+            }
+        }
+        // One smaller than that is taken as it is.
+        let small = Image::new("Small", 30, 10, PixelFormat::Rgba8);
+        let alpha = image_alpha(&small);
+        assert_eq!(
+            (alpha.width, alpha.height, alpha.values.len()),
+            (30, 10, 300)
+        );
     }
 
     #[test]

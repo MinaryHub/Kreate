@@ -31,6 +31,7 @@ pub mod shader;
 pub mod shape;
 pub mod sketch;
 pub mod skin;
+pub mod stance;
 pub mod topo;
 pub mod undo;
 

@@ -20,7 +20,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<EditKey>();
 }
 
-/// The active object, when it is a mesh and edit mode is not trading a key.
+/// The active object, when it is a mesh.
 fn target(doc: &Document) -> Option<ObjectId> {
     let id = doc.selection.active?;
     doc.object(id)?.mesh()?;
@@ -29,6 +29,50 @@ fn target(doc: &Document) -> Option<ObjectId> {
 
 fn has_mesh(_ctx: &Context, doc: &Document) -> bool {
     target(doc).is_some()
+}
+
+/// Where keys are added, removed and chosen: with whole objects, and while
+/// sculpting, where one expression is left for the next. Not in edit mode,
+/// whose session holds the mesh as the key made it.
+fn may_choose(ctx: &Context, doc: &Document) -> bool {
+    use crate::mode::ActsOn;
+    has_mesh(ctx, doc) && matches!(ctx.mode.acts_on(), ActsOn::Objects | ActsOn::Sculpt)
+}
+
+/// The key traded into `id`'s mesh, if one is, given back its layer. A key
+/// whose layer has gone — the mesh was made anew — has nothing to be given
+/// back, and is only let go.
+fn put_away(d: &mut Document, id: ObjectId) {
+    let Some(o) = d.object(id) else {
+        return;
+    };
+    let (Some(key), mesh) = (o.editing_shape.clone(), o.mesh()) else {
+        return;
+    };
+    if let Some(m) = mesh.and_then(|mesh| d.mesh_mut(mesh)) {
+        shape::trade_out(m, &key);
+    }
+    if let Some(o) = d.object_mut(id) {
+        o.editing_shape = None;
+    }
+}
+
+/// The active key's shape into `id`'s mesh. `false` when no key is active, or
+/// one is in it already.
+fn take_up(d: &mut Document, id: ObjectId) -> bool {
+    let Some(o) = d.object(id) else {
+        return false;
+    };
+    let (Some(key), None, Some(mesh)) = (o.active_shape.clone(), &o.editing_shape, o.mesh()) else {
+        return false;
+    };
+    if !d.mesh_mut(mesh).is_some_and(|m| shape::trade_in(m, &key)) {
+        return false;
+    }
+    if let Some(o) = d.object_mut(id) {
+        o.editing_shape = Some(key);
+    }
+    true
 }
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
@@ -51,7 +95,7 @@ impl Operator for AddKey {
         "Add Shape Key"
     }
     fn poll(ctx: &Context, doc: &Document) -> bool {
-        has_mesh(ctx, doc) && ctx.mode.acts_on() == crate::mode::ActsOn::Objects
+        may_choose(ctx, doc)
     }
     fn execute(
         params: &Self::Params,
@@ -83,6 +127,7 @@ impl Operator for AddKey {
         };
         let mesh = o.mesh().expect("target");
         let d = doc.document_mut();
+        put_away(d, id);
         let Some(m) = d.mesh_mut(mesh) else {
             return Ok(OpResult::Cancelled);
         };
@@ -115,7 +160,7 @@ impl Operator for RemoveKey {
         "Remove Shape Key"
     }
     fn poll(ctx: &Context, doc: &Document) -> bool {
-        has_mesh(ctx, doc) && ctx.mode.acts_on() == crate::mode::ActsOn::Objects
+        may_choose(ctx, doc)
     }
     fn execute(
         params: &Self::Params,
@@ -131,6 +176,7 @@ impl Operator for RemoveKey {
         }
         let mesh = o.mesh().expect("target");
         let d = doc.document_mut();
+        put_away(d, id);
         if let Some(m) = d.mesh_mut(mesh) {
             m.attributes_mut().remove(&shape::layer(&params.name));
         }
@@ -224,7 +270,7 @@ impl Operator for SetActiveKey {
         "Set Active Shape Key"
     }
     fn poll(ctx: &Context, doc: &Document) -> bool {
-        has_mesh(ctx, doc) && ctx.mode.acts_on() == crate::mode::ActsOn::Objects
+        may_choose(ctx, doc)
     }
     fn execute(
         params: &Self::Params,
@@ -243,10 +289,9 @@ impl Operator for SetActiveKey {
         {
             return Ok(OpResult::Cancelled);
         }
-        doc.document_mut()
-            .object_mut(id)
-            .expect("target")
-            .active_shape = wanted;
+        let d = doc.document_mut();
+        put_away(d, id);
+        d.object_mut(id).expect("target").active_shape = wanted;
         Ok(OpResult::Finished)
     }
 }
@@ -259,7 +304,8 @@ pub struct EditKeyParams {
 
 /// The trade that lets edit mode edit a shape key. Run by the application on
 /// the way into and out of edit mode, as a step of its own so that undo
-/// across the mode change finds the mesh as it was.
+/// across the mode change finds the mesh as it was. Sculpting needs none: see
+/// `kreate_scene::stance`.
 pub struct EditKey;
 
 impl Operator for EditKey {
@@ -281,32 +327,28 @@ impl Operator for EditKey {
         let Some(id) = target(doc.document()) else {
             return Ok(OpResult::Cancelled);
         };
-        let o = doc.document().object(id).expect("target");
-        let mesh = o.mesh().expect("target");
-        let key = if params.enter {
-            match (&o.active_shape, &o.editing_shape) {
-                (Some(k), None) => k.clone(),
-                _ => return Ok(OpResult::Cancelled),
+        let d = doc.document();
+        if params.enter {
+            let o = d.object(id).expect("target");
+            let nothing = o.active_shape.is_none() || o.editing_shape.is_some();
+            if nothing || !take_up(doc.document_mut(), id) {
+                return Ok(OpResult::Cancelled);
             }
-        } else {
-            match &o.editing_shape {
-                Some(k) => k.clone(),
-                None => return Ok(OpResult::Cancelled),
-            }
-        };
-        let d = doc.document_mut();
-        let Some(m) = d.mesh_mut(mesh) else {
-            return Ok(OpResult::Cancelled);
-        };
-        let traded = if params.enter {
-            shape::trade_in(m, &key)
-        } else {
-            shape::trade_out(m, &key)
-        };
-        if !traded {
+            return Ok(OpResult::Finished);
+        }
+        // Every key there is in a mesh, and not the active object's alone:
+        // another may have been made active since.
+        let held: Vec<ObjectId> = d
+            .objects()
+            .filter(|(_, o)| o.editing_shape.is_some())
+            .map(|(id, _)| id)
+            .collect();
+        if held.is_empty() {
             return Ok(OpResult::Cancelled);
         }
-        d.object_mut(id).expect("target").editing_shape = params.enter.then_some(key);
+        for id in held {
+            put_away(doc.document_mut(), id);
+        }
         Ok(OpResult::Finished)
     }
 }

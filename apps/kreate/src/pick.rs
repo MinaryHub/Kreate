@@ -27,6 +27,7 @@
 use std::sync::Arc;
 
 use kreate_math::{Bvh, DVec3, Ray};
+use kreate_mesh::attribute::names;
 use kreate_mesh::MeshData;
 use kreate_scene::document::ObjectId;
 use kreate_scene::Document;
@@ -42,7 +43,20 @@ struct Entry {
     bvh: Bvh,
 }
 
+/// Which faces of a mesh are hidden: a ray goes through them, as the eye does.
+fn hidden(mesh: &MeshData) -> Option<&[bool]> {
+    let faces = mesh.num_faces() as usize;
+    let layer = mesh.attributes().get_bool(names::HIDE_FACE)?;
+    (layer.len() == faces && layer.contains(&true)).then_some(layer)
+}
+
 impl Entry {
+    /// Its triangles are `mesh`'s: the same faces, and the same of them
+    /// hidden, wherever the vertices are.
+    fn fits(&self, mesh: &MeshData) -> bool {
+        self.mesh.same_topology(mesh) && hidden(&self.mesh) == hidden(mesh)
+    }
+
     /// Nobody but this cache holds the mesh any more, so its tree is free to
     /// be refitted for another. Two live meshes sharing connectivity — two
     /// objects with different shape-key values — each keep their own, rather
@@ -152,7 +166,7 @@ impl PickCache {
         if let Some(i) = self
             .entries
             .iter()
-            .position(|e| e.replaceable() && e.mesh.same_topology(mesh))
+            .position(|e| e.replaceable() && e.fits(mesh))
         {
             self.hand_over(i, mesh);
             return &self.entries[i];
@@ -162,7 +176,7 @@ impl PickCache {
         // the tree is copied and the copy refitted: a copy is a few
         // milliseconds, a build on a dense mesh a pause the hand feels at the
         // start of every stroke.
-        if let Some(i) = self.entries.iter().position(|e| e.mesh.same_topology(mesh)) {
+        if let Some(i) = self.entries.iter().position(|e| e.fits(mesh)) {
             let mut e = self.entries[i].clone();
             e.bvh.refit(mesh.positions(), &e.triangles);
             e.mesh = mesh.clone();
@@ -174,12 +188,20 @@ impl PickCache {
         // index buffer wants; the tree wants triangles. Regrouped here rather
         // than changing the tessellator, which has the hotter caller.
         let (triangles, _) = tri.indices.as_chunks::<3>();
-        let triangles = triangles.to_vec();
+        let (triangles, tri_to_face) = match hidden(mesh) {
+            None => (triangles.to_vec(), tri.tri_to_face),
+            Some(hidden) => triangles
+                .iter()
+                .copied()
+                .zip(tri.tri_to_face)
+                .filter(|(_, face)| !hidden[*face as usize])
+                .unzip(),
+        };
         let bvh = Bvh::build(mesh.positions(), &triangles);
         self.add(Entry {
             mesh: mesh.clone(),
             triangles,
-            tri_to_face: tri.tri_to_face,
+            tri_to_face,
             bvh,
         })
     }
@@ -399,6 +421,31 @@ mod tests {
         let hit = from_above(&mut cache, &doc, &before, 10.0).expect("the old lid");
         assert!((hit.point.z - 1.0).abs() < 1e-4, "{}", hit.point.z);
         assert_eq!(cache.entries.len(), 2, "one tree for each mesh");
+    }
+
+    /// A ray goes through what is hidden, and meets it again once shown —
+    /// though the mesh is the same but for that; one all hidden is not there.
+    #[test]
+    fn a_ray_goes_through_what_is_hidden() {
+        let (mut doc, _, mesh) = doc_with_cube();
+        let mut cache = PickCache::new();
+        let top = {
+            let normals = doc.mesh(mesh).unwrap().compute_face_normals();
+            normals.iter().position(|n| n.z > 0.9).unwrap() as u32
+        };
+        let mut look = |doc: &Document| {
+            let hit = from_above(&mut cache, doc, &scene(doc), 10.0)?;
+            Some((hit.point.z.round(), hit.face == top))
+        };
+        assert_eq!(look(&doc), Some((1.0, true)));
+        let whole = doc.mesh(mesh).unwrap().clone();
+        let lid = (0..6).map(|f| f == top).collect();
+        kreate_mesh::selection::hide_faces(doc.mesh_mut(mesh).unwrap(), lid);
+        assert_eq!(look(&doc), Some((-1.0, false)));
+        *doc.mesh_mut(mesh).unwrap() = whole.clone();
+        assert_eq!(look(&doc), Some((1.0, true)));
+        kreate_mesh::selection::hide_faces(doc.mesh_mut(mesh).unwrap(), vec![true; 6]);
+        assert_eq!(look(&doc), None);
     }
 
     #[test]

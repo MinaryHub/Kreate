@@ -429,6 +429,30 @@ pub fn hide(mesh: &mut MeshData, mode: SelectMode, unselected: bool, corner_edge
     true
 }
 
+/// Hides these faces, one flag a face, of a mesh that hides nothing yet, and
+/// what is on no other: the edges left with no visible face, and the vertices
+/// left with no visible edge.
+pub fn hide_faces(mesh: &mut MeshData, faces: Vec<bool>) {
+    let corner_edges = mesh.corner_edges();
+    let mut in_sight = vec![false; mesh.num_edges() as usize];
+    let mut edges = vec![false; in_sight.len()];
+    for f in 0..mesh.num_faces() {
+        for c in mesh.face_corner_range(f) {
+            let e = corner_edges[c] as usize;
+            edges[e] = true;
+            in_sight[e] |= !faces[f as usize];
+        }
+    }
+    for (e, seen) in edges.iter_mut().zip(&in_sight) {
+        *e &= !seen;
+    }
+    let verts = vec![false; mesh.num_verts() as usize];
+    let verts = hide_bare_verts(mesh, &edges, verts);
+    write_hidden(mesh, Domain::Point, verts);
+    write_hidden(mesh, Domain::Edge, edges);
+    write_hidden(mesh, Domain::Face, faces);
+}
+
 /// Hides the vertices whose every edge is hidden. A vertex on no edge at all is
 /// left alone.
 fn hide_bare_verts(mesh: &MeshData, edges: &[bool], mut verts: Vec<bool>) -> Vec<bool> {

@@ -10,6 +10,23 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **Your own pictures in a sculpt brush**: pores, wrinkles, scales or cloth, chosen in the brush's Alpha list from the document's images or from a file. White is where the brush does most.
+- **Sculpting a shape key**: with a key active, Sculpt mode shapes that key and says so, and the basis stays as it is. Keys can be added and chosen without leaving the mode.
+
+### Changed
+
+- **AI assistants and scripts** shape a posed body where it is seen: `get_mesh` gives a vertex's place as seen, and beside it the one at rest that edit mode works on. `sculpt.*` lines on an object with a shape key active go into that key.
+
+### Fixed
+
+- **The sculpt brush missed a posed body**: on a raised arm it shaped the place where the arm is at rest. It shapes what is under the pointer, and symmetry shapes the other side's same spot, however that side is posed.
+- **Sculpting an expression changed the face itself**, with the key as well as without it.
+- **Dynamic topology cut and moved what was masked**, and threw the mask and the face sets away. What is masked or hidden stays as it is, and masks and face sets come through the cuts. Front Faces Only and the brush's picture work with it too.
+- **A brush's picture lay turned on the surface**, at another angle in every view. It stands upright as you look at it, and is mirrored where the stroke is.
+- **A hidden face set was drawn all the same** in Sculpt mode, and the brush stopped at it. The pointer goes through hidden faces in Edit mode as well.
+
 ## [0.31.1] - 2026-12-27
 
 ### Fixed

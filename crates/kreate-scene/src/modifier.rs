@@ -68,7 +68,7 @@ use crate::feature::Feature;
 
 /// Everything an evaluation depends on besides its input geometry.
 ///
-/// One field today, and the whole reason the struct exists rather than a bare
+/// The time, at first, and the whole reason the struct exists rather than a bare
 /// parameter: the next thing to go in here — a dependency graph's view of the
 /// scene, a random seed, a resolution the viewport wants and the renderer does
 /// not — goes in without touching a caller. A `time: f64` argument threaded
@@ -81,6 +81,11 @@ pub struct EvalCtx {
     /// frame or a quantity of seconds, and a modifier reading it as one while a
     /// curve wrote the other is off by the frame rate.
     pub time: SceneTime,
+    /// The object being sculpted, whose active shape key is what is worked on
+    /// and is shown turned all the way up, whatever its value: see
+    /// [`crate::stance`]. `None` for a picture, a file, or anything else that
+    /// is to have the scene as it is.
+    pub shaping: Option<ObjectId>,
 }
 
 impl EvalCtx {
@@ -95,7 +100,10 @@ impl EvalCtx {
     }
 
     pub fn at(time: SceneTime) -> Self {
-        Self { time }
+        Self {
+            time,
+            shaping: None,
+        }
     }
 }
 
@@ -979,12 +987,19 @@ impl ModifierCache {
         };
         // Shape keys first, as Blender's are — under the armature and the
         // stack — and not while edit mode has a key traded into the mesh.
-        let shaped =
-            if object.editing_shape.is_none() && object.shape_keys.iter().any(|k| k.value != 0.0) {
-                self.shaped(object.uid, stored, &object.shape_keys)
-            } else {
-                stored.clone()
-            };
+        let mut keys = std::borrow::Cow::Borrowed(&object.shape_keys);
+        if ctx.shaping == Some(id) {
+            for key in keys.to_mut() {
+                if object.active_shape.as_ref() == Some(&key.name) {
+                    key.value = 1.0;
+                }
+            }
+        }
+        let shaped = if object.editing_shape.is_none() && keys.iter().any(|k| k.value != 0.0) {
+            self.shaped(object.uid, stored, &keys)
+        } else {
+            stored.clone()
+        };
         let input = &shaped;
         // A mesh bound to an armature is skinned first, as Blender's Armature
         // modifier usually sits at the top of the stack, and the stack runs on

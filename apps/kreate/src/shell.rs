@@ -5332,6 +5332,7 @@ fn header_overflow(ui: &Ui, out: egui::scroll_area::ScrollAreaOutput<()>) {
 fn draw_brush_settings(
     ui: &mut Ui,
     state: &mut ShellState,
+    doc: &Document,
     area: u32,
     mode: kreate_ops::operator::Mode,
 ) {
@@ -5475,7 +5476,7 @@ fn draw_brush_settings(
                 .max_decimals(2),
         )
         .on_hover_text(strength);
-        draw_sculpt_menus(ui, state);
+        draw_sculpt_menus(ui, state, doc);
         ui.separator();
     }
     // The brush, where Blender keeps it: in the header of
@@ -8629,9 +8630,61 @@ fn draw_toolbar(
     shown.response.rect
 }
 
+/// What the picture a brush is set to stamp is called: a built-in's own name,
+/// or that of the document's image. `None` when there is no such picture —
+/// its document was closed, or it was taken out.
+pub fn brush_picture(doc: &Document, alpha: &str) -> Option<String> {
+    use kreate_ops::ops::sculpt::{alpha_image, BUILTIN_ALPHAS};
+    if alpha.is_empty() {
+        return Some("—".to_string());
+    }
+    let image = alpha_image(doc, alpha).map(|image| image.name.clone());
+    image.or_else(|| BUILTIN_ALPHAS.contains(&alpha).then(|| alpha.to_string()))
+}
+
+/// Which picture the brush stamps: none, one built in, one of the document's
+/// images, or one from a file.
+fn draw_brush_pictures(
+    ui: &mut Ui,
+    alpha: &mut String,
+    doc: &Document,
+    open: &str,
+    queue: &mut CommandQueue,
+) {
+    use kreate_ops::ops::sculpt::BUILTIN_ALPHAS;
+    let shown = brush_picture(doc, alpha).unwrap_or_else(|| "—".to_string());
+    egui::ComboBox::from_id_salt("sculpt-alpha")
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(alpha, String::new(), "—");
+            // i18n-exempt: the built-in alphas' names, which scripts use too
+            for name in BUILTIN_ALPHAS {
+                ui.selectable_value(alpha, name.to_string(), name);
+            }
+            let images: Vec<(String, &str)> = doc
+                .images()
+                .filter_map(|(id, image)| {
+                    let uid = doc.image_uid(id)?.raw().to_string();
+                    Some((uid, image.name.as_str()))
+                })
+                .collect();
+            if !images.is_empty() {
+                ui.separator();
+            }
+            for (uid, name) in images {
+                // i18n-exempt: an image's name is the user's own text
+                ui.selectable_value(alpha, uid, name);
+            }
+            ui.separator();
+            if ui.selectable_label(false, open).clicked() {
+                queue.push(Command::PickBrushImage);
+            }
+        });
+}
+
 /// Sculpt mode's other settings, in the header's drop-downs as Blender keeps
 /// them: symmetry, the stroke, the mask and face sets, and the topology.
-fn draw_sculpt_menus(ui: &mut Ui, state: &mut ShellState) {
+fn draw_sculpt_menus(ui: &mut Ui, state: &mut ShellState, doc: &Document) {
     use kreate_reflect::PropertyValue as V;
     let c = |key: &str| state.catalog.get(key);
     let (symmetry, stroke, mask, topology) = (
@@ -8677,6 +8730,8 @@ fn draw_sculpt_menus(ui: &mut Ui, state: &mut ShellState) {
         .iter()
         .map(|k| c(&format!("sculpt-falloff-{k}")))
         .collect();
+    let open_image = c("material-pick-image");
+    let queue = &mut state.queue;
     let s = &mut state.sculpt;
     let mut run: Vec<(&'static str, PropertyMap)> = Vec::new();
     // Symmetry rides in the stroke's menu rather than one of its own, so
@@ -8731,19 +8786,7 @@ fn draw_sculpt_menus(ui: &mut Ui, state: &mut ShellState) {
                 );
                 ui.end_row();
                 ui.label(&labels[9]);
-                egui::ComboBox::from_id_salt("sculpt-alpha")
-                    .selected_text(if s.alpha.is_empty() {
-                        "—"
-                    } else {
-                        s.alpha.as_str()
-                    })
-                    .show_ui(ui, |ui| {
-                        // i18n-exempt: the built-in alphas' names, which scripts use too
-                        for name in ["", "noise", "stripes", "dots"] {
-                            let shown = if name.is_empty() { "—" } else { name };
-                            ui.selectable_value(&mut s.alpha, name.to_string(), shown);
-                        }
-                    });
+                draw_brush_pictures(ui, &mut s.alpha, doc, &open_image, queue);
                 ui.end_row();
             });
         kreate_ui::context_menu::menu_separator(ui);
@@ -16590,7 +16633,7 @@ fn draw_properties(
                     PropertiesTab::Tool => draw_adjust_panel(ui, state, registry, history),
                     PropertiesTab::Object => draw_object_tab(ui, state, doc, registry, l),
                     PropertiesTab::Modifiers => draw_modifier_stack(ui, state, modifier_rows),
-                    PropertiesTab::Data => draw_data_tab(ui, state, doc, registry, l),
+                    PropertiesTab::Data => draw_data_tab(ui, state, doc, registry, l, mode),
                     PropertiesTab::Bone => draw_bone_tab(ui, state, doc, registry),
                     PropertiesTab::Material => draw_material_tab(ui, state, doc, registry, l, mode),
                     PropertiesTab::Physics => draw_physics_tab(ui, state, doc, registry),
@@ -18954,6 +18997,7 @@ fn draw_data_tab(
     doc: &Document,
     registry: &OperatorRegistry,
     l: &Labels,
+    mode: kreate_ops::operator::Mode,
 ) {
     let Some(active) = doc.selection.active.and_then(|id| doc.object(id)) else {
         return;
@@ -18977,7 +19021,7 @@ fn draw_data_tab(
                 draw_sketch_panel(ui, state, active);
             }
             draw_vertex_groups(ui, state, doc, id, active);
-            draw_shape_keys(ui, state, active);
+            draw_shape_keys(ui, state, active, mode);
         }
         _ => {
             if let Some(d) = active.drawing.as_deref() {
@@ -19572,15 +19616,25 @@ fn draw_vertex_groups(
 }
 
 /// The object's shape keys: Blender's list in the Mesh Data tab — the basis,
-/// then each key with its value; click one to make it the one edit mode
-/// edits.
-fn draw_shape_keys(ui: &mut Ui, state: &mut ShellState, object: &kreate_scene::document::Object) {
+/// then each key with its value; click one to make it the one edit and sculpt
+/// mode work on.
+fn draw_shape_keys(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    object: &kreate_scene::document::Object,
+    mode: kreate_ops::operator::Mode,
+) {
     use kreate_reflect::PropertyValue as V;
     let title = state.catalog.get("panel-shape-keys");
     kreate_ui::panel::section(ui, &title, true, |ui| {
         let active = object.active_shape.clone();
-        if object.editing_shape.is_some() {
-            ui.weak(state.catalog.get("shape-keys-editing"));
+        let sculpting = mode.acts_on() == kreate_ops::mode::ActsOn::Sculpt;
+        let worked_on = object.editing_shape.as_ref();
+        if let Some(key) = worked_on.or(active.as_ref().filter(|_| sculpting)) {
+            let told = state
+                .catalog
+                .get_args("shape-keys-editing", &[("key", key)]);
+            ui.weak(told);
         }
         if !object.shape_keys.is_empty()
             && ui
@@ -22216,14 +22270,14 @@ fn draw_ribbon(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if mode.acts_on() == kreate_ops::mode::ActsOn::Sculpt {
-                                draw_brush_settings(ui, state, 0x7000_0001, mode);
+                                draw_brush_settings(ui, state, doc, 0x7000_0001, mode);
                                 ui.separator();
                             } else if matches!(
                                 mode.acts_on(),
                                 kreate_ops::mode::ActsOn::Weights
                                     | kreate_ops::mode::ActsOn::Texture
                             ) {
-                                draw_brush_settings(ui, state, 0x7000_0002, mode);
+                                draw_brush_settings(ui, state, doc, 0x7000_0002, mode);
                                 ui.separator();
                             }
 
@@ -24885,24 +24939,19 @@ fn draw_sculpt_symmetry_dots(ui: &Ui, doc: &Document, state: &ShellState, inner:
         return;
     };
     let world = doc.world_transform(active);
-    let local = world.inverse().transform_point3(hit_world);
+    let local = world.inverse().transform_point3(hit_world).as_vec3();
     let theme = kreate_ui::theme::from_ui(ui).over_viewport();
     let painter = ui.painter().with_clip_rect(inner);
-    for sx in if mx { &[-1.0, 1.0][..] } else { &[1.0][..] } {
-        for sy in if my { &[-1.0, 1.0][..] } else { &[1.0][..] } {
-            for sz in if mz { &[-1.0, 1.0][..] } else { &[1.0][..] } {
-                if *sx > 0.0 && *sy > 0.0 && *sz > 0.0 {
-                    continue;
-                }
-                let mirrored = kreate_math::DVec3::new(local.x * sx, local.y * sy, local.z * sz);
-                let mw = world.transform_point3(mirrored);
-                if let Some(p) = projector.project(mw) {
-                    if inner.contains(p) {
-                        painter.circle_filled(p, 4.5, egui::Color32::from_black_alpha(150));
-                        painter.circle_filled(p, 3.0, theme.accent);
-                    }
-                }
-            }
+    // Where the stroke itself puts them: on a body in a pose, the other hand
+    // is where the pose has it.
+    let radial = state.sculpt.radial;
+    for at in kreate_ops::ops::sculpt::mirrored_places(doc, local, [mx, my, mz], radial) {
+        let Some(p) = projector.project(world.transform_point3(at.as_dvec3())) else {
+            continue;
+        };
+        if inner.contains(p) {
+            painter.circle_filled(p, 4.5, egui::Color32::from_black_alpha(150));
+            painter.circle_filled(p, 3.0, theme.accent);
         }
     }
 }

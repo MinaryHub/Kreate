@@ -2013,7 +2013,10 @@ impl App {
         let meshes = |m: OpMode| m.acts_on() == kreate_ops::mode::ActsOn::MeshElements;
         let (entering, leaving) = (
             !meshes(self.op_ctx.mode) && meshes(change.to),
-            meshes(self.op_ctx.mode) && !meshes(change.to),
+            // Undone back to within edit mode, a key is in the mesh out of it.
+            !meshes(change.to)
+                && (meshes(self.op_ctx.mode)
+                    || self.doc.objects().any(|(_, o)| o.editing_shape.is_some())),
         );
         self.op_ctx.mode = change.to;
         // With a shape key active, edit mode edits that key: its shape is
@@ -2086,12 +2089,20 @@ impl App {
                 self.dyntopo_loses(id).is_empty()
                     && self.ui.sculpt.dyntopo != kreate::shell::DYNTOPO_OFF
             }) || self.ui.sculpt.dyntopo == kreate::shell::DYNTOPO_ON;
+            let key = self
+                .doc
+                .selection
+                .active
+                .and_then(|id| self.doc.object(id)?.active_shape.clone());
             // With dynamic topology the brush adds what it needs as it goes.
             if verts < SCULPT_DENSE_ENOUGH && !cuts {
                 let message = self
                     .ui
                     .catalog
                     .get_args("sculpt-coarse", &[("count", &verts.to_string())]);
+                self.status(&message);
+            } else if let Some(key) = key {
+                let message = self.ui.catalog.get_args("sculpt-on-key", &[("key", &key)]);
                 self.status(&message);
             }
         }
@@ -10797,7 +10808,9 @@ impl App {
                 Command::Undo => self.undo(),
                 Command::Redo => self.redo(),
                 Command::UndoTo(target) => {
-                    while self.history.cursor() > target && self.history.undo(&mut self.doc) {}
+                    self.keeping_brush_picture(|app| {
+                        while app.history.cursor() > target && app.history.undo(&mut app.doc) {}
+                    });
                     while self.history.cursor() < target {
                         match self
                             .history
@@ -11084,6 +11097,16 @@ impl App {
                     self.run_op("light.set_profile", params);
                 }
                 Command::PickNodeImage { slot, node } => self.pick_node_image(slot, node),
+                Command::PickBrushImage => {
+                    let title = self.ui.catalog.get("sculpt-alpha");
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Image", &["png", "jpg", "jpeg", "hdr", "exr"])
+                        .set_title(title)
+                        .pick_file()
+                    {
+                        self.set_brush_image_from(&path);
+                    }
+                }
                 Command::NewMaterial => {
                     let params = self.material_slot_param();
                     self.run_op("material.new", params)
@@ -12638,6 +12661,24 @@ impl App {
         };
     }
 
+    /// The sculpt brush stamps the picture in a file: read as the numbers it
+    /// holds, white where the brush does most, and kept with the document's
+    /// images.
+    fn set_brush_image_from(&mut self, path: &std::path::Path) {
+        let image = match kreate_io::load_image_file(path, kreate_scene::ColorSpace::Raw) {
+            Ok(image) => image,
+            Err(e) => return self.status(&format!("cannot read {}: {e}", path.display())),
+        };
+        let name = image.name.clone();
+        let id = self.doc.add_image(image);
+        let Some(uid) = self.doc.image_uid(id) else {
+            return self.status("the image has no identity");
+        };
+        self.ui.sculpt.alpha = uid.raw().to_string();
+        let title = self.ui.catalog.get("sculpt-alpha");
+        self.status(&format!("{title}: {name}"));
+    }
+
     /// Opens an image file into an Image Texture node.
     ///
     /// The space is the graph's to say — see `ShaderGraph::image_space` — so
@@ -12945,6 +12986,12 @@ impl App {
         self.hover = None;
         self.drag_select = None;
         self.ui.adjust_params = None;
+        // The brush's picture, if it was one of the last document's: in this
+        // one its number is another picture's, or none's.
+        let alpha = &mut self.ui.sculpt.alpha;
+        if !kreate_ops::ops::sculpt::BUILTIN_ALPHAS.contains(&alpha.as_str()) {
+            alpha.clear();
+        }
         // Stopped, at the frame the document was saved at — a new one's
         // first. The last document's playback ran on into the next, and the
         // clock the modifiers read stayed at its frame.
@@ -13054,10 +13101,28 @@ impl App {
         self.collab_after_undo();
     }
 
+    /// Goes back or forth in the history, and keeps hold of the picture the
+    /// sculpt brush stamps: chosen since what is undone, it would go from the
+    /// document with it, and the brush would be another brush.
+    fn keeping_brush_picture<T>(&mut self, go: impl FnOnce(&mut Self) -> T) -> T {
+        use kreate_ops::ops::sculpt::alpha_image;
+        let held = alpha_image(&self.doc, &self.ui.sculpt.alpha).cloned();
+        let out = go(self);
+        if let Some(image) = held {
+            if alpha_image(&self.doc, &self.ui.sculpt.alpha).is_none() {
+                let id = self.doc.add_image(image);
+                if let Some(uid) = self.doc.image_uid(id) {
+                    self.ui.sculpt.alpha = uid.raw().to_string();
+                }
+            }
+        }
+        out
+    }
+
     fn undo(&mut self) {
         self.leave_preview();
         self.forget_sketch_picks();
-        if self.history.undo(&mut self.doc) {
+        if self.keeping_brush_picture(|app| app.history.undo(&mut app.doc)) {
             self.collab_after_undo();
             println!("  undo");
             self.redraw.set(RedrawReason::SCENE_CHANGED);
@@ -13175,24 +13240,29 @@ impl App {
     }
 
     fn evaluate_scene(&mut self) {
-        let ctx = self.eval_ctx();
+        let mut ctx = self.eval_ctx();
+        if self.op_ctx.mode.acts_on() == kreate_ops::mode::ActsOn::Sculpt {
+            ctx.shaping = self.doc.selection.active;
+        }
         self.evaluated = kreate::evaluate::evaluate(&mut self.doc, &mut self.modifiers, &ctx);
         // A boolean too big to finish leaves its input as it was; said once.
         if kreate_scene::modifier::take_boolean_gave_up() {
             let message = self.ui.catalog.get("boolean-too-complex");
             self.status(&message);
         }
-        // What `H` hid is hidden in edit mode only: every other object, and
-        // every object outside edit mode, is drawn whole.
-        let editing: Vec<_> =
-            if self.op_ctx.mode.acts_on() == kreate_ops::mode::ActsOn::MeshElements {
+        // What `H` hid is hidden in edit mode, and in sculpt mode, whose face
+        // sets hide the same way: every other object, and every object
+        // outside those modes, is drawn whole.
+        let editing: Vec<_> = match self.op_ctx.mode.acts_on() {
+            kreate_ops::mode::ActsOn::MeshElements => {
                 kreate_ops::ops::mesh::edit_targets(&self.doc)
                     .into_iter()
                     .map(|t| t.object)
                     .collect()
-            } else {
-                Vec::new()
-            };
+            }
+            kreate_ops::mode::ActsOn::Sculpt => self.doc.selection.active.into_iter().collect(),
+            _ => Vec::new(),
+        };
         self.unhidden.show(&mut self.evaluated, &editing);
         self.cut_sections(&editing);
         // Local view: only what it was entered with is drawn or picked.
@@ -14536,6 +14606,12 @@ impl App {
             return;
         };
         let Some(at) = self.sculpt_hit() else { return };
+        // A picture chosen in a document that is no longer open, or taken out
+        // of this one since: the brush goes on without it.
+        let alpha = &self.ui.sculpt.alpha;
+        if kreate::shell::brush_picture(&self.doc, alpha).is_none() {
+            self.ui.sculpt.alpha.clear();
+        }
         let settings = self.ui.sculpt.clone();
         let brush = if self.input.shift_down {
             1
@@ -14673,6 +14749,7 @@ impl App {
         }
         let settings = self.ui.sculpt.clone();
         let view = to_local.transform_vector3(self.camera.forward());
+        let view_up = to_local.transform_vector3(self.camera.up());
         let Some(stroke) = self.sculpt_stroke.as_mut() else {
             return;
         };
@@ -14695,6 +14772,9 @@ impl App {
         params.set("radial", PropertyValue::Int(settings.radial.max(1) as i64));
         params.set("falloff", PropertyValue::Enum(settings.falloff));
         params.set("view", PropertyValue::Vec3(view.to_array()));
+        if !settings.alpha.is_empty() {
+            params.set("view_up", PropertyValue::Vec3(view_up.to_array()));
+        }
         params.set("front_only", PropertyValue::Bool(settings.front_only));
         params.set(
             "auto_smooth",
@@ -14722,18 +14802,22 @@ impl App {
                     tracing::warn!(error = %e, "sculpt failed");
                 }
             }
-            None => {
-                if let Ok(Some(session)) = self.history.begin_modal(
-                    &self.registry,
-                    &mut self.doc,
-                    None,
-                    &self.op_ctx,
-                    "sculpt.stroke",
-                    &params,
-                ) {
-                    stroke.session = Some(session);
+            None => match self.history.begin_modal(
+                &self.registry,
+                &mut self.doc,
+                None,
+                &self.op_ctx,
+                "sculpt.stroke",
+                &params,
+            ) {
+                Ok(session) => stroke.session = session,
+                Err(e) => {
+                    // A stroke that cannot be made is said, once, rather
+                    // than looking like a brush that does nothing.
+                    self.sculpt_stroke = None;
+                    self.status(&e.to_string());
                 }
-            }
+            },
         }
         self.redraw.set(RedrawReason::SCENE_CHANGED);
     }
@@ -14769,8 +14853,24 @@ impl App {
     /// Whether this stroke cuts the surface finer as it goes. Said once per
     /// object when Auto holds back for what it would throw away.
     fn sculpt_dyntopo(&mut self, object: ObjectId, mode: u32) -> bool {
+        // A shape key is offsets of the vertices there are: whatever the
+        // setting, the surface under one is not cut.
+        let key = self
+            .doc
+            .object(object)
+            .and_then(|o| o.editing_shape.as_ref().or(o.active_shape.as_ref()));
         match mode {
-            kreate::shell::DYNTOPO_ON => true,
+            kreate::shell::DYNTOPO_ON => match key.cloned() {
+                None => true,
+                Some(key) => {
+                    let message = self
+                        .ui
+                        .catalog
+                        .get_args("sculpt-dyntopo-key", &[("key", &key)]);
+                    self.status(&message);
+                    false
+                }
+            },
             kreate::shell::DYNTOPO_OFF => false,
             _ => {
                 let lost = self.dyntopo_loses(object);
@@ -21772,6 +21872,8 @@ fn mesh_to_occt_shape(mesh: &MeshData, world: glam::DAffine3) -> Option<kreate_o
 
 #[cfg(test)]
 mod assistant_tests;
+#[cfg(test)]
+mod sculpt_tests;
 #[cfg(test)]
 mod tests {
     #[test]

@@ -1155,6 +1155,10 @@ impl App {
     /// Indices are the mesh's own, so they are the ones `mesh.select_set`
     /// takes. Capped at `limit` vertices, with the count of what was left out,
     /// so a scanned model does not flood the answer.
+    ///
+    /// A body in a pose, or a face with a shape key on it, is told as it
+    /// stands, which is where shaping by number finds it — and with each place
+    /// the one it has at rest, which is what edit mode works on.
     pub(super) fn mesh_json(
         &self,
         name: &str,
@@ -1196,6 +1200,12 @@ impl App {
         let wanted = |domain: Domain, i: u32| {
             !selected || kreate_mesh::selection::is_selected(mesh, domain, i)
         };
+        let stance = match self.op_ctx.mode.edits_elements() {
+            true => None,
+            false => kreate_scene::stance::Stance::of(doc, id),
+        };
+        let stands = stance.as_ref().map_or(mesh, |s| s.mesh());
+        let seen = stands.positions();
         let mut vertices = Vec::new();
         let mut matching = 0usize;
         for (i, p) in mesh.positions().iter().enumerate() {
@@ -1204,7 +1214,11 @@ impl App {
             }
             matching += 1;
             if vertices.len() < limit {
-                vertices.push(json!({ "index": i, "position": at(*p) }));
+                let mut vertex = json!({ "index": i, "position": at(seen[i]) });
+                if stance.is_some() {
+                    vertex["rest"] = json!(at(*p));
+                }
+                vertices.push(vertex);
             }
         }
         let mut out = json!({
@@ -1217,8 +1231,17 @@ impl App {
             "vertices": vertices,
             "omitted": matching.saturating_sub(limit),
         });
+        if let Some(stance) = &stance {
+            out["note"] = json!(
+                "`position` is where it is seen, posed and with its shape keys: what \
+                 sculpt.* takes. `rest` is where mesh.* finds it."
+            );
+            if let Some(key) = stance.key() {
+                out["shape_key"] = json!(key);
+            }
+        }
         if faces {
-            let normals = mesh.compute_face_normals();
+            let normals = stands.compute_face_normals();
             let linear = to_world.matrix3.inverse().transpose();
             let list: Vec<_> = (0..mesh.num_faces())
                 .filter(|f| wanted(Domain::Face, *f))
@@ -1233,17 +1256,22 @@ impl App {
                     // The middle, in the same space as the vertices: what
                     // a selection by position tests, and where to look.
                     let ring = mesh.face_verts(f);
-                    let middle = ring
-                        .iter()
-                        .map(|v| mesh.positions()[*v as usize])
-                        .sum::<kreate_math::Vec3>()
-                        / ring.len().max(1) as f32;
-                    json!({
+                    let middle = |of: &[kreate_math::Vec3]| {
+                        ring.iter()
+                            .map(|v| of[*v as usize])
+                            .sum::<kreate_math::Vec3>()
+                            / ring.len().max(1) as f32
+                    };
+                    let mut face = json!({
                         "index": f,
                         "vertices": ring,
                         "normal": n.to_array(),
-                        "center": at(middle),
-                    })
+                        "center": at(middle(seen)),
+                    });
+                    if stance.is_some() {
+                        face["rest_center"] = json!(at(middle(mesh.positions())));
+                    }
+                    face
                 })
                 .collect();
             out["faces"] = json!(list);
@@ -1551,8 +1579,12 @@ impl App {
         object
             .mesh()
             .ok_or_else(|| format!("`{}` is not a mesh", object.name))?;
-        let mesh = kreate_scene::modifier::shown_base(&self.doc, id)
-            .ok_or_else(|| format!("`{}` is not a mesh", object.name))?;
+        // As it stands: the places it gives are for a line that shapes them.
+        let mesh = match kreate_scene::stance::Stance::of(&self.doc, id) {
+            Some(stance) => Arc::new(stance.mesh().clone()),
+            None => kreate_scene::modifier::shown_base(&self.doc, id)
+                .ok_or_else(|| format!("`{}` is not a mesh", object.name))?,
+        };
         Ok((object.name.clone(), mesh, self.doc.world_transform(id)))
     }
 

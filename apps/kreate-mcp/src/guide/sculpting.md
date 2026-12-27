@@ -34,6 +34,8 @@ kreate.ops.object.shade_smooth(object="Bear")
 - deform_region: push (along the surface; negative goes in), inflate (every vertex along its own normal), move (offset), scale (amount is the factor), flatten, smooth (0 to 1). It fades to the rim of `radius`; stretch=(1, 1, 3) makes the region a tall egg for a limb; mirror_x=True does the other side as well.
 - crease_path carves lines - a mouth, folds, panel gaps - and a negative depth raises a ridge.
 - Small steps: an amount up to a third of the radius. Several weak lines give a better surface than a strong one.
+- A body in a pose is shaped where it is seen, raised arm and all, and mirror_x=True does the other arm wherever that is. get_mesh gives such a body's vertices as seen (`position`) and at rest (`rest`, for mesh.* lines).
+- With a shape key active every sculpt line goes into that key alone, shown fully on: object.shape_key_add(name="Smile"), shape, then object.shape_key_set_active(name="") for the basis. The face without the key stays as it was. Remeshing waits for the basis.
 
 ## The surface
 ```

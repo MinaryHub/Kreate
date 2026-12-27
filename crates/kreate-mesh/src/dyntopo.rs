@@ -8,19 +8,22 @@
 //! vertices. Then the dab moves the vertices as any stroke does
 //! ([`crate::sculpt::displace`]).
 //!
-//! The surface becomes triangles, as Blender's does, and a stroke with
-//! dynamic topology leaves the mesh with nothing but its positions: UVs,
-//! materials, the mask and face sets are not carried through a surface that
-//! is being re-cut.
+//! The surface becomes triangles, as Blender's does. What a brush respects
+//! goes with it: the mask, hidden faces and face sets are carried through
+//! every cut, and what is masked or hidden is neither moved nor cut. The rest
+//! — UVs, materials, weights, shape keys — is not carried through a surface
+//! that is being re-cut (see [`loses`]).
 //!
 //! Like [`crate::sculpt::StrokeCache`] a [`DynCache`] picks up where the
 //! stroke stopped, so a growing stroke costs its new dabs.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use kreate_math::Vec3;
+use kreate_math::{Mat3, Vec3};
 
-use crate::sculpt::{displace, Brush, Dab, Stroke};
+use crate::attribute::{names, AttrData, Domain};
+use crate::sculpt::{self, displace, Brush, Dab, Posed, Stroke};
 use crate::MeshData;
 
 /// Edges shorter than this fraction of the detail size are collapsed.
@@ -31,12 +34,15 @@ const MAX_NEW: usize = 20_000;
 /// Triangles spanning more than this many hash cells go into `oversized` so a
 /// huge coarse face never floods the spatial grid.
 const MAX_CELLS_PER_TRI: i64 = 64;
+/// A vertex masked this much is held: its edges are not cut, and nothing is
+/// merged away from under it.
+const HELD: f32 = 0.999;
 
 /// What a stroke with dynamic topology would throw away from `mesh`, by
-/// layer name: its UVs, colours and materials, a mask or face sets in use.
-/// Empty when it has nothing but its shape — when cutting it is free.
+/// layer name: its UVs, colours and materials — and its weights and its shape
+/// keys, each said once, however many there are. Empty when it has nothing
+/// but its shape, and what a brush respects of it: when cutting it is free.
 pub fn loses(mesh: &MeshData) -> Vec<String> {
-    use crate::attribute::names;
     let attributes = mesh.attributes();
     let mut out = Vec::new();
     for layer in attributes.iter() {
@@ -52,34 +58,69 @@ pub fn loses(mesh: &MeshData) -> Vec<String> {
         {
             continue;
         }
-        out.push(name.to_string());
-    }
-    if attributes
-        .get_f32(crate::sculpt::MASK)
-        .is_some_and(|m| m.iter().any(|v| *v != 0.0))
-    {
-        out.push("mask".into());
-    }
-    if attributes
-        .get_i32(crate::sculpt::FACE_SET)
-        .is_some_and(|f| f.windows(2).any(|w| w[0] != w[1]))
-    {
-        out.push("face sets".into());
+        let said = match name.split_once(':') {
+            Some(("weight", _)) => "weights",
+            Some(("shape" | "shape-basis", _)) => "shape keys",
+            _ => name,
+        };
+        if !out.iter().any(|o| o == said) {
+            out.push(said.to_string());
+        }
     }
     out
+}
+
+/// The layers a brush respects, as a mesh has them: what a stroke has to have
+/// begun with to be picked up again.
+#[derive(Default)]
+struct Respected([Option<AttrData>; 4]);
+
+impl Respected {
+    fn of(mesh: &MeshData) -> Self {
+        let layers = [
+            sculpt::MASK,
+            sculpt::FACE_SET,
+            names::HIDE_VERT,
+            names::HIDE_FACE,
+        ];
+        Self(layers.map(|name| mesh.attributes().get(name).map(|l| l.data.clone())))
+    }
+
+    fn same(&self, mesh: &MeshData) -> bool {
+        let now = Self::of(mesh);
+        self.0.iter().zip(&now.0).all(|pair| match pair {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.same_bits_as(b),
+            _ => false,
+        })
+    }
+}
+
+/// What a triangle carries through the cuts: the face set it is in, and
+/// whether it is hidden.
+#[derive(Clone, Copy, Default)]
+struct Carried {
+    face_set: i32,
+    hidden: bool,
 }
 
 /// A stroke with dynamic topology, part-way through.
 pub struct DynCache {
     original: Vec<Vec3>,
     corners: Vec<u32>,
+    respected: Respected,
     key: (Stroke, u32),
     applied: Vec<Dab>,
+    /// The pose the mesh stands in, when it stands in one.
+    posed: Option<Posed>,
     pos: Vec<Vec3>,
     /// Where each vertex was when it was made — at the stroke's start, or
     /// when an edge was split — which the layer brush measures from.
     born: Vec<Vec3>,
+    /// How much each vertex is held, 0 to 1.
+    mask: Vec<f32>,
     tris: Vec<[u32; 3]>,
+    carried: Vec<Carried>,
     alive: Vec<bool>,
     /// The triangles at each vertex.
     vtris: Vec<Vec<u32>>,
@@ -122,11 +163,21 @@ impl DynCache {
         let target_cells = (t.len().max(1) as f32).cbrt().clamp(4.0, 64.0);
         let cell_size = (detail * 6.0).max(diag / target_cells).max(1e-3);
         let n_tris = t.len();
+        let sets = sculpt::face_sets_of(mesh);
+        let hidden = crate::selection::hidden_flags(mesh, Domain::Face);
+        let of_face = |f: &u32| Carried {
+            face_set: sets[*f as usize],
+            hidden: hidden[*f as usize],
+        };
         let mut cache = Self {
             original: pos.clone(),
             corners: mesh.corner_verts().to_vec(),
+            respected: Respected::of(mesh),
             key: (Self::key(stroke), detail.to_bits()),
             applied: Vec::new(),
+            posed: None,
+            mask: sculpt::mask_of(mesh),
+            carried: tri.tri_to_face.iter().map(of_face).collect(),
             born: pos.clone(),
             pos,
             alive: vec![true; n_tris],
@@ -143,6 +194,12 @@ impl DynCache {
             cache.reindex_tri(i);
         }
         cache
+    }
+
+    /// The same stroke on a mesh that is a body in a pose.
+    pub fn posed(mut self, posed: Option<Posed>) -> Self {
+        self.posed = posed;
+        self
     }
 
     #[inline]
@@ -258,6 +315,7 @@ impl DynCache {
             && dabs.starts_with(&self.applied)
             && mesh.corner_verts() == self.corners.as_slice()
             && mesh.positions() == self.original.as_slice()
+            && self.respected.same(mesh)
     }
 
     /// Applies the new dabs, re-cutting under each, and replaces `mesh` with
@@ -265,18 +323,20 @@ impl DynCache {
     pub fn run(&mut self, mesh: &mut MeshData, dabs: &[Dab], stroke: &Stroke, detail: f32) -> bool {
         let start = self.applied.len().min(dabs.len());
         let mut any = false;
-        let copies = stroke_copies(stroke);
-        for (k, d) in dabs.iter().enumerate().skip(start) {
-            let before = k.checked_sub(1).map(|p| dabs[p]);
-            for (sign, turn) in &copies {
-                let place = |p: Vec3| *turn * (p * *sign);
+        let mut before = start
+            .checked_sub(1)
+            .map(|p| stroke.copies_at(dabs[p].centre, self.posed.as_ref()));
+        for d in &dabs[start..] {
+            let copies = stroke.copies_at(d.centre, self.posed.as_ref());
+            for (k, (centre, turn)) in copies.iter().enumerate() {
                 let dab = Dab {
-                    centre: place(d.centre),
+                    centre: *centre,
                     ..*d
                 };
-                let from = before.map(|b| place(b.centre));
-                any |= self.dab(dab, from, stroke, detail.max(1e-5));
+                let from = before.as_ref().map(|b| b[k].0);
+                any |= self.dab(dab, from, stroke, *turn, detail.max(1e-5));
             }
+            before = Some(copies);
         }
         self.applied = dabs.to_vec();
         if any {
@@ -303,6 +363,8 @@ impl DynCache {
             .push((self.pos[a as usize] + self.pos[b as usize]) * 0.5);
         self.born
             .push((self.born[a as usize] + self.born[b as usize]) * 0.5);
+        self.mask
+            .push((self.mask[a as usize] + self.mask[b as usize]) * 0.5);
         self.vtris.push(Vec::new());
         for t in shared {
             let tri = self.tris[t as usize];
@@ -314,6 +376,7 @@ impl DynCache {
             let new = self.tris.len() as u32;
             self.changed.extend([t, new]);
             self.tris.push(second);
+            self.carried.push(self.carried[t as usize]);
             self.alive.push(true);
             for v in second {
                 self.vtris[v as usize].push(new);
@@ -347,10 +410,31 @@ impl DynCache {
         (b - a).cross(c - a)
     }
 
-    /// Merges `b` into `a`, at their middle, when that leaves the surface a
-    /// surface: an inside edge, the two triangles either side the only
-    /// shared neighbours, and no triangle turned over.
+    /// Whether a hidden triangle meets at `v`.
+    fn by_hidden(&self, v: u32) -> bool {
+        let mut around = self.vtris[v as usize].iter();
+        around.any(|t| self.alive[*t as usize] && self.carried[*t as usize].hidden)
+    }
+
+    /// Whether `v` is out of sight: on triangles, and all of them hidden.
+    fn hidden(&self, v: u32) -> bool {
+        self.by_hidden(v)
+            && self.vtris[v as usize]
+                .iter()
+                .all(|t| !self.alive[*t as usize] || self.carried[*t as usize].hidden)
+    }
+
+    /// Merges `b` into `a`, when that leaves the surface a surface: an inside
+    /// edge, the two triangles either side the only shared neighbours, and no
+    /// triangle turned over. At their middle — or nearer the one the mask
+    /// holds more, and at it when it is held wholly.
     fn collapse(&mut self, a: u32, b: u32) -> bool {
+        let free = |v: u32| 1.0 - self.mask[v as usize].clamp(0.0, 1.0);
+        let (fa, fb) = (free(a), free(b));
+        if (fa <= 1.0 - HELD && fb <= 1.0 - HELD) || self.by_hidden(a) || self.by_hidden(b) {
+            return false;
+        }
+        let along = fa / (fa + fb);
         let shared = self.edge_tris(a, b);
         if shared.len() != 2 || self.on_border(a) || self.on_border(b) {
             return false;
@@ -360,7 +444,7 @@ impl DynCache {
         if common != 2 {
             return false;
         }
-        let mid = (self.pos[a as usize] + self.pos[b as usize]) * 0.5;
+        let mid = self.pos[a as usize].lerp(self.pos[b as usize], along);
         // Every triangle that keeps going must not flip.
         for v in [a, b] {
             for t in &self.vtris[v as usize] {
@@ -401,7 +485,8 @@ impl DynCache {
             self.vtris[a as usize].push(t);
         }
         self.vtris[b as usize].clear();
-        self.born[a as usize] = (self.born[a as usize] + self.born[b as usize]) * 0.5;
+        self.born[a as usize] = self.born[a as usize].lerp(self.born[b as usize], along);
+        self.mask[a as usize] = self.mask[a as usize].max(self.mask[b as usize]);
         self.pos[a as usize] = mid;
         let affected: Vec<u32> = self.vtris[a as usize]
             .iter()
@@ -414,12 +499,12 @@ impl DynCache {
         true
     }
 
-    /// The edges of the living triangles touching `verts`, once each.
+    /// The edges of the living triangles in sight touching `verts`, once each.
     fn edges_near(&self, verts: &[u32]) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
         for v in verts {
             for t in &self.vtris[*v as usize] {
-                if !self.alive[*t as usize] {
+                if !self.alive[*t as usize] || self.carried[*t as usize].hidden {
                     continue;
                 }
                 let tri = self.tris[*t as usize];
@@ -468,7 +553,14 @@ impl DynCache {
         out
     }
 
-    fn dab(&mut self, dab: Dab, from: Option<Vec3>, stroke: &Stroke, detail: f32) -> bool {
+    fn dab(
+        &mut self,
+        dab: Dab,
+        from: Option<Vec3>,
+        stroke: &Stroke,
+        turn: Mat3,
+        detail: f32,
+    ) -> bool {
         // Re-cut under the brush: long edges split, longest first, a few
         // rounds over; then short ones collapsed.
         let reach = dab.radius * 1.1;
@@ -494,6 +586,8 @@ impl DynCache {
             let mut long: Vec<(f32, u32, u32)> = self
                 .edges_near(&near)
                 .into_iter()
+                // What the mask holds stays as it is, cuts and all.
+                .filter(|(a, b)| self.mask[*a as usize].min(self.mask[*b as usize]) < HELD)
                 .filter_map(|(a, b)| {
                     let (pa, pb) = (self.pos[a as usize], self.pos[b as usize]);
                     let len = pa.distance(pb);
@@ -549,20 +643,18 @@ impl DynCache {
                 .collect();
             self.within(&fresh, dab.centre, dab.radius)
         };
-        let under: Vec<(usize, f32)> = near
+        let mut under: Vec<(usize, f32)> = near
             .iter()
             .map(|v| {
                 let d = self.pos[*v as usize].distance(dab.centre);
+                let free = 1.0 - self.mask[*v as usize].clamp(0.0, 1.0);
                 (
                     *v as usize,
-                    falloff_weight(stroke, d, dab.radius) * dab.pressure.clamp(0.0, 1.0),
+                    falloff_weight(stroke, d, dab.radius) * dab.pressure.clamp(0.0, 1.0) * free,
                 )
             })
-            .filter(|(_, w)| *w > 0.0)
+            .filter(|(v, w)| *w > 0.0 && !self.hidden(*v as u32))
             .collect();
-        if under.is_empty() {
-            return self.pos.len() != made;
-        }
         let mut normal = vec![Vec3::ZERO; self.pos.len()];
         for (v, _) in &under {
             let n = self.vtris[*v]
@@ -572,6 +664,16 @@ impl DynCache {
                     s + self.normal_of(self.tris[*t as usize])
                 });
             normal[*v] = n.normalize_or_zero();
+        }
+        if stroke.front_only || stroke.alpha.is_some() {
+            for (v, w) in &mut under {
+                let from = self.born[*v] - dab.centre;
+                *w *= sculpt::seen(stroke, turn, normal[*v], from, dab.radius);
+            }
+            under.retain(|(_, w)| *w > 0.0);
+        }
+        if under.is_empty() {
+            return self.pos.len() != made;
         }
         let neighbours: std::collections::HashMap<usize, Vec<u32>> =
             if matches!(stroke.brush, Brush::Smooth) || stroke.auto_smooth > 0.0 {
@@ -616,6 +718,9 @@ impl DynCache {
     fn to_mesh(&self) -> MeshData {
         let mut map = vec![u32::MAX; self.pos.len()];
         let mut positions = Vec::with_capacity(self.pos.len());
+        let mut mask = Vec::with_capacity(self.pos.len());
+        let mut sets = Vec::with_capacity(self.tris.len());
+        let mut hidden = Vec::with_capacity(self.tris.len());
         let mut corners = Vec::with_capacity(self.tris.len() * 3);
         for (t, tri) in self.tris.iter().enumerate() {
             if !self.alive[t] {
@@ -625,14 +730,29 @@ impl DynCache {
                 if map[*v as usize] == u32::MAX {
                     map[*v as usize] = positions.len() as u32;
                     positions.push(self.pos[*v as usize]);
+                    mask.push(self.mask[*v as usize]);
                 }
                 corners.push(map[*v as usize]);
             }
+            sets.push(self.carried[t].face_set);
+            hidden.push(self.carried[t].hidden);
         }
         let offsets: Vec<u32> = (0..=corners.len() as u32 / 3).map(|f| f * 3).collect();
         let mut mesh = MeshData::from_csr(positions.len() as u32, offsets, corners, Vec::new())
             .expect("every corner names a vertex just made");
         mesh.positions_mut().copy_from_slice(&positions);
+        let layers = mesh.attributes_mut();
+        if mask.iter().any(|m| *m != 0.0) {
+            let mask = AttrData::F32(Arc::new(mask));
+            layers.insert(sculpt::MASK, Domain::Point, mask);
+        }
+        if sets.iter().any(|s| *s != 0) {
+            let sets = AttrData::I32(Arc::new(sets));
+            layers.insert(sculpt::FACE_SET, Domain::Face, sets);
+        }
+        if hidden.iter().any(|h| *h) {
+            crate::selection::hide_faces(&mut mesh, hidden);
+        }
         mesh
     }
 }
@@ -640,11 +760,6 @@ impl DynCache {
 /// The falloff a stroke uses, for dynamic topology's own search.
 fn falloff_weight(stroke: &Stroke, distance: f32, radius: f32) -> f32 {
     crate::sculpt::falloff_of(stroke.falloff, distance, radius)
-}
-
-/// The copies the stroke's symmetry makes of each dab.
-fn stroke_copies(stroke: &Stroke) -> Vec<(Vec3, kreate_math::Quat)> {
-    crate::sculpt::copies_of(stroke)
 }
 
 /// How far `p` is from the segment `a b`.
@@ -784,6 +899,174 @@ mod tests {
             ])),
         );
         assert_eq!(loses(&textured), vec!["uv".to_string()]);
+        // A body's bones and expressions are said as what they are, once.
+        let n = bare.num_verts() as usize;
+        for name in ["weight:Arm", "weight:Leg", "shape:Smile", "shape:Frown"] {
+            let nothing = match name.starts_with("weight") {
+                true => AttrData::F32(Arc::new(vec![0.0; n])),
+                false => AttrData::F32x3(Arc::new(vec![Vec3::ZERO; n])),
+            };
+            bare.attributes_mut().insert(name, Domain::Point, nothing);
+        }
+        assert_eq!(loses(&bare), ["shape keys", "weights"]);
+    }
+
+    /// A sheet, its left half masked, in two face sets by the sign of Y.
+    fn half_held() -> MeshData {
+        let mut m = primitives::grid(2.0, 8, 8);
+        let held = |p: &Vec3| if p.x < -0.01 { 1.0 } else { 0.0 };
+        let mask: Vec<f32> = m.positions().iter().map(held).collect();
+        let sets: Vec<i32> = (0..m.num_faces())
+            .map(|f| {
+                let ring = m.face_verts(f);
+                let y: f32 = ring.iter().map(|v| m.positions()[*v as usize].y).sum();
+                if y > 0.0 {
+                    7
+                } else {
+                    3
+                }
+            })
+            .collect();
+        let layers = m.attributes_mut();
+        layers.insert(sculpt::MASK, Domain::Point, AttrData::F32(Arc::new(mask)));
+        layers.insert(
+            sculpt::FACE_SET,
+            Domain::Face,
+            AttrData::I32(Arc::new(sets)),
+        );
+        m
+    }
+
+    fn cut(base: &MeshData, s: &Stroke, dabs: &[Dab], detail: f32) -> (MeshData, bool) {
+        let mut m = base.clone();
+        let any = DynCache::new(base, s, detail).run(&mut m, dabs, s, detail);
+        (m, any)
+    }
+
+    #[test]
+    fn what_the_mask_holds_is_neither_moved_nor_cut() {
+        let base = half_held();
+        assert!(loses(&base).iter().all(|l| l == "uv"), "{:?}", loses(&base));
+        for brush in [Brush::Draw, Brush::Smooth, Brush::Pinch, Brush::SnakeHook] {
+            // Coarser than the sheet as well, which merges what is short.
+            for detail in [0.06, 0.8] {
+                let dabs: Vec<Dab> = (0..5)
+                    .map(|i| Dab::new(Vec3::new(i as f32 * 0.05, 0.0, 0.0), 0.7))
+                    .collect();
+                let (m, _) = cut(&base, &stroke(brush), &dabs, detail);
+                let held: Vec<Vec3> = {
+                    let mask = sculpt::mask_of(&m);
+                    let all = m.positions().iter().zip(&mask);
+                    all.filter(|(_, m)| **m >= 1.0).map(|(p, _)| *p).collect()
+                };
+                let before: Vec<Vec3> = {
+                    let all = base.positions().iter();
+                    all.filter(|p| p.x < -0.01).copied().collect()
+                };
+                assert_eq!(held.len(), before.len(), "{brush:?} {detail}");
+                for p in &before {
+                    assert!(held.contains(p), "{brush:?} {detail} moved {p}");
+                }
+            }
+        }
+        // The open half is drawn on, and fades into the held one.
+        let (m, _) = cut(
+            &base,
+            &stroke(Brush::Draw),
+            &[Dab::new(Vec3::ZERO, 0.7)],
+            0.06,
+        );
+        assert!(m.num_faces() > base.num_faces() * 4);
+        assert!(m.positions().iter().any(|p| p.z > 0.02));
+        let mask = sculpt::mask_of(&m);
+        assert!(mask.iter().any(|m| *m > 0.1 && *m < 0.9), "the edge blends");
+
+        // All of it held, there is nothing to do.
+        let mut all = base.clone();
+        sculpt::edit_mask(&mut all, sculpt::MaskAction::Fill);
+        let (m, any) = cut(
+            &all,
+            &stroke(Brush::Draw),
+            &[Dab::new(Vec3::ZERO, 0.7)],
+            0.06,
+        );
+        assert!(!any && m.num_faces() == all.num_faces());
+    }
+
+    #[test]
+    fn face_sets_and_what_is_hidden_come_through_the_cuts() {
+        let mut base = half_held();
+        base.attributes_mut().remove(sculpt::MASK);
+        // The upper face set hidden.
+        let hide: Vec<bool> = sculpt::face_sets_of(&base)
+            .iter()
+            .map(|s| *s == 7)
+            .collect();
+        crate::selection::hide_faces(&mut base, hide);
+        let (m, any) = cut(
+            &base,
+            &stroke(Brush::Draw),
+            &[Dab::new(Vec3::ZERO, 0.7)],
+            0.06,
+        );
+        assert!(any);
+        let sets = sculpt::face_sets_of(&m);
+        let hidden = crate::selection::hidden_flags(&m, Domain::Face);
+        let gone = crate::selection::hidden_flags(&m, Domain::Point);
+        let mut area = [0.0f32; 2];
+        for f in 0..m.num_faces() {
+            let ring = m.face_verts(f);
+            let [a, b, c] = [0, 1, 2].map(|k| m.positions()[ring[k] as usize]);
+            let up = (a.y + b.y + c.y) > 0.0;
+            assert_eq!(sets[f as usize], if up { 7 } else { 3 });
+            assert_eq!(hidden[f as usize], up);
+            area[usize::from(up)] += (b - a).cross(c - a).z * 0.5;
+        }
+        assert!((area[1] - 2.0).abs() < 1e-4, "the hidden half is whole");
+        // Out of sight, nothing moved, and it is as coarse as it was away
+        // from the line the two halves share.
+        let of_sight: Vec<Vec3> = m
+            .positions()
+            .iter()
+            .zip(&gone)
+            .filter(|(_, g)| **g)
+            .map(|(p, _)| *p)
+            .collect();
+        assert_eq!(of_sight.len(), 9 * 4);
+        assert!(of_sight.iter().all(|p| p.z == 0.0));
+        assert!(m.positions().iter().any(|p| p.z > 0.02));
+    }
+
+    #[test]
+    fn a_picture_and_front_faces_only_shape_a_cut_surface_too() {
+        // A picture that is white on its right half alone.
+        let alpha = crate::sculpt::Alpha {
+            width: 32,
+            height: 1,
+            values: (0..32).map(|i| if i < 16 { 0.0 } else { 1.0 }).collect(),
+        };
+        let base = primitives::grid(2.0, 8, 8);
+        let s = Stroke {
+            alpha: Some(Arc::new(alpha)),
+            view: -Vec3::Z,
+            ..stroke(Brush::Draw)
+        };
+        let (m, _) = cut(&base, &s, &[Dab::new(Vec3::ZERO, 0.6)], 0.05);
+        let raised = |side: f32| {
+            let on = m.positions().iter().filter(|p| p.x * side > 0.1);
+            on.map(|p| p.z).fold(0.0f32, f32::max)
+        };
+        let (l, r) = (raised(-1.0), raised(1.0));
+        assert!(l < 1e-3 && r > 0.02, "{l} and {r}");
+
+        // Looked at from below, the sheet has its back to the brush.
+        let s = Stroke {
+            view: Vec3::Z,
+            front_only: true,
+            ..stroke(Brush::Draw)
+        };
+        let (m, _) = cut(&base, &s, &[Dab::new(Vec3::ZERO, 0.6)], 0.05);
+        assert!(m.positions().iter().all(|p| p.z == 0.0));
     }
 
     #[test]
@@ -799,14 +1082,9 @@ mod tests {
             dabs.push(Dab::new(Vec3::new(a.cos(), a.sin(), 0.0), 0.15));
             let start = cache.applied.len();
             let t = std::time::Instant::now();
-            let copies = stroke_copies(&s);
             for d in &dabs[start..] {
-                for (sign, turn) in &copies {
-                    let dab = Dab {
-                        centre: *turn * (d.centre * *sign),
-                        ..*d
-                    };
-                    cache.dab(dab, None, &s, 0.03);
+                for (centre, turn) in s.copies_at(d.centre, None) {
+                    cache.dab(Dab { centre, ..*d }, None, &s, turn, 0.03);
                 }
             }
             cache.applied = dabs.clone();
