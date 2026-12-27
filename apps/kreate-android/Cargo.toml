@@ -29,6 +29,7 @@ kreate-geom2d.workspace = true
 kreate-ops.workspace = true
 kreate-reflect.workspace = true
 kreate-ui.workspace = true
+kreate-voice.workspace = true
 kreate-i18n.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true

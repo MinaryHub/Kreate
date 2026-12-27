@@ -1596,6 +1596,7 @@ dependencies = [
  "kreate-scene",
  "kreate-shader",
  "kreate-ui",
+ "kreate-voice",
  "mp4",
  "openh264",
  "pollster",
