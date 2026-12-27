@@ -8,7 +8,7 @@
 
 use kreate_math::DVec3;
 use kreate_ops::history::in_short;
-use kreate_ops::ops::{anim, arch, curve, driver, paint, physics, pose};
+use kreate_ops::ops::{anim, arch, curve, driver, human, paint, physics, pose};
 use kreate_ops::OperatorRegistry;
 use kreate_reflect::{OpParams, PropertyMap, PropertyValue, Uid};
 use kreate_scene::animation::{parse_bone_path, parse_shape_path};
@@ -310,10 +310,14 @@ fn joint(o: &Object) -> Option<Value> {
 }
 
 /// The line that made a wall, a door or a stair, for `object.arch_set` to
-/// make it again from, changed.
+/// make it again from, changed; or a person, for `object.human_set`.
 fn made_by(registry: &OperatorRegistry, o: &Object) -> Option<Value> {
-    let call = arch::read_line(o.generator.as_deref()?).ok()?;
-    let line = line(registry, call.op_id, call.params)?;
+    let made = o.generator.as_deref()?;
+    let (op_id, params) = match arch::read_line(made) {
+        Ok(call) => (call.op_id, call.params),
+        Err(_) => ("object.add_human", human::read_line(made).ok()?.to_map()),
+    };
+    let line = line(registry, op_id, params)?;
     Some(json!(format!("object.{line}")))
 }
 
@@ -481,5 +485,18 @@ kreate.ops.physics.rigid_body_set(mass=2.5)",
             &format!("kreate.ops.object.arch_set(call={call})"),
         );
         assert_eq!(s.of(&name)["made_by"], "object.add_door(width=0.8)");
+
+        s.run(
+            "object",
+            "kreate.ops.object.add_human(age=60, location=(6, 0, 0))",
+        );
+        assert_eq!(s.of("Person")["made_by"], "object.add_human(age=60.0)");
+        s.run(
+            "object",
+            "kreate.ops.object.human_set(\
+             call=\"object.add_human(age=8, nose_width=0.5)\")",
+        );
+        let made_by = s.of("Person")["made_by"].as_str().unwrap().to_string();
+        assert_eq!(made_by, "object.add_human(age=8.0, nose_width=0.5)");
     }
 }

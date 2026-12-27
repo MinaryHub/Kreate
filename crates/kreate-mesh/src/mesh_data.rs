@@ -954,6 +954,7 @@ impl MeshData {
         };
         let cos_threshold = angle_threshold.cos();
         let smooth = self.attributes.get_bool(names::SHADE_SMOOTH);
+        let soft = self.attributes.get_bool(names::SHADE_SOFT);
         // Read straight off the edge domain. The old version rebuilt a sorted
         // list of vertex pairs and binary-searched it once per candidate,
         // because the flood fill only knew the two vertices; an edge index
@@ -1022,8 +1023,9 @@ impl MeshData {
             }
             // A crease as steep as the threshold breaks the group just as a
             // sharp edge does, so an auto-smooth angle needs no marks on the
-            // mesh to take effect.
-            if unit[f0].dot(unit[f1]) < cos_threshold {
+            // mesh to take effect. Skin has no such angle.
+            let is_soft = |f: usize| soft.is_some_and(|s| s.get(f) == Some(&true));
+            if unit[f0].dot(unit[f1]) < cos_threshold && !(is_soft(f0) && is_soft(f1)) {
                 continue;
             }
             // The two corners at each end of the edge. `c` sits at the edge's

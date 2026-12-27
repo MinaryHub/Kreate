@@ -2,6 +2,8 @@
 
 Sculpting by number: a line says where, how far and how much. Go from big to small - blocks, one skin, the large forms, creases, then the surface - and look from the front and the side after each step (look=["front", "right"]). A figure faces −Y; its left is +X.
 
+For a person start from object.add_human (guide("rigging")): its sliders set the build and the face, and a sculpted detail stays when they change.
+
 ## Blocks, then one skin
 ```
 def blob(name, size, at, turn=0):

@@ -4,6 +4,7 @@ members = [
     "crates/kreate-math",
     "crates/kreate-mesh",
     "crates/kreate-fonts",
+    "crates/kreate-human",
     "crates/kreate-geom2d",
     "crates/kreate-occt",
     "crates/kreate-scene",
@@ -42,6 +43,7 @@ kreate-math       = { path = "crates/kreate-math" }
 kreate-mesh       = { path = "crates/kreate-mesh" }
 kreate-fonts      = { path = "crates/kreate-fonts" }
 kreate-geom2d     = { path = "crates/kreate-geom2d" }
+kreate-human      = { path = "crates/kreate-human" }
 kreate-occt       = { path = "crates/kreate-occt" }
 kreate-scene      = { path = "crates/kreate-scene" }
 kreate-ops        = { path = "crates/kreate-ops" }

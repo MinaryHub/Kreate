@@ -533,3 +533,21 @@ fn a_parameter_may_have_the_name_it_has_elsewhere() {
     let why = s.fails("object.translate(object=\"Box\", colour=(1, 0, 0))");
     assert!(why.contains("no parameter `colour`"), "{why}");
 }
+
+/// A person is who a line names, and the skeleton is theirs; put somewhere,
+/// the two go once and together.
+#[test]
+fn a_person_is_named_and_not_their_skeleton() {
+    let mut s = Bench::new();
+    s.run(
+        "kreate.ops.object.add_human(name=\"Ann\", skeleton=True, height=1.7, \
+         scale=(2, 2, 2), location=(3, 0, 0))",
+    );
+    assert_eq!(s.names().len(), 2, "{:?}", s.names());
+    let (ann, rig) = (s.named("Ann"), s.named("Ann Skeleton"));
+    assert_eq!(s.doc.object(ann).unwrap().parent, Some(rig));
+    assert_eq!(s.doc.selection.active, Some(ann));
+    let stands = s.doc.world_transform(ann);
+    assert!((stands.translation.x - 3.0).abs() < 1e-9, "{stands:?}");
+    assert!((stands.matrix3.x_axis.x - 2.0).abs() < 1e-9, "{stands:?}");
+}

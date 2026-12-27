@@ -10,6 +10,12 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **People**: Add ▸ Person puts one in, standing in a plain suit, with eyes, lashes, teeth and tongue. The Person panel sets age from 1 to 90, height, weight, muscle and build, the face with sliders for the head, eyes, nose, mouth, jaw and ears, and the colours of skin, lips, hair and eyes, with cropped hair, eyebrows and a beard. What is sculpted on a person, its pose and its place stay when a slider moves.
+- **A person comes with a skeleton and with expressions** when Skeleton and Expressions are on: 51 bones, fingers too, ready to pose, and the 52 shape keys of face tracking, named as ARKit names them.
+- **AI assistants and scripts** make and change people with `object.add_human` and `object.human_set`, and the guide tells them how.
+
 ## [0.30.0] - 2026-12-27
 
 ### Added

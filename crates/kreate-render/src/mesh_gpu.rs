@@ -271,13 +271,18 @@ impl ElementFlags {
         let positions = mesh.positions();
         let (offsets, corners) = (mesh.face_offsets(), mesh.corner_verts());
         let cos_feature = FEATURE_ANGLE_DEGREES.to_radians().cos();
-        let mut first: Vec<Option<Vec3>> = vec![None; mesh.num_edges() as usize];
+        // Where skin turns is not an edge, unless it is marked as one.
+        let soft = mesh.attributes().get_bool(names::SHADE_SOFT);
+        let sharp = mesh.attributes().get_bool(names::SHARP_EDGE);
+        let marked = |e: usize| sharp.is_some_and(|s| s.get(e) == Some(&true));
+        let mut first: Vec<Option<(Vec3, bool)>> = vec![None; mesh.num_edges() as usize];
         let mut turns = vec![false; mesh.num_edges() as usize];
-        for w in offsets.windows(2) {
+        for (face, w) in offsets.windows(2).enumerate() {
             let (a, b) = (w[0] as usize, w[1] as usize);
             if b <= a || b > corners.len() {
                 continue;
             }
+            let skin = soft.is_some_and(|s| s.get(face) == Some(&true));
             let ring = &corners[a..b];
             let mut n = Vec3::ZERO;
             for i in 0..ring.len() {
@@ -295,14 +300,18 @@ impl ElementFlags {
                 };
                 let e = e as usize;
                 match first.get(e) {
-                    Some(None) => first[e] = Some(n),
-                    Some(Some(m)) if m.dot(n) < cos_feature => turns[e] = true,
+                    Some(None) => first[e] = Some((n, skin)),
+                    Some(Some((m, also))) if m.dot(n) < cos_feature => {
+                        turns[e] = !(skin && *also) || marked(e);
+                    }
                     _ => {}
                 }
             }
         }
-        for ((f, count), turn) in self.edge_flags.iter_mut().zip(&face_count).zip(&turns) {
-            set_bit(f, flags::FEATURE, *turn || *count != 2);
+        for (e, (f, count)) in self.edge_flags.iter_mut().zip(&face_count).enumerate() {
+            // Nor is where a strip of skin ends: a lash, a cut at the neck.
+            let ends = *count != 2 && !matches!(first[e], Some((_, true)));
+            set_bit(f, flags::FEATURE, turns[e] || ends);
         }
     }
 }
@@ -1030,6 +1039,20 @@ mod tests {
         assert_eq!(features(&primitives::cube(2.0)), 12);
         // A cylinder's two rims, and none of the sixteen lines down its side.
         assert_eq!(features(&primitives::cylinder(1.0, 2.0, 16)), 32);
+        // Skin has none, but where one is marked.
+        let mut skin = primitives::cube(2.0);
+        let layers = skin.attributes_mut();
+        for name in [names::SHADE_SMOOTH, names::SHADE_SOFT] {
+            let all = AttrData::Bool(Arc::new(vec![true; 6]));
+            layers.insert(name, Domain::Face, all);
+        }
+        assert_eq!(features(&skin), 0);
+        let mut one = vec![false; 12];
+        one[3] = true;
+        let one = AttrData::Bool(Arc::new(one));
+        skin.attributes_mut()
+            .insert(names::SHARP_EDGE, Domain::Edge, one);
+        assert_eq!(features(&skin), 1);
     }
 
     #[test]

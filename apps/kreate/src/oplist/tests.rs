@@ -71,6 +71,27 @@ fn a_few_are_told_in_full_and_many_by_name() {
     assert!(all["families"]["image"].as_str().unwrap().contains("open"));
 }
 
+/// A person's hundred sliders are told by their names, and what else there is
+/// to it as ever.
+#[test]
+fn a_hundred_sliders_are_told_together() {
+    let registry = registry();
+    let told = listing(&registry, "object.add_human");
+    let one = &told["operators"][0];
+    let call = one["call"].as_str().unwrap();
+    assert!(call.contains("age="), "{call}");
+    assert!(!call.contains("nose_width"), "{call}");
+    let params: Vec<&str> = one["params"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert!(params.iter().any(|p| p.starts_with("age (1 to 90)")));
+    let both_ways = params.iter().find(|p| p.starts_with("and -1.5 to 1.5"));
+    assert!(both_ways.is_some_and(|p| p.contains(", nose_width, ")));
+}
+
 /// An answer that is too long for the client is put aside in a file that not
 /// every one of them can read.
 #[test]

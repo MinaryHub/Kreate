@@ -1691,6 +1691,7 @@ impl App {
                 | "object.add_railing"
                 | "object.add_slab"
                 | "object.add_roof"
+                | "object.add_human"
         ) && params.get("location").is_none()
         {
             let spot = self.free_spot(self.doc.cursor);
@@ -2593,6 +2594,7 @@ impl App {
                     .map(|(id, key)| row(self, t(key), id, &[]))
                     .collect();
                 let other = vec![
+                    row(self, t("menu-add-person"), "object.add_human", &[]),
                     row(self, t("menu-add-camera"), "object.add_camera", &[]),
                     row(self, t("menu-add-empty"), "object.add_empty", &[]),
                     row(self, t("menu-add-text"), "app.place_text", &[]),
@@ -21560,7 +21562,8 @@ impl AppParams {
             | "object.add_column"
             | "object.add_railing"
             | "object.add_slab"
-            | "object.add_roof" => Some(DVec3::ZERO),
+            | "object.add_roof"
+            | "object.add_human" => Some(DVec3::ZERO),
             "object.add_light" => Some(DVec3::new(0.0, 0.0, 4.0)),
             "object.add_camera" => Some(DVec3::new(0.0, -8.0, 2.0)),
             _ => None,

@@ -413,6 +413,10 @@ pub mod names {
     pub const MATERIAL_INDEX: &str = "material_index";
     /// Face / `Bool`.
     pub const SHADE_SMOOTH: &str = "shade_smooth";
+    /// Face / `Bool`. Smooth however far the surface turns: between two such
+    /// faces only an edge marked sharp is a crease. Skin, which turns by more
+    /// than a machined edge at an ear or a nostril and has no edge there.
+    pub const SHADE_SOFT: &str = "shade_soft";
     /// Edge / `F32`, in `0..=1`.
     pub const CREASE: &str = "crease";
     /// Edge / `Bool`.

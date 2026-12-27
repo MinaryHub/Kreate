@@ -62,7 +62,9 @@ fn every_script_of_the_guide_runs() {
         let mut here = Here(app());
         // Animation goes on with the figure that rigging stood up.
         let rigging = topics.iter().find(|t| t.name == "rigging");
-        let before = rigging.expect("rigging").scripts().into_iter().take(1);
+        let before = rigging.expect("rigging").scripts();
+        let before = before.into_iter().find(|s| s.contains("name=\"Rig\""));
+        let before = before.into_iter();
         let before = before.filter(|_| topic.name == "animation");
         for script in before.chain(topic.scripts()) {
             let (text, failed) = asked(&mut here, "run_script", json!({ "script": script }));

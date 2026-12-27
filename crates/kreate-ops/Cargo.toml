@@ -13,6 +13,7 @@ repository.workspace = true
 tracing.workspace = true
 kreate-math.workspace = true
 kreate-mesh.workspace = true
+kreate-human.workspace = true
 kreate-scene.workspace = true
 kreate-geom2d.workspace = true
 # The paste operator decodes the fragment it carries. The other direction —

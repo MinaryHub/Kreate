@@ -286,7 +286,8 @@ impl App {
 
     /// Of the objects a line made, the one that is meant by what it made: the
     /// active one of them, or the last — and of a thing in parts what they all
-    /// hang from, a door and not its handle.
+    /// hang from, a door and not its handle. Of a person and their skeleton,
+    /// the person.
     fn main_of(&self, created: &[(String, u64)]) -> Option<String> {
         let object = |(_, uid): &(String, u64)| self.doc.object_by_uid(Uid::from_raw(*uid));
         let last = created.last().and_then(object)?;
@@ -297,6 +298,8 @@ impl App {
             parent.filter(|id| made.contains(id))
         });
         let main = up.take(made.len()).last()?;
+        let person = kreate_ops::ops::human::person(&self.doc, main);
+        let main = person.map_or(main, |(id, _)| id);
         self.doc.object(main).map(|o| o.name.clone())
     }
 
@@ -1016,6 +1019,19 @@ mod tests {
         ] {
             assert_eq!(fits(pattern, name), does, "{pattern} {name}");
         }
+    }
+
+    /// What a line that adds a person is worth is the person, by the name the
+    /// line gives them, and not the skeleton they hang from.
+    #[test]
+    fn a_person_is_what_the_line_that_made_them_is_worth() {
+        let mut app = crate::tests::app();
+        let before = Before::of(&app.doc);
+        let line = "kreate.ops.object.add_human(name=\"Ann\", skeleton=True)";
+        app.run_script_line(line).unwrap();
+        let [made, ..] = before.made(&app.doc);
+        assert_eq!(made.len(), 2);
+        assert_eq!(app.main_of(&made).as_deref(), Some("Ann"));
     }
 
     /// A script may print without end, and all that is kept is laid out for

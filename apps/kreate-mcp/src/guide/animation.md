@@ -41,7 +41,7 @@ kreate.ops.anim.keys_set(target="Pivot/rotation/z", frames=[1, 97], values=[0, 3
 forward is the follower's axis that leads: "-y" for a model that looks at the front view, "z" for one that points up. A turn that is to repeat ends one frame after the last, or it stands still for a frame.
 
 ## A walk
-One cycle on the rig of guide("rigging"), which faces −Y. Angles forward for thigh and arm; the knee bends while its leg comes forward:
+One cycle on "Rig", which guide("rigging") puts in a figure of your own and which faces −Y. Angles forward for thigh and arm; the knee bends while its leg comes forward:
 ```
 def down(angle, out=0):
     return (out, -sin(angle), -cos(angle))

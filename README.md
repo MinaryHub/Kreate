@@ -20,6 +20,9 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
 - **Sculpt** — a full brush set (Clay Strips, Crease, Flatten, Snake Hook,
   Mask, Face Sets …), live 3D X-symmetry mirror preview, pen pressure, Voxel
   Remesh and dynamic topology.
+- **People** — a person from the Add menu, with sliders for age, height, build
+  and every part of the face, ready to sculpt, to pose on a 51-bone skeleton
+  and to animate with the 52 expressions of face tracking.
 - **Shade & Path-Traced Render** — procedural shader node graphs, a physical
   material library with real densities and surface finishes, real-time studio
   HDRI reflections, and a GPU compute path tracer with denoising that runs the
@@ -55,6 +58,8 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
 | ![Classical clay bust sculpting with symmetry](screenshots/05-sculpt.png) | ![Parametric sketch and Extrude feature edit](screenshots/06-sketch-cad.png) |
 | **3D Print Bed & Engineering Drawing (GD&T)** | **Pose Mode, Rigging & Dope Sheet** |
 | ![3D Print Bed check and Drawing Sheet GD&T dialog](screenshots/07-drawing-print.png) | ![Humanoid Pose Mode and Dope Sheet](screenshots/08-humanoid.png) |
+| **People, Made with Sliders** | |
+| ![Three people and the Person panel](screenshots/09-people.png) | |
 
 ## Without a window
 

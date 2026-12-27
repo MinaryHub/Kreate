@@ -98,6 +98,7 @@ fn one_at_a_time(id: &str) -> bool {
             | "object.arch_set"
             | "object.follow_path_set"
             | "object.hole"
+            | "object.human_set"
             | "object.rename"
             | "object.set_dimensions"
             | "object.set_engineering"
@@ -853,12 +854,22 @@ impl Apart {
         }
         // The last of it, so that until then it goes by the name it had.
         if let Some(name) = self.said.get("name") {
-            let mut params = PropertyMap::new();
-            params.set("name", name.clone());
-            if steps.doc.selection.active != Some(main) {
-                params.set("uid", uid(steps.doc, main));
+            let mut named = vec![(main, name.clone())];
+            // A person is who is named, not the skeleton they hang from; that
+            // is theirs.
+            let person = crate::ops::human::person(steps.doc, main).map(|(id, _)| id);
+            if let Some(person) = person.filter(|id| *id != main) {
+                let theirs = format!("{} Skeleton", name.as_text().unwrap_or_default());
+                named = vec![(person, name.clone()), (main, text(theirs))];
             }
-            steps.give("name", None, "object.rename", params)?;
+            for (id, name) in named {
+                let mut params = PropertyMap::new();
+                params.set("name", name);
+                if steps.doc.selection.active != Some(id) {
+                    params.set("uid", uid(steps.doc, id));
+                }
+                steps.give("name", None, "object.rename", params)?;
+            }
         }
         match chosen.active.filter(|id| chosen.contains(*id)) {
             Some(active) => {

@@ -2410,6 +2410,7 @@ struct Labels {
     add_architecture: String,
     /// One per entry of `ADD_ARCHITECTURE`.
     add_arch: [String; ADD_ARCHITECTURE.len()],
+    add_person: String,
     add_text: String,
     add_path3d: String,
     /// The Mechanical menu's names, by their catalogue key.
@@ -2836,6 +2837,7 @@ impl Labels {
             add_manufacturing: t("menu-add-manufacturing"),
             add_architecture: t("menu-add-architecture"),
             add_arch: ADD_ARCHITECTURE.map(|(_, key)| t(key)),
+            add_person: t("menu-add-person"),
             add_text: t("menu-add-text"),
             add_path3d: t("menu-add-path3d"),
             shading_studio: t("shading-studio"),
@@ -6754,6 +6756,11 @@ fn add_nodes(l: &Labels) -> Vec<MenuNode> {
         MenuNode::Sub(l.add_architecture.clone(), architecture),
         MenuNode::Separator,
         entry(
+            "object.add_human",
+            &l.add_person,
+            op("object.add_human", &[]),
+        ),
+        entry(
             "app.place_text",
             &l.add_text,
             Run::Dispatch("app.place_text", PropertyMap::new()),
@@ -9002,6 +9009,75 @@ fn draw_arch_panel(
         );
         let dragging = ui.ctx().input(|i| i.pointer.any_down());
         send_edit(state, "object.arch_set", p, dragging);
+    }
+}
+
+/// A person's parameters, read back from the line that made it: its build,
+/// its face part by part, its colours. Shown for its skeleton too. A change
+/// moves its points (`object.human_set`), a drag one undo step.
+fn draw_person_panel(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    doc: &Document,
+    registry: &OperatorRegistry,
+    id: ObjectId,
+) {
+    use kreate_ops::ops::{human, human_params as parts};
+    let Some((body, line)) = human::person(doc, id) else {
+        return;
+    };
+    let (Ok(made), Some(info)) = (human::read_line(line), registry.get("object.add_human")) else {
+        return;
+    };
+    let whole = doc
+        .object(body)
+        .and_then(|o| o.mesh())
+        .and_then(|m| doc.mesh(m))
+        .is_some_and(human::is_whole);
+    let title = state.catalog.get("panel-person");
+    if !whole {
+        // Sliders that nothing answers to would be worse than none.
+        kreate_ui::panel::section(ui, &title, true, |ui| {
+            ui.weak(state.catalog.get("person-not-whole"));
+        });
+        return;
+    }
+    let mut params = kreate_reflect::OpParams::to_map(&made);
+    let told = human::tell_height(&mut params);
+    let mut changed = false;
+    let mut fields = |ui: &mut Ui, key: &str, names: &[&str]| {
+        ui.push_id(key, |ui| {
+            changed |= kreate_ui::property_editor_where(
+                ui,
+                &state.catalog,
+                info.id,
+                info.schema,
+                &mut params,
+                |name| names.contains(&name),
+            );
+        });
+    };
+    kreate_ui::panel::section(ui, &title, true, |ui| {
+        fields(ui, "body", &parts::BODY);
+        ui.separator();
+        fields(ui, "options", &parts::OPTIONS);
+        ui.separator();
+        fields(ui, "look", &parts::LOOK);
+        for (key, names) in parts::GROUPS {
+            kreate_ui::panel::section(ui, &state.catalog.get(key), false, |ui| {
+                fields(ui, key, names);
+            });
+        }
+    });
+    if changed {
+        human::untell_height(&mut params, told);
+        let mut p = PropertyMap::new();
+        p.set(
+            "call",
+            kreate_reflect::PropertyValue::Text(params.to_script_call(info.id)),
+        );
+        let dragging = ui.ctx().input(|i| i.pointer.any_down());
+        send_edit(state, "object.human_set", p, dragging);
     }
 }
 
@@ -16083,8 +16159,11 @@ fn draw_adjust_float(
         return;
     };
     // An operation with nothing to adjust — a selection, a paste — has no
-    // panel, as in Blender.
-    if info.schema.iter().all(|d| d.hidden) {
+    // panel, as in Blender. Nor has one whose panel is in the properties, and
+    // whose own parameter is a line of script.
+    if info.schema.iter().all(|d| d.hidden)
+        || matches!(info.id, "object.human_set" | "object.arch_set")
+    {
         return;
     }
     // Put away for this operation; the next brings it back, or F9 reopens it.
@@ -16298,13 +16377,27 @@ fn draw_adjust_fields(
     let Some((_, params)) = state.adjust_params.as_mut() else {
         return;
     };
-    let changed = kreate_ui::property_editor::property_editor(
+    // A person has a hundred sliders more: those are the Person panel's.
+    let person = info.id == "object.add_human";
+    let told = person.then(|| kreate_ops::ops::human::tell_height(params));
+    let changed = kreate_ui::property_editor::property_editor_where(
         ui,
         &state.catalog,
         info.id,
         info.schema,
         params,
+        |name| {
+            use kreate_ops::ops::human_params::{BODY, OPTIONS};
+            !person
+                || matches!(name, "location" | "rotation")
+                || BODY.contains(&name)
+                || OPTIONS.contains(&name)
+        },
     );
+    if let Some(told) = told {
+        kreate_ops::ops::human::untell_height(params, told);
+        ui.weak(state.catalog.get("person-more"));
+    }
     if changed {
         state.queue.push(Command::AdjustLast {
             params: params.clone(),
@@ -16638,6 +16731,8 @@ fn draw_object_tab(
         .selection
         .active
         .expect("an active object was just read");
+    // Before where it stands: what is changed of a person is who it is.
+    draw_person_panel(ui, state, doc, registry, object);
     kreate_ui::panel::section(ui, &l.panel_transform, true, |ui| {
         draw_object_transform(ui, state, doc, info, object, params, l);
         draw_dimensions(ui, state, doc, registry, object, l);
@@ -25924,6 +26019,45 @@ mod tests {
         assert!(frame(&mut state, &history, None, false).is_some());
         frame(&mut state, &history, Some(away), false);
         assert!(frame(&mut state, &history, None, false).is_none());
+    }
+
+    /// The panel is there for a person and for their skeleton, for nothing
+    /// else, and drawing it changes nothing.
+    #[test]
+    fn a_person_has_a_panel_and_so_has_their_skeleton() {
+        let mut registry = OperatorRegistry::new();
+        kreate_ops::register_builtin(&mut registry);
+        let mut history = History::new();
+        let mut doc = kreate_scene::Document::new();
+        let call = kreate_ops::script::parse_call(
+            &registry,
+            "kreate.ops.object.add_human(skeleton=True, age=40)",
+        )
+        .unwrap();
+        let ctx = kreate_ops::Context::default();
+        history
+            .dispatch(&registry, &mut doc, &ctx, call.op_id, &call.params)
+            .unwrap();
+        let person = doc.selection.active.unwrap();
+        let rig = doc.object(person).unwrap().parent.unwrap();
+        let lamp = doc.add_object(Object::new(
+            "Other",
+            kreate_scene::document::ObjectData::Empty,
+        ));
+        let mut state = ShellState::default();
+        let ctx = egui::Context::default();
+        let mut tall = |id| {
+            let mut height = 0.0;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let before = ui.cursor().min.y;
+                super::draw_person_panel(ui, &mut state, &doc, &registry, id);
+                height = ui.cursor().min.y - before;
+            });
+            height
+        };
+        assert!(tall(person) > 200.0 && tall(rig) > 200.0);
+        assert_eq!(tall(lamp), 0.0);
+        assert!(state.queue.drain().is_empty());
     }
 
     #[test]

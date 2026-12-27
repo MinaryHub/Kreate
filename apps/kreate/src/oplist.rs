@@ -19,6 +19,8 @@ mod notes;
 const IN_FULL: usize = 8;
 /// One that leaves more than these gets their names alone.
 const LINES: usize = 130;
+/// An operator with more parameters than this has its sliders told together.
+const MANY: usize = 60;
 /// How many a search tells in full, and how many more by a line each.
 const BEST: usize = 5;
 const MORE: usize = 12;
@@ -102,6 +104,7 @@ impl<'a> Entry<'a> {
         let defaults = info.defaults();
         let params: Vec<String> = self
             .params()
+            .filter(|d| !self.is_one_of_many(d))
             .map(|d| {
                 // What says which of several things the line is about is never
                 // read from the document.
@@ -123,6 +126,44 @@ impl<'a> Entry<'a> {
         format!("{}({})", info.id, params.join(", "))
     }
 
+    /// Whether `d` is one of a hundred sliders, as a person's nose and ears
+    /// are: from so much to so much, and nothing to it at zero. Their names
+    /// say it, and each with its own line they are longer than an assistant
+    /// is shown.
+    fn is_one_of_many(self, d: &PropertyDesc) -> bool {
+        let Entry::Operator(info) = self else {
+            return false;
+        };
+        info.schema.len() > MANY
+            && (d.kind, d.unit) == (PropertyKind::Float, Unit::None)
+            && d.max == Some(1.5)
+            && info
+                .defaults()
+                .get(d.name)
+                .and_then(PropertyValue::as_float)
+                == Some(0.0)
+    }
+
+    /// Those, by how far they go: `-1.5 to 1.5, 0 for none: head_width, ...`.
+    fn the_many(self) -> Vec<String> {
+        let mut by_limits: Vec<(f64, Vec<&str>)> = Vec::new();
+        for d in self.params().filter(|d| self.is_one_of_many(d)) {
+            let least = d.min.unwrap_or_default();
+            match by_limits.iter_mut().find(|(min, _)| *min == least) {
+                Some((_, names)) => names.push(d.name),
+                None => by_limits.push((least, vec![d.name])),
+            }
+        }
+        let line = |(min, names): (f64, Vec<&str>)| {
+            format!(
+                "and {} to 1.5, 0 for none: {}",
+                number(min),
+                names.join(", ")
+            )
+        };
+        by_limits.into_iter().map(line).collect()
+    }
+
     /// All there is to say of it, its parameters' texts to about `most` letters.
     fn in_full(self, texts: &Texts, most: usize) -> Value {
         let mut out = json!({
@@ -139,7 +180,9 @@ impl<'a> Entry<'a> {
                 if info.keeps {
                     out["left_out"] = json!("stays as it is");
                 }
-                self.params().filter_map(|d| said_of(d, most)).collect()
+                let alone = self.params().filter(|d| !self.is_one_of_many(d));
+                let told = alone.filter_map(|d| said_of(d, most));
+                told.chain(self.the_many()).collect()
             }
         };
         if !params.is_empty() {

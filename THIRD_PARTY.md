@@ -13,6 +13,14 @@ libraries may accompany release distributions:
   users may inspect or replace them in accordance with LGPL-2.1.
 - **Source**: https://dev.opencascade.org/
 
+## MakeHuman figure data
+- **Built in**: `crates/kreate-human/src/human.bin`, what Add ▸ Person is made
+  from. `crates/kreate-human/tools/build_data.py` makes it from the originals.
+- **From**: the base mesh, targets, textures and weights of MakeHuman, as they
+  come with MPFB2, and the Face Units pack by Mika Suominen for the expressions
+- **License**: CC0 1.0 (public domain dedication)
+- **Source**: https://static.makehumancommunity.org/
+
 ## Intel Open Image Denoise (OIDN)
 - **Loaded at runtime**: `crates/kreate-render/src/oidn.rs`
 - **Version**: 2.5.1, with its modules for the processor and for NVIDIA, AMD

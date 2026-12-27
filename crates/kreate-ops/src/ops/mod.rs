@@ -19,6 +19,8 @@ pub mod edges_sketch;
 pub mod engineering;
 pub mod feature;
 pub mod geo;
+pub mod human;
+pub mod human_params;
 pub mod keys_set;
 pub mod look_at;
 pub mod marker;
@@ -122,6 +124,7 @@ pub fn register_builtin(registry: &mut crate::operator::OperatorRegistry) {
     driver::register(registry);
     engineering::register(registry);
     geo::register(registry);
+    human::register(registry);
     keys_set::register(registry);
     look_at::register(registry);
     marker::register(registry);

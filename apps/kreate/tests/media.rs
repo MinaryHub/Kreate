@@ -1,4 +1,4 @@
-//! Generates repository screenshots (`screenshots/01..08.png`) and multi-frame
+//! Generates repository screenshots (`screenshots/01..09.png`) and multi-frame
 //! animation sequences (`target/gif-frames/{overview,gears,humanoid}/`) using
 //! the real application shell, operators, studio HDRI PBR/path-traced renderer,
 //! material preview orb, and overlays.
@@ -1953,6 +1953,7 @@ fn build_humanoid_scene(phase: f64) -> (Document, History, ObjectId, DVec3) {
 #[ignore]
 fn generate_screenshots_and_frames() {
     generate_screenshots();
+    generate_people();
     generate_gif_frames();
 }
 
@@ -2333,6 +2334,76 @@ fn generate_screenshots() {
             },
         );
     }
+}
+
+/// 09-people.png: three people from `object.add_human`, and the panel their
+/// sliders are in.
+#[test]
+#[ignore]
+fn generate_people() {
+    let shots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../screenshots");
+    let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
+    let mut r = OperatorRegistry::new();
+    kreate_ops::register_builtin(&mut r);
+    let mut doc = Document::new();
+    let mut h = History::new();
+    for line in [
+        "kreate.ops.object.add_human(gender=1, age=68, weight=0.6, beard=0.9, \
+         hair_color=(0.55, 0.53, 0.5), european=1, asian=0, african=0, nose_hump=0.6, \
+         face_age=0.8, skin_color=(0.5, 0.3, 0.22), location=(-0.62, 0.35, 0))",
+        "kreate.ops.object.add_human(gender=1, age=30, muscle=0.75, african=1, asian=0, \
+         european=0, skin_color=(0.11, 0.05, 0.03), lip_color=(0.16, 0.05, 0.04), \
+         hair_color=(0.01, 0.01, 0.01), beard=0.35, location=(0.6, 0.35, 0))",
+        "kreate.ops.object.add_human(gender=0, age=27, asian=1, european=0, african=0, \
+         hair_color=(0.02, 0.015, 0.012), skin_color=(0.58, 0.36, 0.26), mouth_corners=0.4)",
+    ] {
+        let call = kreate_ops::script::parse_call(&r, line).expect("it reads");
+        h.dispatch(
+            &r,
+            &mut doc,
+            &Context { mode: Mode::Object },
+            call.op_id,
+            &call.params,
+        )
+        .expect("a person");
+    }
+    // Changed once in the panel, which is what is open then.
+    let line = doc.selection.active.and_then(|id| doc.object(id));
+    let line = line.and_then(|o| o.generator.clone()).expect("a line");
+    run_op(
+        &r,
+        &mut h,
+        &mut doc,
+        Mode::Object,
+        "object.human_set",
+        &[("call", V::Text(line))],
+    );
+    let rot = DQuat::from_rotation_z(0.12) * DQuat::from_rotation_x(1.5);
+    hd.render_to_png(
+        &ShotSpec {
+            doc: &doc,
+            history: &h,
+            locale: "en",
+            mode: Mode::Object,
+            edit_mode: false,
+            shading: ShadingMode::Material,
+            path_trace: false,
+            samples: STILL,
+            studio_preset: Some(StudioPreset::Studio),
+            centre: DVec3::new(0.0, 0.1, 1.42),
+            radius: 0.42,
+            rotation: rot,
+            ortho: false,
+            title: "people.kreate",
+        },
+        &shots_dir.join("09-people.png"),
+        |state| {
+            let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
+            for area in areas {
+                state.set_properties_tab(area, kreate::shell::PropertiesTab::Object);
+            }
+        },
+    );
 }
 
 #[test]

@@ -1630,6 +1630,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kreate-human"
+version = "0.30.0"
+dependencies = [
+ "flate2",
+ "glam",
+ "kreate-math",
+ "kreate-mesh",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kreate-i18n"
 version = "0.30.0"
 dependencies = [
@@ -1717,6 +1730,7 @@ version = "0.30.0"
 dependencies = [
  "glam",
  "kreate-geom2d",
+ "kreate-human",
  "kreate-io",
  "kreate-math",
  "kreate-mesh",
