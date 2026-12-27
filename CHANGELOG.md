@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-28
+
 ### Added
 
 - **Scanned people** (Add ▸ Scanned Person): a second model for a person, made from Google's GNM, which was measured from scans of adults. The face, the lids, the ears, the teeth and the hands are finer, and the 52 expressions are the scans' own. It stands dressed, and has the sliders, the skeleton, the materials and the expression names a drawn person has. It is always an adult; for a child, and for all people so far, the drawn model stays.
@@ -2209,7 +2211,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.32.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.33.0...HEAD
+[0.33.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.33.0
 [0.32.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.32.0
 [0.31.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.31.1
 [0.31.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.31.0
