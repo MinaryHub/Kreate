@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-27
+
 ### Added
 
 - **Your own pictures in a sculpt brush**: pores, wrinkles, scales or cloth, chosen in the brush's Alpha list from the document's images or from a file. White is where the brush does most.
@@ -2179,7 +2181,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.31.1...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.32.0...HEAD
+[0.32.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.32.0
 [0.31.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.31.1
 [0.31.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.31.0
 [0.30.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.30.0
