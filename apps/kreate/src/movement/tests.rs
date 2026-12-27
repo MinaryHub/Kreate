@@ -56,6 +56,8 @@ fn serve(files: Vec<(&'static str, Vec<u8>)>, line: Line) -> (String, Arc<Atomic
             }
             let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
             let path = head.split(' ').nth(1).unwrap_or_default();
+            // None of these is told who asks.
+            assert!(!head.contains("authorization:"), "{head}");
             // What it is sent is read, or it would hear of a broken line.
             let more = head.split("content-length:").nth(1);
             let more = more.and_then(|n| n.lines().next()?.trim().parse().ok());

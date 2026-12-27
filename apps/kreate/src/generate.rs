@@ -86,12 +86,7 @@ pub fn make(request: &Request, progress: &dyn Fn(String)) -> Result<PathBuf, Str
     };
     let base = dir.join(format!("{name}-{stamp}"));
     let picture = base.with_extension("png");
-    let token = token();
-    let space = |url: &'static str| Space {
-        url,
-        token: token.clone(),
-        session: format!("kreate{stamp}"),
-    };
+    let space = |url| Space::with_token(url, format!("kreate{stamp}"));
     match request {
         Request::Text(words) => {
             progress("asset-gen-drawing".into());
@@ -137,7 +132,7 @@ pub fn height_map(words: &str, progress: &dyn Fn(String)) -> Result<PathBuf, Str
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let space = Space::new(ZIMAGE, format!("kreate{stamp}"));
+    let space = Space::with_token(ZIMAGE, format!("kreate{stamp}"));
     progress("asset-gen-drawing".into());
     // Asked for as a photograph of the surface itself: a model told
     // "tileable" draws tiles, and one told "height map" draws a lit relief.
@@ -254,16 +249,31 @@ pub(crate) fn slug(words: &str) -> String {
 /// One Space, asked as one visitor.
 pub(crate) struct Space {
     url: &'static str,
+    /// Whether it is one the user's token goes to, and the token.
+    signs: bool,
     token: Option<String>,
     session: String,
 }
 
 impl Space {
+    /// One that is asked without saying who asks. Somebody runs each Space,
+    /// and what is sent to it is theirs to see.
     pub(crate) fn new(url: &'static str, session: String) -> Self {
         Self {
             url,
-            token: token(),
+            signs: false,
+            token: None,
             session,
+        }
+    }
+
+    /// One that is sent the user's token, when they have given one: for the
+    /// models and the pictures it was asked for.
+    fn with_token(url: &'static str, session: String) -> Self {
+        Self {
+            signs: true,
+            token: token(),
+            ..Self::new(url, session)
         }
     }
 
@@ -399,6 +409,10 @@ impl Space {
                             .unwrap_or_default();
                         Err(if !said.is_empty() {
                             format!("the Space said: {said}")
+                        } else if !self.signs {
+                            "Hugging Face did not lend the GPU time this needs; try again \
+                             in a while"
+                                .to_string()
                         } else if self.token.is_none() {
                             "Hugging Face did not lend the GPU time this needs. A free \
                              Hugging Face token raises the limit."
@@ -444,6 +458,17 @@ impl Space {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_space_that_is_to_have_it_gets_the_token() {
+        let space = Space::new("https://x", "1".into());
+        assert!(space.auth_header().is_none());
+        let signed = Space {
+            token: Some("hf_x".into()),
+            ..Space::with_token("https://x", "1".into())
+        };
+        assert_eq!(signed.auth_header().as_deref(), Some("Bearer hf_x"));
+    }
 
     #[test]
     fn a_name_is_made_of_the_words() {

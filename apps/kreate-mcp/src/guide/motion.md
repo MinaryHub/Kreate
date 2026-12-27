@@ -8,7 +8,7 @@ generate_motion(prompt="A person walks forward. They stop and wave with the righ
 - One sentence for each thing done, six at most, in English, each `seconds` long (1 to 10). Say what the body does and not why: "A person sits down on a chair, then crosses the arms", not "Ann is bored".
 - seed=2, 3, ... is another movement for the same words: look at it, and take another when it is not right.
 - It knows bodies and no things. Put the chair where the person sits down afterwards: bbox("Ann") at that frame.
-- The words go to a free Space on Hugging Face, and nothing else does. When it lends no more time, the user can give Kreate a free token: Assets, Made by AI.
+- The words go to a free Space on Hugging Face, and nothing else does. It lends each computer a little time a day. When it lends no more, try later, or let the user make the movement on the Space's own page and take the .bvh it gives.
 
 ## A movement out of a file
 path= takes motion capture (.bvh) and any .fbx, .glb, .dae, .usd or .kreate in which a skeleton moves: Mixamo, the CMU recordings, a game's library.
