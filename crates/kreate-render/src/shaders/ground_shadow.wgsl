@@ -150,9 +150,13 @@ fn fs_main(in: VsOut) -> FsOut {
     let clip = g.view_proj * vec4<f32>(hit, 1.0);
     // A hair in front of the floor, where the grid sits a hair behind: a
     // floor the user modelled lying on it shows the shadow, rather than
-    // the two trading pixels as the view's jitter moves. Reversed-Z, so
-    // larger is nearer.
-    out.depth = min(clip.z / clip.w * 1.0002, 1.0);
+    // the two trading pixels. Reversed-Z, so larger is nearer. The hair is
+    // two ten-thousandths of the distance. Orthographic depth is even from end
+    // to end, twenty orbit distances (`Camera::ORTHO_DEPTH`), where that is a
+    // hundred-thousandth of it: a share of the depth itself was centimetres
+    // there, and the shadow came through floors well above it.
+    let depth = clip.z / clip.w;
+    out.depth = min(select(depth + 1e-5, depth * 1.0002, perspective), 1.0);
     if (out.depth < 0.0 || out.depth > 1.0) {
         discard;
     }

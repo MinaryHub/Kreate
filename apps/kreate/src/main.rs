@@ -17156,6 +17156,7 @@ impl App {
         // thing: sculpt and weight-paint modes will also be editing a mesh
         // and will also not want element dots.
         gfx.viewport.show_elements = self.op_ctx.mode.shows_elements();
+        gfx.viewport.plays = self.playing.is_some();
         // How far a path-traced view is refined: until it is as good as it
         // gets, unless a capture waits for it, or a render wants the device.
         // Denoised, a few dozen samples are fit to be seen.
@@ -17725,6 +17726,7 @@ impl App {
             v.ambient_occlusion = main.ambient_occlusion;
             v.show_grid = main.show_grid;
             v.show_ground_shadow = main.show_ground_shadow;
+            v.plays = main.plays;
             v.show_wireframe = main.show_wireframe;
             v.show_elements = main.show_elements;
             // Clicks are read from the first one's ids alone.

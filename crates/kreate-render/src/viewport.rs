@@ -13,7 +13,7 @@ use crate::camera::{Camera, Projection};
 use crate::cluster_cull::{ClusterCull, CullDraws, CullView, Pass};
 use crate::gpu::{self, DEPTH_CLEAR, DEPTH_FORMAT};
 use crate::hiz::HiZ;
-use crate::kept::{number_of, recording, Candidate, Formats, Kept, Recorder};
+use crate::kept::{number_of, recording, Candidate, Formats, Kept};
 use crate::lod::{Budget, Detail, ViewSize};
 use crate::mesh_gpu::{ElementFlags, MeshCounts, RenderMeshCpu};
 use crate::mesh_store::{Arrays, MeshStore, Part};
@@ -346,6 +346,35 @@ const GROUND_SHADOW_OPACITY: f32 = 0.5;
 /// How far above the floor a draw's top must reach to cast onto it, in
 /// metres: a millimetre, so a plane lying on the floor is floor.
 const GROUND_CLEARANCE: f32 = 1e-3;
+
+/// How deep what is drawn may reach into the grid's floor, for how tall it is,
+/// before the ground shadow's floor goes down with it: the foot of a walking
+/// figure dips under the ground by a centimetre here and there, and the floor
+/// is not to go up and down with its steps.
+const GROUND_SINK: f32 = 0.03;
+
+/// How far below the grid the ground shadow's floor lies under what reaches
+/// from `lowest` to `highest`, both above the grid: not at all where that
+/// stands on the grid or only dips into it, and else at its foot. From the one
+/// to the other without a step, for a thing on its way down.
+fn ground_below_grid(lowest: f32, highest: f32) -> f32 {
+    let dip = -lowest;
+    let free = (highest - lowest).max(0.0) * GROUND_SINK;
+    if dip <= free {
+        return 0.0;
+    }
+    dip * ((dip - free) / free.max(1e-6)).min(1.0)
+}
+
+/// The most the ground shadow was fitted to since the scene began to play. See
+/// [`Viewport::plays`].
+#[derive(Clone, Copy, Debug, Default)]
+struct GroundHeld {
+    /// How far below the grid its floor went.
+    below: f32,
+    height: f32,
+    spread: f32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -1526,6 +1555,9 @@ struct Look {
     program: Arc<crate::material::Program>,
     /// The program's, once it is there.
     pipeline: Option<wgpu::RenderPipeline>,
+    /// What draws its depth and nothing else, holes and all: made when that is
+    /// first asked for, of a material that may have any.
+    cut: Option<Arc<crate::material::Program>>,
 }
 
 impl Look {
@@ -1578,6 +1610,21 @@ impl Dressed {
             .drawable()
             .or_else(|| self.meanwhile.as_ref()?.drawable())
     }
+
+    /// What it is seen as now, as [`Self::drawable`] draws it.
+    fn seen(&self) -> Option<&Look> {
+        let meanwhile = self.meanwhile.as_ref().filter(|m| m.pipeline.is_some());
+        Some(&self.own)
+            .filter(|own| own.pipeline.is_some())
+            .or(meanwhile)
+    }
+
+    fn seen_mut(&mut self) -> Option<&mut Look> {
+        let meanwhile = self.meanwhile.as_mut().filter(|m| m.pipeline.is_some());
+        Some(&mut self.own)
+            .filter(|own| own.pipeline.is_some())
+            .or(meanwhile)
+    }
 }
 
 #[derive(Default, Hash)]
@@ -1589,6 +1636,9 @@ struct LightingHashes {
     world_shape: u64,
 }
 
+/// What draws the depth of a material with holes in it.
+type Cut<'a> = (wgpu::RenderPipeline, &'a wgpu::BindGroup);
+
 /// The draws of each pass that goes through the scene. See [`crate::kept`].
 #[derive(Default)]
 struct KeptPasses {
@@ -1599,10 +1649,14 @@ struct KeptPasses {
     rest: std::cell::RefCell<Kept>,
     lit: std::cell::RefCell<Kept>,
     glass: std::cell::RefCell<Kept>,
+    /// The depth the overlays are drawn against: what is whole, and what may
+    /// have holes. See [`Viewport::encode_overlay_depth`].
+    under: std::cell::RefCell<Kept>,
+    under_cut: std::cell::RefCell<Kept>,
 }
 
 impl KeptPasses {
-    fn all(&self) -> [&std::cell::RefCell<Kept>; 6] {
+    fn all(&self) -> [&std::cell::RefCell<Kept>; 8] {
         [
             &self.solid,
             &self.edges,
@@ -1610,6 +1664,8 @@ impl KeptPasses {
             &self.rest,
             &self.lit,
             &self.glass,
+            &self.under,
+            &self.under_cut,
         ]
     }
 
@@ -1743,6 +1799,13 @@ pub struct Viewport {
     grid: wgpu::RenderPipeline,
     globals_buf: wgpu::Buffer,
     globals_bind: wgpu::BindGroup,
+    /// The same with the camera as it is, and not nudged as this frame's
+    /// sample is: what the overlays are drawn with, and the depth they test.
+    still_globals_buf: wgpu::Buffer,
+    still_globals_bind: wgpu::BindGroup,
+    /// Whether this frame draws the depth again before its overlays. See
+    /// [`Viewport::settle_depth`].
+    depth_again: bool,
     grid_buf: wgpu::Buffer,
     grid_bind: wgpu::BindGroup,
     /// The ground shadow: drawn over the floor, read from the shadow maps'
@@ -1752,6 +1815,7 @@ pub struct Viewport {
     ground_bind: wgpu::BindGroup,
     /// This frame's floor and map, when there is a shadow to draw.
     ground: Option<GroundFrame>,
+    ground_held: Option<GroundHeld>,
     /// Which draws cast onto that floor, by draw index.
     edges: wgpu::RenderPipeline,
     edge_globals_buf: wgpu::Buffer,
@@ -2086,6 +2150,12 @@ pub struct Viewport {
     /// Whether to draw the model's shadow on the floor, as Fusion does by
     /// default. In every view but the rendered one, which has its lights'.
     pub show_ground_shadow: bool,
+    /// Whether the scene is being played. The ground shadow's floor, and how
+    /// far its shadows spread, follow what is drawn; of an animation that
+    /// comes round again they would swell and sink with every step, under
+    /// everything that stands still as well. So for as long as this is on they
+    /// only ever go as far as they went, and no way back.
+    pub plays: bool,
     /// Whether the rendered view switches to the path tracer whenever the
     /// view is still, and back to the raster passes when it moves.
     pub path_trace_when_still: bool,
@@ -2157,12 +2227,16 @@ impl Viewport {
         let edge_object_layout = dynamic_uniform_layout(device, "edge object", EDGE_OBJECT_SIZE);
         let grid_layout = uniform_bind_group_layout(device, "grid globals");
 
-        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("globals"),
-            size: std::mem::size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let camera_buffer = |label: &str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<Globals>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        let globals_buf = camera_buffer("globals");
+        let still_globals_buf = camera_buffer("still globals");
         let grid_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("grid globals"),
             size: std::mem::size_of::<GridGlobals>() as u64,
@@ -2243,6 +2317,7 @@ impl Viewport {
             "element globals bind",
         );
         let globals_bind = bind(&globals_layout, &globals_buf, "globals bind");
+        let still_globals_bind = bind(&globals_layout, &still_globals_buf, "still globals bind");
         let grid_bind = bind(&grid_layout, &grid_buf, "grid bind");
         let edge_globals_bind = bind(&edge_globals_layout, &edge_globals_buf, "edge globals bind");
 
@@ -3170,6 +3245,9 @@ impl Viewport {
             grid,
             globals_buf,
             globals_bind,
+            still_globals_buf,
+            still_globals_bind,
+            depth_again: false,
             grid_buf,
             grid_bind,
             edges,
@@ -3352,6 +3430,7 @@ impl Viewport {
             grid_line: palette::GRID_LINE,
             show_grid: true,
             show_ground_shadow: true,
+            plays: false,
             path_trace_when_still: false,
             keeps_time: device.features().contains(wgpu::Features::TIMESTAMP_QUERY),
             pt_behind: None,
@@ -3366,6 +3445,7 @@ impl Viewport {
             ground_buf,
             ground_bind,
             ground: None,
+            ground_held: None,
             sample_cap: None,
             face_orientation: false,
             cluster_path: false,
@@ -3771,11 +3851,6 @@ impl Viewport {
         } else {
             self.temporal_previous = previous;
         }
-        // A frame that is drawn writes depth with this camera; one that only
-        // presents the settled mean leaves the last one's.
-        if self.frame_sample.is_some() || !self.accum_applies {
-            self.depth_view_proj = Some(view_proj);
-        }
         if self.mode().lit() || self.traces_behind {
             self.shading_view_proj = view_proj.to_cols_array_2d();
             queue.write_buffer(
@@ -3885,33 +3960,41 @@ impl Viewport {
         let right = camera.right().as_vec3();
         let up = camera.up().as_vec3();
         let back = right.cross(up).normalize_or_zero();
-        queue.write_buffer(
-            &self.globals_buf,
-            0,
-            bytemuck::bytes_of(&Globals {
-                view_proj: view_proj.to_cols_array_2d(),
-                params: [
-                    if self.mode() == ShadingMode::Studio {
-                        0.0
-                    } else {
-                        1.0
-                    },
-                    if self.face_orientation { 1.0 } else { 0.0 },
-                    // How opaque the surfaces are in X-ray; zero when off.
-                    if self.xray { XRAY_ALPHA } else { 0.0 },
-                    // One when orthographic: the way to the eye is then the
-                    // camera's back everywhere, not toward the eye point.
-                    if camera.projection == Projection::Orthographic {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                ],
-                camera_right: right.extend(0.0).to_array(),
-                camera_up: up.extend(0.0).to_array(),
-                camera_back: back.extend(0.0).to_array(),
-            }),
-        );
+        let globals = Globals {
+            view_proj: view_proj.to_cols_array_2d(),
+            params: [
+                if self.mode() == ShadingMode::Studio {
+                    0.0
+                } else {
+                    1.0
+                },
+                if self.face_orientation { 1.0 } else { 0.0 },
+                // How opaque the surfaces are in X-ray; zero when off.
+                if self.xray { XRAY_ALPHA } else { 0.0 },
+                // One when orthographic: the way to the eye is then the
+                // camera's back everywhere, not toward the eye point.
+                if camera.projection == Projection::Orthographic {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
+            camera_right: right.extend(0.0).to_array(),
+            camera_up: up.extend(0.0).to_array(),
+            camera_back: back.extend(0.0).to_array(),
+        };
+        queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        // What is laid over the picture is not averaged over frames as the
+        // picture is, so a nudge of the camera would show in it: every line
+        // of the grid, every edge and the shadow on the floor shook by half a
+        // pixel for as long as anything in the scene moved. So all of it is
+        // drawn with the camera as it is.
+        let overlay_view_proj = unnudged.to_cols_array_2d();
+        let still = Globals {
+            view_proj: overlay_view_proj,
+            ..globals
+        };
+        queue.write_buffer(&self.still_globals_buf, 0, bytemuck::bytes_of(&still));
 
         let inv_view = camera.view_rotation().inverse();
         let eye = camera.eye().as_vec3();
@@ -3924,7 +4007,7 @@ impl Viewport {
             Projection::Orthographic => (camera.ortho_height() * 0.5) as f32,
         };
         let grid_globals = GridGlobals {
-            view_proj: view_proj.to_cols_array_2d(),
+            view_proj: overlay_view_proj,
             inv_view_row0: inv_view.row(0).to_array(),
             inv_view_row1: inv_view.row(1).to_array(),
             inv_view_row2: inv_view.row(2).to_array(),
@@ -3949,7 +4032,7 @@ impl Viewport {
             &self.edge_globals_buf,
             0,
             bytemuck::bytes_of(&EdgeGlobals {
-                view_proj: view_proj.to_cols_array_2d(),
+                view_proj: overlay_view_proj,
                 params: [
                     self.render_size.0 as f32,
                     self.render_size.1 as f32,
@@ -3968,7 +4051,7 @@ impl Viewport {
             &self.marker_globals_buf,
             0,
             bytemuck::bytes_of(&MarkerGlobals {
-                view_proj: view_proj.to_cols_array_2d(),
+                view_proj: overlay_view_proj,
                 params: [
                     self.render_size.0 as f32,
                     self.render_size.1 as f32,
@@ -3984,7 +4067,7 @@ impl Viewport {
             &self.element_globals_buf,
             0,
             bytemuck::bytes_of(&ElementGlobals {
-                view_proj: view_proj.to_cols_array_2d(),
+                view_proj: overlay_view_proj,
                 params: [
                     self.render_size.0 as f32,
                     self.render_size.1 as f32,
@@ -4241,6 +4324,109 @@ impl Viewport {
             self.shadows.flush_objects(queue, count);
         }
         self.write_ground(queue, &grid_globals);
+        self.settle_depth(device, draws, view_proj, unnudged);
+    }
+
+    /// Decides which camera the depth buffer is of when this frame's overlays
+    /// test against it, and whether it is drawn again for that.
+    ///
+    /// The surfaces are drawn nudged by a fraction of a pixel, another one
+    /// each frame, and their depth with them. A line on a slanted face tested
+    /// against that is in front of it in one frame and behind it in the next,
+    /// so before the overlays the depth is drawn once more, with the camera
+    /// the overlays have: positions only, and only where there is an overlay
+    /// to draw and the depth there is not of this camera already.
+    fn settle_depth(
+        &mut self,
+        device: &wgpu::Device,
+        draws: &[Draw],
+        view_proj: glam::Mat4,
+        unnudged: glam::Mat4,
+    ) {
+        let traced = self.path_tracing();
+        let wanted = if traced {
+            self.pt_needs_raster_depth(draws)
+        } else {
+            self.overlays_test_depth(draws)
+        };
+        // A frame that is drawn writes depth with its own camera; one that
+        // only presents the settled mean leaves the last one's, and a traced
+        // one draws none but what is drawn for this.
+        if (self.frame_sample.is_some() || !self.accum_applies) && !(traced && wanted) {
+            self.depth_view_proj = Some(view_proj);
+        }
+        let begins = traced
+            && self.frame_sample.is_some()
+            && self.pt_batch_start <= 1
+            && self.pt_rows.0 == 0;
+        self.depth_again = wanted
+            && (begins || self.depth_view_proj != Some(unnudged))
+            && self.may_draw_depth(device, draws);
+        if self.depth_again {
+            self.depth_view_proj = Some(unnudged);
+        }
+    }
+
+    /// Whether anything laid over a rasterised picture tests its depth.
+    fn overlays_test_depth(&self, draws: &[Draw]) -> bool {
+        // Nothing draws a surface in the wireframe view, and none of what is
+        // seen through writes any depth.
+        let surfaces = self.mode().lit() || (self.smoothing() && !self.xray);
+        let rendered = self.mode() == ShadingMode::Rendered;
+        let markers = self.marker_lines.count > 0 || self.marker_points.count > 0;
+        surfaces
+            && !self.traced_only
+            && (self.ground.is_some()
+                || (!rendered && (self.show_grid || markers))
+                || self.show_elements
+                || (self.show_outline && draws.iter().any(|d| d.selected))
+                || draws.iter().any(|d| self.edge_show(d) != EdgeShow::None))
+    }
+
+    /// Whether what draws the depth of every surface here is there. Asks for
+    /// what is not: a material with holes has a shader for it.
+    fn may_draw_depth(&mut self, device: &wgpu::Device, draws: &[Draw]) -> bool {
+        if !self.mode().lit() {
+            return true;
+        }
+        let mut holed: Vec<usize> = draws
+            .iter()
+            .filter(|draw| draw.may_surface())
+            .flat_map(|draw| {
+                let runs = draw.mesh.submeshes.iter();
+                runs.map(|run| draw.material_for(run.slot))
+            })
+            .filter(|material| self.may_cut(*material))
+            .map(|material| material as usize)
+            .collect();
+        holed.sort_unstable();
+        holed.dedup();
+        let layouts = [
+            &self.globals_layout,
+            &self.rendered_object_layout,
+            &self.shading_layout,
+        ];
+        let mut ready = true;
+        for at in holed {
+            let Some(look) = self.materials.get_mut(at).and_then(Dressed::seen_mut) else {
+                continue;
+            };
+            let pictures = look.material.pictures();
+            let program = look.cut.get_or_insert_with(|| {
+                let layouts = layouts.map(Clone::clone);
+                // Told from the program that shades it by the text it is
+                // known by.
+                let known_by = format!("{}\n// Its holes.\n", look.program.wgsl);
+                crate::material::Program::of(device, &known_by, move |device, wgsl| {
+                    cut_pipeline(device, &layouts, pictures, wgsl)
+                })
+            });
+            if !self.build_aside {
+                let _ = program.wait();
+            }
+            ready &= program.ready().is_some();
+        }
+        ready
     }
 
     /// Works out which lights reach which square of the screen.
@@ -4531,8 +4717,8 @@ impl Viewport {
 
     /// The ground shadow's frame: a map looking straight up under what is
     /// drawn and a margin round it for the soft edge, onto a floor at the
-    /// grid's height — or under the model, when it reaches below the grid,
-    /// as Fusion sets its floor at the part's foot.
+    /// grid's height — or under the model, when it reaches well below the
+    /// grid, as Fusion sets its floor at the part's foot.
     ///
     /// Its map is drawn again when what stands on the floor is another thing,
     /// and not for a camera that went elsewhere.
@@ -4548,12 +4734,25 @@ impl Viewport {
         grid: f32,
     ) -> Option<GroundFrame> {
         use crate::shadow::{Drawn, Mark, GROUND_LAYER};
-        let floor = grid.min(bounds.min.z);
-        let height = (bounds.max.z - floor).max(1e-3);
+        let mut below = ground_below_grid(bounds.min.z - grid, bounds.max.z - grid);
+        let mut height = (bounds.max.z - grid + below).max(1e-3);
         // What the shadow can spread over: its widest is about a third of
         // the height out from the footprint.
         let size = bounds.size();
-        let spread = size.x.max(size.y).max(height) * 0.35 + 0.05;
+        let mut spread = size.x.max(size.y).max(height) * 0.35 + 0.05;
+        let held = self.ground_held.take().filter(|_| self.plays);
+        if self.plays {
+            let held = held.unwrap_or_default();
+            below = below.max(held.below);
+            height = height.max(held.height);
+            spread = spread.max(held.spread);
+            self.ground_held = Some(GroundHeld {
+                below,
+                height,
+                spread,
+            });
+        }
+        let floor = grid - below;
         // All that is drawn, which the frame is fitted to, cast it or not.
         let extra = self.extra_bounds;
         let scene = draws
@@ -4569,14 +4768,23 @@ impl Viewport {
                     .into_iter()
                     .flat_map(|p| p.to_array().map(|v| u64::from(v.to_bits()))),
             )
+            // What else the frame is fitted to: nothing for a view at rest.
+            .and_all(
+                held.into_iter()
+                    .flat_map(|h| [h.below, h.spread].map(|v| u64::from(v.to_bits()))),
+            )
             .get();
         let held = self.shadows.drawn(GROUND_LAYER);
         let view = match held.filter(|held| held.scene == scene) {
             Some(held) => held.about(eye),
             None => {
                 let pad = spread * 1.1;
+                // From the foot of what dips into the floor, too: cut off at
+                // the floor it would be open from below, and as high above it
+                // as its top is.
+                let foot = floor.min(bounds.min.z);
                 let framed = kreate_math::Aabb::new(
-                    kreate_math::Vec3::new(bounds.min.x - pad, bounds.min.y - pad, floor),
+                    kreate_math::Vec3::new(bounds.min.x - pad, bounds.min.y - pad, foot),
                     kreate_math::Vec3::new(bounds.max.x + pad, bounds.max.y + pad, bounds.max.z),
                 );
                 // Up from under the floor, so the map keeps undersides: see
@@ -4590,9 +4798,12 @@ impl Viewport {
                 self.shadows.set_view(queue, GROUND_LAYER, &view);
                 // What casts onto the floor: everything that rises above it.
                 // A floor of the user's own, a plane lying on the ground,
-                // would otherwise shadow itself everywhere it is.
+                // would otherwise shadow itself everywhere it is — and all
+                // round it once something else reaches below the grid.
                 let rises = |box_: &kreate_math::Aabb| {
-                    !box_.is_empty() && box_.max.z > floor + GROUND_CLEARANCE
+                    let lies = box_.size().z <= GROUND_CLEARANCE
+                        && (box_.max.z - grid).abs() <= GROUND_CLEARANCE;
+                    !box_.is_empty() && !lies && box_.max.z > floor + GROUND_CLEARANCE
                 };
                 self.ground_job = Some(ShadowJob {
                     layer: GROUND_LAYER,
@@ -4878,7 +5089,7 @@ impl Viewport {
                 let material = draw.material_for(run.slot);
                 let at = material as usize;
                 !self.transmissive(material)
-                    && self.material_cut_outs.get(at) == Some(&false)
+                    && !self.may_cut(material)
                     && self
                         .materials
                         .get(at)
@@ -4895,6 +5106,12 @@ impl Viewport {
 
     fn transmissive(&self, material: u32) -> bool {
         self.transmission(material) > 0.0
+    }
+
+    /// Whether a material may leave parts of its surface out. One nothing was
+    /// said about may.
+    fn may_cut(&self, material: u32) -> bool {
+        self.material_cut_outs.get(material as usize) != Some(&false)
     }
 
     /// How much light passes through a whole draw: the least of its runs, so
@@ -5092,6 +5309,7 @@ impl Viewport {
         };
         Look {
             pipeline: program.ready(),
+            cut: None,
             program,
             material: crate::material::Material::of(
                 device,
@@ -5766,54 +5984,65 @@ impl Viewport {
                 pass.draw_indirect(self.cull.args_buffer(), slot.args_offset as u64);
             }
         } else {
-            let pipeline = if self.xray {
-                &self.solid_xray
-            } else {
-                &self.solid
-            };
-            let record = recording(|to, which| {
-                to.set_pipeline(pipeline);
-                to.set_bind_group(0, &self.globals_bind, &[]);
-                to.set_bind_group(3, &self.solid_textures.bind, &[]);
-                for &i in which {
-                    let mesh = draws[i as usize].mesh;
-                    to.set_bind_group(1, &self.objects.bind, &[self.objects.offset(i)]);
-                    let a = &mesh.arrays;
-                    to.set_vertices(&[&a.positions, &a.normals, &a.uvs, &a.colors]);
-                    // One call per run of faces on a material slot, the slot
-                    // carried as the instance index so the shader colours the
-                    // run in its material's colour.
-                    if mesh.submeshes.is_empty() {
-                        to.draw_corners(a, 0..mesh.counts.triangles * 3, 0..1);
-                    }
-                    for run in &mesh.submeshes {
-                        let slot = run.slot.min(SOLID_SLOTS as u32 - 1);
-                        to.draw_corners(a, run.start..run.start + run.count, slot..slot + 1);
-                    }
-                }
-            });
-            let list: Vec<Candidate> = (0u32..)
-                .zip(draws)
-                .filter(|(_, draw)| draw.may_surface())
-                .map(|(at, draw)| draw.candidate(at, draw.mesh.mark()))
-                .collect();
-            self.kept.solid.borrow_mut().play(
-                &self.device,
-                pass,
-                Formats {
-                    label: "surfaces",
-                    colors: &[Some(self.color_format)],
-                },
-                Mark::default()
-                    .and(number_of(pipeline))
-                    .and(number_of(&self.globals_bind))
-                    .and(number_of(&self.solid_textures.bind))
-                    .and(number_of(&self.objects.bind)),
-                draws.len(),
-                &list,
-                &record,
-            );
+            self.encode_solid_directly(pass, draws, &self.globals_bind, &self.kept.solid);
         }
+    }
+
+    /// The solid pass's surfaces, seen by the camera in `globals`.
+    fn encode_solid_directly(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        draws: &[Draw],
+        globals: &wgpu::BindGroup,
+        kept: &std::cell::RefCell<Kept>,
+    ) {
+        let pipeline = if self.xray {
+            &self.solid_xray
+        } else {
+            &self.solid
+        };
+        let record = recording(|to, which| {
+            to.set_pipeline(pipeline);
+            to.set_bind_group(0, globals, &[]);
+            to.set_bind_group(3, &self.solid_textures.bind, &[]);
+            for &i in which {
+                let mesh = draws[i as usize].mesh;
+                to.set_bind_group(1, &self.objects.bind, &[self.objects.offset(i)]);
+                let a = &mesh.arrays;
+                to.set_vertices(&[&a.positions, &a.normals, &a.uvs, &a.colors]);
+                // One call per run of faces on a material slot, the slot
+                // carried as the instance index so the shader colours the
+                // run in its material's colour.
+                if mesh.submeshes.is_empty() {
+                    to.draw_corners(a, 0..mesh.counts.triangles * 3, 0..1);
+                }
+                for run in &mesh.submeshes {
+                    let slot = run.slot.min(SOLID_SLOTS as u32 - 1);
+                    to.draw_corners(a, run.start..run.start + run.count, slot..slot + 1);
+                }
+            }
+        });
+        let list: Vec<Candidate> = (0u32..)
+            .zip(draws)
+            .filter(|(_, draw)| draw.may_surface())
+            .map(|(at, draw)| draw.candidate(at, draw.mesh.mark()))
+            .collect();
+        kept.borrow_mut().play(
+            &self.device,
+            pass,
+            Formats {
+                label: "surfaces",
+                colors: &[Some(self.color_format)],
+            },
+            Mark::default()
+                .and(number_of(pipeline))
+                .and(number_of(globals))
+                .and(number_of(&self.solid_textures.bind))
+                .and(number_of(&self.objects.bind)),
+            draws.len(),
+            &list,
+            &record,
+        );
     }
 
     /// The images the studio and flat modes show, one layer each in order:
@@ -6200,6 +6429,7 @@ impl Viewport {
             // Opaque geometry first, so the grid can be depth-tested against it.
             self.encode_solid(&mut pass, draws, Pass::First);
         }
+        self.encode_overlay_depth(encoder, draws);
         // Smoke over the surfaces, ended by their depth; not into the mean,
         // so a still view's smoke is as sharp as its frame.
         self.volumes.draw(encoder, target, false);
@@ -6223,7 +6453,7 @@ impl Viewport {
             target,
             &self.depth,
             self.render_size,
-            &self.globals_bind,
+            &self.still_globals_bind,
             &self.objects.bind,
             draws
                 .iter()
@@ -6776,7 +7006,8 @@ impl Viewport {
                 }
             }
             let kept = &self.kept.whole;
-            self.encode_contact_depth(encoder, &self.depth, true, draws, kept, &whole);
+            let globals = &self.globals_bind;
+            self.encode_contact_depth(encoder, &self.depth, globals, true, draws, kept, &whole);
             encoder.copy_texture_to_texture(
                 self.depth.texture().as_image_copy(),
                 self.contact_depth.texture().as_image_copy(),
@@ -6784,7 +7015,8 @@ impl Viewport {
             );
             if rest.iter().any(|c| c.needed) {
                 let kept = &self.kept.rest;
-                self.encode_contact_depth(encoder, &self.contact_depth, false, draws, kept, &rest);
+                let into = &self.contact_depth;
+                self.encode_contact_depth(encoder, into, globals, false, draws, kept, &rest);
             }
         }
         if want_screen_ao {
@@ -6962,11 +7194,14 @@ impl Viewport {
     }
 
     /// Draws the depth of the draws in `list`, and nothing else, into
-    /// `target`: over what is there, or `anew`.
+    /// `target`: over what is there, or `anew`; seen by the camera in
+    /// `globals`.
+    #[allow(clippy::too_many_arguments)]
     fn encode_contact_depth(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
+        globals: &wgpu::BindGroup,
         anew: bool,
         draws: &[Draw],
         kept: &std::cell::RefCell<Kept>,
@@ -7001,7 +7236,7 @@ impl Viewport {
         );
         let record = recording(|to, which| {
             to.set_pipeline(&self.contact_pipeline);
-            to.set_bind_group(0, &self.globals_bind, &[]);
+            to.set_bind_group(0, globals, &[]);
             for &i in which {
                 let mesh = draws[i as usize].mesh;
                 to.set_bind_group(
@@ -7022,7 +7257,7 @@ impl Viewport {
             },
             Mark::default()
                 .and(number_of(&self.contact_pipeline))
-                .and(number_of(&self.globals_bind))
+                .and(number_of(globals))
                 .and(number_of(&self.rendered_objects.bind)),
             draws.len(),
             list,
@@ -7160,18 +7395,88 @@ impl Viewport {
                 || draws.iter().any(|d| self.edge_show(d) != EdgeShow::None))
     }
 
-    /// Lightweight depth-only prepass into `self.depth` for viewport overlays
-    /// (selection outlines, wireframes, edit elements) drawn over path-traced
-    /// frames. Runs at most once per still camera position (`pt_batch_start <= 1`)
-    /// with zero shadow maps and zero PBR fragment shading.
-    fn encode_depth_only(&self, encoder: &mut wgpu::CommandEncoder, draws: &[Draw]) {
+    /// Draws the depth of the surfaces again, with the camera the overlays are
+    /// drawn with, where [`Viewport::settle_depth`] found that they need it:
+    /// over a rasterised frame, whose own depth is of its nudged camera, and
+    /// under a path-traced one, which has none. No shadow map, no light.
+    ///
+    /// To be called when the frame's picture is done with the depth it had.
+    fn encode_overlay_depth(&self, encoder: &mut wgpu::CommandEncoder, draws: &[Draw]) {
+        if !self.depth_again {
+            return;
+        }
+        let globals = &self.still_globals_bind;
+        if !self.mode().lit() {
+            // As it was drawn, into the surfaces' own image: that has been
+            // taken into the mean by now, and the next frame clears it.
+            let mut pass = self.begin_pass(encoder, self.aa.view(), true);
+            self.encode_solid_directly(&mut pass, draws, globals, &self.kept.under);
+            return;
+        }
+        let (mut whole, mut holed) = (Vec::new(), Vec::new());
+        let cuts = self.cuts();
+        for (at, draw) in (0u32..).zip(draws).filter(|(_, d)| d.may_surface()) {
+            let runs = &draw.mesh.submeshes;
+            if runs.iter().all(|run| self.fills(draw, run)) {
+                whole.push(draw.candidate(at, draw.mesh.mark()));
+            } else {
+                let mark = runs.iter().fold(draw.mesh.mark(), |mark, run| {
+                    let cut = cuts.get(draw.material_for(run.slot) as usize);
+                    let cut = cut.and_then(Option::as_ref);
+                    mark.and(u64::from(self.fills(draw, run)))
+                        .and(cut.map_or(0, |(pipeline, _)| number_of(pipeline)))
+                        .and(cut.map_or(0, |(_, bind)| number_of(*bind)))
+                });
+                holed.push(draw.candidate(at, mark));
+            }
+        }
+        let kept = &self.kept.under;
+        self.encode_contact_depth(encoder, &self.depth, globals, true, draws, kept, &whole);
+        if holed.iter().any(|c| c.needed) {
+            self.encode_holed_depth(encoder, draws, &holed, &cuts);
+        }
+    }
+
+    /// Whether a run of a lit draw is there over all of its triangles.
+    fn fills(&self, draw: &Draw, run: &crate::mesh_gpu::Submesh) -> bool {
+        let material = draw.material_for(run.slot);
+        let worn = self.materials.get(material as usize);
+        match worn.and_then(Dressed::seen) {
+            Some(_) => !self.may_cut(material),
+            // The path tracer draws it whatever the rasteriser has for it,
+            // which draws nothing with a material that is not there.
+            None => self.path_tracing(),
+        }
+    }
+
+    /// What draws the depth of each material with holes in it, where that is
+    /// there: see [`Viewport::may_draw_depth`].
+    fn cuts(&self) -> Vec<Option<Cut<'_>>> {
+        (0u32..)
+            .zip(&self.materials)
+            .map(|(material, worn)| {
+                let look = worn.seen().filter(|_| self.may_cut(material))?;
+                Some((look.cut.as_ref()?.ready()?, look.material.bind_group()))
+            })
+            .collect()
+    }
+
+    /// Adds to the depth what is there of the draws in `list`, run by run:
+    /// surfaces with holes in them, and those that wear one beside others.
+    fn encode_holed_depth(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        draws: &[Draw],
+        list: &[Candidate],
+        cuts: &[Option<Cut<'_>>],
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("viewport path-trace overlay depth"),
+            label: Some("holed depth"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.depth,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(DEPTH_CLEAR as f32),
+                    load: wgpu::LoadOp::Load,
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -7188,22 +7493,51 @@ impl Viewport {
             0.0,
             1.0,
         );
-        let mut to = Recorder::pass(&mut pass);
-        to.set_pipeline(&self.contact_pipeline);
-        to.set_bind_group(0, &self.globals_bind, &[]);
-        for (i, draw) in draws.iter().enumerate() {
-            let mesh = draw.mesh;
-            if mesh.counts.triangles == 0 || !draw.surface() {
-                continue;
+        let globals = &self.still_globals_bind;
+        let record = recording(|to, which| {
+            to.set_bind_group(0, globals, &[]);
+            for &i in which {
+                let draw = &draws[i as usize];
+                let a = &draw.mesh.arrays;
+                let offset = self.rendered_objects.offset(i);
+                for run in &draw.mesh.submeshes {
+                    let corners = run.start..run.start + run.count;
+                    if self.fills(draw, run) {
+                        to.set_pipeline(&self.contact_pipeline);
+                        to.set_bind_group(1, &self.rendered_objects.bind, &[offset]);
+                        to.set_vertices(&[&a.positions]);
+                        to.draw_corners(a, corners, 0..1);
+                        continue;
+                    }
+                    let material = draw.material_for(run.slot) as usize;
+                    let Some(Some((pipeline, bind))) = cuts.get(material) else {
+                        continue;
+                    };
+                    to.set_pipeline(pipeline);
+                    to.set_bind_group(1, &self.rendered_objects.bind, &[offset]);
+                    to.set_bind_group(2, &self.shading_bind, &[]);
+                    to.set_bind_group(3, bind, &[]);
+                    to.set_vertices(&[&a.positions, &a.normals, &a.uvs, &a.colors]);
+                    to.draw_corners(a, corners, 0..1);
+                }
             }
-            to.set_bind_group(
-                1,
-                &self.rendered_objects.bind,
-                &[self.rendered_objects.offset(i as u32)],
-            );
-            to.set_vertices(&[&mesh.arrays.positions]);
-            to.draw_corners(&mesh.arrays, 0..mesh.counts.triangles * 3, 0..1);
-        }
+        });
+        self.kept.under_cut.borrow_mut().play(
+            &self.device,
+            &mut pass,
+            Formats {
+                label: "holed depth",
+                colors: &[],
+            },
+            Mark::default()
+                .and(number_of(&self.contact_pipeline))
+                .and(number_of(globals))
+                .and(number_of(&self.shading_bind))
+                .and(number_of(&self.rendered_objects.bind)),
+            draws.len(),
+            list,
+            &record,
+        );
     }
 
     fn render_lit(
@@ -7219,8 +7553,8 @@ impl Viewport {
         if self.path_tracing() {
             // The path tracer owns HDR, denoising guides (`pt_aux`), and EXR
             // passes directly — no full lit rasterization or shadow maps are
-            // needed. Only populate `self.depth` once on the first sample when
-            // interactive overlays (outlines, wireframes, edit handles) test it.
+            // needed. What interactive overlays (outlines, wireframes, edit
+            // handles) test is drawn below, once for a still view.
             let again = self.resolve_again.replace(false);
             if again {
                 // A denoised mean: shown through the same glow and display
@@ -7240,10 +7574,6 @@ impl Viewport {
                     );
                 }
             } else if self.frame_sample.is_some() || !self.accum_applies {
-                let begins = self.pt_batch_start <= 1 && self.pt_rows.0 == 0;
-                if begins && self.pt_needs_raster_depth(draws) {
-                    self.encode_depth_only(encoder, draws);
-                }
                 // The tracer travels through the smoke itself — its shadows,
                 // the light it scatters and the flame's glow on what is near.
                 if let Some(pt) = self.pathtracer.as_ref() {
@@ -7316,6 +7646,7 @@ impl Viewport {
         if self.traced_only {
             return;
         }
+        self.encode_overlay_depth(encoder, draws);
         self.draw_outline(encoder, target, draws);
 
         {
@@ -7540,19 +7871,67 @@ fn rendered_pipeline(
     pictures: usize,
     material: &str,
 ) -> wgpu::RenderPipeline {
+    let target = |format| {
+        Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })
+    };
+    material_pipeline(
+        device,
+        layouts,
+        pictures,
+        material,
+        ("rendered", "fs_rendered"),
+        &[
+            // The linear intermediate, not the window: this pass writes
+            // light and the resolve writes a picture.
+            target(crate::display::HDR_FORMAT),
+            // What the reflections need, beside it: see `Ssr`.
+            target(crate::ssr::FORMAT),
+            target(crate::ssr::FORMAT),
+            target(crate::ssr::FORMAT),
+        ],
+    )
+}
+
+/// The depth, and nothing else, of a surface that wears a material with holes
+/// in it: what [`rendered_pipeline`] leaves out this leaves out.
+fn cut_pipeline(
+    device: &wgpu::Device,
+    layouts: &[wgpu::BindGroupLayout; 3],
+    pictures: usize,
+    material: &str,
+) -> wgpu::RenderPipeline {
+    let stage = ("holed depth", "fs_cut");
+    material_pipeline(device, layouts, pictures, material, stage, &[])
+}
+
+/// A pass over surfaces that wear a material: its code on the end of the
+/// rendered pass's, and `stage`, a label and which of the fragment stages
+/// there is run.
+fn material_pipeline(
+    device: &wgpu::Device,
+    layouts: &[wgpu::BindGroupLayout; 3],
+    pictures: usize,
+    material: &str,
+    (label, stage): (&str, &str),
+    targets: &[Option<wgpu::ColorTargetState>],
+) -> wgpu::RenderPipeline {
     let [globals, object, shading] = layouts;
     let own = crate::material::layout(device, pictures);
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("rendered layout"),
+        label: Some(label),
         bind_group_layouts: &[Some(globals), Some(object), Some(shading), Some(&own)],
         immediate_size: 0,
     });
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("rendered"),
+        label: Some(label),
         source: wgpu::ShaderSource::Wgsl(crate::shading::rendered_source_with(material).into()),
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("rendered"),
+        label: Some(label),
         layout: Some(&layout),
         vertex: wgpu::VertexState {
             module: &module,
@@ -7591,33 +7970,9 @@ fn rendered_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: &module,
-            entry_point: Some("fs_rendered"),
+            entry_point: Some(stage),
             compilation_options: Default::default(),
-            targets: &[
-                Some(wgpu::ColorTargetState {
-                    // The linear intermediate, not the window: this pass writes
-                    // light and the resolve writes a picture.
-                    format: crate::display::HDR_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                }),
-                // What the reflections need, beside it: see `Ssr`.
-                Some(wgpu::ColorTargetState {
-                    format: crate::ssr::FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                }),
-                Some(wgpu::ColorTargetState {
-                    format: crate::ssr::FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                }),
-                Some(wgpu::ColorTargetState {
-                    format: crate::ssr::FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                }),
-            ],
+            targets,
         }),
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
@@ -7764,6 +8119,24 @@ fn edge_selection_tint(show: EdgeShow, selected: bool) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_ground_goes_down_with_what_is_deep_and_not_with_a_step() {
+        use super::ground_below_grid as below;
+        assert_eq!(below(0.0, 1.7), 0.0);
+        assert_eq!(below(0.4, 1.7), 0.0);
+        assert_eq!(below(-0.03, 1.7), 0.0, "a foot in the ground");
+        assert_eq!(below(-1.0, 1.0), 1.0, "a part round the origin");
+        assert_eq!(below(-2.0, -1.0), 2.0);
+        assert_eq!(below(-1.0, -1.0), 1.0, "a plane");
+        // And without a step between the two.
+        let (mut last, step) = (0.0, 1e-3);
+        for i in 0..400 {
+            let next = below(-(i as f32) * step, 1.7);
+            assert!((0.0..step * 5.0).contains(&(next - last)), "{i}: {next}");
+            last = next;
+        }
+    }
+
     #[test]
     fn a_frame_is_given_what_there_is_time_for() {
         // Several samples where they fit, never more than a batch holds.

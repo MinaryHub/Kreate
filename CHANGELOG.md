@@ -26,6 +26,8 @@ use; `scripts/release.sh` turns that section into the next release.
 - **Dynamic topology cut and moved what was masked**, and threw the mask and the face sets away. What is masked or hidden stays as it is, and masks and face sets come through the cuts. Front Faces Only and the brush's picture work with it too.
 - **A brush's picture lay turned on the surface**, at another angle in every view. It stands upright as you look at it, and is mirrored where the stroke is.
 - **A hidden face set was drawn all the same** in Sculpt mode, and the brush stopped at it. The pointer goes through hidden faces in Edit mode as well.
+- **The view flickered while an animation played.** The whole floor went dark for a moment whenever a foot dipped into it, and the grid, the edges, the selection outline and the soft shadow on the ground shook, or flashed through a floor lying on the ground. What stands still in the scene stands still in the picture, in every shading mode.
+- **The soft shadow on the ground came through a floor a little above it** in an orthographic view.
 
 ## [0.31.1] - 2026-12-27
 

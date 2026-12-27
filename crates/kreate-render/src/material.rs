@@ -198,6 +198,11 @@ impl Material {
                 .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 
+    /// How many pictures it reads.
+    pub(crate) fn pictures(&self) -> usize {
+        self.pictures.len()
+    }
+
     /// How many numbers it has room for.
     pub(crate) fn slots(&self) -> usize {
         self.constants.size() as usize / 16

@@ -141,17 +141,48 @@ struct RenderedOut {
     @location(3) environment: vec4<f32>,
 };
 
+// Toward the camera, which eye-relative space puts at the origin.
+// Orthographic: the camera's back everywhere. The eye point there is only
+// where positions are measured from, and zooming in can put it inside
+// the model, where "toward it" turns round halfway across a face.
+fn toward_eye(world: vec3<f32>) -> vec3<f32> {
+    if globals.params.w < 0.5 && dot(world, world) > 1e-12 {
+        return normalize(-world);
+    }
+    return globals.camera_back.xyz;
+}
+
+// What a material is told of the point it is asked about. Takes derivatives,
+// which are only defined in uniform control flow.
+fn geometry_at(in: VertexOut, view: vec3<f32>) -> MaterialGeometry {
+    var geometry: MaterialGeometry;
+    geometry.position = in.local;
+    geometry.normal = normalize(in.local_normal);
+    geometry.position_dx = dpdx(in.local);
+    geometry.position_dy = dpdy(in.local);
+    // The cosine between the eye and the smooth normal, for a Fresnel: the
+    // side seen, so a back face reads as one seen face on, not from behind.
+    geometry.facing = abs(dot(normalize(in.normal), view));
+    return geometry;
+}
+
+// Only what is there of a surface with holes in it, and nothing of how it
+// looks: for a pass that draws depth alone. It leaves out what `fs_rendered`
+// leaves out.
+@fragment
+fn fs_cut(in: VertexOut) {
+    let uv_dx = dpdx(in.uv);
+    let uv_dy = dpdy(in.uv);
+    let geometry = geometry_at(in, toward_eye(in.world));
+    let sample = material_sample(in.uv, uv_dx, uv_dy, geometry);
+    if (sample.clip > 0.0 && sample.alpha < sample.clip) {
+        discard;
+    }
+}
+
 @fragment
 fn fs_rendered(in: VertexOut) -> RenderedOut {
-    // Toward the camera, which eye-relative space puts at the origin.
-    // Orthographic: the camera's back everywhere. The eye point there is only
-    // where positions are measured from, and zooming in can put it inside
-    // the model, where "toward it" turns round halfway across a face.
-    let to_eye = -in.world;
-    var view = globals.camera_back.xyz;
-    if globals.params.w < 0.5 && dot(to_eye, to_eye) > 1e-12 {
-        view = normalize(to_eye);
-    }
+    let view = toward_eye(in.world);
 
     // Flipped toward the viewer rather than culled. A modeller routinely has
     // open and inconsistently wound geometry mid-edit, and a black backface is
@@ -167,14 +198,7 @@ fn fs_rendered(in: VertexOut) -> RenderedOut {
     // control flow, and the material needs the UV's to choose a mip level.
     let uv_dx = dpdx(in.uv);
     let uv_dy = dpdy(in.uv);
-    var geometry: MaterialGeometry;
-    geometry.position = in.local;
-    geometry.normal = normalize(in.local_normal);
-    geometry.position_dx = dpdx(in.local);
-    geometry.position_dy = dpdy(in.local);
-    // The cosine between the eye and the smooth normal, for a Fresnel: the
-    // side seen, so a back face reads as one seen face on, not from behind.
-    geometry.facing = abs(dot(normalize(in.normal), view));
+    let geometry = geometry_at(in, view);
     let sample = material_sample(in.uv, uv_dx, uv_dy, geometry);
     var surface = sample.surface;
     surface.base_color *= in.tint.rgb;
