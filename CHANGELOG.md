@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-28
+
 ### Added
 
 - **NVIDIA's free models in the Assets browser**: choose NVIDIA SimReady for over 3,000 things in their real size: kitchenware, appliances, food, tools, boxes, shelves, warehouse and workshop equipment, car parts, some furniture and plants. No account is needed. They may be changed and sold; their licence, CC-BY 4.0, asks you to name NVIDIA. A model comes in with its parts named, so that a door or a drawer can be moved. The physics settings NVIDIA made for simulators are left out. AI assistants find them too, with the source `nvidia`.
@@ -2240,7 +2242,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.33.1...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.34.0...HEAD
+[0.34.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.34.0
 [0.33.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.33.1
 [0.33.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.33.0
 [0.32.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.32.0
