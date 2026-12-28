@@ -86,6 +86,31 @@ pub fn get_text(url: &str, timeout: Duration, max_bytes: u64) -> Result<String, 
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// One page of a list that comes in several, and where the next is: what
+/// its answer says of itself, as `Link: <…>; rel="next"`.
+pub fn get_page(
+    url: &str,
+    timeout: Duration,
+    max_bytes: u64,
+) -> Result<(String, Option<String>), String> {
+    let mut resp = api_agent().get(url);
+    resp = resp.config().timeout_global(Some(timeout)).build();
+    let mut resp = resp.call().map_err(|e| format_error(url, e))?;
+    let link = resp.headers().get("link").and_then(|v| v.to_str().ok());
+    let next = link.and_then(next_of);
+    let bytes = read_capped(resp.body_mut().as_reader(), max_bytes)?;
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), next))
+}
+
+/// The address a `Link` header gives the next page.
+fn next_of(link: &str) -> Option<String> {
+    link.split(',').find_map(|one| {
+        let (address, says) = one.split_once('>')?;
+        let next = says.split(';').any(|s| s.trim() == "rel=\"next\"");
+        next.then(|| Some(address.trim().strip_prefix('<')?.to_string()))?
+    })
+}
+
 /// Fetches `url` as raw bytes with optional headers and size cap.
 pub fn get_bytes_with_headers(
     url: &str,
@@ -410,5 +435,18 @@ fn format_error(url: &str, err: ureq::Error) -> String {
     match err {
         ureq::Error::StatusCode(code) => format!("HTTP {code} fetching {url}"),
         other => format!("could not fetch {url}: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_says_where_its_next_page_is() {
+        let two = r#"<https://a.example/list?at=0>; rel="first", <https://a.example/list?at=2>; rel="next""#;
+        assert_eq!(next_of(two).as_deref(), Some("https://a.example/list?at=2"));
+        assert_eq!(next_of(r#"<https://a.example/list>; rel="prev""#), None);
+        assert_eq!(next_of("nothing of the kind"), None);
     }
 }

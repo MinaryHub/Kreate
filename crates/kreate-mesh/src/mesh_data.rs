@@ -201,6 +201,48 @@ impl MeshData {
         mesh
     }
 
+    /// Several meshes as one, with `positions` for all their points: nothing
+    /// of one touches another, so their faces and their edges are what they
+    /// were, one mesh's after another's, numbered on. Without their layers.
+    pub(crate) fn side_by_side(parts: &[&MeshData], positions: Vec<Vec3>) -> Self {
+        let sum = |of: fn(&MeshData) -> u32| parts.iter().map(|m| of(m) as usize).sum::<usize>();
+        let mut face_offsets = Vec::with_capacity(sum(Self::num_faces) + 1);
+        face_offsets.push(0u32);
+        let mut corner_verts = Vec::with_capacity(sum(Self::num_corners));
+        let mut edges = Vec::with_capacity(sum(Self::num_edges));
+        let mut base = 0;
+        for m in parts {
+            let from = corner_verts.len() as u32;
+            face_offsets.extend(m.face_offsets[1..].iter().map(|o| o + from));
+            corner_verts.extend(m.corner_verts.iter().map(|v| v + base));
+            edges.extend(m.edges.iter().map(|e| e.map(|v| v + base)));
+            base += m.num_verts;
+        }
+        debug_assert_eq!(base as usize, positions.len());
+        let mut attributes = AttributeStore::new();
+        attributes.insert(
+            names::POSITION,
+            Domain::Point,
+            AttrData::F32x3(Arc::new(positions)),
+        );
+        Self {
+            num_verts: base,
+            face_offsets: Arc::new(face_offsets),
+            corner_verts: Arc::new(corner_verts),
+            edges: Arc::new(edges),
+            attributes,
+            cad_source: None,
+        }
+    }
+
+    /// This mesh so many times over, each copy with points of its own, which
+    /// are for the caller to put somewhere: they are all at zero. Without its
+    /// other layers.
+    pub fn repeated(&self, times: usize) -> Self {
+        let points = vec![Vec3::ZERO; self.num_verts as usize * times];
+        Self::side_by_side(&vec![self; times], points)
+    }
+
     /// Builds a mesh straight from its CSR arrays, validating them first.
     ///
     /// What a deserialiser needs. The alternative, going through

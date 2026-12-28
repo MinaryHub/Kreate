@@ -13264,6 +13264,11 @@ impl App {
         if self.op_ctx.mode.acts_on() == kreate_ops::mode::ActsOn::Sculpt {
             ctx.shaping = self.doc.selection.active;
         }
+        use kreate_ops::mode::ActsOn;
+        ctx.bare = matches!(
+            self.op_ctx.mode.acts_on(),
+            ActsOn::MeshElements | ActsOn::Weights | ActsOn::Sculpt | ActsOn::Texture
+        );
         self.evaluated = kreate::evaluate::evaluate(&mut self.doc, &mut self.modifiers, &ctx);
         // A boolean too big to finish leaves its input as it was; said once.
         if kreate_scene::modifier::take_boolean_gave_up() {
@@ -19509,8 +19514,9 @@ fn assets_search(
     let kind = text("kind")
         .and_then(|k| Kind::from_tag(&k))
         .ok_or("`kind` is model, material or hdri")?;
-    let source = Source::from_tag(&text("source").unwrap_or("polyhaven".into()))
-        .ok_or("`source` is polyhaven, ambientcg, objaverse, sketchfab, polypizza or local")?;
+    let source = Source::from_tag(&text("source").unwrap_or("polyhaven".into())).ok_or(
+        "`source` is polyhaven, ambientcg, nvidia, objaverse, sketchfab, polypizza or local",
+    )?;
     let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
     let query = text("query").unwrap_or_default();
     let animated = params

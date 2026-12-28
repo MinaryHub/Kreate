@@ -42,6 +42,37 @@ fn a_figure_is_a_sound_mesh_standing_on_the_ground() {
     }
 }
 
+/// Hair grows on the head, above the brows and behind the ears, on both its
+/// sides, and nowhere on the face or below the neck.
+#[test]
+fn the_scalp_is_where_hair_grows() {
+    for model in BOTH {
+        let f = figure(&of(model), &[]);
+        let scalp = scalp(model);
+        assert_eq!(scalp.len(), f.points.len());
+        assert!(scalp.iter().all(|w| (0.0..=1.0).contains(w)));
+        let head = f.bones.iter().find(|b| b.name == "Head").unwrap().head;
+        let tall = height_of(&f);
+        let grown: Vec<_> = f
+            .points
+            .iter()
+            .zip(&scalp)
+            .filter(|(_, w)| **w > 0.5)
+            .map(|(p, _)| *p)
+            .collect();
+        assert!(grown.len() > 100, "{model:?}: {}", grown.len());
+        assert!(grown.iter().all(|p| p.z > head.z as f32 - 0.06 * tall));
+        assert!(grown.iter().any(|p| p.z > tall * 0.99), "the crown");
+        let left = grown.iter().filter(|p| p.x > 0.0).count() as f32;
+        let part = left / grown.len() as f32;
+        assert!((0.45..0.55).contains(&part), "on its left: {part}");
+        // The front of the face, below the forehead, has none.
+        let front = f.points.iter().map(|p| p.y).fold(f32::MAX, f32::min);
+        let bare = |p: &glam::Vec3| p.y < front + 0.06 && p.z < tall * 0.93;
+        assert!(!grown.iter().any(bare));
+    }
+}
+
 /// The two models are told what to be, and pull faces, by the same names, and
 /// a skeleton made for one is one for the other.
 #[test]

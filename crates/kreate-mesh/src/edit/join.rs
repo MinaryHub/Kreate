@@ -75,8 +75,9 @@ pub fn join(parts: &[Part<'_>]) -> (MeshData, Report) {
     }
 
     // --- topology -----------------------------------------------------------
-    let mut positions: Vec<Vec3> = Vec::new();
-    let mut faces: Vec<Vec<u32>> = Vec::new();
+    let verts = parts.iter().map(|p| p.mesh.num_verts() as usize).sum();
+    let mut positions: Vec<Vec3> = Vec::with_capacity(verts);
+    let mut faces = 0usize;
     // Where each part's vertices and faces begin in the result, so the
     // attribute pass can place values without recomputing it.
     let mut vert_base: Vec<usize> = Vec::with_capacity(parts.len());
@@ -89,33 +90,47 @@ pub fn join(parts: &[Part<'_>]) -> (MeshData, Report) {
 
     for part in parts {
         vert_base.push(positions.len());
-        face_base.push(faces.len());
+        face_base.push(faces);
         corner_base.push(corners);
 
-        let offset = positions.len() as u32;
-        for p in part.mesh.positions() {
-            let world = part
-                .transform
-                .transform_point3(glam::DVec3::new(p.x as f64, p.y as f64, p.z as f64));
-            positions.push(Vec3::new(world.x as f32, world.y as f32, world.z as f32));
+        if part.transform == DAffine3::IDENTITY {
+            positions.extend_from_slice(part.mesh.positions());
+        } else {
+            let to = |p: &Vec3| part.transform.transform_point3(p.as_dvec3()).as_vec3();
+            positions.extend(part.mesh.positions().iter().map(to));
         }
         let mirrors = part.transform.matrix3.determinant() < 0.0;
-        let mut corner_at = Vec::new();
-        for f in 0..part.mesh.num_faces() {
-            let mut ring: Vec<u32> = part.mesh.face_verts(f).iter().map(|v| v + offset).collect();
-            if mirrors && !ring.is_empty() {
-                // About its first corner, which stays the first.
-                let (first, n) = (corner_at.len(), ring.len());
-                ring[1..].reverse();
-                corner_at.extend((0..n).map(|i| first + (n - i) % n));
+        turned.push(mirrors.then(|| {
+            // About its first corner, which stays the first.
+            let mut at = Vec::with_capacity(part.mesh.num_corners() as usize);
+            for f in 0..part.mesh.num_faces() {
+                let (first, n) = (at.len(), part.mesh.face_verts(f).len());
+                at.extend((0..n).map(|i| first + (n - i) % n));
             }
-            corners += ring.len();
-            faces.push(ring);
-        }
-        turned.push(mirrors.then_some(corner_at));
+            at
+        }));
+        faces += part.mesh.num_faces() as usize;
+        corners += part.mesh.num_corners() as usize;
     }
 
-    let mut out = MeshData::from_faces(positions, &faces);
+    let meshes: Vec<&MeshData> = parts.iter().map(|p| p.mesh).collect();
+    let mut out = if turned.iter().all(Option::is_none) {
+        MeshData::side_by_side(&meshes, positions)
+    } else {
+        let mut offsets = Vec::with_capacity(faces + 1);
+        offsets.push(0u32);
+        let mut verts = Vec::with_capacity(corners);
+        for ((mesh, turned), base) in meshes.iter().zip(&turned).zip(&vert_base) {
+            let theirs = mesh.corner_verts();
+            let from = verts.len() as u32;
+            offsets.extend(mesh.face_offsets()[1..].iter().map(|o| o + from));
+            match turned {
+                Some(at) => verts.extend(at.iter().map(|c| theirs[*c] + *base as u32)),
+                None => verts.extend(theirs.iter().map(|v| v + *base as u32)),
+            }
+        }
+        MeshData::from_flat_faces(positions, offsets, verts)
+    };
 
     // --- attributes ---------------------------------------------------------
     let mut names_seen: Vec<&str> = Vec::new();
@@ -173,6 +188,13 @@ pub fn join(parts: &[Part<'_>]) -> (MeshData, Report) {
                     }
                 }
             };
+            // Where its first is, when the rest are there after it.
+            let first = match domain {
+                Domain::Point => Some(vert_base[index]),
+                Domain::Face => Some(face_base[index]),
+                Domain::Corner if turned[index].is_none() => Some(corner_base[index]),
+                Domain::Corner | Domain::Edge => None,
+            };
             let source = part.mesh.attributes().get(name);
             let count = domain_len(part.mesh, domain);
             match source {
@@ -180,7 +202,7 @@ pub fn join(parts: &[Part<'_>]) -> (MeshData, Report) {
                     place(
                         &mut data,
                         name,
-                        at,
+                        (first, at),
                         &layer.data,
                         count,
                         material_offset,
@@ -245,11 +267,11 @@ fn highest_material(data: &AttrData) -> i32 {
 }
 
 /// Copies one part's values into the joined layer `name`, element `i` to
-/// `at(i)`.
+/// `at(i)`, or all of them in a row from `first` on.
 fn place(
     dst: &mut AttrData,
     name: &str,
-    at: impl Fn(usize) -> Option<usize>,
+    (first, at): (Option<usize>, impl Fn(usize) -> Option<usize>),
     src: &AttrData,
     count: usize,
     material_offset: i32,
@@ -259,7 +281,12 @@ fn place(
         ($variant:ident) => {
             if let (AttrData::$variant(d), AttrData::$variant(s)) = (&mut *dst, src) {
                 let target = std::sync::Arc::make_mut(d);
-                for i in 0..count.min(s.len()) {
+                let n = count.min(s.len());
+                if let Some(run) = first.and_then(|f| target.get_mut(f..f + n)) {
+                    run.copy_from_slice(&s[..n]);
+                    return;
+                }
+                for i in 0..n {
                     if let Some(slot) = at(i).and_then(|i| target.get_mut(i)) {
                         *slot = s[i];
                     }
@@ -466,6 +493,47 @@ mod tests {
         assert_eq!(report, Report::default());
         assert_eq!(out.num_verts(), a.num_verts() + b.num_verts());
         assert_eq!(out.num_faces(), a.num_faces() + b.num_faces());
+    }
+
+    #[test]
+    fn meshes_side_by_side_are_what_their_faces_would_be_made_into() {
+        let (a, b) = (primitives::uv_sphere(1.0, 8, 4), primitives::cube(1.0));
+        let points = [a.positions(), b.positions(), a.positions()].concat();
+        let out = MeshData::side_by_side(&[&a, &b, &a], points.clone());
+        out.assert_valid();
+        let faces: Vec<Vec<u32>> = (0..out.num_faces())
+            .map(|f| out.face_verts(f).to_vec())
+            .collect();
+        let made = MeshData::from_faces(points, &faces);
+        assert!(out.edges() == made.edges());
+        assert_eq!(out.corner_verts(), made.corner_verts());
+        let whole = [&a, &b, &a].map(|m| part(m, DAffine3::IDENTITY));
+        let (joined, _) = join(&whole);
+        assert!(joined.edges() == out.edges());
+        assert_eq!(joined.positions(), out.positions());
+
+        let many = b.repeated(3);
+        many.assert_valid();
+        assert_eq!(many.num_faces(), 18);
+        assert_eq!(many.num_edges(), 36);
+        assert_eq!(b.repeated(0).num_verts(), 0);
+    }
+
+    #[test]
+    fn a_mirrored_part_is_turned_right_side_out() {
+        let a = primitives::cube(2.0);
+        let flip = DAffine3::from_scale(glam::DVec3::new(-1.0, 1.0, 1.0));
+        let (out, _) = join(&[part(&a, DAffine3::IDENTITY), part(&a, flip)]);
+        out.assert_valid();
+        for f in 6..12 {
+            let at: Vec<_> = out
+                .face_verts(f)
+                .iter()
+                .map(|v| out.positions()[*v as usize])
+                .collect();
+            let normal = (at[1] - at[0]).cross(at[2] - at[0]);
+            assert!(normal.dot(at[0] + at[2]) > 0.0, "face {f}");
+        }
     }
 
     #[test]

@@ -12,8 +12,8 @@ use kreate_render::cloth::{
     ClothRows, ClothSolid, ClothThread, ClothTree, Coloured,
 };
 use kreate_scene::physics::cloth::away::{Engine, Frame, State, Taken};
-use kreate_scene::physics::cloth::{layers::Layers, touch, ClothSim, Rows};
-use kreate_scene::physics::collide::Collider;
+use kreate_scene::physics::cloth::{layers::Layers, ClothSim, Rows};
+use kreate_scene::physics::collide::{self, Collider};
 
 /// A cloth of fewer vertices is done as soon on the processor.
 const FEWEST: usize = 10_000;
@@ -157,7 +157,7 @@ impl Swept<'_> {
             nodes: &self.nodes,
             order: &self.order,
             gap: self.of.gap(),
-            grip: touch::grip(f64::from(self.of.friction)) as f32,
+            grip: collide::grip(f64::from(self.of.friction)) as f32,
             stride: self.of.stride_to(1.0) as f32,
         }
     }

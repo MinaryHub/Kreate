@@ -10,7 +10,11 @@
 //! "KBAKE\0" u32 version  i32 start
 //! u32 rigid   { u64 uid  u32 frames  frames × (3 f64 translation, 4 f64 rotation, 3 f64 scale) }
 //! u32 soft    { u64 uid  u32 frames  u32 verts  frames × verts × 3 f32 }
-//! u32 systems { u64 uid  u32 system  u32 frames  frames × (u32 n  n × (6 f32  u32 id)) }
+//! u32 systems { u64 uid  u32 system  u32 frames  u32 points
+//!               points = 0: frames × (u32 n  n × (6 f32  u32 id))
+//!               else hair, so many points a strand:
+//!               frames × (u32 n  f32 step
+//!                         n × (3 f32 root  (points − 1) × 3 i16 on from the last, in steps)) }
 //! u32 liquids { u64 uid  u32 frames  frames × (u32 verts  verts × 3 f32
 //!                                              u32 faces  faces × (u32 n  n × u32)) }
 //! u32 gases   { u64 uid  3 u32 cells  6 f32 box  u32 frames
@@ -21,7 +25,8 @@
 //! The liquids came in version 2 and the gases in 3; an older bake has none
 //! and still reads. Particles' ids came in 4; an older bake's particles are
 //! numbered by their place in the frame, which is wrong only for random
-//! sizes and turns that bake predates.
+//! sizes and turns that bake predates. Hair packed small, and the `points`
+//! that say so, came in 5: a bake without hair is still written as a 4.
 
 use std::sync::Arc;
 
@@ -33,12 +38,96 @@ use kreate_scene::physics::{
 use kreate_scene::Uid;
 
 const MAGIC: &[u8; 6] = b"KBAKE\0";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
+
+/// How many points each strand of a track has, if it is hair: strands one
+/// after another, alike in every frame.
+fn strand_points(t: &ParticleTrack) -> Option<usize> {
+    let first = t.frames.first()?;
+    let id = first.first()?.id;
+    let points = first.iter().take_while(|p| p.id == id).count();
+    let hair = |f: &[Particle]| {
+        f.len() == first.len()
+            && f.len().is_multiple_of(points)
+            && (0..)
+                .zip(f)
+                .all(|(i, p)| p.id as usize == i / points && p.position.is_finite())
+    };
+    (points >= 2 && t.frames.iter().all(|f| hair(f))).then_some(points)
+}
+
+/// A frame of hair, each point as how far it is from the one before: a
+/// quarter of the room, and no further off than a hair is thick.
+fn write_strands(out: &mut Vec<u8>, frame: &[Particle], points: usize) {
+    let most = frame
+        .chunks_exact(points)
+        .flat_map(|s| s.windows(2))
+        .map(|w| (w[1].position - w[0].position).abs().max_element())
+        .fold(0.0f32, f32::max);
+    // A little over, for what the last point was rounded by.
+    let step = (most / 32_000.0).max(1e-9);
+    out.extend_from_slice(&((frame.len() / points) as u32).to_le_bytes());
+    out.extend_from_slice(&step.to_le_bytes());
+    for strand in frame.chunks_exact(points) {
+        let mut at = strand[0].position;
+        for v in at.to_array() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for p in &strand[1..] {
+            // From where the reader will have the last one, so that rounding
+            // does not add up.
+            let on = ((p.position - at) / step).round();
+            let on = on.to_array().map(|v| v as i16);
+            for v in on {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            at += Vec3::from_array(on.map(f32::from)) * step;
+        }
+    }
+}
+
+fn read_strands(r: &mut Reader<'_>, points: usize) -> Option<Vec<Particle>> {
+    let strands = r.count(points.checked_sub(1)?.checked_mul(6)?.checked_add(12)?)?;
+    let step = r.f32()?;
+    let mut out: Vec<Particle> = Vec::with_capacity(strands * points);
+    for id in 0..strands as u32 {
+        let mut at = Vec3::new(r.f32()?, r.f32()?, r.f32()?);
+        let first = out.len();
+        for k in 0..points {
+            if k > 0 {
+                let on = [r.i16()?, r.i16()?, r.i16()?];
+                at += Vec3::from_array(on.map(f32::from)) * step;
+            }
+            out.push(Particle {
+                position: at,
+                heading: Vec3::Z,
+                id,
+            });
+        }
+        let strand = &mut out[first..];
+        for k in 0..points {
+            let (a, b) = if k + 1 < points {
+                (k, k + 1)
+            } else {
+                (k - 1, k)
+            };
+            let way = strand[b].position - strand[a].position;
+            strand[k].heading = way.normalize_or_zero();
+        }
+    }
+    Some(out)
+}
 
 pub fn write(cache: &PhysicsCache) -> Vec<u8> {
+    let hair: Vec<Option<usize>> = cache.particles.iter().map(strand_points).collect();
+    let version = if hair.iter().any(Option::is_some) {
+        VERSION
+    } else {
+        4
+    };
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&cache.start.to_le_bytes());
     let u32_ = |out: &mut Vec<u8>, v: usize| out.extend_from_slice(&(v as u32).to_le_bytes());
     u32_(&mut out, cache.rigid.len());
@@ -77,11 +166,18 @@ pub fn write(cache: &PhysicsCache) -> Vec<u8> {
         }
     }
     u32_(&mut out, cache.particles.len());
-    for t in &cache.particles {
+    for (t, hair) in cache.particles.iter().zip(hair) {
         out.extend_from_slice(&t.object.raw().to_le_bytes());
         u32_(&mut out, t.system);
         u32_(&mut out, t.frames.len());
+        if version >= 5 {
+            u32_(&mut out, hair.unwrap_or(0));
+        }
         for f in &t.frames {
+            if let Some(points) = hair {
+                write_strands(&mut out, f, points);
+                continue;
+            }
             u32_(&mut out, f.len());
             for p in f.iter() {
                 for v in [p.position.to_array(), p.heading.to_array()].concat() {
@@ -176,6 +272,9 @@ impl Reader<'_> {
     fn i32(&mut self) -> Option<i32> {
         Some(i32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
+    fn i16(&mut self) -> Option<i16> {
+        Some(i16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
     fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
@@ -269,8 +368,13 @@ pub fn read(bytes: &[u8]) -> Option<PhysicsCache> {
         let object = Uid::from_raw(r.u64()?);
         let system = r.u32()? as usize;
         let n = r.count(4)?;
+        let points = if version >= 5 { r.u32()? as usize } else { 0 };
         let mut frames = Vec::with_capacity(n);
         for _ in 0..n {
+            if points > 0 {
+                frames.push(read_strands(&mut r, points)?.into());
+                continue;
+            }
             let count = r.count(if version >= 4 { 28 } else { 24 })?;
             let mut f = Vec::with_capacity(count);
             for k in 0..count {
@@ -439,6 +543,61 @@ mod tests {
                 .map(|f| b.face_verts(f).to_vec())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn hair_comes_back_small_and_where_it_was() {
+        let strand = |s: u32, frame: u32| {
+            (0..20u32).map(move |k| {
+                let far = k as f32 * 0.02;
+                let at = |k: f32| {
+                    let turn = k * 0.3 + s as f32 + frame as f32 * 0.1;
+                    Vec3::new(s as f32 + turn.sin() * 0.01, turn.cos() * 0.01, 1.5 - far)
+                };
+                Particle {
+                    position: at(k as f32),
+                    heading: Vec3::Z,
+                    id: s,
+                }
+            })
+        };
+        let frame = |f: u32| (0..50).flat_map(|s| strand(s, f)).collect::<Vec<_>>();
+        let mut cache = sample();
+        cache.particles.push(ParticleTrack {
+            object: Uid::from_raw(11),
+            system: 0,
+            frames: (0..30).map(|f| frame(f).into()).collect(),
+        });
+        let bytes = write(&cache);
+        let spare = write(&sample()).len();
+        assert!(bytes.len() - spare < 30 * 50 * 20 * 7 + 1000);
+        let back = read(&bytes).expect("read");
+        // What is not hair is as it was.
+        assert_eq!(
+            &*back.particles[0].frames[1],
+            &*cache.particles[0].frames[1]
+        );
+        for (a, b) in back.particles[1]
+            .frames
+            .iter()
+            .zip(&cache.particles[1].frames)
+        {
+            assert_eq!(a.len(), b.len());
+            for (a, b) in a.iter().zip(b.iter()) {
+                assert_eq!(a.id, b.id);
+                assert!(a.position.distance(b.position) < 2e-6, "{a:?} {b:?}");
+                assert!(a.heading.z < -0.8, "{a:?}");
+            }
+        }
+        // Damaged, it is no bake, and nothing worse.
+        for cut in (0..bytes.len()).step_by(997) {
+            let _ = read(&bytes[..cut]);
+        }
+        let mut wild = bytes.clone();
+        for at in (10..bytes.len()).step_by(613) {
+            wild[at] ^= 0xFF;
+            let _ = read(&wild);
+        }
     }
 
     #[test]

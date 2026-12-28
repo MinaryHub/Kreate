@@ -43,6 +43,7 @@ pub mod modal;
 pub mod mode;
 pub mod motion;
 pub mod movement;
+pub mod nvidia;
 pub mod objaverse;
 pub mod ollama;
 pub mod oplist;

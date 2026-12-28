@@ -1890,6 +1890,93 @@ fn shot_physics_tab() {
     shot.dump("tab-physics");
 }
 
+/// A person with a hairstyle: the styles in the Object tab, and its settings
+/// in the Physics tab. Writes `target/composite-hair-{person,physics}.png`.
+#[test]
+fn shot_hairstyle() {
+    use kreate::shell::PropertiesTab;
+    use kreate_ops::{History, OperatorRegistry, PropertyMap, PropertyValue as V};
+    let mut r = OperatorRegistry::new();
+    kreate_ops::register_builtin(&mut r);
+    let mut doc = Document::new();
+    let ctx = kreate_ops::operator::Context::default();
+    let mut style = PropertyMap::new();
+    style.set("style", V::Enum(1));
+    let mut history = History::new();
+    for (op, p) in [
+        ("object.add_human", PropertyMap::new()),
+        ("object.add_hairstyle", style),
+    ] {
+        history.dispatch(&r, &mut doc, &ctx, op, &p).expect(op);
+    }
+    // It is the panels that are looked at.
+    let person = doc.selection.active.unwrap();
+    doc.object_mut(person).unwrap().visible = false;
+    for (tab, locale, label) in [
+        (PropertiesTab::Object, "en", "hair-person"),
+        (PropertiesTab::Physics, "en", "hair-physics"),
+        (PropertiesTab::Physics, "ko-KR", "hair-physics-ko"),
+    ] {
+        let Some(shot) = composite_with(&doc, locale, false, |state| {
+            let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
+            for area in areas {
+                state.set_properties_tab(area, tab);
+            }
+        }) else {
+            eprintln!("no GPU; skipping");
+            return;
+        };
+        shot.dump(label);
+    }
+}
+
+/// The asset shelf with a source chosen that has a name and a licence of its
+/// own: `target/composite-assets.png`. Pictures come from `ASSET_PICTURES`, a
+/// folder of them, where that is said.
+#[test]
+fn shot_assets() {
+    use kreate::assets::{Entry, Source};
+    let source = Source::ALL.iter().position(|s| *s == Source::Nvidia);
+    let folder = std::env::var_os("ASSET_PICTURES").map(std::path::PathBuf::from);
+    let names = [
+        "appliance_toaster_a01",
+        "dishware_mug_a02",
+        "food_produce_mango_b01",
+        "handTool_pliers_groove_joint_8in_b01",
+        "utensil_jar_large_a01",
+        "warehouse_conveyorBelt_a47",
+    ];
+    let Some(shot) = composite_with(&Document::new(), "en", false, |state| {
+        state.asset_source = source.unwrap();
+        state.asset_entries = names
+            .iter()
+            .map(|id| Entry {
+                id: id.to_string(),
+                name: id.replace('_', " "),
+                source: Source::Nvidia,
+                authors: "NVIDIA".into(),
+                licence: Some("CC-BY 4.0".into()),
+                ..Entry::blank()
+            })
+            .collect();
+        for id in names {
+            let file = folder.as_ref().map(|f| f.join(format!("nv_{id}.png")));
+            let picture = file.and_then(|f| image::open(f).ok());
+            if let Some(picture) = picture.map(|p| p.thumbnail(128, 128).to_rgba8()) {
+                let (w, h) = picture.dimensions();
+                let pixels = (w, h, picture.into_raw());
+                state.asset_incoming.push((id.to_string(), pixels));
+            }
+        }
+        state.bottom_shelf = Some(kreate::shell::BottomShelf::Assets);
+        state.bottom_shelf_height = 330.0;
+    }) else {
+        eprintln!("no GPU; skipping");
+        return;
+    };
+    shot.dump("assets");
+}
+
 /// A joint of a simulated robot: its slider and its settings in the Inspect
 /// tab, and what moves the whole in the Physics tab, which an empty has none of
 /// otherwise.

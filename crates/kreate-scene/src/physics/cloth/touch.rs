@@ -8,7 +8,7 @@
 
 use kreate_math::DVec3;
 
-use crate::physics::collide::{Collider, On};
+use crate::physics::collide::{grip, Collider, On};
 
 /// How many colliders at once a vertex is held off.
 const MOST: usize = 2;
@@ -52,17 +52,6 @@ pub struct Touch {
     count: usize,
     /// How far it may go without having to be looked at again.
     clear: f64,
-}
-
-/// Friction as the settings have it, 0 slides and 1 sticks, as what it can
-/// hold of the push.
-pub fn grip(friction: f64) -> f64 {
-    let f = friction.clamp(0.0, 1.0);
-    if f >= 0.999 {
-        1e9
-    } else {
-        f / (1.0 - f)
-    }
 }
 
 impl Touch {

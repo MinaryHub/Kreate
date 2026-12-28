@@ -1,7 +1,7 @@
 //! The asset browser's library: what can be added, from where, and the
 //! fetching of it.
 //!
-//! Two sources. **Local folders** the user names, read for scene files,
+//! Of its sources, two to begin with. **Local folders** the user names, read for scene files,
 //! environment images and folders of texture maps. **Poly Haven**, whose
 //! models, textures and HDRIs are CC0 and whose API is free for any use,
 //! asking only that requests say which program they come from and that the
@@ -68,6 +68,9 @@ pub enum Source {
     /// Face — found with Sketchfab's own search, fetched from the dataset,
     /// neither asking for an account.
     Objaverse,
+    /// NVIDIA's SimReady models, everyday and workshop things made to size,
+    /// CC BY, kept on Hugging Face. See [`crate::nvidia`].
+    Nvidia,
     /// Sketchfab itself, signed in with the user's API token: their own
     /// models, their likes, and everything downloadable. See
     /// [`crate::sketchfab`].
@@ -75,10 +78,11 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Local,
         Self::PolyHaven,
         Self::AmbientCg,
+        Self::Nvidia,
         Self::Objaverse,
         Self::PolyPizza,
         Self::Generated,
@@ -93,7 +97,7 @@ impl Source {
     /// Whether the source offers sizes to choose from. Poly Pizza's models
     /// come in the one size their maker made.
     pub fn sized(self) -> bool {
-        matches!(self, Source::PolyHaven | Source::AmbientCg)
+        matches!(self, Source::PolyHaven | Source::AmbientCg | Source::Nvidia)
     }
 
     /// Whether the source searches itself: it holds too many to list, so the
@@ -174,6 +178,7 @@ impl Entry {
                     Source::Objaverse | Source::Sketchfab => {
                         format!("https://sketchfab.com/3d-models/{}", self.id)
                     }
+                    Source::Nvidia => format!("{}/tree/main/{}", crate::nvidia::PAGE, self.id),
                     _ => self.source.tag().to_string(),
                 }
             )
@@ -644,7 +649,7 @@ fn environment_thumbnail(path: &Path) -> Option<Picture> {
 }
 
 /// A small picture of an image file: what a local material's tile shows.
-fn thumbnail_of(bytes: &[u8]) -> Option<Picture> {
+pub(crate) fn thumbnail_of(bytes: &[u8]) -> Option<Picture> {
     let image = image::load_from_memory(bytes)
         .ok()?
         // Twice the tile, for a screen of two pixels a point.
@@ -795,8 +800,12 @@ impl Library {
 
     /// Gets an asset's files onto the disk, for adding.
     pub fn fetch(&self, entry: Entry, resolution: &'static str) {
+        let (tx, wake) = (self.tx.clone(), Arc::clone(&self.wake));
         self.spawn(move || {
-            let result = fetch(&entry, resolution);
+            let result = fetch(&entry, resolution, &|text| {
+                let _ = tx.send(Event::Progress(text));
+                wake();
+            });
             Event::Fetched {
                 entry: Box::new(entry),
                 result: Box::new(result),
@@ -893,6 +902,7 @@ pub fn thumbnail_now(
         Source::Generated => path.and_then(|p| {
             thumbnail_of(&std::fs::read(p.with_extension("png")).ok()?)
         }),
+        Source::Nvidia => crate::nvidia::thumbnail(&id),
         Source::PolyPizza | Source::Objaverse | Source::Sketchfab => cache_root().and_then(|root| {
             let url = url?;
             if !safe_id(&id) {
@@ -1132,6 +1142,7 @@ pub fn list_now(
         } else {
             Vec::new()
         }),
+        Source::Nvidia => crate::nvidia::list(kind),
         Source::Objaverse => crate::objaverse::list(kind, query),
         Source::Sketchfab => crate::sketchfab::list(kind, query),
     }
@@ -1191,6 +1202,7 @@ impl Source {
             Source::AmbientCg => "ambientcg",
             Source::PolyPizza => "polypizza",
             Source::Generated => "generated",
+            Source::Nvidia => "nvidia",
             Source::Objaverse => "objaverse",
             Source::Sketchfab => "sketchfab",
         }
@@ -1216,7 +1228,7 @@ impl Kind {
     }
 }
 
-fn fetch(entry: &Entry, resolution: &str) -> Result<Ready, String> {
+fn fetch(entry: &Entry, resolution: &str, say: &dyn Fn(String)) -> Result<Ready, String> {
     match entry.source {
         Source::Local => {
             let path = entry.path.clone().ok_or("the asset has no path")?;
@@ -1265,6 +1277,7 @@ fn fetch(entry: &Entry, resolution: &str) -> Result<Ready, String> {
             .clone()
             .map(Ready::Model)
             .ok_or_else(|| "the model has no file".to_string()),
+        Source::Nvidia => crate::nvidia::fetch(entry, resolution, say).map(Ready::Model),
         Source::Objaverse => crate::objaverse::fetch(entry).map(Ready::Model),
         Source::Sketchfab => crate::sketchfab::fetch(entry).map(Ready::Model),
     }
@@ -1452,7 +1465,7 @@ fn polypizza_list(kind: Kind, query: &Query) -> Result<Vec<Entry>, String> {
 }
 
 /// A search's words, safe in a URL's path.
-fn percent_encode(text: &str) -> String {
+pub(crate) fn percent_encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {

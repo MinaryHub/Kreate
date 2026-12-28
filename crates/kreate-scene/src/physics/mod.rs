@@ -44,6 +44,7 @@ pub mod cloth;
 pub mod collide;
 pub mod fluid;
 pub mod gas;
+pub mod hair;
 pub mod limbs;
 pub mod particles;
 pub mod rigid;
@@ -298,6 +299,44 @@ pub struct ParticleSettings {
     pub hair_dynamic: bool,
     /// Hair: how hard a strand holds its shape, 0 to 1.
     pub hair_stiffness: f64,
+    /// Hair: how much harder than the rest its first part holds, 0 to 1, as
+    /// hair that is sprayed does.
+    pub hair_hold: f64,
+    /// Hair: how much room it takes among itself, 0 to 1. At 0 it lies as
+    /// flat as it falls, at 1 it is as thick lying as it is standing.
+    pub hair_volume: f64,
+    /// Hair: how much strands hold on to one another and to the skin they
+    /// lie on, 0 to 1.
+    pub hair_friction: f64,
+    /// Hair: how many frames it hangs before the first, so that a scene
+    /// begins with hair that has come to rest.
+    pub hair_settle: u32,
+    /// Hair: the way it is combed, in the emitter's own axes. Its length is
+    /// how much: at 1 a strand leans halfway over.
+    pub hair_comb: [f64; 3],
+    /// Hair: how much it is combed away from the middle, to the left and to
+    /// the right of it.
+    pub hair_part: f64,
+    /// Hair: how many more strands are drawn for each one there is, filled
+    /// in between them.
+    pub hair_children: u32,
+    /// Hair: how level its ends are cut, 0 to 1: what grows lower down is so
+    /// much shorter, along the emitter's own Z.
+    pub hair_level: f64,
+    /// Hair: how much shorter than the length a strand may be, 0 to 1.
+    pub hair_random: f64,
+    /// Hair: how much the strands that are filled in draw together towards
+    /// their tips, 0 to 1.
+    pub hair_clump: f64,
+    /// Hair: how wide its curls are, metres from their middle out; none at
+    /// 0.
+    pub hair_curl: f64,
+    /// Hair: how many times a strand curls round from its root to its tip.
+    pub hair_curls: f64,
+    /// Hair: how far strands stray from their way, 0 to 1.
+    pub hair_frizz: f64,
+    /// Hair: which of the emitter's material slots it wears.
+    pub hair_slot: u32,
     /// Whether the emitter itself is still drawn.
     pub show_emitter: bool,
 }
@@ -319,7 +358,8 @@ impl ParticleSettings {
             normal_speed: 1.0,
             random_speed: 0.2,
             gravity: 1.0,
-            drag: 0.0,
+            // Hair has more air to go through than weight to do it with.
+            drag: if kind == ParticleKind::Hair { 0.8 } else { 0.0 },
             size: if kind == ParticleKind::Hair {
                 0.005
             } else {
@@ -332,6 +372,20 @@ impl ParticleSettings {
             hair_segments: 5,
             hair_dynamic: false,
             hair_stiffness: 0.5,
+            hair_hold: 0.0,
+            hair_volume: 0.15,
+            hair_friction: 0.3,
+            hair_settle: 40,
+            hair_comb: [0.0; 3],
+            hair_part: 0.0,
+            hair_children: 0,
+            hair_level: 0.0,
+            hair_random: 0.0,
+            hair_clump: 0.0,
+            hair_curl: 0.0,
+            hair_curls: 4.0,
+            hair_frizz: 0.0,
+            hair_slot: 0,
             show_emitter: true,
         }
     }
@@ -473,6 +527,11 @@ impl ObjectPhysics {
 pub struct PhysicsWorld {
     /// Metres per second squared; Earth's, down.
     pub gravity: DVec3,
+    /// How fast the air goes, metres a second: what hair and particles that
+    /// it slows are carried along by.
+    pub wind: DVec3,
+    /// How much the wind comes and goes, 0 to 1.
+    pub gusts: f64,
     /// Steps per frame. More is steadier and slower.
     pub substeps: u32,
     /// Solver passes per step. More is stiffer and slower.
@@ -485,6 +544,8 @@ impl Default for PhysicsWorld {
     fn default() -> Self {
         Self {
             gravity: DVec3::new(0.0, 0.0, -9.81),
+            wind: DVec3::ZERO,
+            gusts: 0.3,
             substeps: 10,
             iterations: 10,
             frame_start: 1,

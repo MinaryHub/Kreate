@@ -94,6 +94,7 @@ fn one_at_a_time(id: &str) -> bool {
             | "material.use_nodes"
             | "mesh.bake_textures"
             | "mesh.repair_manifold"
+            | "object.add_hairstyle"
             | "object.align"
             | "object.arch_set"
             | "object.follow_path_set"

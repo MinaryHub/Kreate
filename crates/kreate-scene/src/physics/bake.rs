@@ -15,7 +15,8 @@ use super::cloth::{self, ClothSim};
 use super::collide::Collider;
 use super::fluid::{world_triangles, LiquidSim};
 use super::gas::{Emission, GasSettings, GasSim};
-use super::particles::{HairSim, ParticleSim};
+use super::hair::{self, HairSim, Weather};
+use super::particles::ParticleSim;
 use super::rigid::{Body, RigidWorld};
 use super::robots;
 use super::soft::SoftSim;
@@ -316,6 +317,7 @@ pub fn bake_with(
     let mut softs: Vec<Baking<SoftSim>> = Vec::new();
     let mut emitters: Vec<Emitting<ParticleSim>> = Vec::new();
     let mut hairs: Vec<Emitting<HairSim>> = Vec::new();
+    let sky = Weather::of(&settings);
 
     for &id in &ids {
         let Some(o) = scene.object(id) else { continue };
@@ -420,17 +422,52 @@ pub fn bake_with(
                 ParticleKind::Emitter => {
                     let mut sim = ParticleSim::new(&mesh, s);
                     // Those born on the first frame, not yet moved.
-                    sim.advance(start as f64, 0.0, 1, settings.gravity, w, &[]);
+                    sim.advance(start as f64, 0.0, 1, &sky, w, &[]);
                     let first: Arc<[super::Particle]> = sim.snapshot(w).into();
                     emitters.push((id, o.uid, i, sim, vec![first]));
                 }
                 ParticleKind::Hair if s.hair_dynamic => {
-                    let sim = HairSim::new(&mesh, s, w);
-                    let first: Arc<[super::Particle]> = sim.snapshot(w).into();
-                    hairs.push((id, o.uid, i, sim, vec![first]));
+                    let ground = eval.unbent(&scene, id, &mesh, &ctx);
+                    let sim = HairSim::new(&ground, mesh.positions(), s, w);
+                    hairs.push((id, o.uid, i, sim, Vec::new()));
                 }
                 ParticleKind::Hair => {}
             }
+        }
+    }
+
+    // What hair touches: the same things, on a way of their own, since the
+    // cloth has them where they end up before it is the hair's turn. And the
+    // skin it grows on, which it lies on whether or not anything else does.
+    let mut touched: Vec<hair::Body> = Vec::new();
+    // Which of them follows which object's mesh, for those that are only
+    // hair's.
+    let mut skins: Vec<(usize, ObjectId)> = Vec::new();
+    if !hairs.is_empty() {
+        touched.extend(colliders.iter().cloned().map(hair::Body::new));
+        for (k, (id, _, _, sim, _)) in hairs.iter_mut().enumerate() {
+            let body = match solids.iter().position(|(of, _)| of == id) {
+                Some(body) => body,
+                None => {
+                    let Some(mesh) = eval.evaluated_base(&scene, *id, &ctx) else {
+                        continue;
+                    };
+                    let w = scene.world_transform(*id);
+                    let skin = Collider::new(&mesh, w, 0.0, 0.0, 0.0);
+                    touched.push(hair::Body::skin(skin, k));
+                    skins.push((touched.len() - 1, *id));
+                    touched.len() - 1
+                }
+            };
+            sim.grows_on(body);
+        }
+        for (k, (id, _, system, sim, frames)) in hairs.iter_mut().enumerate() {
+            let hangs = scene.object(*id).map_or(0, |o| {
+                let s = o.physics.particles.get(*system);
+                s.map_or(0, |s| s.hair_settle.min(1000))
+            });
+            hair::settle(sim, k, &touched, hangs, dt, &sky);
+            frames.push(sim.snapshot(scene.world_transform(*id)).into());
         }
     }
 
@@ -705,20 +742,46 @@ pub fn bake_with(
         }
         for (id, _, _, sim, frames) in emitters.iter_mut() {
             let w = scene.world_transform(*id);
-            sim.advance(
-                frame as f64,
-                dt,
-                substeps.min(10),
-                settings.gravity,
-                w,
-                &near,
-            );
+            sim.advance(frame as f64, dt, substeps.min(10), &sky, w, &near);
             frames.push(sim.snapshot(w).into());
         }
-        for (id, _, _, sim, frames) in hairs.iter_mut() {
-            let w = scene.world_transform(*id);
-            sim.advance(dt, substeps, settings.gravity, w, &near);
-            frames.push(sim.snapshot(w).into());
+        if !hairs.is_empty() {
+            // A mesh as it is now: a cloth as it has fallen, and anything
+            // else as it is posed.
+            let mut shape = |scene: &Document, id: ObjectId| -> Option<Arc<[Vec3]>> {
+                let fallen = cloths
+                    .iter()
+                    .map(|(id, _, _, frames)| (id, frames))
+                    .chain(softs.iter().map(|(id, _, _, frames)| (id, frames)))
+                    .find(|(of, _)| **of == id)
+                    .and_then(|(_, frames)| frames.last().cloned());
+                fallen.or_else(|| {
+                    let now = eval.evaluated_base(scene, id, &ctx)?;
+                    Some(now.positions().into())
+                })
+            };
+            for (body, now) in touched.iter_mut().zip(&colliders) {
+                body.follow(now);
+            }
+            for (body, id) in &skins {
+                if let Some(now) = shape(&scene, *id) {
+                    touched[*body].bend(&now, scene.world_transform(*id));
+                }
+            }
+            for (id, _, _, sim, _) in hairs.iter_mut() {
+                if let Some(now) = shape(&scene, *id) {
+                    sim.head_for(&now, scene.world_transform(*id));
+                }
+            }
+            let mut all: Vec<&mut HairSim> = hairs.iter_mut().map(|(_, _, _, s, _)| s).collect();
+            let time = (frame - start - 1) as f64 * dt;
+            // A strand is solved outright: it does with half the steps of what
+            // is put right a piece at a time.
+            let steps = substeps.div_ceil(2);
+            hair::frame(&mut all, &mut touched, (time, dt), steps, &sky);
+            for (id, _, _, sim, frames) in hairs.iter_mut() {
+                frames.push(sim.snapshot(scene.world_transform(*id)).into());
+            }
         }
         for liquid in liquids.iter_mut() {
             // Obstacles where they are this frame: a paddle sweeps.
@@ -1386,13 +1449,15 @@ mod tests {
         let mut spray = crate::physics::ParticleSettings::new("Spray", ParticleKind::Emitter);
         (spray.count, spray.frame_start, spray.frame_end) = (50, 1, 5);
         let hair = crate::physics::ParticleSettings::new("Fur", ParticleKind::Hair);
+        // Three sides round.
+        let strand = 3 * hair.hair_segments;
         doc.object_mut(e).unwrap().physics.particles = vec![spray, hair.clone()];
         let mut eval = ModifierCache::new();
         let before = eval.evaluated(&doc, e, &EvalCtx::still()).unwrap();
         let plane_faces = 1;
         assert_eq!(
             before.num_faces(),
-            plane_faces + hair.count * hair.hair_segments,
+            plane_faces + hair.count * strand,
             "hair at rest before any bake, no particles"
         );
         let (cache, _) = bake(&doc);
@@ -1404,6 +1469,77 @@ mod tests {
             before.num_faces() + 50 * 8,
             "fifty diamonds"
         );
+    }
+
+    #[test]
+    fn baked_hair_moves_and_lies_on_what_is_in_its_way() {
+        let mut doc = Document::new();
+        short(&mut doc, 40);
+        // Hair on the underside of a board, over a ball that is in its way.
+        let e = add(
+            &mut doc,
+            "Board",
+            kreate_mesh::primitives::plane(0.3),
+            DVec3::Z,
+        );
+        let over = kreate_math::DQuat::from_rotation_x(std::f64::consts::PI);
+        doc.object_mut(e).unwrap().transform.rotation = over;
+        let ball = kreate_mesh::primitives::uv_sphere(0.15, 48, 32);
+        let ball = add(&mut doc, "Ball", ball, DVec3::Z * 0.7);
+        doc.object_mut(ball).unwrap().physics.collision = Some(crate::physics::Collision {
+            thickness: 0.002,
+            ..Default::default()
+        });
+        let hair = crate::physics::ParticleSettings {
+            count: 200,
+            hair_dynamic: true,
+            hair_length: 0.4,
+            hair_stiffness: 0.05,
+            hair_segments: 16,
+            hair_children: 0,
+            hair_settle: 0,
+            size: 0.0005,
+            ..crate::physics::ParticleSettings::new("Fur", ParticleKind::Hair)
+        };
+        doc.object_mut(e).unwrap().physics.particles = vec![hair];
+        let (cache, report) = bake(&doc);
+        assert_eq!(report.particles, 1);
+        doc.physics_cache = Arc::new(cache);
+        let board = doc.world_transform(e);
+        let track = &doc.physics_cache.particles[0];
+        let last = track.frames.last().unwrap();
+        let off = |p: &crate::physics::Particle| {
+            let at = board.transform_point3(p.position.as_dvec3());
+            at.distance(DVec3::Z * 0.7)
+        };
+        let near = last.iter().map(off).fold(f64::MAX, f64::min);
+        assert!(near > 0.149, "none in the ball: {near}");
+        let lie = last.iter().filter(|p| off(p) < 0.158).count();
+        assert!(lie > 100, "and a good deal on it: {lie}");
+
+        // From one frame to the next only its places change.
+        let mut eval = ModifierCache::new();
+        let still = EvalCtx::still();
+        doc.animate(20.0);
+        let a = eval.evaluated(&doc, e, &still).unwrap();
+        doc.animate(21.0);
+        let b = eval.evaluated(&doc, e, &still).unwrap();
+        assert!(a.only_positions_differ(&b) && a.positions() != b.positions());
+
+        // What is only drawn needs no other bake.
+        doc.object_mut(e).unwrap().physics.particles[0].hair_children = 4;
+        let more = eval.evaluated(&doc, e, &still).unwrap();
+        assert_eq!(more.num_faces() - 1, (b.num_faces() - 1) * 5);
+
+        // And while its surface is worked on, it is shown without.
+        doc.selection.add(e);
+        let bare = EvalCtx {
+            bare: true,
+            ..still
+        };
+        assert_eq!(eval.evaluated(&doc, e, &bare).unwrap().num_faces(), 1);
+        doc.selection.clear();
+        assert!(eval.evaluated(&doc, e, &bare).unwrap().num_faces() > 1);
     }
 
     #[test]

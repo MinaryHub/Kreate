@@ -130,6 +130,26 @@ pub fn point_count(model: Model) -> usize {
     blob::get(model).points + 2 * eyes::POINTS
 }
 
+/// How much of a person's scalp each point of its mesh is, 0 to 1: where
+/// hair grows on it.
+pub fn scalp(model: Model) -> Vec<f32> {
+    let b = blob::get(model);
+    let n = b.mask_size;
+    let mask = b.mask_names.iter().position(|m| m == "scalp");
+    let mask = &b.masks[mask.expect("the figure's data has its scalp") * n * n..][..n * n];
+    let mut out = vec![0.0f32; point_count(model)];
+    // The skin's faces alone: the others' pictures are others.
+    let skin = (0..b.faces).filter(|f| b.part[*f] == 0);
+    for c in skin.flat_map(|f| f * 4..f * 4 + 4) {
+        let uv = b.corner_uvs[c];
+        let pixel = |t: f32| ((t * n as f32) as usize).min(n - 1);
+        let here = mask[pixel(1.0 - uv.y) * n + pixel(uv.x)] as f32 / 31.0;
+        let point = &mut out[b.quads[c] as usize];
+        *point = point.max(here);
+    }
+    out
+}
+
 /// A number kept to `lo..=hi`, and `lo` where it is not a number.
 fn held(x: f64, lo: f64, hi: f64) -> f64 {
     if x.is_nan() {

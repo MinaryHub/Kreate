@@ -5,11 +5,12 @@ Full of detail and with no measures to keep (a plant, food, an animal, a car, an
 ## Finding
 search_assets(kind="model", query="wooden chair", thumbnails=true) shows the first six: choose by the picture. Nothing that fits? Fewer, plainer words ("chair"), then another source:
 - polyhaven: the best there is, but few. ambientcg: materials and skies.
+- nvidia: three thousand good ones in their real size: kitchenware, appliances, food, tools, boxes, crates, pallets, shelves, car parts, hospital and workshop machines, some furniture and plants. No people, no animals.
 - objaverse: nearly everything, good and bad; people, animals, vehicles.
 - polypizza: simple and light, many that move (animated=true). local: the user's own folders.
 
 ## Fetching
-- A model: add_asset(kind="model", id=..., source=..., name="Chair", location=[1, 0, 0], height=0.9, wait=true). location is the middle of its foot. Files come in any size, so always say the height. However many parts it has, it moves as one by its name. Look at it before going on: it may face another way.
+- A model: add_asset(kind="model", id=..., source=..., name="Chair", location=[1, 0, 0], height=0.9, wait=true). location is the middle of its foot. Files come in any size, so always say the height; except nvidia's, which come right. However many parts it has, it moves as one by its name. Look at it before going on: it may face another way.
 - Several: leave wait out for all but the last; they are fetched side by side, and an answer after that tells what came. One more of the same is a duplicate, not another fetch.
 - A material: add_asset(kind="material", id=..., objects=["Floor", "Wall*"], wait=true); then uv.project(mode="box", fit=False) on what you built, so that it lies in its real size: guide("materials"). For more things later: material.link(objects=[...], uid="its name").
 - A sky: add_asset(kind="hdri", id=..., wait=true) lights everything, with its own sun: take yours out. It is weak beside lamps of your own, about 1 nit where it is white: world.set_properties(strength=...) raises it.

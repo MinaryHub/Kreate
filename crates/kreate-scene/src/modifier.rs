@@ -65,6 +65,8 @@ use kreate_reflect::Uid;
 
 use crate::document::{Document, ObjectId};
 use crate::feature::Feature;
+use crate::physics::hair::{look::Coat, Hang};
+use crate::physics::ParticleKind;
 
 /// Everything an evaluation depends on besides its input geometry.
 ///
@@ -86,6 +88,9 @@ pub struct EvalCtx {
     /// [`crate::stance`]. `None` for a picture, a file, or anything else that
     /// is to have the scene as it is.
     pub shaping: Option<ObjectId>,
+    /// Whether the selected objects are shown without the hair that grows on
+    /// them: their surface is what is being worked on, and it would hide it.
+    pub bare: bool,
 }
 
 impl EvalCtx {
@@ -103,6 +108,7 @@ impl EvalCtx {
         Self {
             time,
             shaping: None,
+            bare: false,
         }
     }
 }
@@ -768,11 +774,24 @@ struct SimEntry {
     /// changed one is new particles. Held, so that a new mesh cannot be
     /// taken for an old one by landing at its address.
     instances: Vec<Option<(Arc<MeshData>, kreate_math::DTransform)>>,
-    /// Where each instance's slots were numbered from: a material slot
-    /// added to the emitter or an instance moves them.
-    bases: Vec<Option<usize>>,
+    /// Which slots each system's faces are given: a material slot added to
+    /// the emitter or an instance moves them.
+    wears: Vec<Wears>,
+    /// The emitter as nothing has bent it, for hair, and each hair system
+    /// strewn over it.
+    ground: Option<Arc<MeshData>>,
+    coats: Vec<Option<Arc<Coat>>>,
     output: Arc<MeshData>,
     used: u64,
+}
+
+/// Which of the emitter's material slots the faces of a particle system have.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wears {
+    /// All of them this one.
+    One(usize),
+    /// An instance's: its own, numbered from here.
+    From(usize),
 }
 
 /// A skinned mesh, and the input and bone matrices it was made from.
@@ -959,7 +978,7 @@ impl ModifierCache {
         ctx: &EvalCtx,
     ) -> Option<Arc<MeshData>> {
         let base = self.evaluated_base(doc, id, ctx)?;
-        Some(self.simulated(doc, id, base))
+        Some(self.simulated(doc, id, base, ctx))
     }
 
     /// The evaluated mesh before any simulation is laid on: what a bake
@@ -1062,6 +1081,35 @@ impl ModifierCache {
             self.body(doc, id)
         };
         self.stacked(doc, id, &base, &object.modifiers, ctx)
+    }
+
+    /// `shown`, which is what [`ModifierCache::evaluated_base`] gives, as it is
+    /// with nothing bending it: what hair is strewn over, so that it stays
+    /// where it grew when the body it is on moves. `shown` itself where the
+    /// two are not the same mesh in two poses.
+    pub fn unbent(
+        &mut self,
+        doc: &Document,
+        id: ObjectId,
+        shown: &Arc<MeshData>,
+        ctx: &EvalCtx,
+    ) -> Arc<MeshData> {
+        let same = |m: &MeshData| {
+            m.same_topology(shown)
+                || (m.num_verts() == shown.num_verts()
+                    && m.num_faces() == shown.num_faces()
+                    && m.corner_verts() == shown.corner_verts())
+        };
+        let stored = doc
+            .object(id)
+            .filter(|o| o.curve.is_none() && o.features.is_empty())
+            .and_then(|o| doc.mesh_arc(o.mesh()?));
+        if let Some(stored) = stored.filter(|m| same(m)) {
+            return stored.clone();
+        }
+        self.evaluated_rest(doc, id, ctx)
+            .filter(|m| same(m))
+            .unwrap_or_else(|| shown.clone())
     }
 
     /// What `stack` and the object's geometry nodes make of `base`.
@@ -1241,7 +1289,13 @@ impl ModifierCache {
 
     /// `input` with the object's baked cloth vertices, particles and hair laid
     /// on, at the document's frame. See [`crate::physics`].
-    fn simulated(&mut self, doc: &Document, id: ObjectId, input: Arc<MeshData>) -> Arc<MeshData> {
+    fn simulated(
+        &mut self,
+        doc: &Document,
+        id: ObjectId,
+        input: Arc<MeshData>,
+        ctx: &EvalCtx,
+    ) -> Arc<MeshData> {
         let Some(object) = doc.object(id) else {
             return input;
         };
@@ -1259,7 +1313,10 @@ impl ModifierCache {
                     .clone();
             }
         }
-        if physics.soft.is_none() && physics.particles.is_empty() {
+        let bare = ctx.bare && doc.selection.contains(id);
+        let grows = |s: &crate::physics::ParticleSettings| s.kind == ParticleKind::Hair && !bare;
+        let shown = |s: &crate::physics::ParticleSettings| s.kind != ParticleKind::Hair || !bare;
+        if physics.soft.is_none() && !physics.particles.iter().any(shown) {
             return input;
         }
         let cache = &doc.physics_cache;
@@ -1292,13 +1349,31 @@ impl ModifierCache {
         };
         let cache_key = Arc::as_ptr(cache) as usize;
         let bases = doc.particle_slot_bases(id);
+        let slots = object.mesh().map_or(0, |m| doc.mesh_slots(m).len());
+        let wears: Vec<Wears> = physics
+            .particles
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match (s.kind, bases.get(i).copied().flatten()) {
+                (ParticleKind::Hair, _) => {
+                    Wears::One((s.hair_slot as usize).min(slots.saturating_sub(1)))
+                }
+                (_, Some(base)) if instances[i].is_some() => Wears::From(base),
+                _ => Wears::One(0),
+            })
+            .collect();
+        let hairy = physics.particles.iter().any(grows);
+        let ground = hairy.then(|| self.unbent(doc, id, &input, ctx));
+        let hang = Hang::new(doc.world_transform(id), &doc.physics, doc.playback.fps);
         if let Some(entry) = self.sims.of_mut(uid.raw()).iter_mut().find(|e| {
             Arc::ptr_eq(&e.input, &input)
                 && e.cache == cache_key
                 && e.frame == frame
                 && e.physics == *physics
                 && same_instances(&e.instances)
-                && e.bases == bases
+                && e.wears == wears
+                && e.ground.is_some() == hairy
+                && e.coats.iter().flatten().all(|c| c.hangs_by(&hang))
         }) {
             entry.used = self.generation;
             return entry.output.clone();
@@ -1310,9 +1385,96 @@ impl ModifierCache {
                 mesh.positions_mut().copy_from_slice(v);
             }
         }
+        let show_emitter = physics.particles.iter().all(|s| s.show_emitter);
+        let particles_of = |i: usize| cache.particles_at(uid, i, now).map(|p| &p[..]);
+        // Hair is strewn once, and again when its settings are others.
+        let before = self.sims.of(uid.raw()).first();
+        let coats: Vec<Option<Arc<Coat>>> = physics
+            .particles
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let ground = ground.as_ref().filter(|_| grows(s))?;
+                let baked = particles_of(i);
+                let had = before.and_then(|e| {
+                    let here = Arc::ptr_eq(e.ground.as_ref()?, ground);
+                    let coat = e.coats.get(i)?.as_ref().filter(|_| here)?;
+                    let as_was = e.physics.particles.get(i) == Some(s)
+                        && e.frame.is_some() == frame.is_some()
+                        && coat.fits(baked)
+                        && coat.hangs_by(&hang);
+                    Some((coat, as_was))
+                });
+                Some(match had {
+                    Some((coat, true)) => coat.clone(),
+                    _ => {
+                        let had = had.map(|(coat, _)| &**coat);
+                        Arc::new(Coat::new(ground, s, baked, &hang, had))
+                    }
+                })
+            })
+            .collect();
+        let entry = |output: &Arc<MeshData>, used| SimEntry {
+            input: input.clone(),
+            cache: cache_key,
+            frame,
+            physics: physics.clone(),
+            instances: instances.clone(),
+            wears: wears.clone(),
+            ground: ground.clone(),
+            coats: coats.clone(),
+            output: output.clone(),
+            used,
+        };
+        // From one frame of moving hair to the next only its places change,
+        // and nothing but those is made again: the renderer sees by that
+        // that it needs nothing else sent.
+        let moved = before.filter(|e| {
+            let same = |(a, b): (&Option<Arc<Coat>>, &Option<Arc<Coat>>)| {
+                matches!((a, b), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+            };
+            e.physics == *physics
+                && e.wears == wears
+                && e.coats.len() == coats.len()
+                && e.coats.iter().zip(&coats).all(same)
+                && (Arc::ptr_eq(&e.input, &input) || e.input.only_positions_differ(&input))
+        });
+        if let Some(e) = moved {
+            let mut at: Vec<kreate_math::Vec3> = Vec::new();
+            if show_emitter {
+                at.extend_from_slice(mesh.positions());
+            }
+            for (i, c) in coats.iter().enumerate() {
+                if let Some(c) = c {
+                    at.extend(c.points(mesh.positions(), particles_of(i)));
+                }
+            }
+            if at.len() == e.output.num_verts() as usize {
+                use kreate_mesh::attribute::{names, AttrData, Domain};
+                let mut out = (*e.output).clone();
+                let places = AttrData::F32x3(Arc::new(at));
+                out.attributes_mut()
+                    .insert(names::POSITION, Domain::Point, places);
+                let output = Arc::new(out);
+                let entry = entry(&output, self.generation);
+                self.sims.retain_of(uid.raw(), |_| false);
+                self.sims.push(uid.raw(), entry);
+                return output;
+            }
+        }
         let mut parts: Vec<MeshData> = Vec::new();
-        let mut part_bases: Vec<Option<usize>> = Vec::new();
+        let mut part_wears: Vec<Wears> = Vec::new();
         for (i, (s, inst)) in physics.particles.iter().zip(&instances).enumerate() {
+            if let Some(coat) = &coats[i] {
+                if !coat.is_empty() {
+                    parts.push(coat.mesh(mesh.positions(), particles_of(i)));
+                    part_wears.push(wears[i]);
+                }
+                continue;
+            }
+            if s.kind == ParticleKind::Hair {
+                continue;
+            }
             // The instance as it stands — turned and sized — but not moved:
             // every particle is its own place.
             let shaped = inst.as_ref().map(|(m, t)| {
@@ -1322,22 +1484,28 @@ impl ModifierCache {
                 }
                 m
             });
-            let particles = cache.particles_at(uid, i, now).map(|p| &p[..]);
-            if let Some(m) =
-                crate::physics::particles::system_mesh(&input, s, particles, shaped.as_ref())
-            {
-                parts.push(m);
-                part_bases.push(if shaped.is_some() {
-                    bases.get(i).copied().flatten()
-                } else {
-                    None
-                });
+            if let Some(p) = particles_of(i) {
+                parts.push(crate::physics::particles::particle_mesh(
+                    p,
+                    s,
+                    shaped.as_ref(),
+                ));
+                part_wears.push(wears[i]);
             }
         }
-        let show_emitter = physics.particles.iter().all(|s| s.show_emitter);
         let output = if parts.is_empty() {
             mesh
         } else {
+            // What bends the emitter has bent it, and would be a nothing for
+            // every point of the hair, a bone at a time.
+            let bends = |name: &str| {
+                name.starts_with(crate::skin::WEIGHT_PREFIX)
+                    || kreate_mesh::attribute::names::is_shape(name)
+            };
+            let layers = mesh.attributes().iter().map(|l| l.name.to_string());
+            for name in layers.filter(|n| bends(n)).collect::<Vec<_>>() {
+                mesh.attributes_mut().remove(&name);
+            }
             let mut list: Vec<kreate_mesh::edit::join::Part<'_>> = Vec::new();
             if show_emitter {
                 list.push(kreate_mesh::edit::join::Part {
@@ -1354,8 +1522,8 @@ impl ModifierCache {
             let mut joined = kreate_mesh::edit::join::join(&list).0;
             // The join numbers each part's slots after the last part's; an
             // instance's faces are numbered where the document looks for
-            // that instance's materials instead, and the rest — diamonds,
-            // hair — wear the emitter's first.
+            // that instance's materials instead, hair wears the slot it was
+            // told to, and diamonds the emitter's first.
             use kreate_mesh::attribute::{names, AttrData, Domain};
             let read = |m: &MeshData| -> Vec<i32> {
                 m.attributes()
@@ -1367,10 +1535,12 @@ impl ModifierCache {
             if show_emitter {
                 slots.extend(read(&mesh));
             }
-            for (m, base) in parts.iter().zip(&part_bases) {
-                match base {
-                    Some(base) => slots.extend(read(m).iter().map(|s| s + *base as i32)),
-                    None => slots.extend(std::iter::repeat_n(0, m.num_faces() as usize)),
+            for (m, wears) in parts.iter().zip(&part_wears) {
+                match wears {
+                    Wears::From(base) => slots.extend(read(m).iter().map(|s| s + *base as i32)),
+                    Wears::One(slot) => {
+                        slots.extend(std::iter::repeat_n(*slot as i32, m.num_faces() as usize));
+                    }
                 }
             }
             if slots.len() == joined.num_faces() as usize {
@@ -1383,20 +1553,9 @@ impl ModifierCache {
             joined
         };
         let output = Arc::new(output);
+        let entry = entry(&output, self.generation);
         self.sims.retain_of(uid.raw(), |_| false);
-        self.sims.push(
-            uid.raw(),
-            SimEntry {
-                input,
-                cache: cache_key,
-                frame,
-                physics: physics.clone(),
-                instances,
-                bases,
-                output: output.clone(),
-                used: self.generation,
-            },
-        );
+        self.sims.push(uid.raw(), entry);
         output
     }
 

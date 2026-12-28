@@ -93,7 +93,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "guide",
-            "description": "How a kind of work is done well in Kreate, with scripts that run as they stand. Read the topic before the first script of its kind; it saves more calls than it costs. Topics: script (the language), modelling (furniture, products, props), cad (parts to measure, drawings, features), architecture (rooms, walls, openings, stairs), materials (library, textures, UVs), lighting (lamps, sun, camera, rendering), sculpting (creatures, cloth, rocks), rigging (bones, posing, weights), animation (keys, drivers, physics), motion (people who move and speak: words, motion capture, a voice), robots (joints, motors, simulators), assets (free models, AI models, files).",
+            "description": "How a kind of work is done well in Kreate, with scripts that run as they stand. Read the topic before the first script of its kind; it saves more calls than it costs. Topics: script (the language), modelling (furniture, products, props), cad (parts to measure, drawings, features), architecture (rooms, walls, openings, stairs), materials (library, textures, UVs), lighting (lamps, sun, camera, rendering), sculpting (creatures, cloth, rocks), rigging (bones, posing, weights), animation (keys, drivers, physics), motion (people who move and speak: words, motion capture, a voice), hair (a person's, fur, wind), robots (joints, motors, simulators), assets (free models, AI models, files).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -275,13 +275,13 @@ pub fn tools() -> Value {
         },
         {
             "name": "search_assets",
-            "description": "Free models, materials (with all their maps) and skies (HDRIs), and the user's own folders: up to limit finds, each with the id add_asset takes, its source and its licence. Sources: polyhaven (the best, not many), ambientcg (materials and skies), objaverse (people, animals, props of every kind), polypizza (low-poly, many animated; needs the user's key), sketchfab (needs the user's token), local (their folders).",
+            "description": "Free models, materials (with all their maps) and skies (HDRIs), and the user's own folders: up to limit finds, each with the id add_asset takes, its source and its licence. Sources: polyhaven (the best, not many), ambientcg (materials and skies), nvidia (3,000 things in their real size: kitchen, food, tools, boxes, shelves, warehouse, workshop), objaverse (people, animals, props of every kind), polypizza (low-poly, many animated; needs the user's key), sketchfab (needs the user's token), local (their folders).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "kind": { "type": "string", "enum": ["model", "material", "hdri"] },
                     "query": { "type": "string", "description": "One or two plain English words: \"wooden floor\"." },
-                    "source": { "type": "string", "enum": ["polyhaven", "ambientcg", "objaverse", "sketchfab", "polypizza", "local"], "description": "Left out: polyhaven." },
+                    "source": { "type": "string", "enum": ["polyhaven", "ambientcg", "nvidia", "objaverse", "sketchfab", "polypizza", "local"], "description": "Left out: polyhaven." },
                     "animated": { "type": "boolean", "description": "Only models that move." },
                     "thumbnails": { "type": "boolean", "description": "With pictures of the first six, to choose by looking." },
                     "limit": { "type": "integer", "description": "Left out: 20." }
@@ -298,10 +298,10 @@ pub fn tools() -> Value {
                 "properties": {
                     "id": { "type": "string" },
                     "kind": { "type": "string", "enum": ["model", "material", "hdri"] },
-                    "source": { "type": "string", "enum": ["polyhaven", "ambientcg", "objaverse", "sketchfab", "polypizza", "local"], "description": "As search_assets gave it. Left out: polyhaven." },
+                    "source": { "type": "string", "enum": ["polyhaven", "ambientcg", "nvidia", "objaverse", "sketchfab", "polypizza", "local"], "description": "As search_assets gave it. Left out: polyhaven." },
                     "name": { "type": "string", "description": "A model: what it is called in the scene. Left out: as it was found." },
                     "location": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "A model: where the middle of its foot stands, in metres. Left out: beside what is there." },
-                    "height": { "type": "number", "description": "A model: how tall it is to be, in metres. Files come in any size, so say it." },
+                    "height": { "type": "number", "description": "A model: how tall it is to be, in metres. Files come in any size, so say it; not for nvidia's, which are their real size." },
                     "objects": { "type": "array", "items": { "type": "string" }, "description": "A material: the names of what it goes on, * for any letters. Left out: the active object." },
                     "resolution": { "type": "string", "enum": ["1k", "2k", "4k"], "description": "Of the pictures. Left out: 1k." },
                     "wait": { "type": "boolean", "description": "Answer when it has come, two minutes at most." }

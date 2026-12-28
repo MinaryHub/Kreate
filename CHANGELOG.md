@@ -10,6 +10,29 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **NVIDIA's free models in the Assets browser**: choose NVIDIA SimReady for over 3,000 things in their real size: kitchenware, appliances, food, tools, boxes, shelves, warehouse and workshop equipment, car parts, some furniture and plants. No account is needed. They may be changed and sold; their licence, CC-BY 4.0, asks you to name NVIDIA. A model comes in with its parts named, so that a door or a drawer can be moved. The physics settings NVIDIA made for simulators are left out. AI assistants find them too, with the source `nvidia`.
+- **Hairstyles for people**: Hair in the Person panel gives a person short, bob, long or curly hair, which hangs from the scalp, lies on the head and the shoulders, and takes the hair color. How it looks and moves is in the Physics tab, and it can be made to grow elsewhere by painting the vertex group Hair.
+- **Hair can be styled**: combed one way or parted, cut level, shorter here and there, curled, clumped into locks and frizzed. Children fill in many more strands between those that are simulated, and cost the bake nothing.
+- **Wind**, with Gusts, under Scene Physics in the Physics tab. It carries hair along, and particles that have Drag. Cloth does not feel it yet.
+- **AI assistants and scripts** have `object.add_hairstyle`, the new hair settings in `physics.particles_set` and the wind in `physics.world_set`, and assistants a new guide for hair.
+
+### Changed
+
+- **Hair is worked out anew.** It keeps its length, bends by how stiff it is, lies on the body and the clothes and slides over them, takes up room of its own, and holds on to itself. Its roots go with a body that is posed or changes its shape; they used to stay where it was at rest. Hair that was baked before looks as it did until it is baked again, and then hangs differently.
+- **Hair with Dynamic on hangs before it is baked**, and goes along with the body, where it used to stand straight up.
+- **Hair is drawn as round strands** that taper towards the tip, and a bake with hair makes a smaller file. Kreate 0.33 and older do not read hair baked in this version.
+
+### Fixed
+
+- **USD files came in without their materials**, or with one part's look on another, where they are put together from several files that name one another, as Omniverse and most studios write them.
+- **Large binary USD files were refused** as damaged when they held many alike things.
+- **A USD part was tinted by its display color** under the material it wears. That color shows only where there is no material, or where the material asks for it.
+- **USD pictures that come in tiles** (`<UDIM>`) are read, and laid side by side as one.
+- **USD materials from Omniverse** keep their paint color, the strength of their bumps, and their glass.
+- **Hair painted with a vertex group had fewer strands than asked for.**
+
 ## [0.33.1] - 2026-12-28
 
 ### Changed

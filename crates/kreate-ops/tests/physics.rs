@@ -282,6 +282,25 @@ fn particle_systems_are_added_named_set_and_removed() {
     let s = &doc.object(e).unwrap().physics.particles[0];
     assert_eq!(s.count, 25);
     assert!(s.instance.is_some());
+    // One setting of the hair changes that one, and is kept to its limits:
+    // the rest is filled in as it is, as a script's line and the panel do.
+    let before = doc.object(e).unwrap().physics.particles[1].clone();
+    let set = registry.get("physics.particles_set").expect("the operator");
+    let mut p = PropertyMap::new();
+    p.set("index", PropertyValue::Int(1));
+    p.set("hair_comb", PropertyValue::Vec3([0.0, 1.5, 0.0]));
+    p.set("hair_volume", PropertyValue::Float(7.0));
+    set.fill_from_current(&Context::default(), &doc, &mut p);
+    history
+        .dispatch(&registry, &mut doc, &Context::default(), set.id, &p)
+        .expect("set");
+    let after = &doc.object(e).unwrap().physics.particles[1];
+    let wanted = kreate_scene::physics::ParticleSettings {
+        hair_comb: [0.0, 1.5, 0.0],
+        hair_volume: 1.0,
+        ..before
+    };
+    assert_eq!(*after, wanted);
     let mut p = PropertyMap::new();
     p.set("index", PropertyValue::Int(0));
     p.set("instance", PropertyValue::Text("Nobody".into()));
@@ -338,8 +357,12 @@ fn the_world_takes_its_settings() {
         &[
             ("gravity", PropertyValue::Vec3([0.0, 0.0, -1.62])),
             ("frame_end", PropertyValue::Int(100)),
+            ("wind", PropertyValue::Vec3([3.0, 0.0, 0.0])),
+            ("gusts", PropertyValue::Float(0.6)),
         ]
     ));
+    assert_eq!(doc.physics.wind, DVec3::X * 3.0);
+    assert_eq!(doc.physics.gusts, 0.6);
     assert_eq!(doc.physics.gravity.z, -1.62);
     assert_eq!(doc.physics.frame_end, 100);
 }

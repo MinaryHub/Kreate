@@ -986,9 +986,60 @@ pub struct ParticlesSetParams {
     pub hair_segments: u32,
     /// Moved by gravity and collisions when baked.
     pub hair_dynamic: bool,
-    /// How hard a strand holds its shape.
+    /// How hard a strand holds its shape: at 0 it hangs like a thread, at a
+    /// quarter as long hair does, at a half it just about stands, and at 1 it
+    /// is a bristle.
     #[param(min = 0.0, max = 1.0)]
     pub hair_stiffness: f64,
+    /// How firmly the hair keeps the way it is combed near its roots, as if it
+    /// were sprayed. The rest of it falls from there.
+    #[param(min = 0.0, max = 1.0)]
+    pub hair_hold: f64,
+    /// How much room the hair takes among itself: at 0 it lies as flat as it
+    /// falls, at 1 as thick as it stands.
+    #[param(min = 0.0, max = 1.0)]
+    pub hair_volume: f64,
+    /// How much strands hold on to one another, and to the skin.
+    #[param(min = 0.0, max = 1.0)]
+    pub hair_friction: f64,
+    /// How many frames the hair hangs before the first, so that the scene
+    /// begins with it at rest. At 0 it begins as it grows.
+    #[param(max = 1000, soft_max = 100)]
+    pub hair_settle: u32,
+    /// The way the hair is combed, in the object's own axes: (0, 1, 0) lays
+    /// it halfway over towards +Y. Longer lays it flatter.
+    #[param(soft_min = -3.0, soft_max = 3.0)]
+    pub hair_comb: [f64; 3],
+    /// How much it is combed away from the middle, to either side.
+    #[param(soft_min = -2.0, soft_max = 2.0)]
+    pub hair_part: f64,
+    /// How many more strands are drawn for each one, filled in between them.
+    /// They cost the bake nothing.
+    #[param(max = 1000, soft_max = 50)]
+    pub hair_children: u32,
+    /// How level the ends are cut: at 0 every strand is as long, at 1 one that
+    /// grows lower down, along the object's Z, is as much shorter.
+    #[param(min = 0.0, max = 1.0)]
+    pub hair_level: f64,
+    /// How much shorter than the length a strand may be.
+    #[param(min = 0.0, max = 1.0)]
+    pub hair_random: f64,
+    /// How much the strands that are filled in draw together into locks
+    /// towards their tips.
+    #[param(min = 0.0, max = 1.0)]
+    pub hair_clump: f64,
+    /// How wide the curls are, from their middle out. None at 0.
+    #[param(min = 0.0, soft_max = 0.05, unit = "length")]
+    pub hair_curl: f64,
+    /// How many times a strand curls round from root to tip.
+    #[param(min = 0.0, max = 16.0)]
+    pub hair_curls: f64,
+    /// How far strands stray from their way.
+    #[param(min = 0.0, max = 1.0)]
+    pub hair_frizz: f64,
+    /// Which of the object's material slots the hair wears, counting from
+    /// zero. In the skin's own, it takes the colour of the skin under it.
+    pub hair_slot: u32,
     /// Whether the emitter itself is still drawn.
     pub show_emitter: bool,
 }
@@ -1028,6 +1079,20 @@ pub fn particle_params(doc: &Document, index: u32, s: &ParticleSettings) -> Part
         hair_segments: s.hair_segments,
         hair_dynamic: s.hair_dynamic,
         hair_stiffness: s.hair_stiffness,
+        hair_hold: s.hair_hold,
+        hair_volume: s.hair_volume,
+        hair_friction: s.hair_friction,
+        hair_settle: s.hair_settle,
+        hair_comb: s.hair_comb,
+        hair_part: s.hair_part,
+        hair_children: s.hair_children,
+        hair_level: s.hair_level,
+        hair_random: s.hair_random,
+        hair_clump: s.hair_clump,
+        hair_curl: s.hair_curl,
+        hair_curls: s.hair_curls,
+        hair_frizz: s.hair_frizz,
+        hair_slot: s.hair_slot,
         show_emitter: s.show_emitter,
     }
 }
@@ -1038,10 +1103,55 @@ pub fn particle_param_applies(kind: u32, name: &str) -> bool {
     match name {
         "frame_start" | "frame_end" | "lifetime" | "normal_speed" | "random_speed" | "instance"
         | "random_size" | "random_rotation" => !hair,
-        "hair_length" | "hair_segments" | "hair_dynamic" | "hair_stiffness" => hair,
+        _ if name.starts_with("hair_") => hair,
         _ => true,
     }
 }
+
+/// A hair system's settings under the key their heading is translated by, as
+/// the Physics tab has them; those of the first stand without one.
+pub const HAIR_GROUPS: [(&str, &[&str]); 3] = [
+    (
+        "",
+        &[
+            "name",
+            "count",
+            "hair_children",
+            "hair_length",
+            "hair_segments",
+            "size",
+            "seed",
+            "hair_slot",
+            "show_emitter",
+        ],
+    ),
+    (
+        "hair-style",
+        &[
+            "hair_comb",
+            "hair_part",
+            "hair_hold",
+            "hair_level",
+            "hair_random",
+            "hair_clump",
+            "hair_curl",
+            "hair_curls",
+            "hair_frizz",
+        ],
+    ),
+    (
+        "hair-movement",
+        &[
+            "hair_dynamic",
+            "hair_stiffness",
+            "hair_volume",
+            "hair_friction",
+            "gravity",
+            "drag",
+            "hair_settle",
+        ],
+    ),
+];
 
 /// Sets one of the active object's particle systems.
 pub struct ParticlesSet;
@@ -1127,6 +1237,20 @@ impl Operator for ParticlesSet {
             hair_segments: params.hair_segments.clamp(1, 64),
             hair_dynamic: params.hair_dynamic,
             hair_stiffness: params.hair_stiffness.clamp(0.0, 1.0),
+            hair_hold: params.hair_hold.clamp(0.0, 1.0),
+            hair_volume: params.hair_volume.clamp(0.0, 1.0),
+            hair_friction: params.hair_friction.clamp(0.0, 1.0),
+            hair_settle: params.hair_settle.min(1000),
+            hair_comb: params.hair_comb,
+            hair_part: params.hair_part,
+            hair_children: params.hair_children.min(1000),
+            hair_level: params.hair_level.clamp(0.0, 1.0),
+            hair_random: params.hair_random.clamp(0.0, 1.0),
+            hair_clump: params.hair_clump.clamp(0.0, 1.0),
+            hair_curl: params.hair_curl.max(0.0),
+            hair_curls: params.hair_curls.max(0.0),
+            hair_frizz: params.hair_frizz.clamp(0.0, 1.0),
+            hair_slot: params.hair_slot,
             show_emitter: params.show_emitter,
         };
         if after == before {
@@ -1146,6 +1270,14 @@ pub struct WorldParams {
     /// Metres per second squared.
     #[param(unit = "length")]
     pub gravity: [f64; 3],
+    /// How fast the air goes, metres per second: (4, 0, 0) is a breeze towards
+    /// +X. It takes along hair and particles, by how much of their speed the
+    /// air is set to take.
+    #[param(unit = "length")]
+    pub wind: [f64; 3],
+    /// How much the wind comes and goes.
+    #[param(min = 0.0, max = 1.0)]
+    pub gusts: f64,
     /// Steps per frame: more is steadier and slower.
     #[param(min = 1, max = 100)]
     pub substeps: u32,
@@ -1167,6 +1299,8 @@ impl Default for WorldParams {
 pub fn world_params(w: &PhysicsWorld) -> WorldParams {
     WorldParams {
         gravity: w.gravity.to_array(),
+        wind: w.wind.to_array(),
+        gusts: w.gusts,
         substeps: w.substeps,
         iterations: w.iterations,
         frame_start: w.frame_start,
@@ -1200,6 +1334,10 @@ impl Operator for WorldSet {
     ) -> Result<OpResult, OpError> {
         let w = PhysicsWorld {
             gravity: DVec3::from_array(params.gravity),
+            wind: Some(DVec3::from_array(params.wind))
+                .filter(|w| w.is_finite())
+                .unwrap_or_default(),
+            gusts: params.gusts.clamp(0.0, 1.0),
             substeps: params.substeps.clamp(1, 100),
             iterations: params.iterations.clamp(1, 100),
             frame_start: params.frame_start,
@@ -1281,7 +1419,7 @@ impl Operator for Bake {
         };
         if !only.made_any(&summary) {
             return Err(OpError::Failed(
-                "nothing to bake: no active rigid body, robot, cloth, soft body, emitter or liquid domain"
+                "nothing to bake: no active rigid body, robot, cloth, soft body, emitter, liquid domain or hair with Dynamic on"
                     .into(),
             ));
         }

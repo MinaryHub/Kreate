@@ -72,7 +72,7 @@ pub fn check(doc: &Document, rig: ObjectId, degrees: f64) -> Result<Report, Stri
     }
     let ctx = EvalCtx::still();
     let shape = |d: &Document, id: ObjectId| -> Option<Vec<glam::DVec3>> {
-        let mesh = ModifierCache::new().evaluated(d, id, &ctx)?;
+        let mesh = ModifierCache::new().evaluated_base(d, id, &ctx)?;
         let world = d.world_transform(id);
         Some(
             mesh.positions()

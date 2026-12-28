@@ -19,9 +19,11 @@ use kreate_scene::armature::{Armature, Bone};
 use kreate_scene::document::{Material, MaterialId, Object, ObjectData};
 use kreate_scene::image::Image;
 use kreate_scene::shape::ShapeKey;
+use kreate_scene::skin::weight_layer;
 use kreate_scene::{DocMut, Document, MeshId, ObjectId};
 
 use super::arch::material;
+use super::hairstyle::{dye, grow_on_scalp, HAIR};
 use super::human_params::AddHumanParams;
 use crate::operator::{Context, OpError, OpResult, Operator};
 use crate::OpParams;
@@ -37,7 +39,8 @@ const ADD: &str = "object.add_human";
 const LASHES: usize = 5;
 
 impl AddHumanParams {
-    fn model(&self) -> Model {
+    /// Which of the two sets of points it is made of.
+    pub(super) fn of_model(&self) -> Model {
         match self.model {
             0 => Model::Drawn,
             _ => Model::Scanned,
@@ -46,7 +49,7 @@ impl AddHumanParams {
 
     fn body(&self) -> Body {
         Body {
-            model: self.model(),
+            model: self.of_model(),
             individual: self.individual,
             difference: self.difference,
             gender: self.gender,
@@ -63,7 +66,7 @@ impl AddHumanParams {
 
     fn look(&self) -> Look {
         Look {
-            model: self.model(),
+            model: self.of_model(),
             skin: self.skin_color,
             lips: self.lip_color,
             hair: self.hair_color,
@@ -148,14 +151,14 @@ pub fn untell_height(params: &mut PropertyMap, told: Option<f64>) {
 /// Whether a person's mesh still has the points it was made with: remeshed,
 /// decimated or cut, the numbers have nothing left to move.
 pub fn is_whole(mesh: &MeshData, person: &AddHumanParams) -> bool {
-    mesh.num_verts() as usize == kreate_human::point_count(person.model())
+    mesh.num_verts() as usize == kreate_human::point_count(person.of_model())
 }
 
 /// Whether a parameter does anything for such a person, or a panel is to leave
 /// it out: only a scanned one is somebody.
 pub fn answers(params: &PropertyMap, name: &str) -> bool {
     !matches!(name, "individual" | "difference")
-        || AddHumanParams::from_map(params).model() == Model::Scanned
+        || AddHumanParams::from_map(params).of_model() == Model::Scanned
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -343,7 +346,7 @@ impl Operator for AddHuman {
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
         let figure = params.figure();
-        let mesh = kreate_human::mesh(&figure, kreate_scene::skin::weight_layer);
+        let mesh = kreate_human::mesh(&figure, weight_layer);
         let d = doc.document_mut();
         let slots = materials(d, &params.look())?;
         let name = d.unique_object_name("Person");
@@ -456,8 +459,14 @@ fn change(
     let (before, after) = (old.figure(), new.figure());
     let other_model = before.model != after.model;
     if other_model {
+        let haired = d
+            .mesh(mesh_id)
+            .is_some_and(|m| m.attributes().contains(&weight_layer(HAIR)));
         if let Some(mesh) = d.mesh_mut(mesh_id) {
-            *mesh = kreate_human::mesh(&after, kreate_scene::skin::weight_layer);
+            *mesh = kreate_human::mesh(&after, weight_layer);
+        }
+        if haired {
+            grow_on_scalp(d, mesh_id, after.model);
         }
         // The shapes made by hand were of the points that are gone. The
         // expressions are given again below, and keep how far they are pulled.
@@ -496,6 +505,7 @@ fn change(
         _ => {}
     }
     repaint(d, mesh_id, &old.look(), &new.look())?;
+    dye(d, id, mesh_id, old.hair_color, new.hair_color);
     // Every object showing this mesh shows the new person.
     let line = new.line();
     let alike: Vec<ObjectId> = d
@@ -656,16 +666,16 @@ fn give_skeleton(d: &mut Document, id: ObjectId, mesh_id: MeshId, figure: &Figur
     // The weights, unless it has some: they may have been painted since.
     let missing = |m: &MeshData| {
         let has = |b: &kreate_human::Joint| {
-            let layer = kreate_scene::skin::weight_layer(b.name);
+            let layer = weight_layer(b.name);
             m.attributes().contains(&layer)
         };
         !figure.bones.iter().any(has)
     };
     if d.mesh(mesh_id).is_some_and(missing) {
-        let made = kreate_human::mesh(figure, kreate_scene::skin::weight_layer);
+        let made = kreate_human::mesh(figure, weight_layer);
         if let Some(mesh) = d.mesh_mut(mesh_id) {
             for bone in &figure.bones {
-                let layer = kreate_scene::skin::weight_layer(bone.name);
+                let layer = weight_layer(bone.name);
                 if let Some(l) = made.attributes().get(&layer) {
                     mesh.attributes_mut()
                         .insert(&layer, Domain::Point, l.data.clone());

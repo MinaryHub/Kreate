@@ -90,7 +90,60 @@ pub struct ParticleRecord {
     pub hair_segments: u32,
     pub hair_dynamic: bool,
     pub hair_stiffness: f64,
+    #[serde(default)]
+    pub hair: HairRecord,
     pub show_emitter: bool,
+}
+
+/// What hair has had since it was more than a length and a stiffness.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HairRecord {
+    pub hold: f64,
+    pub volume: f64,
+    pub friction: f64,
+    pub settle: u32,
+    pub comb: [f64; 3],
+    pub part: f64,
+    pub children: u32,
+    pub level: f64,
+    pub random: f64,
+    pub clump: f64,
+    pub curl: f64,
+    pub curls: f64,
+    pub frizz: f64,
+    pub slot: u32,
+}
+
+/// As a file from before has it: the hair of one begins as it grows.
+impl Default for HairRecord {
+    fn default() -> Self {
+        Self {
+            settle: 0,
+            ..Self::of(&ParticleSettings::new("", ParticleKind::Hair))
+        }
+    }
+}
+
+impl HairRecord {
+    fn of(s: &ParticleSettings) -> Self {
+        Self {
+            hold: s.hair_hold,
+            volume: s.hair_volume,
+            friction: s.hair_friction,
+            settle: s.hair_settle,
+            comb: s.hair_comb,
+            part: s.hair_part,
+            children: s.hair_children,
+            level: s.hair_level,
+            random: s.hair_random,
+            clump: s.hair_clump,
+            curl: s.hair_curl,
+            curls: s.hair_curls,
+            frizz: s.hair_frizz,
+            slot: s.hair_slot,
+        }
+    }
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -167,6 +220,10 @@ pub struct PhysicsRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldRecord {
     pub gravity: [f64; 3],
+    #[serde(default)]
+    pub wind: [f64; 3],
+    #[serde(default)]
+    pub gusts: f64,
     pub substeps: u32,
     pub iterations: u32,
     pub frame_start: i32,
@@ -253,6 +310,7 @@ pub fn write(p: &ObjectPhysics) -> Option<PhysicsRecord> {
                 hair_segments: s.hair_segments,
                 hair_dynamic: s.hair_dynamic,
                 hair_stiffness: s.hair_stiffness,
+                hair: HairRecord::of(s),
                 show_emitter: s.show_emitter,
             })
             .collect(),
@@ -401,6 +459,20 @@ pub fn read(r: &PhysicsRecord) -> ObjectPhysics {
                 hair_segments: p.hair_segments.clamp(1, 64),
                 hair_dynamic: p.hair_dynamic,
                 hair_stiffness: p.hair_stiffness.clamp(0.0, 1.0),
+                hair_hold: p.hair.hold.clamp(0.0, 1.0),
+                hair_volume: p.hair.volume.clamp(0.0, 1.0),
+                hair_friction: p.hair.friction.clamp(0.0, 1.0),
+                hair_settle: p.hair.settle.min(1000),
+                hair_comb: p.hair.comb,
+                hair_part: p.hair.part,
+                hair_children: p.hair.children.min(1000),
+                hair_level: p.hair.level.clamp(0.0, 1.0),
+                hair_random: p.hair.random.clamp(0.0, 1.0),
+                hair_clump: p.hair.clump.clamp(0.0, 1.0),
+                hair_curl: p.hair.curl.max(0.0),
+                hair_curls: p.hair.curls.max(0.0),
+                hair_frizz: p.hair.frizz.clamp(0.0, 1.0),
+                hair_slot: p.hair.slot,
                 show_emitter: p.show_emitter,
             })
             .collect(),
@@ -464,6 +536,8 @@ pub fn read(r: &PhysicsRecord) -> ObjectPhysics {
 pub fn write_world(w: &PhysicsWorld) -> Option<WorldRecord> {
     (*w != PhysicsWorld::default()).then(|| WorldRecord {
         gravity: w.gravity.to_array(),
+        wind: w.wind.to_array(),
+        gusts: w.gusts,
         substeps: w.substeps,
         iterations: w.iterations,
         frame_start: w.frame_start,
@@ -474,6 +548,10 @@ pub fn write_world(w: &PhysicsWorld) -> Option<WorldRecord> {
 pub fn read_world(r: &WorldRecord) -> PhysicsWorld {
     PhysicsWorld {
         gravity: kreate_math::DVec3::from_array(r.gravity),
+        wind: Some(kreate_math::DVec3::from_array(r.wind))
+            .filter(|w| w.is_finite())
+            .unwrap_or_default(),
+        gusts: r.gusts.clamp(0.0, 1.0),
         substeps: r.substeps.clamp(1, 100),
         iterations: r.iterations.clamp(1, 100),
         frame_start: r.frame_start,
@@ -520,6 +598,20 @@ mod tests {
                 count: 77,
                 seed: 9,
                 hair_dynamic: true,
+                hair_hold: 0.55,
+                hair_volume: 0.6,
+                hair_friction: 0.7,
+                hair_settle: 12,
+                hair_comb: [0.1, -0.2, 0.3],
+                hair_part: 0.4,
+                hair_children: 15,
+                hair_level: 0.75,
+                hair_random: 0.2,
+                hair_clump: 0.35,
+                hair_curl: 0.01,
+                hair_curls: 6.5,
+                hair_frizz: 0.45,
+                hair_slot: 2,
                 show_emitter: false,
                 ..ParticleSettings::new("Fur", ParticleKind::Hair)
             }],
@@ -558,9 +650,20 @@ mod tests {
         let back: PhysicsRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(read(&back), p);
         assert!(write(&ObjectPhysics::default()).is_none());
+        // A file from before hair had more to it still opens, and its hair
+        // begins as it grows.
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let system = old["particles"][0].as_object_mut().unwrap();
+        assert!(system.remove("hair").is_some());
+        let old: PhysicsRecord = serde_json::from_value(old).unwrap();
+        let hair = &read(&old).particles[0];
+        assert_eq!((hair.hair_children, hair.hair_settle), (0, 0));
+        assert_eq!(hair.hair_volume, 0.15);
 
         let w = PhysicsWorld {
             gravity: kreate_math::DVec3::new(0.0, 0.0, -1.62),
+            wind: kreate_math::DVec3::new(3.0, 0.5, 0.0),
+            gusts: 0.8,
             substeps: 20,
             iterations: 7,
             frame_start: 10,

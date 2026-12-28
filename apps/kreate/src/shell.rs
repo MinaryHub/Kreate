@@ -9144,6 +9144,7 @@ fn draw_person_panel(
             });
         }
     });
+    draw_hairstyles(ui, state, doc, body);
     if changed {
         human::untell_height(&mut params, told);
         let mut p = PropertyMap::new();
@@ -9154,6 +9155,40 @@ fn draw_person_panel(
         let dragging = ui.ctx().input(|i| i.pointer.any_down());
         send_edit(state, "object.human_set", p, dragging);
     }
+}
+
+/// The hair a person can be given, a button for each cut, and one to take it
+/// off again.
+fn draw_hairstyles(ui: &mut Ui, state: &mut ShellState, doc: &Document, body: ObjectId) {
+    use kreate_ops::ops::hairstyle;
+    let worn = doc.object(body).is_some_and(hairstyle::has_hair);
+    let title = state.catalog.get("human-hair");
+    kreate_ui::panel::section(ui, &title, true, |ui| {
+        let tip = state.catalog.get("op-object-add-hairstyle-desc");
+        ui.horizontal_wrapped(|ui| {
+            for (style, key) in [
+                "enum-style-short",
+                "enum-style-bob",
+                "enum-style-long",
+                "enum-style-curly",
+                "enum-style-none",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let button = egui::Button::new(state.catalog.get(key));
+                let there = key != "enum-style-none" || worn;
+                if ui.add_enabled(there, button).on_hover_text(&tip).clicked() {
+                    let mut p = PropertyMap::new();
+                    p.set("style", kreate_reflect::PropertyValue::Enum(style as u32));
+                    state.queue.run("object.add_hairstyle", p);
+                }
+            }
+        });
+        if worn {
+            ui.weak(state.catalog.get("human-hair-more"));
+        }
+    });
 }
 
 /// What a room or a wall comes to: the floor to cover, the walls to paint,
@@ -11174,6 +11209,40 @@ fn physics_fields(
     });
 }
 
+/// The settings of a particle system: hair's under a heading for how it
+/// looks and one for how it moves, there being many.
+fn particle_fields(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    registry: &OperatorRegistry,
+    params: &kreate_ops::ops::physics::ParticlesSetParams,
+) {
+    use kreate_ops::ops::physics as ph;
+    const SET: &str = "physics.particles_set";
+    let kind = params.kind;
+    let map = kreate_reflect::OpParams::to_map(params);
+    if kind == 0 {
+        physics_fields(ui, state, registry, SET, map, |n| {
+            n != "kind" && ph::particle_param_applies(kind, n)
+        });
+        return;
+    }
+    for (key, names) in ph::HAIR_GROUPS {
+        let title = (!key.is_empty()).then(|| state.catalog.get(key));
+        let mut fields = |ui: &mut Ui| {
+            physics_fields(ui, state, registry, SET, map.clone(), |n| {
+                names.contains(&n)
+            });
+        };
+        ui.push_id(key, |ui| match title {
+            Some(title) => {
+                kreate_ui::panel::section(ui, &title, true, fields);
+            }
+            None => fields(ui),
+        });
+    }
+}
+
 /// A simulation a mesh can be part of, as the Physics tab's buttons offer
 /// them — Blender's row of physics types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11541,36 +11610,14 @@ fn draw_physics_tab(
                                                 }
                                             });
                                             let params = ph::particle_params(doc, i as u32, s);
-                                            let kind = params.kind;
-                                            if let Some(info) = registry.get("physics.particles_set")
-                                            {
-                                                let mut map = params.to_map();
-                                                if kreate_ui::property_editor::property_editor_where(
-                                                    ui,
-                                                    &state.catalog,
-                                                    info.id,
-                                                    info.schema,
-                                                    &mut map,
-                                                    |n| {
-                                                        n != "kind"
-                                                            && ph::particle_param_applies(kind, n)
-                                                    },
-                                                ) {
-                                                    let dragging =
-                                                        ui.ctx().input(|i| i.pointer.any_down());
-                                                    send_edit(
-                                                        state,
-                                                        "physics.particles_set",
-                                                        map,
-                                                        dragging,
-                                                    );
-                                                }
-                                            }
+                                            particle_fields(ui, state, registry, &params);
                                             ui.separator();
                                         });
                                     }
                                     // Another system of the same kind.
-                                    if ui.button(state.catalog.get("physics-add-another")).clicked()
+                                    if ui
+                                        .button(state.catalog.get("physics-add-another"))
+                                        .clicked()
                                     {
                                         let mut m = PropertyMap::new();
                                         m.set("kind", V::Enum(u32::from(sim == Sim::Hair)));
@@ -11587,6 +11634,9 @@ fn draw_physics_tab(
                                     _ => 4,
                                 };
                                 bake_row(ui, state, doc, only, sim == Sim::RigidBody);
+                                if sim == Sim::Hair && doc.physics_cache.is_empty() {
+                                    ui.weak(state.catalog.get("physics-hair-hangs"));
+                                }
                             }
                         })
                     })
@@ -11915,6 +11965,7 @@ fn draw_assets(ui: &mut Ui, state: &mut ShellState) {
             t("asset-source-local"),
             t("asset-source-polyhaven"),
             t("asset-source-ambientcg"),
+            t("asset-source-nvidia"),
             t("asset-source-objaverse"),
             t("asset-source-polypizza"),
             t("asset-source-generated"),
@@ -11959,6 +12010,9 @@ fn draw_assets(ui: &mut Ui, state: &mut ShellState) {
                 t("asset-credit-polypizza"),
                 "https://poly.pizza".to_string(),
             )),
+            crate::assets::Source::Nvidia => {
+                Some((t("asset-credit-nvidia"), crate::nvidia::PAGE.to_string()))
+            }
             crate::assets::Source::Objaverse => Some((
                 t("asset-credit-objaverse"),
                 "https://huggingface.co/datasets/allenai/objaverse".to_string(),

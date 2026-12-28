@@ -16,7 +16,7 @@ work on the document it has open; every change is a step the user sees and can u
 In few calls:
 1. get_scene: what is there. get_context: what the user means by \"this\" or \"here\".
 2. guide(topic) before the first script of a kind: script, modelling, cad, architecture, \
-materials, lighting, sculpting, rigging, animation, motion, robots, assets. \
+materials, lighting, sculpting, rigging, animation, motion, hair, robots, assets. \
 list_operators(search=\"round edges\") before an operator not used yet: ask, do not guess.
 3. run_script for a whole step of the work at once: names, loops, functions, units (20mm, \
 45deg), questions such as bbox(\"Table\").max.z. With look=[\"user\"], \
@@ -50,7 +50,7 @@ macro_rules! topic {
     };
 }
 
-pub const TOPICS: [Topic; 12] = [
+pub const TOPICS: [Topic; 13] = [
     topic!(
         "script",
         "the language of run_script: values, units, what a line acts on, questions about the \
@@ -95,6 +95,10 @@ pub const TOPICS: [Topic; 12] = [
     topic!(
         "motion",
         "people who walk, act and speak: movements out of words, motion capture and voices"
+    ),
+    topic!(
+        "hair",
+        "hair for a person, fur, grass: combed, cut, curled, hanging, blown by the wind"
     ),
     topic!(
         "robots",

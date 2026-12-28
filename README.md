@@ -29,7 +29,7 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
   HDRI reflections, and a GPU compute path tracer with denoising that runs the
   exact same node graphs as the viewport.
 - **Rig & Animate** — armatures, IK, bone constraints, Dope Sheet, timeline
-  with custom FPS, and physics for rigid bodies, cloth and fluids. Robots from
+  with custom FPS, and physics for rigid bodies, cloth, hair and fluids. Robots from
   URDF, and assemblies with joints, are posed with an armature, simulated with
   their motors, and written to URDF for robot simulators.
 - **Built-in AI Assistant & MCP** — chat directly inside Kreate with **Claude**,
@@ -41,7 +41,7 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
   STL, 3MF, PLY, OFF, STEP, URDF and DXF in; glTF, FBX, USD, USDZ, OBJ, STL,
   3MF, STEP, URDF, PDF and DXF out; a STEP part keeps its exact surfaces from
   the one CAD program to the next; versioned `.kreate` project files; local
-  folders and Poly Haven assets.
+  folders, and free assets from Poly Haven, ambientCG, NVIDIA and Objaverse.
 - **Shared Editing** — real-time collaborative scene editing through a built-in
   relay or standalone `kreate-relay`.
 
