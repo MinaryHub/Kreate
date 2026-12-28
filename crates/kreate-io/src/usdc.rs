@@ -26,6 +26,7 @@
 //! it is followed: a crate file is a tree of offsets, and a wrong one must
 //! be an error, not a read past the end.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use crate::usd_read::{Arc, Layer, Prim, Property, Specifier, Val};
@@ -48,8 +49,15 @@ fn bad<T>(what: &str) -> R<T> {
     Err(UsdcError(what.to_string()))
 }
 
+/// What is said of a file that a few bytes make endlessly large.
+const TOO_MUCH: &str = "it unpacks to far more than its size";
+
 /// The most anything may unpack to: a layer is not larger than this.
 const MAX_UNPACKED: usize = 1 << 31;
+
+/// How many of a thing a file may have that is smaller than this. Packed, a
+/// few bytes can say any number; a real file of a few has no millions.
+const MANY: usize = 1 << 22;
 
 // --- decompression ---------------------------------------------------------------
 
@@ -197,6 +205,9 @@ struct Crate<'a> {
     tokens: Vec<String>,
     strings: Vec<u32>,
     paths: Vec<String>,
+    /// How many bytes more may be made of it. One thing in a file can be
+    /// named any number of times, and is made anew each time.
+    left: Cell<usize>,
 }
 
 /// A position in the file, read forward.
@@ -250,7 +261,8 @@ impl<'a> Cursor<'a> {
     /// after they are read, which is when there are as many as it said.
     fn packed(&mut self) -> R<usize> {
         let n = self.u64()? as usize;
-        if n / (4 * 256) > self.b.len().saturating_sub(self.at) {
+        let left = self.b.len().saturating_sub(self.at);
+        if n / (4 * 256) > left || n > self.b.len().max(MANY) {
             return bad("a count larger than the file");
         }
         Ok(n)
@@ -403,11 +415,28 @@ impl<'a> Crate<'a> {
         Ok(Cursor { b: self.b, at })
     }
 
+    /// Takes `bytes` from what may be made of the file. Once it is used up,
+    /// nothing more is.
+    fn spend(&self, bytes: usize) -> R<()> {
+        let left = self.left.get().checked_sub(bytes);
+        self.left.set(left.unwrap_or(0));
+        match left {
+            Some(_) => Ok(()),
+            None => bad(TOO_MUCH),
+        }
+    }
+
+    /// Another of `texts`, one of the file's.
+    fn text(&self, texts: &[String], i: u64, what: &str) -> R<String> {
+        let Some(text) = texts.get(i as usize) else {
+            return Err(UsdcError(format!("a {what} out of range")));
+        };
+        self.spend(text.len() + size_of::<String>())?;
+        Ok(text.clone())
+    }
+
     fn token(&self, i: u64) -> R<String> {
-        self.tokens
-            .get(i as usize)
-            .cloned()
-            .ok_or_else(|| UsdcError("a token out of range".into()))
+        self.text(&self.tokens, i, "token")
     }
 
     fn string(&self, i: u64) -> R<String> {
@@ -419,16 +448,14 @@ impl<'a> Crate<'a> {
     }
 
     fn path(&self, i: u64) -> R<String> {
-        self.paths
-            .get(i as usize)
-            .cloned()
-            .ok_or_else(|| UsdcError("a path out of range".into()))
+        self.text(&self.paths, i, "path")
     }
 
     fn value(&self, rep: Rep, depth: usize) -> R<V> {
         if depth > 8 {
             return bad("values nested too deep");
         }
+        self.spend(size_of::<V>())?;
         let kind = rep.kind();
         let p = rep.payload();
         if kind == VALUE_BLOCK {
@@ -610,12 +637,11 @@ impl<'a> Crate<'a> {
         } else {
             c.u64()? as usize
         };
-        let packed = rep.compressed();
-        let most = self
-            .b
-            .len()
-            .saturating_mul(if packed { 4 * 256 } else { 1 });
-        if count > most {
+        let most = match rep.compressed() {
+            true => self.b.len().saturating_mul(4 * 256).min(4 * MANY),
+            false => 0,
+        };
+        if count > most.max(self.b.len()) {
             return bad("an array larger than the file");
         }
         match kind {
@@ -639,6 +665,7 @@ impl<'a> Crate<'a> {
         let Some((n, width, integer)) = shape(kind) else {
             return Ok(V::None);
         };
+        self.spend(count.saturating_mul(n * size_of::<f64>()))?;
         if rep.compressed() && n == 1 {
             if integer {
                 let wide = width == 8;
@@ -807,6 +834,7 @@ pub fn parse_usdc(b: &[u8]) -> Result<Layer, UsdcError> {
         tokens: Vec::new(),
         strings: Vec::new(),
         paths: Vec::new(),
+        left: Cell::new(b.len().saturating_mul(64).max(MAX_UNPACKED)),
     };
 
     // Tokens: compressed, nul-separated.
@@ -864,8 +892,9 @@ pub fn parse_usdc(b: &[u8]) -> Result<Layer, UsdcError> {
         if total > encoded.saturating_mul(4).max(b.len()) {
             return bad("more paths than the file has");
         }
-        file.paths = vec![String::new(); total];
         tree = vec![(None, String::new(), false); total];
+        file.paths = vec![String::new(); total];
+        file.spend(size_of_val(&*tree) + size_of_val(&*file.paths))?;
         // Iterative form of USD's recursion: (index to read, parent path index).
         let mut stack: Vec<(usize, Option<usize>)> = vec![(0, None)];
         let mut guard = 0;
@@ -894,7 +923,7 @@ pub fn parse_usdc(b: &[u8]) -> Result<Layer, UsdcError> {
                     Some(up) => {
                         let property = ti < 0;
                         let token = file.token(ti.unsigned_abs())?;
-                        let base = file.paths[up].clone();
+                        let base = file.path(up as u64)?;
                         file.paths[pi] = if property {
                             format!("{base}.{token}")
                         } else if base == "/" {
@@ -942,6 +971,9 @@ pub fn parse_usdc(b: &[u8]) -> Result<Layer, UsdcError> {
         let mut i = set;
         while let Some(&f) = fieldsets.get(i) {
             if f == u32::MAX {
+                break;
+            }
+            if file.spend(size_of::<Rep>()).is_err() {
                 break;
             }
             if let Some(field) = fields.get(f as usize) {
@@ -1092,6 +1124,8 @@ pub fn parse_usdc(b: &[u8]) -> Result<Layer, UsdcError> {
             _ => {}
         }
     }
+    // Not a part of it, as if that were all.
+    file.spend(1)?;
     for (owner, property) in properties {
         if let Some(p) = prims.get_mut(&owner) {
             p.properties.push(property);
@@ -1214,6 +1248,33 @@ mod tests {
         assert!(Cursor { b: &b, at: 0 }.count(1).is_err());
         b[..8].copy_from_slice(&1_000_000u64.to_le_bytes());
         assert!(Cursor { b: &b, at: 0 }.packed().is_err());
+    }
+
+    #[test]
+    fn a_small_file_does_not_say_it_holds_millions() {
+        let mut b = (MANY as u64).to_le_bytes().to_vec();
+        b.resize(8192, 0);
+        assert_eq!(Cursor { b: &b, at: 0 }.packed().unwrap(), MANY);
+        b[..8].copy_from_slice(&(MANY as u64 + 1).to_le_bytes());
+        assert!(Cursor { b: &b, at: 0 }.packed().is_err());
+    }
+
+    #[test]
+    fn what_is_made_of_a_file_has_an_end() {
+        let file = Crate {
+            b: &[],
+            version: (0, 8, 0),
+            tokens: vec!["a".repeat(100)],
+            strings: vec![0],
+            paths: vec!["/A".into()],
+            left: Cell::new(300),
+        };
+        assert!(file.token(1).is_err(), "there is none");
+        assert_eq!(file.token(0).unwrap().len(), 100);
+        assert_eq!(file.string(0).unwrap().len(), 100);
+        assert_eq!(file.string(0).unwrap_err().0, TOO_MUCH);
+        // And then nothing small is made of it either.
+        assert_eq!(file.path(0).unwrap_err().0, TOO_MUCH);
     }
 
     #[test]

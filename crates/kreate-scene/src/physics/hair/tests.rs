@@ -354,6 +354,26 @@ fn what_is_filled_in_goes_as_the_strands_round_it_go() {
 }
 
 #[test]
+fn hair_beyond_all_measure_is_drawn_as_far_as_there_is_room() {
+    let mesh = uv_sphere(0.1, 16, 12);
+    let hang = Hang::new(DAffine3::IDENTITY, &PhysicsWorld::default(), 24.0);
+    // So many curls take some hundred pieces a strand.
+    for hair_children in [0, 1000] {
+        let settings = ParticleSettings {
+            hair_children,
+            hair_dynamic: false,
+            hair_curl: 0.01,
+            hair_curls: 16.0,
+            ..fur(20_000, 0.1)
+        };
+        let coat = Coat::new(&mesh, &settings, None, &hang, None);
+        assert!((2000..4000).contains(&coat.strands()), "{}", coat.strands());
+        let points = coat.points(mesh.positions(), None);
+        assert!(points.len() <= 1_000_000 && points.iter().all(|p| p.is_finite()));
+    }
+}
+
+#[test]
 fn hair_that_is_not_baked_hangs_and_goes_along_with_its_skin() {
     let mesh = painted(uv_sphere(0.1, 24, 16), |p| f32::from(p.z > 0.0));
     let settings = fur(80, 0.15);

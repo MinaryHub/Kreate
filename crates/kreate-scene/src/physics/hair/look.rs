@@ -27,7 +27,7 @@ const GUIDES: usize = 3;
 
 /// The most hair that is drawn, in points: what a bad number asks for must
 /// not fill the memory.
-const MOST_POINTS: usize = 40_000_000;
+const MOST_POINTS: usize = if cfg!(test) { 1_000_000 } else { 40_000_000 };
 
 /// One strand as it is drawn.
 #[derive(Clone, Copy, Debug)]
@@ -117,7 +117,13 @@ impl Coat {
                 roots = vec![Root::default(); strands];
             }
         }
-        let mut hairs: Vec<Hair> = (0..roots.len() as u32)
+        let bent = baked.is_some()
+            || hangs.is_some()
+            || settings.hair_comb != [0.0; 3]
+            || settings.hair_part != 0.0;
+        let steps = steps(settings, pieces, bent);
+        let room = MOST_POINTS / ((steps + 1) * SIDES);
+        let mut hairs: Vec<Hair> = (0..roots.len().min(room) as u32)
             .map(|i| Hair {
                 root: roots[i as usize],
                 by: [(i, 1.0), (i, 0.0), (i, 0.0)],
@@ -126,15 +132,9 @@ impl Coat {
                 id: i,
             })
             .collect();
-        let bent = baked.is_some()
-            || hangs.is_some()
-            || settings.hair_comb != [0.0; 3]
-            || settings.hair_part != 0.0;
-        let steps = steps(settings, pieces, bent);
         if known && settings.hair_children > 0 && !roots.is_empty() {
-            let room = MOST_POINTS / ((steps + 1) * SIDES);
             let many = roots.len().saturating_mul(settings.hair_children as usize);
-            let many = many.min(room.saturating_sub(roots.len()));
+            let many = many.min(room - hairs.len());
             let more = ground.roots(many as u32, seed ^ 0x5EED_C0A7, true);
             hairs.extend(filled_in(&ground, &roots, &more, settings));
         }

@@ -87,7 +87,11 @@ fn write_strands(out: &mut Vec<u8>, frame: &[Particle], points: usize) {
 }
 
 fn read_strands(r: &mut Reader<'_>, points: usize) -> Option<Vec<Particle>> {
-    let strands = r.count(points.checked_sub(1)?.checked_mul(6)?.checked_add(12)?)?;
+    // A strand of one point goes nowhere, and is not written.
+    if points < 2 {
+        return None;
+    }
+    let strands = r.count((points - 1).checked_mul(6)?.checked_add(12)?)?;
     let step = r.f32()?;
     let mut out: Vec<Particle> = Vec::with_capacity(strands * points);
     for id in 0..strands as u32 {
@@ -598,6 +602,22 @@ mod tests {
             wild[at] ^= 0xFF;
             let _ = read(&wild);
         }
+    }
+
+    #[test]
+    fn strands_of_no_length_are_no_bake() {
+        // One strand, a step, and where it begins.
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend([0u8; 16 + 6]);
+        let of = |points| {
+            let mut r = Reader {
+                bytes: &bytes,
+                at: 0,
+                unpack_left: MAX_UNPACKED,
+            };
+            read_strands(&mut r, points).map(|s| s.len())
+        };
+        assert_eq!([0, 1, 2, 3].map(of), [None, None, Some(2), None]);
     }
 
     #[test]
