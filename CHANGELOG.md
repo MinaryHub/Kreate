@@ -28,7 +28,7 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ### Changed
 
-- **Cloth is worked out anew.** It keeps its size where it used to stretch, badly so when it hung from its corners; it comes to rest, where it used to tremble for ever; it is carried along by what moves under it; and with Self Collision on, its folds lie on one another and hardly ever go through. How stiff it is hardly depends on how fine its mesh is any more. A cloth baked before looks as it did until it is baked again, and then hangs a little differently.
+- **Cloth is worked out anew.** It keeps its size where it used to stretch, badly so when it hung from its corners; it comes to rest, where it used to tremble for ever; it is carried along by what moves under it; and with Self Collision on, its folds lie on one another, though a few spots of a crumpled cloth can still go through. How stiff it is hardly depends on how fine its mesh is any more. A cloth baked before looks as it did until it is baked again, and then hangs a little differently.
 - **A large cloth is baked on the graphics card**, whoever made it, and a small one on all cores of the processor. A cloth of 40,000 points is done in a third of the time, and with Self Collision in less than a tenth. Where the card cannot, the processor does it.
 - **Cloth and soft bodies touch a body as it is posed**, walking or changing its shape, and a cloth that has moved. They used to touch it as it was at rest. A pinned edge follows the pose as well.
 - **Rigid bodies are baked about twice as fast** when there are many of them: 1,000 falling boxes in 8 seconds, where it took 15.
