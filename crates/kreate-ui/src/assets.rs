@@ -585,7 +585,7 @@ fn generator_controls(
                 .id_salt("asset-hf-token")
                 .show(ui, |ui| {
                     if generator.token_held {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(&text.gen_token_saved);
                             if ui.small_button(&text.gen_token_forget).clicked() {
                                 queue.push(Command::AssetHfToken {

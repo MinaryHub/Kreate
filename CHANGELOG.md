@@ -10,6 +10,10 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Changed
+
+- **Made by AI says where your Hugging Face token goes**: it is kept on your computer, and sent along to the Space that makes the model or the height map. The window used to say only the first.
+
 ## [0.33.0] - 2026-12-28
 
 ### Added
