@@ -244,6 +244,17 @@ impl<'a> Cursor<'a> {
         }
         Ok(n)
     }
+    /// A count of numbers that are coded and compressed: many more, it may
+    /// be, than the bytes they are in — two bits for one that is as the last
+    /// was, and those packed at most 255 to one. What is made of them is made
+    /// after they are read, which is when there are as many as it said.
+    fn packed(&mut self) -> R<usize> {
+        let n = self.u64()? as usize;
+        if n / (4 * 256) > self.b.len().saturating_sub(self.at) {
+            return bad("a count larger than the file");
+        }
+        Ok(n)
+    }
     /// Integers, coded and compressed, `count` of them.
     fn ints(&mut self, count: usize, wide: bool) -> R<Vec<i64>> {
         if count == 0 {
@@ -599,11 +610,19 @@ impl<'a> Crate<'a> {
         } else {
             c.u64()? as usize
         };
-        if count > self.b.len() * 8 {
+        let packed = rep.compressed();
+        let most = self
+            .b
+            .len()
+            .saturating_mul(if packed { 4 * 256 } else { 1 });
+        if count > most {
             return bad("an array larger than the file");
         }
         match kind {
             STRING | TOKEN | ASSET => {
+                if count > self.b.len() / 4 {
+                    return bad("an array larger than the file");
+                }
                 let mut out = Vec::with_capacity(count);
                 for _ in 0..count {
                     let i = c.u32()? as u64;
@@ -703,6 +722,7 @@ fn arc(asset: String, prim: String) -> Arc {
     Arc {
         asset,
         prim_path: (!prim.is_empty() && prim != "/").then_some(prim),
+        ..Arc::default()
     }
 }
 
@@ -811,7 +831,7 @@ pub fn parse_usdc(b: &[u8]) -> Result<Layer, UsdcError> {
     // Fields: a name and a value's encoding each.
     let fields: Vec<(String, Rep)> = {
         let mut c = section("FIELDS")?;
-        let n = c.count(1)?;
+        let n = c.packed()?;
         let names = c.ints(n, false)?;
         let size = c.u64()? as usize;
         let packed = c.take(size)?;
@@ -827,7 +847,7 @@ pub fn parse_usdc(b: &[u8]) -> Result<Layer, UsdcError> {
     };
     let fieldsets: Vec<u32> = {
         let mut c = section("FIELDSETS")?;
-        let n = c.count(1)?;
+        let n = c.packed()?;
         c.ints(n, false)?.into_iter().map(|i| i as u32).collect()
     };
     // Paths: a tree, as each entry's token and how far to its sibling.
@@ -835,11 +855,15 @@ pub fn parse_usdc(b: &[u8]) -> Result<Layer, UsdcError> {
     let mut tree: Vec<(Option<usize>, String, bool)>;
     {
         let mut c = section("PATHS")?;
-        let total = c.count(1)?;
-        let encoded = c.count(1)?;
+        let total = c.packed()?;
+        let encoded = c.packed()?;
         let indexes = c.ints(encoded, false)?;
         let elements = c.ints(encoded, false)?;
         let jumps = c.ints(encoded, false)?;
+        // Some have no place in the tree; not most of them.
+        if total > encoded.saturating_mul(4).max(b.len()) {
+            return bad("more paths than the file has");
+        }
         file.paths = vec![String::new(); total];
         tree = vec![(None, String::new(), false); total];
         // Iterative form of USD's recursion: (index to read, parent path index).
@@ -901,7 +925,7 @@ pub fn parse_usdc(b: &[u8]) -> Result<Layer, UsdcError> {
     // Specs: what is at each path.
     let specs: Vec<(usize, usize, u32)> = {
         let mut c = section("SPECS")?;
-        let n = c.count(1)?;
+        let n = c.packed()?;
         let paths = c.ints(n, false)?;
         let sets = c.ints(n, false)?;
         let kinds = c.ints(n, false)?;
@@ -1179,6 +1203,17 @@ mod tests {
             vec![1, 6, -294, 99_706]
         );
         assert!(decode_ints(&data[..6], 4, false).is_err());
+    }
+
+    #[test]
+    fn packed_numbers_may_be_more_than_their_bytes() {
+        // Ten thousand alike are a few dozen bytes, a thousand thousand not.
+        let mut b = 10_000u64.to_le_bytes().to_vec();
+        b.resize(48, 0);
+        assert_eq!(Cursor { b: &b, at: 0 }.packed().unwrap(), 10_000);
+        assert!(Cursor { b: &b, at: 0 }.count(1).is_err());
+        b[..8].copy_from_slice(&1_000_000u64.to_le_bytes());
+        assert!(Cursor { b: &b, at: 0 }.packed().is_err());
     }
 
     #[test]

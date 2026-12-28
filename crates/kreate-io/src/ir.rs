@@ -109,7 +109,7 @@ impl SourceMetadata {
 /// Deliberately a "standard surface" and nothing more. glTF metal-rough and
 /// `UsdPreviewSurface` were designed to match each other, so this maps near-1:1
 /// to both. Arbitrary shader graphs are never imported.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ImportMaterial {
     pub name: String,
     pub base_color: [f32; 4],
@@ -1478,6 +1478,78 @@ impl ImportScene {
         self
     }
 
+    /// The hierarchy without what only holds things together: an empty with
+    /// nothing under it that is seen is left out, and one that holds a single
+    /// thing gives it its name and its place. A cup a file keeps five deep,
+    /// in drawers of its own, comes in as a cup.
+    ///
+    /// Not for a scene that moves: there an empty is what is moved.
+    pub fn without_empties(&mut self) {
+        let moves = !self.animations.is_empty() || !self.morph_channels.is_empty();
+        let bent = !self.skins.is_empty() || !self.node_weights.is_empty();
+        if moves || bent || self.nodes.iter().any(|n| n.robot.is_some()) {
+            return;
+        }
+        let holds = |n: &ImportNode| matches!(n.data, ImportNodeData::Empty);
+        let mut kept = vec![false; self.nodes.len()];
+        for i in 0..self.nodes.len() {
+            let mut at = (!holds(&self.nodes[i])).then_some(i);
+            while let Some(k) = at.filter(|k| !kept[*k]) {
+                kept[k] = true;
+                at = self.nodes[k].parent;
+            }
+        }
+        for i in 0..self.nodes.len() {
+            if !kept[i] || !holds(&self.nodes[i]) {
+                continue;
+            }
+            let mut under = (0..self.nodes.len())
+                .filter(|&c| kept[c] && c != i && self.nodes[c].parent == Some(i));
+            let (Some(only), None) = (under.next(), under.next()) else {
+                continue;
+            };
+            let (outer, inner) = (&self.nodes[i], &self.nodes[only]);
+            let (o, n) = (outer.transform, inner.transform);
+            let even = o.scale.min_element() > 0.0
+                && o.scale.max_element() - o.scale.min_element() <= 1e-6 * o.scale.max_element();
+            // Stretched one way and then turned leans, which a place, a turn
+            // and a size do not say.
+            if outer.exactly.is_some()
+                || inner.exactly.is_some()
+                || !(even || n.rotation.angle_between(Quat::IDENTITY) < 1e-6)
+            {
+                continue;
+            }
+            let (name, parent) = (outer.name.clone(), outer.parent);
+            let hidden = outer.hidden;
+            let inner = &mut self.nodes[only];
+            inner.name = name;
+            inner.parent = parent;
+            inner.hidden |= hidden;
+            inner.transform = ImportTransform {
+                translation: o.translation + o.rotation * (o.scale * n.translation),
+                rotation: (o.rotation * n.rotation).normalize(),
+                scale: o.scale * n.scale,
+            };
+            kept[i] = false;
+        }
+        let mut next = 0;
+        let place: Vec<Option<usize>> = kept
+            .iter()
+            .map(|k| {
+                k.then(|| {
+                    next += 1;
+                    next - 1
+                })
+            })
+            .collect();
+        let mut stays = kept.iter();
+        self.nodes.retain(|_| *stays.next().unwrap_or(&true));
+        for n in &mut self.nodes {
+            n.parent = n.parent.and_then(|p| place.get(p).copied().flatten());
+        }
+    }
+
     /// `part` put inside this scene, under `parent` — its materials, pictures
     /// and meshes added to this one's lists and every index into them moved
     /// along. Both are taken to be in the same axes and units already (see
@@ -2091,6 +2163,51 @@ mod tests {
             faces: vec![vec![0, 1, 2, 3]],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn what_only_holds_things_together_is_left_out() {
+        let mut scene = ImportScene::new(SourceMetadata::new("test"));
+        scene.meshes.push(quad_mesh());
+        let mut add = |name: &str, parent, data, transform| {
+            scene.nodes.push(ImportNode {
+                parent,
+                data,
+                transform,
+                ..ImportNode::new(name)
+            });
+        };
+        let lifted = ImportTransform {
+            translation: Vec3::Z,
+            rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            scale: Vec3::splat(2.0),
+        };
+        let along = ImportTransform {
+            translation: Vec3::X,
+            ..Default::default()
+        };
+        let empty = || ImportNodeData::Empty;
+        let mesh = || ImportNodeData::Mesh(0);
+        add("Cup", None, empty(), lifted);
+        add("Geometry", Some(0), empty(), along);
+        add("mesh_01", Some(1), mesh(), along);
+        add("Joints", Some(0), empty(), along);
+        add("Drawer", None, empty(), along);
+        add("Left", Some(4), mesh(), along);
+        add("Right", Some(4), mesh(), along);
+        let places = |s: &ImportScene, name: &str| {
+            let at = s.nodes.iter().position(|n| n.name == name).unwrap();
+            let world = s.world_transform(at).unwrap();
+            world.transform_point3(kreate_math::DVec3::X)
+        };
+        let before = (places(&scene, "mesh_01"), places(&scene, "Right"));
+        scene.without_empties();
+        let names: Vec<&str> = scene.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["Cup", "Drawer", "Left", "Right"]);
+        assert_eq!(scene.nodes[3].parent, Some(1));
+        let after = (places(&scene, "Cup"), places(&scene, "Right"));
+        assert!((before.0 - after.0).length() < 1e-5, "{before:?} {after:?}");
+        assert_eq!(before.1, after.1);
     }
 
     #[test]

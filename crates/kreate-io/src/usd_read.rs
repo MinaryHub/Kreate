@@ -40,6 +40,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 
 use glam::Affine2;
 use kreate_math::{AxisConvention, Quat, Vec2, Vec3};
@@ -53,6 +54,9 @@ use crate::ir::{
 /// How many layers deep references may go: a loop of references is a
 /// file's mistake, and must not be Kreate's hang.
 const MAX_ARCS: usize = 32;
+
+/// What stands in a picture's name where each of its tiles has its number.
+const TILE: &str = "<UDIM>";
 
 /// `def`, `over` or `class`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,6 +73,8 @@ pub struct Arc {
     /// Empty for a reference into the same layer.
     pub asset: String,
     pub prim_path: Option<String>,
+    /// Where the layer that says so is, which is where `asset` is found from.
+    pub base: String,
 }
 
 /// A value: numbers, flattened (a `point3f[]` is three a point), or text.
@@ -309,6 +315,11 @@ fn set_base(prim: &mut Prim, base: &str) {
     if prim.base.is_empty() {
         prim.base = base.to_string();
     }
+    for arc in prim.references.iter_mut().chain(&mut prim.payloads) {
+        if arc.base.is_empty() {
+            arc.base = base.to_string();
+        }
+    }
     for c in &mut prim.children {
         set_base(c, base);
     }
@@ -335,6 +346,13 @@ fn merge(strong: &mut Prim, weak: Prim) {
         strong.kind = weak.kind;
     }
     strong.api_schemas.extend(weak.api_schemas);
+    // What is still to be brought in, where it is two sub-layers that are
+    // put together: after what the stronger brings.
+    strong.references.extend(weak.references);
+    strong.payloads.extend(weak.payloads);
+    strong.inherits.extend(weak.inherits);
+    strong.variant_selection.extend(weak.variant_selection);
+    strong.variant_sets.extend(weak.variant_sets);
     for w in weak.properties {
         match strong.properties.iter_mut().find(|p| p.name == w.name) {
             Some(s) => {
@@ -365,6 +383,26 @@ fn merge(strong: &mut Prim, weak: Prim) {
     }
 }
 
+/// What `prim` and all under it point at, as it is from where they are put:
+/// `to`, for what was at `from` in the file they were brought from. What is
+/// outside of `from` was not brought, and stays as it is written.
+fn rehome(prim: &mut Prim, from: &str, to: &str) {
+    if from == to {
+        return;
+    }
+    for target in prim.properties.iter_mut().flat_map(|p| &mut p.targets) {
+        let rest = target
+            .strip_prefix(from)
+            .filter(|rest| rest.is_empty() || rest.starts_with(['/', '.']));
+        if let Some(rest) = rest {
+            *target = format!("{to}{rest}");
+        }
+    }
+    for c in &mut prim.children {
+        rehome(c, from, to);
+    }
+}
+
 /// The prim at `path` among a layer's prims.
 fn find<'a>(prims: &'a [Prim], path: &str) -> Option<&'a Prim> {
     let mut parts = path
@@ -385,13 +423,13 @@ struct Composer<'a> {
     depth: usize,
     /// Layers read, by where they are: a part referenced fifty times is read
     /// once.
-    layers: HashMap<String, Option<Layer>>,
+    layers: HashMap<String, Option<Rc<Layer>>>,
 }
 
 impl Composer<'_> {
     /// A layer, read and with its sub-layers merged in, its prims knowing
     /// where they came from.
-    fn layer(&mut self, base: &str, name: &str) -> Option<Layer> {
+    fn layer(&mut self, base: &str, name: &str) -> Option<Rc<Layer>> {
         let key = Assets::join(base, name);
         if let Some(known) = self.layers.get(&key) {
             return known.clone();
@@ -412,13 +450,13 @@ impl Composer<'_> {
                         self.depth -= 1;
                         match weak {
                             Some(weak) => {
-                                for p in weak.prims {
+                                for p in weak.prims.iter().cloned() {
                                     match layer.prims.iter_mut().find(|s| s.name == p.name) {
                                         Some(s) => merge(s, p),
                                         None => layer.prims.push(p),
                                     }
                                 }
-                                layer.up_axis = layer.up_axis.or(weak.up_axis);
+                                layer.up_axis = layer.up_axis.or(weak.up_axis.clone());
                                 layer.meters_per_unit =
                                     layer.meters_per_unit.or(weak.meters_per_unit);
                             }
@@ -427,7 +465,7 @@ impl Composer<'_> {
                             }),
                         }
                     }
-                    Some(layer)
+                    Some(Rc::new(layer))
                 }
                 Err(e) => {
                     self.notes.push(LossyNote::Unsupported {
@@ -443,10 +481,15 @@ impl Composer<'_> {
 
     /// `prim` with its variants, references and payloads composed in, and
     /// its children's. `roots` is its own layer's prims, for references
-    /// inside that layer.
-    fn compose(&mut self, mut prim: Prim, roots: &[Prim]) -> Prim {
+    /// inside that layer, and `path` where in that layer it is.
+    fn compose(&mut self, mut prim: Prim, roots: &[Prim], path: &str) -> Prim {
         // Variants: the one selected, or else the first.
         for (set, variants) in std::mem::take(&mut prim.variant_sets) {
+            // The settings of one simulator or another, which add nothing
+            // that is seen: NVIDIA's SimReady models have a set for each.
+            if ["MuJoCo", "Newton", "PhysX"].contains(&set.as_str()) {
+                continue;
+            }
             let chosen = prim
                 .variant_selection
                 .iter()
@@ -460,7 +503,7 @@ impl Composer<'_> {
                 None => variants.into_iter().next().map(|(_, b)| b),
             };
             if let Some(body) = body {
-                let body = self.compose(body, roots);
+                let body = self.compose(body, roots, path);
                 merge(&mut prim, body);
             }
         }
@@ -476,29 +519,34 @@ impl Composer<'_> {
                 break;
             }
             self.depth += 1;
-            let target = if arc.asset.is_empty() {
-                arc.prim_path
-                    .as_deref()
-                    .and_then(|p| find(roots, p))
-                    .cloned()
-                    .map(|t| self.compose(t, roots))
-            } else {
-                self.layer(&prim.base.clone(), &arc.asset)
-                    .and_then(|layer| {
-                        let target = match &arc.prim_path {
-                            Some(p) => find(&layer.prims, p),
-                            None => layer
-                                .default_prim
-                                .as_deref()
-                                .and_then(|d| find(&layer.prims, d))
-                                .or_else(|| {
-                                    layer.prims.iter().find(|p| p.specifier == Specifier::Def)
-                                }),
-                        }
-                        .cloned();
-                        target.map(|t| self.compose(t, &layer.prims))
-                    })
+            let layer = match arc.asset.is_empty() {
+                true => None,
+                false => self.layer(&arc.base, &arc.asset),
             };
+            let there: &[Prim] = match &layer {
+                Some(layer) => &layer.prims,
+                None if arc.asset.is_empty() => roots,
+                None => &[],
+            };
+            // The prim it names, or else the layer's default, or its first.
+            let from = arc.prim_path.clone().or_else(|| {
+                let default = layer.as_ref()?.default_prim.as_deref();
+                let default = default.filter(|d| find(there, d).is_some());
+                let first = || there.iter().find(|p| p.specifier == Specifier::Def);
+                default
+                    .or_else(|| first().map(|p| p.name.as_str()))
+                    .map(|name| format!("/{}", name.trim_start_matches('/')))
+            });
+            let target = from.and_then(|from| {
+                let mut target = find(there, &from)?.clone();
+                // Which of its variants, said from here, is stronger than
+                // what it says itself.
+                let chosen = prim.variant_selection.iter().cloned();
+                target.variant_selection.splice(0..0, chosen);
+                let mut target = self.compose(target, there, &from);
+                rehome(&mut target, &from, path);
+                Some(target)
+            });
             self.depth -= 1;
             match target {
                 Some(t) => merge(&mut prim, t),
@@ -524,7 +572,10 @@ impl Composer<'_> {
         let children = std::mem::take(&mut prim.children);
         prim.children = children
             .into_iter()
-            .map(|c| self.compose(c, roots))
+            .map(|c| {
+                let at = format!("{path}/{}", c.name);
+                self.compose(c, roots, &at)
+            })
             .collect();
         prim
     }
@@ -617,11 +668,10 @@ fn read_stage(assets: &Assets, base: &str, name: &str) -> Result<ImportScene, Us
                 .unwrap_or_else(|| UsdError("the stage could not be read".into())))
         }
     };
-    let roots = root.prims.clone();
     let mut prims: Vec<Prim> = root
         .prims
-        .into_iter()
-        .map(|p| composer.compose(p, &roots))
+        .iter()
+        .map(|p| composer.compose(p.clone(), &root.prims, &format!("/{}", p.name)))
         .collect();
 
     let mut source = SourceMetadata::new("usd");
@@ -657,6 +707,8 @@ fn read_stage(assets: &Assets, base: &str, name: &str) -> Result<ImportScene, Us
         images: HashMap::new(),
         unpacked: HashMap::new(),
         lies: HashMap::new(),
+        tiled: HashMap::new(),
+        painted: HashMap::new(),
         colours: HashMap::new(),
         rate: root
             .time_codes_per_second
@@ -738,6 +790,11 @@ struct Reader<'a> {
     unpacked: HashMap<String, Option<ImportImage>>,
     /// How a material's pictures lie on what wears it, where not as they are.
     lies: HashMap<usize, Affine2>,
+    /// How many tiles wide and high a picture is, where it came in tiles.
+    tiled: HashMap<usize, [u32; 2]>,
+    /// The materials that take their colour from what is painted on the mesh,
+    /// and what that is called there.
+    painted: HashMap<usize, String>,
     /// Time codes a second.
     rate: f64,
     /// The mesh each geometry prim became, by path: an instanced prototype
@@ -786,6 +843,8 @@ impl<'a> Reader<'a> {
             "Material" | "Shader" | "NodeGraph" | "GeomSubset" => return,
             "Scope" if is_a_shelf(prim) => return,
             "SkelAnimation" => return,
+            // A simulation's joints and settings: nothing that is seen.
+            _ if t.starts_with("Physics") => return,
             "BlendShape" => {
                 self.say("blend shapes are not read".into());
                 return;
@@ -855,6 +914,11 @@ impl<'a> Reader<'a> {
         }
         for c in &prim.children {
             self.prim(c, Some(at), &format!("{path}/{}", c.name));
+        }
+        // A drawer with nothing in it that is read: it has no place of its
+        // own either.
+        if t == "Scope" && self.scene.nodes.len() == at + 1 {
+            self.scene.nodes.pop();
         }
     }
 
@@ -1627,28 +1691,6 @@ impl<'a> Reader<'a> {
                     .map(|t| Vec2::new(t[0] as f32, t[1] as f32))
                     .collect::<Vec<Vec2>>()
             });
-        // Display colour: a colour per corner when it varies; a material when
-        // it is one colour and nothing else is bound.
-        let display = prim.property("primvars:displayColor");
-        let constant = display
-            .map(|d| {
-                matches!(d.interpolation.as_deref(), None | Some("constant"))
-                    || d.nums().is_some_and(|n| n.len() == 3)
-            })
-            .unwrap_or(false);
-        let colors = if display.is_some() && !constant {
-            self.corners::<3>(prim, "primvars:displayColor", &counts, &indices, "vertex")
-                .map(|v| turned(v, left, &order))
-                .map(|v| {
-                    v.iter()
-                        .map(|c| {
-                            kreate_math::glam::Vec4::new(c[0] as f32, c[1] as f32, c[2] as f32, 1.0)
-                        })
-                        .collect::<Vec<_>>()
-                })
-        } else {
-            None
-        };
         // Materials: the mesh's own binding, its subsets', or an ancestor's.
         let own = self.binding(prim, path);
         let mut face_materials: Option<Vec<i32>> = own.map(|m| vec![m as i32; counts.len()]);
@@ -1669,6 +1711,36 @@ impl<'a> Reader<'a> {
                 }
             }
         }
+        // Display colour is how a thing looks that wears nothing: a colour per
+        // corner when it varies, a material when it is one. A material shows
+        // what is painted on the mesh only where it says so, and what that is
+        // called: a part of a machine has a colour of its own to be told
+        // apart by, under the paint it wears.
+        let display = prim.property("primvars:displayColor");
+        let constant = display
+            .map(|d| {
+                matches!(d.interpolation.as_deref(), None | Some("constant"))
+                    || d.nums().is_some_and(|n| n.len() == 3)
+            })
+            .unwrap_or(false);
+        let paint = match &face_materials {
+            None => (!constant).then(|| "displayColor".to_string()),
+            Some(worn) => worn
+                .iter()
+                .find_map(|m| self.painted.get(&usize::try_from(*m).ok()?).cloned()),
+        };
+        let colors = paint
+            .and_then(|name| {
+                let name = format!("primvars:{name}");
+                self.corners::<3>(prim, &name, &counts, &indices, "vertex")
+            })
+            .map(|v| turned(v, left, &order))
+            .map(|v| {
+                let solid = |c: &[f64; 3]| {
+                    kreate_math::glam::Vec4::new(c[0] as f32, c[1] as f32, c[2] as f32, 1.0)
+                };
+                v.iter().map(solid).collect::<Vec<_>>()
+            });
         if face_materials.is_none() && constant {
             if let Some(c) = display.and_then(Property::nums).filter(|c| c.len() >= 3) {
                 let m = self.colour(c[0] as f32, c[1] as f32, c[2] as f32);
@@ -1748,7 +1820,8 @@ impl<'a> Reader<'a> {
     /// them at once.
     fn look_at(&mut self) {
         fn files<'p>(prim: &'p Prim, out: &mut Vec<(&'p str, &'p str)>) {
-            let file = prim.text("inputs:file").filter(|f| !f.is_empty());
+            let file = prim.text("inputs:file");
+            let file = file.filter(|f| !f.is_empty() && !f.contains(TILE));
             out.extend(file.map(|f| (prim.base.as_str(), f)));
             for c in &prim.children {
                 files(c, out);
@@ -1906,7 +1979,14 @@ impl<'a> Reader<'a> {
                             *to = *from as f32;
                         }
                     }
-                    Some((image, output, scale, me.lie(tex, &tex_path)))
+                    let mut lie = me.lie(tex, &tex_path);
+                    // Its first tile is where the whole of a picture is, and
+                    // the next beside that.
+                    if let Some([wide, high]) = me.tiled.get(&image) {
+                        let one = Vec2::new(1.0 / *wide as f32, 1.0 / *high as f32);
+                        lie = Affine2::from_scale(one) * lie;
+                    }
+                    Some((image, output, scale, lie))
                 });
             (p.nums().map(<[f64]>::to_vec), texture)
         };
@@ -1935,6 +2015,16 @@ impl<'a> Reader<'a> {
         out.base_color_texture = colour;
         if let Some((_, _, [r, g, b, _], _)) = diffuse_tex {
             out.base_color = [r, g, b, out.base_color[3]];
+        }
+        // What is painted on the mesh, as it is.
+        let painted = shader.property("inputs:diffuseColor").and_then(|p| {
+            let (from, ..) = self.connected(p, &shader_path)?;
+            from.text("info:id")
+                .filter(|id| id.starts_with("UsdPrimvarReader_float"))?;
+            Some(from.text("inputs:varname")?.to_string())
+        });
+        if painted.is_some() {
+            out.base_color = [1.0, 1.0, 1.0, out.base_color[3]];
         }
         if let Some(o) = opacity.and_then(|o| o.first().copied()) {
             out.base_color[3] = o as f32;
@@ -2007,10 +2097,66 @@ impl<'a> Reader<'a> {
         if let Some(ior) = shader.num("inputs:ior") {
             out.ior = ior as f32;
         }
+        // What Omniverse wrote: it has a shader of its own beside this one,
+        // which is a stand-in, and has no word for all that is said there.
+        let own = material.property("outputs:mdl:surface");
+        let own = own
+            .and_then(|o| self.connected(o, path))
+            .and_then(|(s, ..)| {
+                let kind = s.text("info:mdl:sourceAsset:subIdentifier")?;
+                Some((kind.to_string(), s))
+            });
+        let of = |start: &str| {
+            let own = own.as_ref().filter(|(kind, _)| kind.starts_with(start));
+            own.map(|(_, shader)| *shader)
+        };
+        if let Some(paint) = of("OmniPBR") {
+            // One picture of a painted sheet, and the paint a number: blue on
+            // one machine and yellow on the next. Unless it was said already.
+            let tint = paint.nums("inputs:diffuse_tint").filter(|t| t.len() >= 3);
+            let plain = out.base_color_texture.is_some() && out.base_color[..3] == [1.0; 3];
+            if let Some(tint) = tint.filter(|_| plain) {
+                for (c, t) in out.base_color.iter_mut().zip(&tint[..3]) {
+                    *c *= *t as f32;
+                }
+            }
+            let bumps = paint.num("inputs:bump_factor").map(|b| b as f32);
+            let plain = out.normal_scale == 1.0;
+            if let Some(b) = bumps.filter(|b| plain && b.is_finite() && *b >= 0.0) {
+                out.normal_scale = b;
+            }
+        }
+        // Glass there is solid here as often as not.
+        if let Some(glass) = of("OmniGlass") {
+            let colour = glass.nums("inputs:glass_color").filter(|c| c.len() >= 3);
+            if let Some(c) = colour.filter(|_| out.base_color_texture.is_none()) {
+                out.base_color = [c[0] as f32, c[1] as f32, c[2] as f32, 1.0];
+            }
+            out.transmission = 1.0;
+            out.base_color[3] = 1.0;
+            out.metallic = 0.0;
+            if let Some(ior) = glass.num("inputs:glass_ior") {
+                out.ior = ior as f32;
+            }
+            // How frosted, unless a picture says.
+            if out.metallic_roughness_texture.is_none() {
+                out.roughness = glass.num("inputs:frosting_roughness").unwrap_or(0.0) as f32;
+            }
+        }
         // Which of how solid it looks is glass, where Kreate wrote it.
         if let Some(t) = material.num("kreate:transmission") {
             out.transmission = (t as f32).clamp(0.0, 1.0);
             out.base_color[3] = material.num("kreate:alpha").map_or(1.0, |a| a as f32);
+        }
+        // One material, though every part that was brought in brought its own
+        // copy of it.
+        let known = self.scene.materials.iter().position(|m| *m == out);
+        let known = known.filter(|m| self.lies.get(m) == lie.as_ref());
+        if let Some(m) = known.filter(|m| self.painted.get(m) == painted.as_ref()) {
+            return Some(m);
+        }
+        if let Some(painted) = painted {
+            self.painted.insert(self.scene.materials.len(), painted);
         }
         if let Some(lie) = lie {
             self.lies.insert(self.scene.materials.len(), lie);
@@ -2050,14 +2196,33 @@ impl<'a> Reader<'a> {
         if let Some(known) = self.images.get(&key) {
             return *known;
         }
-        let read = self.unpacked.remove(&key).unwrap_or_else(|| {
-            let (bytes, _) = self.assets.read(base, file)?;
-            crate::image_import::unpack(&stem_of(file), &bytes)
-        });
+        let mut size = [1, 1];
+        let read = if file.contains(TILE) {
+            // Ten to a row, and up from there.
+            let tiles = (0..100u32).filter_map(|n| {
+                let file = file.replace(TILE, &(1001 + n).to_string());
+                Some(([n % 10, n / 10], self.assets.read(base, &file)?.0))
+            });
+            let name = stem_of(&file.replace(TILE, ""));
+            let name = name.trim_end_matches(['.', '_', '-']);
+            let whole = crate::image_import::unpack_tiles(name, tiles.collect());
+            whole.map(|(image, tiles)| {
+                size = tiles;
+                image
+            })
+        } else {
+            self.unpacked.remove(&key).unwrap_or_else(|| {
+                let (bytes, _) = self.assets.read(base, file)?;
+                crate::image_import::unpack(&stem_of(file), &bytes)
+            })
+        };
         let read = read.map(|image| {
             self.scene.images.push(image);
             self.scene.images.len() - 1
         });
+        if let Some(read) = read.filter(|_| size != [1, 1]) {
+            self.tiled.insert(read, size);
+        }
         if read.is_none() {
             self.say(format!(
                 "`{from}`: the picture `{file}` was not found or not read"
@@ -2806,6 +2971,245 @@ def Material "Paint"
         assert!((uvs[0] - Vec2::new(0.5, 0.25)).length() < 1e-6, "{uvs:?}");
         assert!((uvs[1] - Vec2::new(0.5, 4.25)).length() < 1e-6, "{uvs:?}");
         assert!((uvs[3] - Vec2::new(-1.5, 0.25)).length() < 1e-6, "{uvs:?}");
+    }
+
+    /// A stage in files of its own, and pictures of so many pixels of one
+    /// colour each.
+    fn stage_of(files: &[(&str, &str)], pictures: &[(&str, u32, [u8; 3])]) -> ImportScene {
+        let texts = files
+            .iter()
+            .map(|(name, text)| (name.to_string(), format!("#usda 1.0\n{text}").into_bytes()));
+        let mut all: HashMap<String, Vec<u8>> = texts.collect();
+        for (name, size, colour) in pictures {
+            let picture = image::RgbImage::from_pixel(*size, *size, image::Rgb(*colour));
+            let mut png = std::io::Cursor::new(Vec::new());
+            picture.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            all.insert(name.to_string(), png.into_inner());
+        }
+        read_stage(&Assets::packed(all), "", files[0].0).unwrap()
+    }
+
+    /// A square whose coordinates go from `(0, 0)` to `(size, size)`, with
+    /// what else is said of it.
+    fn square(size: u32, more: &str) -> String {
+        format!(
+            "def Mesh \"Square\" (prepend apiSchemas = [\"MaterialBindingAPI\"]) {{
+                point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+                int[] faceVertexCounts = [4]
+                int[] faceVertexIndices = [0, 1, 2, 3]
+                texCoord2f[] primvars:st = [(0, 0), ({size}, 0), ({size}, {size}), (0, {size})] (
+                    interpolation = \"vertex\"
+                )
+                {more}
+            }}\n"
+        )
+    }
+
+    /// A material `Paint` at `at`, whose colour is the picture `file`, with
+    /// Omniverse's own shader `own` beside it, saying `inputs`.
+    fn paint(at: &str, file: &str, own: &str, inputs: &str) -> String {
+        format!(
+            "def Material \"Paint\" {{
+                token outputs:surface.connect = <{at}/Paint/S.outputs:surface>
+                token outputs:mdl:surface.connect = <{at}/Paint/Own.outputs:out>
+                def Shader \"S\" {{
+                    uniform token info:id = \"UsdPreviewSurface\"
+                    color3f inputs:diffuseColor.connect = <{at}/Paint/T.outputs:rgb>
+                    normal3f inputs:normal.connect = <{at}/Paint/T.outputs:rgb>
+                    float inputs:roughness = 0.25
+                    token outputs:surface
+                }}
+                def Shader \"T\" {{
+                    uniform token info:id = \"UsdUVTexture\"
+                    asset inputs:file = @{file}@
+                    float3 outputs:rgb
+                }}
+                def Shader \"Own\" {{
+                    uniform token info:implementationSource = \"sourceAsset\"
+                    uniform token info:mdl:sourceAsset:subIdentifier = \"{own}\"
+                    {inputs}
+                    token outputs:out
+                }}
+            }}\n"
+        )
+    }
+
+    #[test]
+    fn a_part_from_another_file_keeps_what_it_wears() {
+        // As NVIDIA's models are put together: a layer for the shapes, one
+        // for the materials, and one that joins the two under other names,
+        // brought in from the sub-layer of a sub-layer.
+        let mut shapes = "def Xform \"Shapes\" {\n".to_string();
+        shapes += &square(1, "");
+        shapes += "}\n";
+        let materials = format!(
+            "def Scope \"Looks\" {{\n{}}}\n",
+            paint("/Looks", "red.png", "OmniPBR", "")
+        );
+        let joined = r#"(defaultPrim = "Thing")
+def Xform "Thing" {
+    def Scope "Materials" (references = @../looks/materials.usda@</Looks>) {}
+    def "Part" (references = @shapes.usda@</Shapes>) {
+        over "Square" {
+            custom rel material:binding
+            prepend rel material:binding = </Thing/Materials/Paint>
+        }
+    }
+}
+"#;
+        let files = [
+            (
+                "thing.usda",
+                "(\n    defaultPrim = \"Mug\"\n    upAxis = \"Z\"\n    metersPerUnit = 1\n)\ndef Xform \"Mug\" (references = @a/top.usda@) {}\n",
+            ),
+            (
+                "a/top.usda",
+                "(\n    defaultPrim = \"Thing\"\n    subLayers = [@joined.usda@]\n)\nover \"Thing\" {}\n",
+            ),
+            ("a/joined.usda", joined),
+            ("a/shapes.usda", &shapes),
+            ("looks/materials.usda", &materials),
+        ];
+        let scene = stage_of(&files, &[("looks/red.png", 1, [255, 0, 0])]);
+        let worn = scene.meshes[0].face_materials.as_ref();
+        let worn = worn.expect("a material").first().copied();
+        let material = &scene.materials[usize::try_from(worn.unwrap()).unwrap()];
+        assert_eq!(
+            (material.name.as_str(), material.roughness),
+            ("Paint", 0.25)
+        );
+        let picture = &scene.images[material.base_color_texture.expect("a picture")];
+        assert_eq!(picture.pixels, [255, 0, 0, 255]);
+        assert!(scene.source.notes.is_empty(), "{:?}", scene.source.notes);
+    }
+
+    #[test]
+    fn a_material_brought_in_twice_is_one() {
+        let looks = paint("", "red.png", "OmniPBR", "");
+        let part = |name: &str| {
+            format!(
+                "def Xform \"{name}\" {{
+                    def \"Paint\" (references = @looks.usda@</Paint>) {{}}
+                    {}
+                }}\n",
+                square(1, &format!("rel material:binding = </{name}/Paint>"))
+            )
+        };
+        let whole = part("Left") + &part("Right");
+        let files = [("whole.usda", whole.as_str()), ("looks.usda", &looks)];
+        let scene = stage_of(&files, &[("red.png", 1, [255, 0, 0])]);
+        assert_eq!((scene.meshes.len(), scene.materials.len()), (2, 1));
+        assert_eq!(scene.images.len(), 1);
+    }
+
+    #[test]
+    fn a_simulators_settings_are_not_things() {
+        let cup = r#"def Xform "Cup" (
+    variants = {
+        string PhysX = "enabled"
+    }
+    prepend variantSets = ["PhysX", "Size"]
+) {
+    def Scope "Joints" { def PhysicsRevoluteJoint "Hinge" {} }
+    variantSet "PhysX" = { "enabled" { def Cube "Collider" {} } }
+    variantSet "Size" = { "large" { def Cube "Large" {} } }
+}
+"#;
+        let scene = stage_of(&[("cup.usda", cup)], &[]);
+        let names: Vec<&str> = scene.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["Cup", "Large"]);
+    }
+
+    #[test]
+    fn a_picture_in_tiles_is_one_picture() {
+        // The second tile is beside the first, and the eleventh above it.
+        let text = paint("", "sheet.<UDIM>.png", "OmniPBR", "")
+            + &square(2, "rel material:binding = </Paint>");
+        let tiles = [
+            ("sheet.1001.png", 2, [255, 0, 0]),
+            ("sheet.1002.png", 1, [0, 255, 0]),
+            ("sheet.1011.png", 2, [0, 0, 255]),
+        ];
+        let scene = stage_of(&[("sheet.usda", &text)], &tiles);
+        assert_eq!(scene.images.len(), 1);
+        let sheet = &scene.images[0];
+        assert_eq!(
+            (sheet.name.as_str(), sheet.width, sheet.height),
+            ("sheet", 4, 4)
+        );
+        let at = |x: usize, y: usize| &sheet.pixels[(y * 4 + x) * 4..][..3];
+        assert_eq!((at(0, 3), at(3, 3)), (&[255, 0, 0][..], &[0, 255, 0][..]));
+        assert_eq!((at(1, 0), at(3, 0)), (&[0, 0, 255][..], &[0, 0, 0][..]));
+        // Two tiles across are the whole of it.
+        let uvs = scene.meshes[0].corner_uvs.as_ref().unwrap();
+        assert_eq!(uvs[2], Vec2::ONE);
+
+        // One tile is a picture like any other.
+        let scene = stage_of(&[("sheet.usda", &text)], &tiles[..1]);
+        assert_eq!(scene.images[0].width, 2);
+        let uvs = scene.meshes[0].corner_uvs.as_ref().unwrap();
+        assert_eq!(uvs[2], Vec2::splat(2.0));
+    }
+
+    #[test]
+    fn a_material_covers_the_colour_a_part_is_told_apart_by() {
+        let colours =
+            "color3f[] primvars:displayColor = [(1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)] (
+            interpolation = \"vertex\"
+        )\n";
+        let read = |more: &str, looks: &str| {
+            let text = square(1, &format!("{colours}{more}")) + looks;
+            stage_of(&[("part.usda", &text)], &[("red.png", 1, [255, 0, 0])])
+        };
+        let bare = read("", "");
+        let painted = bare.meshes[0].corner_colors.as_ref().expect("its colours");
+        assert_eq!(painted[1].truncate(), Vec3::Y);
+
+        let worn = "rel material:binding = </Paint>";
+        let scene = read(worn, &paint("", "red.png", "OmniPBR", ""));
+        assert!(scene.meshes[0].corner_colors.is_none());
+
+        // Unless the material asks for it.
+        let asks = r#"def Material "Paint" {
+            token outputs:surface.connect = </Paint/S.outputs:surface>
+            def Shader "S" {
+                uniform token info:id = "UsdPreviewSurface"
+                color3f inputs:diffuseColor.connect = </Paint/C.outputs:result>
+                token outputs:surface
+            }
+            def Shader "C" {
+                uniform token info:id = "UsdPrimvarReader_float3"
+                string inputs:varname = "displayColor"
+                float3 outputs:result
+            }
+        }
+"#;
+        let scene = read(worn, asks);
+        assert!(scene.meshes[0].corner_colors.is_some());
+        assert_eq!(scene.materials[0].base_color, [1.0; 4]);
+    }
+
+    #[test]
+    fn omniverses_own_shader_says_the_rest() {
+        let read = |own: &str, inputs: &str| {
+            let text =
+                paint("", "red.png", own, inputs) + &square(1, "rel material:binding = </Paint>");
+            let scene = stage_of(&[("part.usda", &text)], &[("red.png", 1, [255, 0, 0])]);
+            scene.materials[0].clone()
+        };
+        let blue = read(
+            "OmniPBR",
+            "color3f inputs:diffuse_tint = (0.25, 0.5, 1)\nfloat inputs:bump_factor = 0.125",
+        );
+        assert_eq!(blue.base_color, [0.25, 0.5, 1.0, 1.0]);
+        assert_eq!((blue.normal_scale, blue.transmission), (0.125, 0.0));
+
+        let glass = read(
+            "OmniGlass",
+            "float inputs:glass_ior = 1.25\nfloat inputs:frosting_roughness = 0.5",
+        );
+        assert_eq!((glass.transmission, glass.ior), (1.0, 1.25));
+        assert_eq!((glass.roughness, glass.base_color[3]), (0.5, 1.0));
     }
 
     #[test]

@@ -184,6 +184,52 @@ pub(crate) fn unpack_all<B: AsRef<[u8]> + Send>(
         .collect()
 }
 
+/// A picture that comes in tiles, each a file of its own, as one picture: with
+/// the tile that is at `[0, 0]` at the lower left, and as many tiles wide and
+/// high as is returned beside it. `None` where none of them can be read.
+pub(crate) fn unpack_tiles(
+    name: &str,
+    tiles: Vec<([u32; 2], Vec<u8>)>,
+) -> Option<(ImportImage, [u32; 2])> {
+    use image::{imageops, RgbaImage};
+    /// As wide as every graphics card takes a picture.
+    const MOST: u32 = 8192;
+    let across = |side: usize| tiles.iter().map(|(at, _)| at[side] + 1).max();
+    let count = [across(0)?, across(1)?];
+    let sized = |tile: RgbaImage, [w, h]: [u32; 2]| match tile.dimensions() == (w, h) {
+        true => tile,
+        false => imageops::resize(&tile, w, h, imageops::FilterType::Triangle),
+    };
+    // No larger than there is room for, before the next one is unpacked.
+    let read = |(at, bytes): ([u32; 2], Vec<u8>)| {
+        let tile = image::load_from_memory(&bytes).ok()?.into_rgba8();
+        let size = [tile.width(), tile.height()];
+        let fits = |side: usize| (MOST / count[side]) as f32 / size[side].max(1) as f32;
+        let fits = fits(0).min(fits(1)).min(1.0);
+        let size = size.map(|n| ((n as f32 * fits) as u32).max(1));
+        Some((at, sized(tile, size)))
+    };
+    let tiles: Vec<([u32; 2], RgbaImage)> = tiles.into_par_iter().filter_map(read).collect();
+    // All of the largest one's size.
+    let largest = |of: fn(&RgbaImage) -> u32| tiles.iter().map(|(_, t)| of(t)).max();
+    let one = [largest(RgbaImage::width)?, largest(RgbaImage::height)?];
+    // Solid where there is none, as they are themselves.
+    let size = [one[0] * count[0], one[1] * count[1]];
+    let mut whole = RgbaImage::from_pixel(size[0], size[1], image::Rgba([0, 0, 0, 255]));
+    for (at, tile) in tiles {
+        let down = count[1] - 1 - at[1];
+        let (x, y) = (at[0] * one[0], down * one[1]);
+        imageops::replace(&mut whole, &sized(tile, one), x.into(), y.into());
+    }
+    let whole = ImportImage {
+        name: name.to_string(),
+        width: size[0],
+        height: size[1],
+        pixels: whole.into_raw(),
+    };
+    Some((whole, count))
+}
+
 /// A picture as a PNG. `None` where its pixels are not its size.
 pub(crate) fn png_of(image: &ImportImage) -> Option<Vec<u8>> {
     use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};

@@ -475,10 +475,12 @@ impl Parser {
     fn property(&mut self, prim: &mut Prim) -> Result<(), UsdaError> {
         let mut first = self.word()?;
         // List edits of a relationship: `prepend rel material:binding = ...`.
+        let mut takes_away = false;
         if matches!(
             first.as_str(),
             "prepend" | "append" | "add" | "delete" | "reorder"
         ) {
+            takes_away = matches!(first.as_str(), "delete" | "reorder");
             first = self.word()?;
         }
         let mut uniform = false;
@@ -493,12 +495,20 @@ impl Parser {
                 targets = paths_of(&self.value()?);
             }
             let _ = self.metadata()?;
-            prim.properties.push(Property {
-                name,
-                type_name: "rel".into(),
-                targets,
-                ..Property::default()
-            });
+            if takes_away {
+                return Ok(());
+            }
+            // It may be written twice: that there is one, and then what it
+            // points at.
+            match prim.properties.iter_mut().find(|p| p.name == name) {
+                Some(p) => p.targets.extend(targets),
+                None => prim.properties.push(Property {
+                    name,
+                    type_name: "rel".into(),
+                    targets,
+                    ..Property::default()
+                }),
+            }
             return Ok(());
         }
         let type_name = first;
@@ -592,11 +602,12 @@ fn arcs_of(raw: &Raw) -> Vec<Arc> {
                         out.push(Arc {
                             asset: a.clone(),
                             prim_path: path,
+                            ..Arc::default()
                         });
                     }
                     Raw::Path(p) => out.push(Arc {
-                        asset: String::new(),
                         prim_path: Some(p.clone()),
+                        ..Arc::default()
                     }),
                     other => out.extend(arcs_of(other)),
                 }
