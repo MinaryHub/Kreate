@@ -480,6 +480,8 @@ impl File {
                 node["scale"] = json!([1, 1, 1]);
             }
         }
+        // As many points as could be in the file, before any are added here.
+        let there = self.buffers.iter().map(|b| b.len()).sum();
         // By the accessor it was, and what it was taken times.
         let mut made: HashMap<(usize, u32), usize> = HashMap::new();
         let mut meshes = self.root.get_mut("meshes").map(Value::take);
@@ -510,7 +512,7 @@ impl File {
                         }
                         let new = match made.get(&(index, times.to_bits())) {
                             Some(new) => *new,
-                            None => self.widened(index, times)?,
+                            None => self.widened(index, times, there)?,
                         };
                         made.insert((index, times.to_bits()), new);
                         *accessor = json!(new);
@@ -592,8 +594,8 @@ impl File {
     }
 
     /// An accessor's numbers as plain ones taken `times`, in an accessor of
-    /// their own.
-    fn widened(&mut self, index: usize, times: f32) -> Result<usize, GltfError> {
+    /// their own. `there` is how many points the file could have.
+    fn widened(&mut self, index: usize, times: f32, there: usize) -> Result<usize, GltfError> {
         let wrong = || broken(format!("the numbers of accessor {index} are not all there"));
         let accessor = list(&self.root, "accessors").get(index).ok_or_else(wrong)?;
         let each = together(accessor).ok_or_else(wrong)?;
@@ -603,11 +605,8 @@ impl File {
         let left = left.ok_or_else(too_large)?;
         // One that names no bytes is all noughts, or all but a few: a shape
         // key's, as many as the points of its mesh, which are in the file.
-        if accessor.get("bufferView").is_none() {
-            let there = self.buffers.iter().map(|b| b.len()).sum::<usize>();
-            if count > there {
-                return Err(too_large());
-            }
+        if accessor.get("bufferView").is_none() && count > there {
+            return Err(too_large());
         }
         let mut numbers = self.numbers(accessor, count, each).ok_or_else(wrong)?;
         self.room = left;

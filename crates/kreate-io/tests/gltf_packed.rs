@@ -450,6 +450,16 @@ fn a_few_bytes_are_not_a_billion_numbers() {
     accessor.remove("bufferView");
     accessor.insert("count".into(), json!(1 << 26));
     refused(file);
+    // Nor may one lot of them make room for a larger one.
+    let mut file = quantized();
+    for (index, times) in [(0, 1), (1, 2)] {
+        let count = json!(file.bin.len() * times);
+        let accessor = file.root["accessors"][index].as_object_mut().expect("one");
+        accessor.remove("bufferView");
+        accessor.insert("count".into(), count);
+    }
+    let why = file.read().expect_err("not read");
+    assert!(why.contains("would not fit in memory"), "{why}");
     // One that is nowhere in the buffer.
     let mut file = by_meshopt("EXT_meshopt_compression");
     file.root.pointer_mut(how).expect("there")["byteOffset"] = json!(u64::MAX);

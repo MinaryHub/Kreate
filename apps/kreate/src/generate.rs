@@ -177,13 +177,13 @@ impl Shapers {
                 // The picture as it was, and cut out.
                 space.download(&made[0][1], dest)
             };
-            // It takes seconds, which are lent to anybody: the token goes
-            // along only where they are not, and its time is left for the
-            // model.
+            // It takes seconds, which are lent to anybody a few times a day:
+            // the token goes along only when those are used up, not because
+            // something else went wrong, and its time is left for the model.
             let nameless = Space::new(self.cutter.url, self.cutter.session.clone());
-            cut_by(&nameless).or_else(|why| {
-                tracing::info!("asking again with the token: {why}");
-                cut_by(&self.cutter)
+            cut_by(&nameless).or_else(|why| match is_used_up(&why) {
+                true => cut_by(&self.cutter),
+                false => Err(why),
             })?;
             cut = read_picture(dest)?;
         }
@@ -226,6 +226,11 @@ impl Shapers {
         )?;
         space.download(&made[2], glb)
     }
+}
+
+/// Whether what a Space said is that Hugging Face lends it no more time.
+fn is_used_up(why: &str) -> bool {
+    why.contains("ZeroGPU") || why.contains("did not lend the GPU time")
 }
 
 /// A picture off the disk, whatever its name says it is.
@@ -839,6 +844,9 @@ mod tests {
         let (made, [cutter, newer, older], _) = shaped(false, true, false, true, true);
         assert_eq!(made.unwrap(), "older.glb");
         let (nameless, signed) = ("upload [2000,900]", "signed upload [2000,900]");
+        // As it says when there is no more time without a token.
+        let said = "the Space said: You have exceeded your ZeroGPU runs limit.";
+        assert!(is_used_up(said) && !is_used_up("the Space said: no such picture"));
         assert_eq!(cutter, [nameless, "image", signed, "image"]);
         assert!(newer.is_empty());
         assert_eq!(older[1], signed);
