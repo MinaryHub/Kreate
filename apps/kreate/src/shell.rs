@@ -3482,6 +3482,20 @@ pub fn draw(
                 if let Some(message) = &state.status {
                     ui.separator();
                     let (shown, is_error) = translate_status_message(&state.catalog, message);
+                    // The counts keep their place on the right: a long path is cut
+                    // short, with all of it under the pointer, and not written
+                    // over them.
+                    let counts = ui
+                        .painter()
+                        .layout_no_wrap(
+                            status.clone(),
+                            egui::TextStyle::Body.resolve(ui.style()),
+                            theme.text,
+                        )
+                        .size()
+                        .x;
+                    let room =
+                        ui.available_width() - counts - 2.0 * ui.spacing().item_spacing.x - 14.0;
                     if is_error {
                         egui::Frame::new()
                             .fill(theme.axis_x.gamma_multiply(0.22))
@@ -3489,12 +3503,17 @@ pub fn draw(
                             .corner_radius(4)
                             .inner_margin(egui::Margin::symmetric(6, 1))
                             .show(ui, |ui| {
+                                ui.set_max_width(room.max(0.0));
                                 // i18n-exempt: composed from translated template or runtime error
-                                ui.colored_label(theme.text, egui::RichText::new(shown).strong());
+                                let shown = egui::RichText::new(shown).color(theme.text).strong();
+                                ui.add(egui::Label::new(shown).truncate());
                             });
                     } else {
-                        // i18n-exempt: composed from a translated template and a path
-                        ui.label(shown);
+                        ui.scope(|ui| {
+                            ui.set_max_width(room.max(0.0));
+                            // i18n-exempt: composed from a translated template and a path
+                            ui.add(egui::Label::new(shown).truncate());
+                        });
                     }
                 }
                 // The standing counts on the right, where Blender keeps its
@@ -9064,6 +9083,7 @@ fn draw_arch_panel(
     }
     let title = state.catalog.get("panel-architecture");
     let mut changed = false;
+    let shown = params.clone();
     kreate_ui::panel::section(ui, &title, true, |ui| {
         changed = kreate_ui::property_editor_where(
             ui,
@@ -9071,7 +9091,10 @@ fn draw_arch_panel(
             info.id,
             info.schema,
             &mut params,
-            |name| !matches!(name, "location" | "rotation" | "in_wall"),
+            |name| {
+                !matches!(name, "location" | "rotation" | "in_wall")
+                    && kreate_ops::ops::arch::answers(info.id, &shown, name)
+            },
         );
         draw_quantities(ui, state, doc, id);
     });
@@ -9191,31 +9214,43 @@ fn draw_hairstyles(ui: &mut Ui, state: &mut ShellState, doc: &Document, body: Ob
     });
 }
 
-/// What a room or a wall comes to: the floor to cover, the walls to paint,
-/// the skirting to cut.
+/// What an element comes to: of a room or a wall, the floor to cover, the
+/// walls to paint and the skirting to cut; of a stair, how it is to climb.
 fn draw_quantities(ui: &mut Ui, state: &ShellState, doc: &Document, id: ObjectId) {
     use kreate_reflect::{format_area, format_length, format_volume};
-    let Some(q) = kreate_ops::ops::walls::quantities(doc, id) else {
+    let rows = if let Some(f) = kreate_ops::ops::arch::stair_figures(doc, id) {
+        vec![
+            ("quantity-stairs-riser", Some(format_length(f.riser))),
+            ("quantity-stairs-going", Some(format_length(f.going))),
+            ("quantity-stairs-stride", Some(format_length(f.stride))),
+            (
+                "quantity-stairs-pitch",
+                Some(format!("{:.1}°", f.pitch.to_degrees())),
+            ),
+        ]
+    } else if let Some(q) = kreate_ops::ops::walls::quantities(doc, id) {
+        vec![
+            ("quantity-floor", q.floor.map(format_area)),
+            ("quantity-volume", q.volume.map(format_volume)),
+            (
+                if q.floor.is_some() {
+                    "quantity-perimeter"
+                } else {
+                    "quantity-length"
+                },
+                Some(format_length(q.run)),
+            ),
+            ("quantity-wall", Some(format_area(q.wall))),
+            (
+                "quantity-openings",
+                (q.openings > 0.0).then(|| format_area(q.openings)),
+            ),
+            ("quantity-skirting", q.skirting.map(format_length)),
+        ]
+    } else {
         return;
     };
     ui.separator();
-    let rows = [
-        ("quantity-floor", q.floor.map(format_area)),
-        ("quantity-volume", q.volume.map(format_volume)),
-        (
-            if q.floor.is_some() {
-                "quantity-perimeter"
-            } else {
-                "quantity-length"
-            },
-            Some(format_length(q.run)),
-        ),
-        ("quantity-wall", Some(format_area(q.wall))),
-        (
-            "quantity-openings",
-            (q.openings > 0.0).then(|| format_area(q.openings)),
-        ),
-    ];
     egui::Grid::new("arch-quantities")
         .num_columns(2)
         .show(ui, |ui| {
@@ -16527,7 +16562,7 @@ fn draw_adjust_fields(
     // A person has a hundred sliders more: those are the Person panel's.
     let person = info.id == "object.add_human";
     let told = person.then(|| kreate_ops::ops::human::tell_height(params));
-    let shown = person.then(|| params.clone());
+    let shown = params.clone();
     let changed = kreate_ui::property_editor::property_editor_where(
         ui,
         &state.catalog,
@@ -16536,9 +16571,11 @@ fn draw_adjust_fields(
         params,
         |name| {
             use kreate_ops::ops::human_params::{BODY, OPTIONS};
-            let Some(shown) = &shown else { return true };
+            if !person {
+                return kreate_ops::ops::arch::answers(info.id, &shown, name);
+            }
             matches!(name, "location" | "rotation")
-                || (BODY.contains(&name) && kreate_ops::ops::human::answers(shown, name))
+                || (BODY.contains(&name) && kreate_ops::ops::human::answers(&shown, name))
                 || OPTIONS.contains(&name)
         },
     );

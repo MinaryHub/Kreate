@@ -72,12 +72,27 @@ pub mod flags {
     /// [`super::FEATURE_ANGLE_DEGREES`], or it is an open edge: what a CAD
     /// program draws as a part's edges, the facets of a curve left out.
     pub const FEATURE: u32 = 1 << 7;
+    /// Edge only: how far it is to the next edges beside it, in the mesh's own
+    /// units, as [`super::spacing_code`] writes it.
+    pub const SPACING: u32 = 0xFF << SPACING_SHIFT;
+    pub const SPACING_SHIFT: u32 = 24;
 }
 
 /// How far two faces turn from each other at an edge for it to be one of the
 /// shape's edges and not a facet of a curve: a cylinder of thirty-two sides
 /// turns eleven degrees at each.
 pub const FEATURE_ANGLE_DEGREES: f32 = 30.0;
+
+/// A distance in eight bits, in steps of a ninth: from 2^-16 up to 2^15.7,
+/// 0 for one that is not known. `overlay_edge.wgsl` reads it back.
+fn spacing_code(distance: f32) -> u32 {
+    if !(distance.is_finite() && distance > 0.0) {
+        return 0;
+    }
+    ((distance.log2() + 16.0) * 8.0 + 1.0)
+        .round()
+        .clamp(1.0, 255.0) as u32
+}
 
 /// Encodes a unit vector into two snorm16 values, octahedron mapping.
 ///
@@ -150,10 +165,11 @@ pub struct ElementFlags {
 }
 
 /// Edge flag bits derived purely from topology and rest-pose face angles
-/// (`BOUNDARY | NON_MANIFOLD | FEATURE`). Selection clicks never alter these,
+/// (`BOUNDARY | NON_MANIFOLD | FEATURE | SPACING`). Selection clicks never alter these,
 /// so `GpuMesh` caches them at upload time and skips recomputing `corner_edges`
 /// and face normals on every selection change.
-pub const EDGE_TOPOLOGY_MASK: u32 = flags::BOUNDARY | flags::NON_MANIFOLD | flags::FEATURE;
+pub const EDGE_TOPOLOGY_MASK: u32 =
+    flags::BOUNDARY | flags::NON_MANIFOLD | flags::FEATURE | flags::SPACING;
 
 impl ElementFlags {
     /// Reads the selection and the edge marks off a mesh, including full
@@ -167,7 +183,7 @@ impl ElementFlags {
 
     /// Fast path for selection/visibility/mark updates when the mesh topology
     /// and positions have not changed: reads only attribute layers and merges
-    /// the cached `BOUNDARY | NON_MANIFOLD | FEATURE` edge bits from upload
+    /// the cached [`EDGE_TOPOLOGY_MASK`] edge bits from upload
     /// time, avoiding `corner_edges()` counting sorts and Newell normal loops.
     pub fn extract_with_topology(mesh: &MeshData, cached_edge_topo: &[u32]) -> Self {
         let mut flags = Self::zeroed(mesh);
@@ -277,6 +293,9 @@ impl ElementFlags {
         let marked = |e: usize| sharp.is_some_and(|s| s.get(e) == Some(&true));
         let mut first: Vec<Option<(Vec3, bool)>> = vec![None; mesh.num_edges() as usize];
         let mut turns = vec![false; mesh.num_edges() as usize];
+        // How wide the faces along each edge are, taken together: how far it
+        // is to the edges beside it.
+        let mut wide = vec![0f32; mesh.num_edges() as usize];
         for (face, w) in offsets.windows(2).enumerate() {
             let (a, b) = (w[0] as usize, w[1] as usize);
             if b <= a || b > corners.len() {
@@ -293,12 +312,17 @@ impl ElementFlags {
                     .unwrap_or_default();
                 n += p.cross(q);
             }
+            let area = n.length() * 0.5;
             let n = n.normalize_or_zero();
             for c in a..b {
                 let Some(&e) = corner_edges.get(c) else {
                     continue;
                 };
                 let e = e as usize;
+                if let (Some(wide), Some(&[p, q])) = (wide.get_mut(e), mesh.edges().get(e)) {
+                    let at = |v: u32| positions.get(v as usize).copied().unwrap_or_default();
+                    *wide += area / at(p).distance(at(q)).max(1e-12);
+                }
                 match first.get(e) {
                     Some(None) => first[e] = Some((n, skin)),
                     Some(Some((m, also))) if m.dot(n) < cos_feature => {
@@ -312,6 +336,8 @@ impl ElementFlags {
             // Nor is where a strip of skin ends: a lash, a cut at the neck.
             let ends = *count != 2 && !matches!(first[e], Some((_, true)));
             set_bit(f, flags::FEATURE, turns[e] || ends);
+            let spacing = spacing_code(wide[e] / (*count).max(1) as f32);
+            *f = *f & !flags::SPACING | spacing << flags::SPACING_SHIFT;
         }
     }
 }
@@ -1430,6 +1456,31 @@ mod tests {
             alone.face_flags.iter().any(|f| f & flags::SELECTED == 0),
             "everything selected, so a flag stuck on would pass"
         );
+    }
+
+    /// A slab two metres square and a hundredth thick: every edge has a wide
+    /// face at one side, so none is taken for one of many.
+    #[test]
+    fn an_edge_knows_how_far_the_next_ones_are() {
+        let decode = |f: &u32| ((((f >> flags::SPACING_SHIFT) as f32) - 1.0) / 8.0 - 16.0).exp2();
+        let mut slab = primitives::cube(1.0);
+        for p in slab.positions_mut() {
+            *p *= Vec3::new(2.0, 2.0, 0.01);
+        }
+        let flags = ElementFlags::extract(&slab).edge_flags;
+        let near = |a: f32, b: f32| (a / b - 1.0).abs() < 0.06;
+        let along = flags.iter().filter(|f| near(decode(f), 1.005)).count();
+        let up = flags.iter().filter(|f| near(decode(f), 2.0)).count();
+        assert_eq!((along, up), (8, 4));
+        // The staves of a barrel have only one another.
+        let staves = ElementFlags::extract(&primitives::cylinder(1.0, 2.0, 64)).edge_flags;
+        assert!(staves.iter().filter(|f| near(decode(f), 0.098)).count() >= 64);
+        for d in [1e-30, 1e-4, 1.0, 3e4, 1e30] {
+            let back = decode(&(spacing_code(d) << flags::SPACING_SHIFT));
+            assert!(near(back, d.clamp(2f32.powi(-16), 2f32.powf(15.75))), "{d}");
+        }
+        assert_eq!(spacing_code(f32::NAN), 0);
+        assert_eq!(spacing_code(0.0), 0);
     }
 
     #[test]

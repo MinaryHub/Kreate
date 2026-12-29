@@ -13,17 +13,35 @@ in_wall=True sets a door or a window into the wall of the active room or wall th
 
 - width and length are the inside; outline=[(x, y), ...] gives a room or a slab any plan, its corners in order.
 - ceiling=False keeps a room open to look into; add the ceiling for a picture taken inside.
-- add_wall(length, height, thickness) for one wall; add_slab(width, length, thickness, outline), its top at location; add_roof(kind="gable" | "hip" | "shed" | "flat", width, length, rise, overhang), its eaves at location and its ridge along Y; add_column; add_railing(length, height); add_stairs(width, height, length, steps), climbing toward +Y.
+- add_wall(length, height, thickness) for one wall; add_slab(width, length, thickness, outline), its top at location.
+- skirting and cornice, on a room or a wall, are heights; a room has a skirting of 8 cm, which stops at its doors.
 - object.arch_set changes one that was made: list_operators(filter="object.arch_set").
+
+## Doors, windows, stairs and the rest
+Each comes whole, with its materials on its parts: frame, architrave, hinges and handles on a door, sashes and double glazing in a window, a railing on stairs. Build none of these by hand; choose:
+```
+kreate.ops.object.add_door(name="Double", style="glazed", leaves=2, width=1.6, open=0.4, location=(20, 0, 0))
+kreate.ops.object.add_window(name="Sliding", style="sliding", sashes=2, width=2.4, height=2.1, sill_height=0, location=(23, 0, 0))
+kreate.ops.object.add_stairs(name="Up", shape="u", solid=False, height=2.8, length=4.48, steps=16, railing="both", railing_style="glass", location=(27, 0, 0))
+kreate.ops.object.add_railing(name="Balcony", style="bars", length=3, location=(31, 0, 0))
+kreate.ops.object.add_column(name="Column", style="fluted", diameter=0.4, height=3, location=(34, 0, 0))
+```
+- Door: style panelled, flush, glazed, half_glazed, louvred; panels up and panel_columns across; leaves; sliding; open 0 to 1; swing in or out; handle lever, knob, pull, none; casing is the architrave's width, 0 for none.
+- Window: style fixed, casement, sliding, awning, hung; sashes; columns and rows of panes; sheets of glass; open.
+- Stairs climb toward +Y: shape straight, l, u, spiral, with turn left or right. Twice a step's height and its depth come to 0.60 to 0.65: 16 steps of 0.175 by 0.28, a length of 4.48, for 2.8 m. solid=False is open treads, on stringers sides, centre or none.
+- Roof: its eaves at location, its ridge along Y; kind gable, hip, shed, flat; covering tiles, slates, metal, plain; gutters; downpipes is how far down they go, the walls' height; end_walls the thickness of the gables under it; parapet round a flat one.
+- Railing: style balusters, glass, bars; rise for one beside a ramp. Column: style plain, moulded, fluted, steel.
 
 ## A small house
 ```
-kreate.ops.object.add_slab(name="Ground slab", width=9, length=7, thickness=0.2, location=(12, 0, 0))
-kreate.ops.object.add_room(name="House", outline=[(-4, -3), (4, -3), (4, 3), (0, 3), (0, 1), (-4, 1)], height=2.7, thickness=0.25, location=(12, 0, 0), material="concrete")
+kreate.ops.object.add_slab(name="Ground slab", width=9, length=7, thickness=0.2, location=(12, 0, -0.02))
+kreate.ops.object.add_room(name="House", outline=[(-4, -3), (4, -3), (4, 3), (0, 3), (0, 1), (-4, 1)], height=2.7, thickness=0.25, location=(12, 0, 0), material="plaster_white")
 kreate.ops.object.add_door(object="House", name="Front door", in_wall=True, location=(12, -3, 0))
-kreate.ops.object.add_stairs(name="Steps", width=1.2, height=0.45, length=0.9, steps=3, location=(12, -5, -0.2))
-kreate.ops.object.add_roof(name="Roof", kind="hip", width=8.5, length=6.5, rise=1.6, location=(12, 0, 2.7))
+kreate.ops.object.add_stairs(name="Steps", width=1.2, height=0.45, length=0.9, steps=3, railing="none", location=(12, -5, -0.2))
+kreate.ops.object.add_roof(name="Roof", kind="hip", covering="slates", width=8.5, length=6.5, rise=1.6, downpipes=2.7, location=(12, 0, 2.7))
 ```
+
+The slab lies a little under the room's own floor: two surfaces at one height show through each other in spots.
 
 ## Furnishing
 Look for models first (guide("assets")): search_assets and add_asset with a location and a height. Built by hand, keep each piece under one parent with its name, stand it on the floor with on_floor=True, against a wall with object.align, and keep 0.6 m to walk past and 0.9 m in front of doors. check_overlaps before showing it.

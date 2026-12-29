@@ -1063,7 +1063,8 @@ mod tests {
             .run("kreate.ops.object.human_set(call=\"kreate.ops.object.add_wall()\")")
             .is_err());
         let (_, mesh_id) = s.person();
-        *s.doc.mesh_mut(mesh_id).unwrap() = kreate_mesh::arch::wall(1.0, 1.0, 0.1);
+        *s.doc.mesh_mut(mesh_id).unwrap() =
+            kreate_mesh::arch::wall(1.0, 1.0, 0.1, Default::default());
         let said = s.run("kreate.ops.object.human_set(call=\"kreate.ops.object.add_human()\")");
         assert!(format!("{said:?}").contains("remeshed"), "{said:?}");
     }

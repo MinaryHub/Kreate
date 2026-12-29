@@ -35,7 +35,8 @@ struct EdgeObject {
     flags_params: vec4<f32>,
     // x: draw only the selected edges — the wireframe overlay is off and the
     // mesh is being edited. y: draw only the shape's edges, and the selected
-    // ones — the material preview, drawn as a CAD program draws a part.
+    // ones — the material preview, drawn as a CAD program draws a part. z: the
+    // shape's edges too are fainter where they lie close together.
     show: vec4<f32>,
     // How dense lines thin out. x: the draw as a whole. y: its lines over
     // smooth surfaces, on top. z: how long one of them is on screen, in widths
@@ -108,6 +109,8 @@ const FLAG_BOUNDARY: u32 = 32u;
 const FLAG_NON_MANIFOLD: u32 = 64u;
 const FLAG_HIDDEN: u32 = 4u;
 const FLAG_FEATURE: u32 = 128u;
+// The top eight bits: how far the next edges are, see `spacing_code`.
+const SPACING_SHIFT: u32 = 24u;
 
 fn position_of(i: u32) -> vec3<f32> {
     let b = 3u * i;
@@ -202,6 +205,20 @@ fn vs_main(
     if ((out.flags & lasting) == 0u) {
         out.fade *= object.fade.y
             * clamp(length_px / max(g.params.z * object.fade.z, 1e-3), 0.0, 1.0);
+    }
+    // The tiles of a roof, the bars of a railing: the shape's own edges, and
+    // as dense as any net from further off. Told by how far apart they lie,
+    // for they are long. That is known in the mesh's units; what one of those
+    // is in the picture, the edge itself and its distance say.
+    let code = out.flags >> SPACING_SHIFT;
+    if (object.show.z > 0.5 && object.fade.z > 0.0 && code > 0u
+        && (out.flags & FLAG_SELECTED) == 0u) {
+        let own = distance(position_of(edge_verts[2u * ei]), position_of(edge_verts[2u * ei + 1u]));
+        let scale = distance(a_world.xyz, b_world.xyz) / max(own, 1e-9);
+        let up = vec3<f32>(g.view_proj[0].y, g.view_proj[1].y, g.view_proj[2].y);
+        let px = 0.5 * viewport.y * length(up) / (0.5 * (a_w + b_w));
+        let apart = exp2((f32(code) - 1.0) / 8.0 - 16.0) * scale * px;
+        out.fade *= clamp(apart / max(g.params.z * object.fade.z, 1e-3), 0.0, 1.0);
     }
     // An edge shorter than a pixel has no direction to expand along; picking one
     // keeps it visible as a dot rather than collapsing it.

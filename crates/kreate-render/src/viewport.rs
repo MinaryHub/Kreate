@@ -226,7 +226,8 @@ struct EdgeObject {
     base_color: [f32; 4],
     selected_color: [f32; 4],
     flags_params: [f32; 4],
-    /// x: only the selected edges (see [`EdgeShow::Selected`]).
+    /// x: only the selected edges (see [`EdgeShow::Selected`]). y: only the
+    /// shape's. z: those as much fainter as they lie closer than `fade.z`.
     show: [f32; 4],
     /// x: the density fade of the draw as a whole. y: that of its lines over
     /// smooth surfaces, on top. z: how long one of them is on screen, in widths
@@ -245,6 +246,9 @@ enum EdgeShow {
     Selected,
     /// The material preview: the shape's edges, and the selected ones.
     Features,
+    /// The same as part of the wireframe overlay, in its colours: see
+    /// [`Draw::shape_only`].
+    Shape,
 }
 
 #[repr(C)]
@@ -863,6 +867,12 @@ pub struct Draw<'a> {
     /// rendered picture, but still clickable. What a boolean's cutter is shown
     /// as — see [`Draw::surface`].
     pub wire_only: bool,
+    /// Its shape's edges alone are drawn where another object's every edge
+    /// is, and fainter where they are close together: for what is made from
+    /// parameters, a window or a roof of tiles. How its faces are cut up is
+    /// nobody's to edit, and it is only seen as a net over the thing. Edited,
+    /// or in the wireframe view, it shows all of them.
+    pub shape_only: bool,
     /// Which of the viewport's materials this object is made of.
     ///
     /// An index, because `kreate-render` cannot see a document: the app
@@ -928,6 +938,7 @@ impl<'a> Draw<'a> {
             preview: false,
             editing: false,
             wire_only: false,
+            shape_only: false,
             material: 0,
             materials: &[],
             colors: &[],
@@ -1030,6 +1041,12 @@ impl<'a> Draw<'a> {
     /// Draws only the edges. See [`Draw::wire_only`].
     pub fn wire_only(mut self, yes: bool) -> Self {
         self.wire_only = yes;
+        self
+    }
+
+    /// Draws only the shape's edges. See [`Draw::shape_only`].
+    pub fn shape_only(mut self, yes: bool) -> Self {
+        self.shape_only = yes;
         self
     }
 
@@ -4281,8 +4298,11 @@ impl Viewport {
                         ],
                         show: [
                             f32::from(u8::from(show == EdgeShow::Selected)),
-                            f32::from(u8::from(show == EdgeShow::Features)),
-                            0.0,
+                            f32::from(u8::from(matches!(
+                                show,
+                                EdgeShow::Features | EdgeShow::Shape
+                            ))),
+                            f32::from(u8::from(draw.shape_only)),
                             0.0,
                         ],
                         fade: self.edge_fade(draw, show),
@@ -6125,7 +6145,12 @@ impl Viewport {
     fn edge_show(&self, draw: &Draw) -> EdgeShow {
         let (all_wires, wire_only) = wires_shown(self.mode(), self.show_wireframe);
         if all_wires || (wire_only && draw.wire_only) {
-            EdgeShow::All
+            let whole = draw.wire_only || draw.editing || self.mode() == ShadingMode::Wireframe;
+            if draw.shape_only && !whole {
+                EdgeShow::Shape
+            } else {
+                EdgeShow::All
+            }
         } else if self.mode() == ShadingMode::Material && self.show_feature_edges {
             // The material preview draws a part as a CAD program does, its
             // shape's edges in dark ink — and, editing, the selection.

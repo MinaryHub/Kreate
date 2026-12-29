@@ -17150,6 +17150,12 @@ impl App {
                         )
                         .active(self.doc.selection.active == Some(*id))
                         .wire_only(cutters.contains(id))
+                        // A window is its frame and its panes, not the faces
+                        // they happen to be made of.
+                        .shape_only(self.doc.object(*id).is_some_and(|o| {
+                            let made = o.generator.as_deref();
+                            made.is_some_and(kreate_ops::ops::arch::is_element)
+                        }))
                         // The same key the outliner round-trips, so a pick and a
                         // row in the tree name the object the same way.
                         .object_id(shell::object_key(*id))

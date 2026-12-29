@@ -5,15 +5,16 @@
 //! resized, copied or deleted, its hole follows, with nothing hidden in the
 //! document to keep in step.
 
-use kreate_math::{DAffine3, DQuat, DVec2, DVec3, SceneRgb, Vec2};
+use kreate_math::{DAffine3, DQuat, DVec2, DVec3, Vec2};
 use kreate_mesh::arch;
 use kreate_reflect::{OpParams as _, PropertyMap, PropertyValue};
 use kreate_scene::document::MaterialId;
 use kreate_scene::modifier::{is_opening, ModifierInstance, ModifierKind};
-use kreate_scene::{DocMut, Document, Material, ObjectId};
+use kreate_scene::{DocMut, Document, ObjectId};
 
 use super::arch::{
-    build_line, generator_line, made, material, painted, place, read_line, rebuild, sizes, Built,
+    build_line, floorboards, generator_line, made, material, painted, place, read_line, rebuild,
+    render, satin, sizes, Built, Look,
 };
 use crate::operator::{Context, OpError, OpResult, Operator};
 use crate::script::Call;
@@ -298,11 +299,6 @@ pub(super) fn follow_wall(d: &mut Document, wall: ObjectId, kept: Kept) -> Resul
     Ok(())
 }
 
-fn floor_finish(m: &mut Material) {
-    m.base_color = SceneRgb::new(0.36, 0.2, 0.1);
-    m.roughness = 0.5;
-}
-
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct AddRoomParams {
     /// The room's width inside its walls.
@@ -317,6 +313,13 @@ pub struct AddRoomParams {
     /// The walls' thickness, outside the room.
     #[param(min = 0.01, soft_max = 1.0, unit = "length")]
     pub thickness: f64,
+    /// The skirting board's height, round the foot of its walls; zero for
+    /// none.
+    #[param(min = 0.0, soft_max = 0.3, unit = "length")]
+    pub skirting: f64,
+    /// A cornice's height, round their head; zero for none.
+    #[param(min = 0.0, soft_max = 0.3, unit = "length")]
+    pub cornice: f64,
     /// A floor under it, as an object of its own.
     pub floor: bool,
     /// A ceiling over it, as an object of its own: hide it to see in.
@@ -340,6 +343,8 @@ impl Default for AddRoomParams {
             length: 5.0,
             height: 2.4,
             thickness: 0.15,
+            skirting: 0.08,
+            cornice: 0.0,
             floor: true,
             ceiling: false,
             outline: Vec::new(),
@@ -374,14 +379,20 @@ impl AddRoomParams {
                 "an outline is three corners or more, each an x and a y".into(),
             ));
         }
-        let mesh = arch::room(&self.inside(), self.height as f32, self.thickness as f32)
+        let trim = arch::WallTrim {
+            skirting: self.skirting as f32,
+            cornice: self.cornice as f32,
+        };
+        let (height, thickness) = (self.height as f32, self.thickness as f32);
+        let mesh = arch::room(&self.inside(), height, thickness, trim)
             .ok_or_else(|| OpError::Failed("that outline has no inside".into()))?;
         made(
             "Room",
             mesh,
-            vec![
+            &[
                 (arch::ROOM_SLOTS[0], painted),
-                (arch::ROOM_SLOTS[1], painted),
+                (arch::ROOM_SLOTS[1], render),
+                (arch::ROOM_SLOTS[2], satin),
             ],
         )
     }
@@ -413,9 +424,6 @@ impl Operator for AddRoom {
     }
 }
 
-/// How a slab's material looks when it is made.
-type Look = fn(&mut Material);
-
 /// A room's floor and ceiling as its parameters have them: made, made again,
 /// or taken away.
 fn fit_slabs(d: &mut Document, room: ObjectId, params: &AddRoomParams) -> Result<(), OpError> {
@@ -435,7 +443,7 @@ fn fit_slabs(d: &mut Document, room: ObjectId, params: &AddRoomParams) -> Result
         .flat_map(|p| [p.x as f64, p.y as f64])
         .collect();
     let parts: [(bool, Option<ObjectId>, &str, &str, Look); 2] = [
-        (params.floor, floor, "Floor", "Floor Finish", floor_finish),
+        (params.floor, floor, "Floor", "Floor Finish", floorboards),
         (params.ceiling, ceiling, "Ceiling", "Ceiling", painted),
     ];
     for (i, (wanted, there, name, finish, look)) in parts.into_iter().enumerate() {
@@ -552,13 +560,15 @@ pub struct Quantities {
     pub wall: f64,
     /// The doors' and windows' holes.
     pub openings: f64,
+    /// The skirting along it, less the doors; none where there is none.
+    pub skirting: Option<f64>,
 }
 
 pub fn quantities(doc: &Document, id: ObjectId) -> Option<Quantities> {
     let call = line_of(doc, id)?;
     let scale = doc.object(id)?.transform.scale.abs();
     let mut q = Quantities::default();
-    let height = match call.op_id {
+    let (height, skirting) = match call.op_id {
         "object.add_room" => {
             let p = AddRoomParams::from_map(&call.params);
             let (inner, _) = arch::offset_outline(&p.inside(), 0.0)?;
@@ -567,24 +577,29 @@ pub fn quantities(doc: &Document, id: ObjectId) -> Option<Quantities> {
             let floor = arch::signed_area(&inner) as f64 * scale.x * scale.y;
             q.floor = Some(floor);
             q.volume = Some(floor * p.height * scale.z);
-            p.height
+            (p.height, p.skirting)
         }
         "object.add_wall" => {
             let p = super::arch::AddWallParams::from_map(&call.params);
             q.run = p.length * scale.x;
-            p.height
+            (p.height, p.skirting)
         }
         _ => return None,
     };
-    q.openings = openings_of(doc, id)
-        .into_iter()
-        .filter_map(|o| {
-            let (lo, hi) = hole_of(doc, o)?;
-            let z = doc.object(o)?.transform.translation.z;
-            let tall = (hi.z + z).min(height) - (lo.z + z).max(0.0);
-            Some((hi.x - lo.x) * tall.max(0.0) * scale.x * scale.z)
-        })
-        .sum();
+    let mut doors = 0.0;
+    for o in openings_of(doc, id) {
+        let (Some((lo, hi)), Some(o)) = (hole_of(doc, o), doc.object(o)) else {
+            continue;
+        };
+        let z = o.transform.translation.z;
+        let wide = (hi.x - lo.x) * scale.x;
+        let tall = (hi.z + z).min(height) - (lo.z + z).max(0.0);
+        q.openings += wide * tall.max(0.0) * scale.z;
+        if lo.z + z < skirting {
+            doors += wide;
+        }
+    }
+    q.skirting = (skirting > 0.0).then_some((q.run - doors).max(0.0));
     q.wall = (q.run * height * scale.z - q.openings).max(0.0);
     Some(q)
 }
@@ -719,7 +734,8 @@ mod tests {
     fn a_room_is_measured_inside_and_has_a_floor() {
         let mut b = Bench::new();
         let room = b.run(
-            "kreate.ops.object.add_room(width=4, length=5, height=2.5, thickness=0.2, ceiling=True)",
+            "kreate.ops.object.add_room(width=4, length=5, height=2.5, thickness=0.2, \
+             skirting=0, ceiling=True)",
         );
         near(b.volume(room), (4.4 * 5.4 - 4.0 * 5.0) * 2.5);
         near(b.volume(b.named("Floor")), 4.4 * 5.4 * 0.2);
@@ -736,8 +752,9 @@ mod tests {
     #[test]
     fn a_rooms_doors_cut_only_the_wall_they_are_in_and_follow_it() {
         let mut b = Bench::new();
-        let room =
-            b.run("kreate.ops.object.add_room(width=4, length=5, height=2.5, thickness=0.2)");
+        let room = b.run(
+            "kreate.ops.object.add_room(width=4, length=5, height=2.5, thickness=0.2, skirting=0)",
+        );
         let door = b.run("kreate.ops.object.add_door(location=(1.9, 1, 0), in_wall=True)");
         let whole = |w: f64, l: f64, t: f64| ((w + 2.0 * t) * (l + 2.0 * t) - w * l) * 2.5;
         near(b.volume(room), whole(4.0, 5.0, 0.2) - DOOR * 0.2);
@@ -766,7 +783,7 @@ mod tests {
         let mut b = Bench::new();
         // An L, given clockwise.
         let room = b.run(
-            "kreate.ops.object.add_room(height=2, thickness=0.1, \
+            "kreate.ops.object.add_room(height=2, thickness=0.1, skirting=0, \
              outline=[0, 0, 0, 4, 2, 4, 2, 2, 5, 2, 5, 0])",
         );
         let q = quantities(&b.2, room).unwrap();
@@ -780,6 +797,32 @@ mod tests {
             let line = format!("kreate.ops.object.add_room(outline=[{bad}])");
             assert!(b.try_run(&line).is_err(), "{bad}");
         }
+    }
+
+    /// A room's skirting stops at its doors: nothing of it is left in the hole,
+    /// and as much is to be cut as there is wall between them.
+    #[test]
+    fn a_skirting_stops_at_the_doors() {
+        let mut b = Bench::new();
+        let room = b.run("kreate.ops.object.add_room(width=4, length=5, skirting=0.1)");
+        let whole = b.volume(room);
+        near(quantities(&b.2, room).unwrap().skirting.unwrap(), 18.0);
+        b.run("kreate.ops.object.add_door(location=(0, -2.5, 0), in_wall=True)");
+        let foot = |b: &Bench| {
+            let mut cache = ModifierCache::new();
+            let mesh = cache.evaluated(&b.2, room, &EvalCtx::still()).unwrap();
+            let in_hole = |p: &&kreate_math::Vec3| p.x.abs() < 0.5 && p.y < -2.4 && p.z < 1.0;
+            mesh.positions().iter().filter(in_hole).count()
+        };
+        assert_eq!(foot(&b), 0);
+        assert!(b.volume(room) < whole - DOOR * 0.15);
+        b.select(&[room]);
+        b.run("kreate.ops.object.add_window(location=(2, 0, 0), in_wall=True)");
+        let q = quantities(&b.2, room).unwrap();
+        near(q.skirting.unwrap(), 18.0 - 1.02);
+        near(q.openings, DOOR + WINDOW);
+        b.set(room, "skirting", 0.0);
+        assert_eq!(quantities(&b.2, room).unwrap().skirting, None);
     }
 
     #[test]

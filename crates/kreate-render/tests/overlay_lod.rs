@@ -75,6 +75,7 @@ struct Scene {
     elements: bool,
     selected: bool,
     editing: bool,
+    shape_only: bool,
 }
 
 impl Scene {
@@ -87,6 +88,7 @@ impl Scene {
             elements: true,
             selected: false,
             editing: false,
+            shape_only: false,
         }
     }
 }
@@ -134,7 +136,8 @@ fn render(scene: &Scene) -> Option<Vec<[u8; 4]>> {
 
     let mut draws = vec![Draw::new(&uploaded, DAffine3::IDENTITY)
         .selected(scene.selected)
-        .editing(scene.editing)];
+        .editing(scene.editing)
+        .shape_only(scene.shape_only)];
     let mut camera = Camera::default().looking_along(ViewAxis::PosZ);
     camera.pivot = DVec3::ZERO;
     camera.distance = scene.distance;
@@ -283,6 +286,62 @@ fn a_dense_wireframe_fades_and_a_looser_budget_brings_it_back() {
         "the control frame lit {control_wire} pixels, so the wireframe was \
          never being drawn"
     );
+}
+
+/// What is made from parameters is drawn by its shape's edges: none of the net
+/// its faces make, until it is edited; and as a tint, not a fill, where the
+/// shape itself is made of many close together.
+#[test]
+fn a_made_thing_is_drawn_by_its_shape_and_not_by_its_faces() {
+    // The surface is darker than its lines: they are told by their light.
+    let lit = |mesh: kreate_mesh::MeshData, shape_only: bool, editing: bool, distance: f64| {
+        let mut scene = Scene::new(mesh);
+        scene.wireframe = true;
+        scene.elements = false;
+        (scene.shape_only, scene.editing) = (shape_only, editing);
+        scene.distance = distance;
+        Some(render(&scene)?.iter().map(|p| u64::from(p[0])).sum::<u64>())
+    };
+    let net = || kreate_mesh::primitives::grid(2.0, 12, 12);
+    let Some(shape) = lit(net(), true, false, 4.0) else {
+        eprintln!("no adapter; skipping");
+        return;
+    };
+    let one = lit(kreate_mesh::primitives::grid(2.0, 1, 1), true, false, 4.0).unwrap();
+    assert!(shape.abs_diff(one) * 50 < one, "{shape} against {one}");
+    let whole = lit(net(), false, false, 4.0).unwrap();
+    assert!(whole.abs_diff(one) * 10 > one, "{whole} against {one}");
+    assert_eq!(lit(net(), true, true, 4.0), lit(net(), false, true, 4.0));
+
+    // A board cut into forty steps, a hand high each: seen from above, every
+    // line of them is the shape's own.
+    let steps = |n: u32| {
+        let (mut at, mut faces) = (Vec::new(), Vec::new());
+        for i in 0..=n {
+            let x = -1.0 + 2.0 * i as f32 / n as f32;
+            let up = if i % 2 == 0 {
+                0.0
+            } else {
+                0.5 / n as f32 * 4.0
+            };
+            at.extend([glam::Vec3::new(x, -1.0, up), glam::Vec3::new(x, 1.0, up)]);
+        }
+        for i in 0..n {
+            faces.push(vec![2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1]);
+        }
+        kreate_mesh::MeshData::from_faces(at, &faces)
+    };
+    let lines = |budget: Budget| {
+        let mut with = Scene::new(steps(40));
+        (with.elements, with.distance, with.shape_only) = (false, 12.0, true);
+        let bare = render(&with).unwrap();
+        (with.wireframe, with.budget) = (true, budget);
+        let with = render(&with).unwrap();
+        let sum = |p: &[[u8; 4]]| p.iter().map(|p| u64::from(p[0])).sum::<u64>();
+        sum(&with) - sum(&bare)
+    };
+    let (thinned, all) = (lines(Budget::default()), lines(permissive()));
+    assert!(thinned > 0 && all > thinned * 3, "{thinned} of {all}");
 }
 
 /// A selected object is told by its outline: its edges, orange then, are lines

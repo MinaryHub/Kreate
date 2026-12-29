@@ -10,6 +10,33 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **Doors, windows, stairs, railings, columns and roofs as they are built**, in place of plain blocks. Each has its real parts, with a material on every part:
+  - **Doors** have an architrave, hinges and handles. They can be panelled, flush, glazed, half glazed or louvred, hung or sliding, with one leaf or more, and stand open.
+  - **Windows** have sashes and double glazing. They can be fixed, casement, sliding, awning or hung, and stand open, with an architrave and a board inside.
+  - **Stairs** can be straight, turn at a landing in an L or a U, or go round a pole. They are of concrete under boards, or open treads on stringers, with a railing on either side or both.
+  - **Railings** have posts on base plates and a handrail, with balusters, glass or bars between, and can go up a ramp.
+  - **Columns** can be plain, moulded, fluted, or a steel H-section bolted down.
+  - **Roofs** have clay tiles, slates or sheet metal with standing seams, and boards, gutters, downpipes, end walls and a parapet.
+- **Skirting boards and cornices** on rooms and walls. A skirting stops at the doors.
+- **Stairs give their riser, going, pitch, and two risers and a going**, and rooms the length of their skirting, in the Architecture panel.
+- **Eight building materials** in the library: red brick, clay tile (Terracotta), slate, limestone, white plaster, zinc, and oak and walnut floorboards.
+- **TRELLIS.2 makes a model from words or a picture**, in finer detail than TRELLIS did and with metal and roughness of its own. It needs a free Hugging Face account's token, in Assets ▸ Made by AI, which is enough for about one model a day. The picture is first trimmed to the object, so that a small thing in a large picture keeps its detail. When it cannot make one, the older TRELLIS does, as before.
+- **Compressed glTF files open**: meshes packed with Draco or meshopt, meshes kept in small whole numbers (quantized), and WebP and KTX2 pictures, as most models made for web pages and games have them. Such files used to be refused. A size that was hidden in an object's scale to save space is put back into the mesh, so the object comes in at a scale of 1.
+- **WebP and KTX2 pictures** can be opened as textures.
+
+### Changed
+
+- **New rooms, doors, windows and stairs come with more on them**: a room has a skirting and a floor of oak boards, a door and a window an architrave, stairs a railing. Set the size to 0, or the railing to None, to leave one out. What is in a file you made before stays as it is until you change one of its settings; it is then built anew, with these parts.
+- **The Architecture panel shows only the settings that do something** for the style chosen.
+- **Doors, windows, roofs and the like are drawn by their outlines in the viewport**, not by every small face, and the lines grow faint where they lie close together, as on a tiled roof seen from afar.
+- **A glTF file that needs something Kreate cannot read says what it is by its name**, and one that only asks for a material effect Kreate does not know opens without it.
+
+### Fixed
+
+- **A long message in the status bar was written over the object counts** on its right in a narrow window. It is now cut short, and shown whole under the pointer.
+
 ## [0.34.0] - 2026-12-28
 
 ### Added

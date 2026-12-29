@@ -8,15 +8,16 @@
 //! materials and anything linked to its mesh stay as they are.
 //!
 //! The geometry is `kreate_mesh::arch`. The materials an element comes with
-//! (a door's wood and brass, a window's glass) are found by name in the
+//! (a door's oak and steel, a window's glass) are found by name in the
 //! document and made only the first time, so a house of twenty windows has
 //! one glass, which is how it is edited.
 
 use kreate_math::{DQuat, DVec3, SceneRgb};
+use kreate_mesh::attribute::names;
 use kreate_mesh::{arch, MeshData};
 use kreate_reflect::{OpParams as _, PropertyMap};
 use kreate_scene::document::{Material, MaterialId};
-use kreate_scene::{DocMut, Document, ObjectId};
+use kreate_scene::{material_library, DocMut, Document, ObjectId};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
 use crate::OpParams;
@@ -48,8 +49,25 @@ pub const ELEMENTS: [&str; 9] = [
     "object.add_roof",
 ];
 
-/// A material slot an element comes with: its name, and how a new one looks.
-pub(super) type Slot = (&'static str, fn(&mut Material));
+/// Whether `line`, an object's [`generator`](kreate_scene::Object::generator),
+/// makes an architectural element.
+pub fn is_element(line: &str) -> bool {
+    let id = line.split('(').next().unwrap_or_default().trim();
+    ELEMENTS.contains(&id.strip_prefix("kreate.ops.").unwrap_or(id))
+}
+
+/// How a material looks when it is made.
+pub(super) type Look = fn(&mut Material);
+
+/// A material an element comes with.
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    /// What it is for, whatever it is made of: the slot `kreate_mesh::arch`
+    /// gives it.
+    part: usize,
+    pub(super) name: &'static str,
+    pub(super) look: Look,
+}
 
 /// What an element's parameters make: its name, its mesh, its slots.
 pub(super) struct Built {
@@ -59,7 +77,7 @@ pub(super) struct Built {
 }
 
 /// A material by name: the document's, or a new one looking like `look`.
-pub(super) fn material(doc: &mut Document, name: &str, look: fn(&mut Material)) -> MaterialId {
+pub(super) fn material(doc: &mut Document, name: &str, look: Look) -> MaterialId {
     if let Some((id, _)) = doc.materials().find(|(_, m)| m.name == name) {
         return id;
     }
@@ -71,18 +89,52 @@ pub(super) fn material(doc: &mut Document, name: &str, look: fn(&mut Material)) 
     doc.add_material(m)
 }
 
+/// Made of something in the library.
+fn made_of(m: &mut Material, id: &str) {
+    if let Some(entry) = material_library::find(id) {
+        *m = entry.material(&m.name);
+    }
+}
+
+/// The same, its grain running along each part.
+fn grained(m: &mut Material, id: &str) {
+    if let Some(entry) = material_library::find(id) {
+        *m = entry.along_uv(&m.name);
+    }
+}
+
+/// A wall's paint.
 pub(super) fn painted(m: &mut Material) {
     m.base_color = SceneRgb::new(0.8, 0.79, 0.76);
     m.roughness = 0.6;
 }
-fn wood(m: &mut Material) {
-    m.base_color = SceneRgb::new(0.24, 0.12, 0.05);
-    m.roughness = 0.45;
+/// What is painted to be wiped: doors' frames, skirtings, trim.
+pub(super) fn satin(m: &mut Material) {
+    m.base_color = SceneRgb::new(0.83, 0.82, 0.8);
+    m.roughness = 0.32;
 }
-fn metal(m: &mut Material) {
-    m.base_color = SceneRgb::new(0.75, 0.62, 0.38);
-    m.metallic = 1.0;
-    m.roughness = 0.3;
+/// Outside walls.
+pub(super) fn render(m: &mut Material) {
+    made_of(m, "plaster_white");
+}
+pub(super) fn floorboards(m: &mut Material) {
+    grained(m, "oak_floor");
+}
+fn oak(m: &mut Material) {
+    grained(m, "oak");
+}
+fn pine(m: &mut Material) {
+    grained(m, "pine");
+}
+fn stainless(m: &mut Material) {
+    made_of(m, "stainless_steel");
+}
+fn black_steel(m: &mut Material) {
+    made_of(m, "powder_coat_black");
+}
+fn painted_steel(m: &mut Material) {
+    m.base_color = SceneRgb::new(0.13, 0.15, 0.17);
+    m.roughness = 0.42;
 }
 fn glass(m: &mut Material) {
     m.base_color = SceneRgb::new(0.9, 0.95, 1.0);
@@ -93,21 +145,23 @@ fn glass(m: &mut Material) {
     m.thin = true;
 }
 fn concrete(m: &mut Material) {
-    m.base_color = SceneRgb::new(0.42, 0.41, 0.39);
-    m.roughness = 0.85;
+    made_of(m, "concrete");
 }
 fn stone(m: &mut Material) {
-    m.base_color = SceneRgb::new(0.6, 0.57, 0.52);
-    m.roughness = 0.7;
+    made_of(m, "limestone");
 }
-fn steel(m: &mut Material) {
-    m.base_color = SceneRgb::new(0.12, 0.12, 0.13);
-    m.metallic = 1.0;
-    m.roughness = 0.4;
+fn terracotta(m: &mut Material) {
+    made_of(m, "terracotta");
 }
-fn tiles(m: &mut Material) {
-    m.base_color = SceneRgb::new(0.3, 0.08, 0.04);
-    m.roughness = 0.65;
+fn slate(m: &mut Material) {
+    made_of(m, "slate");
+}
+fn zinc(m: &mut Material) {
+    made_of(m, "zinc");
+}
+fn membrane(m: &mut Material) {
+    m.base_color = SceneRgb::new(0.09, 0.09, 0.095);
+    m.roughness = 0.8;
 }
 
 /// The line that makes the element again: its parameters, less where it
@@ -141,7 +195,7 @@ pub(super) fn place(
     let materials: Vec<Option<MaterialId>> = built
         .slots
         .iter()
-        .map(|(n, look)| Some(material(d, n, *look)))
+        .map(|slot| Some(material(d, slot.name, slot.look)))
         .collect();
     let object_name = d.unique_object_name(built.name);
     let id = d.add_mesh_object(object_name, built.mesh);
@@ -167,13 +221,86 @@ pub(super) fn sizes(values: &[(&str, f64)]) -> Result<(), OpError> {
     Ok(())
 }
 
-pub(super) fn made(name: &'static str, mesh: MeshData, slots: Vec<Slot>) -> Result<Built, OpError> {
+/// An element: its mesh, and the materials for the slots its faces are in,
+/// numbered on without the others — a flush door has no glass to repaint.
+pub(super) fn made(
+    name: &'static str,
+    mut mesh: MeshData,
+    slots: &[(&'static str, Look)],
+) -> Result<Built, OpError> {
+    let used = used_slots(&mesh, slots.len());
+    let mut number = 0;
+    let numbers: Vec<i32> = used
+        .iter()
+        .map(|used| {
+            let n = number;
+            number += i32::from(*used);
+            n
+        })
+        .collect();
+    if let Some(slots) = mesh
+        .attributes_mut()
+        .make_mut_i32(names::MATERIAL_INDEX)
+        .filter(|_| used.contains(&false))
+    {
+        for s in slots {
+            *s = numbers.get(*s as usize).copied().unwrap_or(0);
+        }
+    }
+    finished(name, mesh, slots, &used)
+}
+
+/// A door or a window: its slots keep their numbers up to the last one it
+/// has, since its trim is told by its own ([`arch::TRIM`]) when a wall is
+/// opened for it.
+fn made_opening(
+    name: &'static str,
+    mesh: MeshData,
+    slots: &[(&'static str, Look)],
+) -> Result<Built, OpError> {
+    let used = used_slots(&mesh, slots.len());
+    let last = used.iter().rposition(|u| *u).map_or(0, |i| i + 1);
+    finished(name, mesh, slots, &vec![true; last])
+}
+
+fn used_slots(mesh: &MeshData, count: usize) -> Vec<bool> {
+    let mut used = vec![false; count];
+    for s in mesh
+        .attributes()
+        .get_i32(names::MATERIAL_INDEX)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(used) = used.get_mut(*s as usize) {
+            *used = true;
+        }
+    }
+    used
+}
+
+fn finished(
+    name: &'static str,
+    mesh: MeshData,
+    slots: &[(&'static str, Look)],
+    kept: &[bool],
+) -> Result<Built, OpError> {
     if mesh.num_faces() == 0 {
         return Err(OpError::Failed(format!(
             "these sizes make no {}",
             name.to_lowercase()
         )));
     }
+    let slots = slots
+        .iter()
+        .zip(kept)
+        .enumerate()
+        .filter(|(_, (_, kept))| **kept)
+        .map(|(part, ((name, look), _))| Slot {
+            part,
+            name,
+            look: *look,
+        })
+        .collect();
     Ok(Built { name, mesh, slots })
 }
 
@@ -228,6 +355,13 @@ pub struct AddWallParams {
     pub height: f64,
     #[param(min = 0.01, soft_max = 1.0, unit = "length")]
     pub thickness: f64,
+    /// A skirting board's height, along the foot of both its faces; zero for
+    /// none.
+    #[param(min = 0.0, soft_max = 0.3, unit = "length")]
+    pub skirting: f64,
+    /// A cornice's height, along its head; zero for none.
+    #[param(min = 0.0, soft_max = 0.3, unit = "length")]
+    pub cornice: f64,
     /// Where it stands: the middle of its foot.
     #[param(unit = "length")]
     pub location: [f64; 3],
@@ -243,6 +377,8 @@ impl Default for AddWallParams {
             length: 4.0,
             height: 2.7,
             thickness: 0.2,
+            skirting: 0.0,
+            cornice: 0.0,
             location: [0.0; 3],
             rotation: [0.0; 3],
         }
@@ -261,8 +397,16 @@ element!(
             ("height", p.height),
             ("thickness", p.thickness),
         ])?;
-        let m = arch::wall(p.length as f32, p.height as f32, p.thickness as f32);
-        made("Wall", m, vec![("Wall", painted)])
+        let trim = arch::WallTrim {
+            skirting: p.skirting as f32,
+            cornice: p.cornice as f32,
+        };
+        let m = arch::wall(p.length as f32, p.height as f32, p.thickness as f32, trim);
+        made(
+            "Wall",
+            m,
+            &[(arch::WALL_SLOTS[0], painted), (arch::WALL_SLOTS[1], satin)],
+        )
     }
 );
 
@@ -283,15 +427,43 @@ pub struct AddDoorParams {
     /// The leaf's thickness.
     #[param(min = 0.01, soft_max = 0.1, unit = "length")]
     pub leaf_thickness: f64,
-    /// Raised panels on each face; zero for a flush door.
+    /// What the leaf is: panelled, a flush board, glazed, glass over panels,
+    /// or slats.
+    #[param(variants("panelled", "flush", "glazed", "half_glazed", "louvred"))]
+    pub style: u32,
+    /// Panels, or panes, up the leaf; zero for a flush door.
     #[param(min = 0, max = 8, unit = "count")]
     pub panels: u32,
+    /// Panels, or panes, across it.
+    #[param(min = 1, max = 4, unit = "count")]
+    pub panel_columns: u32,
+    /// Leaves in the opening: two for a double door, up to four sliding.
+    #[param(min = 1, max = 4, unit = "count")]
+    pub leaves: u32,
+    /// Sliding along the wall, not hung on hinges.
+    pub sliding: bool,
+    /// How far it is open: zero shut, one square to the wall or slid right
+    /// back.
+    #[param(min = 0.0, max = 1.0, unit = "factor")]
+    pub open: f64,
+    /// The way it opens: in, away from the front, or out.
+    #[param(variants("in", "out"))]
+    pub swing: u32,
+    /// Its handles.
+    #[param(variants("lever", "knob", "pull", "none"))]
+    pub handle: u32,
     /// The handles' height above the floor.
     #[param(min = 0.05, soft_max = 2.0, unit = "length")]
     pub handle_height: f64,
     /// Which side the handles are on, seen from the front.
     #[param(variants("right", "left"))]
     pub handle_side: u32,
+    /// The architrave's width round the frame, on both faces of the wall;
+    /// zero for none.
+    #[param(min = 0.0, soft_max = 0.2, unit = "length")]
+    pub casing: f64,
+    /// A sill across the floor.
+    pub threshold: bool,
     /// In the selected wall or room, which opens for it, at the place nearest
     /// its location; with none selected it stands by itself.
     pub in_wall: bool,
@@ -312,9 +484,18 @@ impl Default for AddDoorParams {
             depth: 0.2,
             frame: 0.06,
             leaf_thickness: 0.04,
+            style: 0,
             panels: 2,
+            panel_columns: 1,
+            leaves: 1,
+            sliding: false,
+            open: 0.0,
+            swing: 0,
+            handle: 0,
             handle_height: 1.0,
             handle_side: 0,
+            casing: 0.07,
+            threshold: false,
             in_wall: false,
             location: [0.0; 3],
             rotation: [0.0; 3],
@@ -323,7 +504,8 @@ impl Default for AddDoorParams {
 }
 
 element!(
-    /// A door in its frame: a panelled leaf with a lever each side. In a
+    /// A door in its frame, with its architrave, hinges and handles: hung or
+    /// sliding, of one leaf or more, panelled, flush, glazed or louvred. In a
     /// wall or a room (`in_wall`), the wall is opened for it.
     AddDoor,
     AddDoorParams,
@@ -342,17 +524,39 @@ element!(
             depth: p.depth as f32,
             frame: p.frame as f32,
             leaf: p.leaf_thickness as f32,
+            style: match p.style {
+                1 => arch::LeafStyle::Flush,
+                2 => arch::LeafStyle::Glazed,
+                3 => arch::LeafStyle::HalfGlazed,
+                4 => arch::LeafStyle::Louvred,
+                _ => arch::LeafStyle::Panelled,
+            },
             panels: p.panels,
+            panel_columns: p.panel_columns,
+            leaves: p.leaves,
+            sliding: p.sliding,
+            open: p.open as f32,
+            swing_in: p.swing == 0,
+            handle: match p.handle {
+                1 => arch::Handle::Knob,
+                2 => arch::Handle::Pull,
+                3 => arch::Handle::None,
+                _ => arch::Handle::Lever,
+            },
             handle_height: p.handle_height as f32,
             handle_right: p.handle_side == 0,
+            casing: p.casing.max(0.0) as f32,
+            threshold: p.threshold,
         });
-        made(
+        made_opening(
             "Door",
             m,
-            vec![
-                (arch::DOOR_SLOTS[0], wood),
-                (arch::DOOR_SLOTS[1], painted),
-                (arch::DOOR_SLOTS[2], metal),
+            &[
+                (arch::DOOR_SLOTS[0], oak),
+                (arch::DOOR_SLOTS[1], satin),
+                (arch::DOOR_SLOTS[2], stainless),
+                (arch::DOOR_SLOTS[3], satin),
+                (arch::DOOR_SLOTS[4], glass),
             ],
         )
     }
@@ -373,6 +577,19 @@ pub struct AddWindowParams {
     /// How high its bottom is above the floor.
     #[param(min = 0.0, soft_max = 3.0, unit = "length")]
     pub sill_height: f64,
+    /// How it opens: fixed, hung at the sides, sliding, hung at the top, or
+    /// up and down.
+    #[param(variants("fixed", "casement", "sliding", "awning", "hung"))]
+    pub style: u32,
+    /// Sashes side by side, where it opens.
+    #[param(min = 1, max = 8, unit = "count")]
+    pub sashes: u32,
+    /// How far it is open: zero shut, one as far as it goes.
+    #[param(min = 0.0, max = 1.0, unit = "factor")]
+    pub open: f64,
+    /// The way it opens: into the room, or out.
+    #[param(variants("in", "out"))]
+    pub swing: u32,
     /// Panes across.
     #[param(min = 1, max = 12, unit = "count")]
     pub columns: u32,
@@ -382,11 +599,18 @@ pub struct AddWindowParams {
     /// The bars between the panes.
     #[param(min = 0.005, soft_max = 0.2, unit = "length")]
     pub bar_width: f64,
+    /// The glass's thickness, all its sheets together.
     #[param(min = 0.001, soft_max = 0.05, unit = "length")]
     pub glass_thickness: f64,
+    /// Sheets of glass in a pane: two for double glazing.
+    #[param(min = 1, max = 3, unit = "count")]
+    pub sheets: u32,
     /// How far the sill stands out in front; zero for none.
     #[param(min = 0.0, soft_max = 0.3, unit = "length")]
     pub sill_depth: f64,
+    /// The architrave's width inside, over a window board; zero for neither.
+    #[param(min = 0.0, soft_max = 0.2, unit = "length")]
+    pub casing: f64,
     /// In the selected wall or room, which opens for it, at the place nearest
     /// its location; with none selected it stands by itself.
     pub in_wall: bool,
@@ -407,11 +631,17 @@ impl Default for AddWindowParams {
             depth: 0.15,
             frame: 0.06,
             sill_height: 0.9,
+            style: 1,
+            sashes: 2,
+            open: 0.0,
+            swing: 1,
             columns: 2,
             rows: 1,
             bar_width: 0.036,
             glass_thickness: 0.008,
+            sheets: 2,
             sill_depth: 0.04,
+            casing: 0.06,
             in_wall: false,
             location: [0.0; 3],
             rotation: [0.0; 3],
@@ -420,7 +650,8 @@ impl Default for AddWindowParams {
 }
 
 element!(
-    /// A window: a frame divided into panes of glass, on a sill.
+    /// A window: a frame and its sashes, double-glazed, that open as they are
+    /// hung, on a sill, with an architrave and a board inside.
     AddWindow,
     AddWindowParams,
     "object.add_window",
@@ -441,41 +672,91 @@ element!(
             depth: p.depth as f32,
             frame: p.frame as f32,
             sill_height: p.sill_height.max(0.0) as f32,
+            style: match p.style {
+                1 => arch::WindowStyle::Casement,
+                2 => arch::WindowStyle::Sliding,
+                3 => arch::WindowStyle::Awning,
+                4 => arch::WindowStyle::Hung,
+                _ => arch::WindowStyle::Fixed,
+            },
+            sashes: p.sashes,
+            open: p.open as f32,
+            swing_in: p.swing == 0,
             columns: p.columns,
             rows: p.rows,
             bar: p.bar_width as f32,
             glass: p.glass_thickness as f32,
+            sheets: p.sheets,
             sill: p.sill_depth.max(0.0) as f32,
+            casing: p.casing.max(0.0) as f32,
         });
-        made(
+        made_opening(
             "Window",
             m,
-            vec![
-                (arch::WINDOW_SLOTS[0], painted),
+            &[
+                (arch::WINDOW_SLOTS[0], satin),
                 (arch::WINDOW_SLOTS[1], glass),
+                (arch::WINDOW_SLOTS[2], stainless),
+                (arch::WINDOW_SLOTS[3], satin),
             ],
         )
     }
 );
 
+/// How a railing's parameters name what fills it.
+fn infill(style: u32) -> arch::Infill {
+    match style {
+        1 => arch::Infill::Glass,
+        2 => arch::Infill::Bars,
+        _ => arch::Infill::Balusters,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct AddStairsParams {
+    /// How it goes up: straight, round a corner at a landing, back beside
+    /// itself, or round a pole.
+    #[param(variants("straight", "l", "u", "spiral"))]
+    pub shape: u32,
+    /// The way it turns, climbing.
+    #[param(variants("right", "left"))]
+    pub turn: u32,
     #[param(min = 0.1, soft_max = 5.0, unit = "length")]
     pub width: f64,
     /// The height it climbs: floor to floor.
     #[param(min = 0.05, soft_max = 10.0, unit = "length")]
     pub height: f64,
-    /// How far it runs.
+    /// How far its steps run, all together; a landing is on top of that.
     #[param(min = 0.05, soft_max = 20.0, unit = "length")]
     pub length: f64,
     /// How many steps; fifteen of 18 cm suit a storey.
     #[param(min = 1, max = 200, unit = "count")]
     pub steps: u32,
-    /// A solid stack under the treads, or open treads.
+    /// Concrete under the treads, or open treads.
     pub solid: bool,
-    /// An open tread's thickness.
+    /// The concrete's thickness under the steps; zero for solid down to the
+    /// floor.
+    #[param(min = 0.0, soft_max = 0.4, unit = "length")]
+    pub waist: f64,
+    /// What carries open treads: a plate at each side, one beam under their
+    /// middle, or nothing.
+    #[param(variants("sides", "centre", "none"))]
+    pub stringers: u32,
+    /// A tread's thickness.
     #[param(min = 0.005, soft_max = 0.2, unit = "length")]
     pub tread_thickness: f64,
+    /// How far a tread stands out over the one below.
+    #[param(min = 0.0, soft_max = 0.08, unit = "length")]
+    pub nosing: f64,
+    /// The sides it has a railing on, climbing.
+    #[param(variants("none", "left", "right", "both"))]
+    pub railing: u32,
+    /// What fills the railing between its posts.
+    #[param(variants("balusters", "glass", "bars"))]
+    pub railing_style: u32,
+    /// The handrail's height over the steps' edges.
+    #[param(min = 0.2, soft_max = 1.5, unit = "length")]
+    pub railing_height: f64,
     /// Where it stands: the middle of its foot.
     #[param(unit = "length")]
     pub location: [f64; 3],
@@ -488,12 +769,20 @@ pub struct AddStairsParams {
 impl Default for AddStairsParams {
     fn default() -> Self {
         Self {
+            shape: 0,
+            turn: 0,
             width: 1.0,
             height: 2.7,
             length: 3.6,
             steps: 15,
             solid: true,
+            waist: 0.15,
+            stringers: 0,
             tread_thickness: 0.04,
+            nosing: 0.025,
+            railing: 3,
+            railing_style: 0,
+            railing_height: 0.9,
             location: [0.0; 3],
             rotation: [0.0; 3],
         }
@@ -501,7 +790,8 @@ impl Default for AddStairsParams {
 }
 
 element!(
-    /// A straight flight of stairs, climbing along +Y.
+    /// Stairs, climbing along +Y: straight, turning at a landing or round a
+    /// pole, of concrete or open treads, with railings.
     AddStairs,
     AddStairsParams,
     "object.add_stairs",
@@ -513,30 +803,68 @@ element!(
             ("length", p.length),
         ])?;
         let m = arch::stairs(&arch::Stairs {
+            shape: match p.shape {
+                1 => arch::StairShape::L,
+                2 => arch::StairShape::U,
+                3 => arch::StairShape::Spiral,
+                _ => arch::StairShape::Straight,
+            },
             width: p.width as f32,
             height: p.height as f32,
             length: p.length as f32,
             steps: p.steps,
+            turn_right: p.turn == 0,
             solid: p.solid,
+            waist: p.waist.max(0.0) as f32,
+            stringers: match p.stringers {
+                1 => arch::Stringers::Centre,
+                2 => arch::Stringers::None,
+                _ => arch::Stringers::Sides,
+            },
             tread: p.tread_thickness as f32,
+            nosing: p.nosing.max(0.0) as f32,
+            rails: [matches!(p.railing, 1 | 3), matches!(p.railing, 2 | 3)],
+            railing: arch::Railing {
+                height: p.railing_height as f32,
+                infill: infill(p.railing_style),
+                ..arch::Railing::default()
+            },
         });
-        made("Stairs", m, vec![("Concrete", concrete)])
+        made(
+            "Stairs",
+            m,
+            &[
+                (arch::STAIR_SLOTS[0], concrete),
+                (arch::STAIR_SLOTS[1], oak),
+                (arch::STAIR_SLOTS[2], black_steel),
+                (arch::STAIR_SLOTS[3], satin),
+                (arch::STAIR_SLOTS[4], oak),
+                (arch::STAIR_SLOTS[5], glass),
+            ],
+        )
     }
 );
 
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct AddColumnParams {
+    /// A shaft between two slabs, a classical column on a moulded base, the
+    /// same with flutes, or a steel H-section.
+    #[param(variants("plain", "moulded", "fluted", "steel"))]
+    pub style: u32,
     #[param(min = 0.02, soft_max = 2.0, unit = "length")]
     pub diameter: f64,
     #[param(min = 0.1, soft_max = 20.0, unit = "length")]
     pub height: f64,
-    /// Round, or square.
+    /// Round, or square; a fluted one is round.
     pub round: bool,
-    /// A square base and capital.
+    /// A base and a capital.
     pub base: bool,
     /// How much wider than the shaft they are.
     #[param(min = 1.0, soft_max = 3.0)]
     pub base_scale: f64,
+    /// How much thinner its top is than its foot.
+    #[param(min = 0.0, max = 0.5, unit = "factor")]
+    pub taper: f64,
     /// Sides round a round shaft.
     #[param(min = 3, max = 256, unit = "count")]
     pub segments: u32,
@@ -552,12 +880,14 @@ pub struct AddColumnParams {
 impl Default for AddColumnParams {
     fn default() -> Self {
         Self {
+            style: 1,
             diameter: 0.3,
             height: 2.7,
             round: true,
             base: true,
             base_scale: 1.35,
-            segments: 32,
+            taper: 0.14,
+            segments: 48,
             location: [0.0; 3],
             rotation: [0.0; 3],
         }
@@ -565,7 +895,8 @@ impl Default for AddColumnParams {
 }
 
 element!(
-    /// A column, round or square, with a square base and capital.
+    /// A column: plain, moulded or fluted, round or square, with a base and a
+    /// capital, or a steel one bolted down.
     AddColumn,
     AddColumnParams,
     "object.add_column",
@@ -573,14 +904,26 @@ element!(
     |p| {
         sizes(&[("diameter", p.diameter), ("height", p.height)])?;
         let m = arch::column(&arch::Column {
+            style: match p.style {
+                1 => arch::ColumnStyle::Moulded,
+                2 => arch::ColumnStyle::Fluted,
+                3 => arch::ColumnStyle::Steel,
+                _ => arch::ColumnStyle::Plain,
+            },
             diameter: p.diameter as f32,
             height: p.height as f32,
-            round: p.round,
+            // Flutes go round a round one.
+            round: p.round || p.style == 2,
             base: p.base,
             base_scale: p.base_scale as f32,
+            taper: p.taper as f32,
             segments: p.segments,
         });
-        made("Column", m, vec![("Stone", stone)])
+        let of: (&'static str, Look) = match p.style {
+            3 => ("Structural Steel", painted_steel),
+            _ => ("Stone", stone),
+        };
+        made("Column", m, &[of])
     }
 );
 
@@ -590,9 +933,16 @@ pub struct AddRailingParams {
     pub length: f64,
     #[param(min = 0.2, soft_max = 3.0, unit = "length")]
     pub height: f64,
-    /// About how far apart the balusters stand.
+    /// What fills it between its posts: balusters, sheets of glass, or bars
+    /// along it.
+    #[param(variants("balusters", "glass", "bars"))]
+    pub style: u32,
+    /// How far apart the balusters stand, or the bars lie, at most.
     #[param(min = 0.03, soft_max = 1.0, unit = "length")]
     pub spacing: f64,
+    /// How far apart the posts stand, at most.
+    #[param(min = 0.2, soft_max = 5.0, unit = "length")]
+    pub post_spacing: f64,
     #[param(min = 0.005, soft_max = 0.3, unit = "length")]
     pub post_width: f64,
     #[param(min = 0.002, soft_max = 0.1, unit = "length")]
@@ -600,6 +950,11 @@ pub struct AddRailingParams {
     /// The top rail's width.
     #[param(min = 0.01, soft_max = 0.3, unit = "length")]
     pub rail_width: f64,
+    /// Round posts and rails, or square.
+    pub round: bool,
+    /// How much higher its right end is than its left: beside a ramp.
+    #[param(soft_min = -3.0, soft_max = 3.0, unit = "length")]
+    pub rise: f64,
     /// Where it stands: the middle of its foot.
     #[param(unit = "length")]
     pub location: [f64; 3],
@@ -614,10 +969,14 @@ impl Default for AddRailingParams {
         Self {
             length: 3.0,
             height: 1.0,
-            spacing: 0.12,
-            post_width: 0.06,
-            baluster_width: 0.02,
-            rail_width: 0.07,
+            style: 0,
+            spacing: 0.11,
+            post_spacing: 1.5,
+            post_width: 0.05,
+            baluster_width: 0.014,
+            rail_width: 0.06,
+            round: false,
+            rise: 0.0,
             location: [0.0; 3],
             rotation: [0.0; 3],
         }
@@ -625,7 +984,8 @@ impl Default for AddRailingParams {
 }
 
 element!(
-    /// A railing: posts at its ends, a top and a bottom rail, balusters.
+    /// A railing: posts on their base plates, a handrail, and balusters,
+    /// glass or bars between them; level, or up a ramp.
     AddRailing,
     AddRailingParams,
     "object.add_railing",
@@ -639,12 +999,24 @@ element!(
         let m = arch::railing(&arch::Railing {
             length: p.length as f32,
             height: p.height as f32,
+            infill: infill(p.style),
             spacing: p.spacing as f32,
             post: p.post_width as f32,
             baluster: p.baluster_width as f32,
             rail: p.rail_width as f32,
+            post_spacing: p.post_spacing as f32,
+            round: p.round,
+            rise: p.rise as f32,
         });
-        made("Railing", m, vec![("Railing Steel", steel)])
+        made(
+            "Railing",
+            m,
+            &[
+                (arch::RAILING_SLOTS[0], black_steel),
+                (arch::RAILING_SLOTS[1], oak),
+                (arch::RAILING_SLOTS[2], glass),
+            ],
+        )
     }
 );
 
@@ -698,7 +1070,7 @@ element!(
             Some(outline) => arch::slab_of(&outline, p.thickness as f32),
             None => arch::slab(p.width as f32, p.length as f32, p.thickness as f32),
         };
-        made("Floor Slab", m, vec![("Concrete", concrete)])
+        made("Floor Slab", m, &[("Concrete", concrete)])
     }
 );
 
@@ -707,6 +1079,10 @@ pub struct AddRoofParams {
     /// Its shape.
     #[param(variants("gable", "hip", "shed", "flat"))]
     pub kind: u32,
+    /// What keeps the rain out: clay tiles, slates, sheet metal with standing
+    /// seams, or nothing over the deck.
+    #[param(variants("tiles", "slates", "metal", "plain"))]
+    pub covering: u32,
     /// The plan across the slopes.
     #[param(min = 0.1, soft_max = 50.0, unit = "length")]
     pub width: f64,
@@ -721,6 +1097,20 @@ pub struct AddRoofParams {
     /// How far it reaches past the walls.
     #[param(min = 0.0, soft_max = 2.0, unit = "length")]
     pub overhang: f64,
+    /// Boards along its eaves and up its ends.
+    pub fascia: bool,
+    /// Gutters along its eaves.
+    pub gutters: bool,
+    /// How far down from its foot the pipes from the gutters go: the walls'
+    /// height; zero for none.
+    #[param(min = 0.0, soft_max = 10.0, unit = "length")]
+    pub downpipes: f64,
+    /// The walls under its ends, by thickness; zero leaves them open.
+    #[param(min = 0.0, soft_max = 0.5, unit = "length")]
+    pub end_walls: f64,
+    /// How high the wall round a flat one stands; zero for none.
+    #[param(min = 0.0, soft_max = 1.5, unit = "length")]
+    pub parapet: f64,
     /// Where it stands: the middle of its foot.
     #[param(unit = "length")]
     pub location: [f64; 3],
@@ -734,11 +1124,17 @@ impl Default for AddRoofParams {
     fn default() -> Self {
         Self {
             kind: 0,
+            covering: 0,
             width: 6.0,
             length: 8.0,
             rise: 2.0,
             thickness: 0.15,
-            overhang: 0.3,
+            overhang: 0.4,
+            fascia: true,
+            gutters: true,
+            downpipes: 0.0,
+            end_walls: 0.2,
+            parapet: 0.3,
             location: [0.0; 3],
             rotation: [0.0; 3],
         }
@@ -746,8 +1142,9 @@ impl Default for AddRoofParams {
 }
 
 element!(
-    /// A roof over a plan — gable, hip, shed or flat — its eaves at its
-    /// origin's height: set it on the walls' tops.
+    /// A roof over a plan — gable, hip, shed or flat — tiled, slated or in
+    /// sheet metal, with its boards and gutters, its eaves at its origin's
+    /// height: set it on the walls' tops.
     AddRoof,
     AddRoofParams,
     "object.add_roof",
@@ -765,15 +1162,50 @@ element!(
             3 => arch::RoofKind::Flat,
             _ => arch::RoofKind::Gable,
         };
+        let covering = match p.covering {
+            1 => arch::Covering::Slates,
+            2 => arch::Covering::Metal,
+            3 => arch::Covering::Plain,
+            _ => arch::Covering::Tiles,
+        };
         let m = arch::roof(&arch::Roof {
             kind,
+            covering,
             width: p.width as f32,
             length: p.length as f32,
             rise: p.rise as f32,
             thickness: p.thickness as f32,
             overhang: p.overhang.max(0.0) as f32,
+            fascia: p.fascia,
+            gutters: p.gutters,
+            downpipes: p.downpipes.max(0.0) as f32,
+            end_walls: p.end_walls.max(0.0) as f32,
+            parapet: p.parapet.max(0.0) as f32,
         });
-        made("Roof", m, vec![("Roof Tiles", tiles)])
+        let flat = kind == arch::RoofKind::Flat;
+        let over: (&'static str, Look) = match covering {
+            arch::Covering::Plain => ("Concrete", concrete),
+            _ if flat => ("Roof Membrane", membrane),
+            arch::Covering::Tiles => (arch::ROOF_SLOTS[0], terracotta),
+            arch::Covering::Slates => ("Roof Slates", slate),
+            arch::Covering::Metal => ("Roof Sheet", zinc),
+        };
+        let deck: (&'static str, Look) = if flat {
+            ("Concrete", concrete)
+        } else {
+            (arch::ROOF_SLOTS[3], pine)
+        };
+        made(
+            "Roof",
+            m,
+            &[
+                over,
+                (arch::ROOF_SLOTS[1], satin),
+                (arch::ROOF_SLOTS[2], zinc),
+                deck,
+                (arch::ROOM_SLOTS[1], render),
+            ],
+        )
     }
 );
 
@@ -793,6 +1225,106 @@ pub(super) fn build_line(op_id: &str, map: &PropertyMap) -> Result<Built, OpErro
             "`{other}` is not an architectural element"
         ))),
     }
+}
+
+/// Whether a parameter does anything for such an element, or a panel is to
+/// leave it out: a flush door has no panels to count.
+pub fn answers(op_id: &str, params: &PropertyMap, name: &str) -> bool {
+    match op_id {
+        "object.add_door" => {
+            let p = AddDoorParams::from_map(params);
+            let flush = p.style == 1 || (p.style == 0 && p.panels == 0);
+            match name {
+                "panels" => p.style != 1,
+                "panel_columns" => !flush,
+                "swing" => !p.sliding,
+                "handle_height" => p.handle != 3,
+                _ => true,
+            }
+        }
+        "object.add_window" => {
+            let p = AddWindowParams::from_map(params);
+            match name {
+                "sashes" | "open" => p.style != 0,
+                "swing" => matches!(p.style, 1 | 3),
+                "bar_width" => p.columns > 1 || p.rows > 1,
+                _ => true,
+            }
+        }
+        "object.add_stairs" => {
+            let p = AddStairsParams::from_map(params);
+            let spiral = p.shape == 3;
+            match name {
+                "turn" => p.shape != 0,
+                "solid" => !spiral,
+                "waist" => !spiral && p.solid,
+                "stringers" => !spiral && !p.solid,
+                "railing_style" | "railing_height" => p.railing != 0,
+                _ => true,
+            }
+        }
+        "object.add_column" => {
+            let p = AddColumnParams::from_map(params);
+            match name {
+                "round" => p.style < 2,
+                "segments" => p.style == 2 || (p.style < 2 && p.round),
+                "base_scale" => p.base,
+                "taper" => matches!(p.style, 1 | 2),
+                _ => true,
+            }
+        }
+        "object.add_railing" => {
+            let p = AddRailingParams::from_map(params);
+            match name {
+                "spacing" | "baluster_width" => p.style != 1,
+                _ => true,
+            }
+        }
+        "object.add_roof" => {
+            let p = AddRoofParams::from_map(params);
+            let flat = p.kind == 3;
+            match name {
+                "rise" | "fascia" | "gutters" => !flat,
+                "downpipes" => !flat && p.gutters,
+                "end_walls" => matches!(p.kind, 0 | 2),
+                "parapet" => flat,
+                _ => true,
+            }
+        }
+        _ => true,
+    }
+}
+
+/// What a stair is to climb: what a building's rules and a joiner ask.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StairFigures {
+    /// The height of a step.
+    pub riser: f64,
+    /// The depth of one, edge to edge; of a spiral, where one walks.
+    pub going: f64,
+    /// Two risers and a going: a stride, comfortable from 0.55 to 0.7 m.
+    pub stride: f64,
+    /// How steep it is, in radians.
+    pub pitch: f64,
+}
+
+/// A stair's figures, at the size it is drawn.
+pub fn stair_figures(doc: &Document, id: ObjectId) -> Option<StairFigures> {
+    let o = doc.object(id)?;
+    let call = read_line(o.generator.as_deref()?).ok()?;
+    if call.op_id != "object.add_stairs" {
+        return None;
+    }
+    let p = AddStairsParams::from_map(&call.params);
+    let scale = o.transform.scale.abs();
+    let steps = f64::from(p.steps.max(1));
+    let (riser, going) = (p.height * scale.z / steps, p.length * scale.y / steps);
+    Some(StairFigures {
+        riser,
+        going,
+        stride: 2.0 * riser + going,
+        pitch: riser.atan2(going),
+    })
 }
 
 /// An element's line read back: its operator and parameters.
@@ -872,25 +1404,35 @@ pub(super) fn rebuild(
     id: ObjectId,
     call: &crate::script::Call,
 ) -> Result<(), OpError> {
-    let mesh_id = d
-        .object(id)
+    let object = d.object(id);
+    let mesh_id = object
         .and_then(|o| o.mesh())
         .ok_or_else(|| OpError::Failed("the element has no mesh".into()))?;
     let built = build_line(call.op_id, &call.params)?;
     let line = generator_line(call.op_id, &call.params);
-    let old_slots = d.mesh_slots(mesh_id).to_vec();
-    // The materials it has keep their places, so a door repainted stays
-    // repainted; slots it did not have get the element's own.
+    // Which slot was what, as the line it has made them.
+    let was = object
+        .and_then(|o| read_line(o.generator.as_deref()?).ok())
+        .and_then(|c| build_line(c.op_id, &c.params).ok())
+        .map_or_else(|| built.slots.clone(), |b| b.slots);
+    let old = d.mesh_slots(mesh_id).to_vec();
+    // The materials it has go with what they are on, so a door repainted
+    // stays repainted; what it did not have gets the element's own, and so
+    // does what nobody chose and is now to be something else — tiles on a
+    // roof that is to be slated.
     let slots: Vec<Option<MaterialId>> = built
         .slots
         .iter()
-        .enumerate()
-        .map(|(i, (n, look))| {
-            old_slots
-                .get(i)
-                .copied()
-                .flatten()
-                .or_else(|| Some(material(d, n, *look)))
+        .map(|slot| {
+            let before = was.iter().position(|s| s.part == slot.part);
+            before
+                .and_then(|i| Some((was[i], old.get(i).copied().flatten()?)))
+                .filter(|(was, has)| {
+                    let own = |m: &Material| m.name == was.name;
+                    was.name == slot.name || !d.material(*has).is_some_and(own)
+                })
+                .map(|(_, has)| has)
+                .or_else(|| Some(material(d, slot.name, slot.look)))
         })
         .collect();
     *d.mesh_mut(mesh_id).expect("the element's mesh") = built.mesh;
@@ -905,6 +1447,7 @@ mod tests {
     use crate::history::History;
     use crate::operator::Mode;
     use crate::{OperatorRegistry, PropertyValue};
+    use kreate_reflect::PropertyKind;
 
     fn run(
         r: &OperatorRegistry,
@@ -926,6 +1469,13 @@ mod tests {
         (r, History::new(), Document::new())
     }
 
+    /// How wide a hole a door or a window has a wall cut.
+    fn hole_width(doc: &Document, id: ObjectId) -> f32 {
+        let mesh = doc.object(id).and_then(|o| o.mesh()).unwrap();
+        let (lo, hi) = arch::opening(doc.mesh(mesh).unwrap()).unwrap();
+        hi.x - lo.x
+    }
+
     /// Every element is added as a closed solid, selected, with its
     /// materials and the line that made it; two windows share one glass.
     #[test]
@@ -934,6 +1484,7 @@ mod tests {
         for id in ELEMENTS.iter().chain(["object.add_window"].iter()) {
             run(&r, &mut h, &mut doc, id, &[]).unwrap_or_else(|e| panic!("{id}: {e:?}"));
             let o = doc.object(doc.selection.active.unwrap()).unwrap();
+            assert!(is_element(o.generator.as_deref().unwrap()), "{id}");
             let mesh_id = o.mesh().unwrap();
             let mp = kreate_mesh::measure::mass_properties(doc.mesh(mesh_id).unwrap(), |p| p);
             assert!(mp.closed && mp.volume > 0.0, "{id}");
@@ -965,7 +1516,8 @@ mod tests {
         .unwrap();
         let id = doc.selection.active.unwrap();
         let (lo, hi) = doc.object_world_bounds(id).unwrap();
-        assert!((hi.x - lo.x - 1.32).abs() < 1e-4 && (lo.x + hi.x - 4.0).abs() < 1e-4);
+        assert!((lo.x + hi.x - 4.0).abs() < 1e-4);
+        assert!((hole_width(&doc, id) - 1.32).abs() < 1e-4);
         assert!(run(
             &r,
             &mut h,
@@ -1013,8 +1565,7 @@ mod tests {
         assert_eq!(o.mesh(), Some(mesh_id), "its mesh, made again");
         assert_eq!(o.transform.translation, DVec3::new(5.0, 0.0, 0.0));
         assert_eq!(doc.mesh_slots(mesh_id)[0], Some(painted), "its paint kept");
-        let (lo, hi) = doc.object_world_bounds(id).unwrap();
-        assert!((hi.x - lo.x - 1.32).abs() < 1e-4, "{lo} {hi}");
+        assert!((hole_width(&doc, id) - 1.32).abs() < 1e-4);
         assert!(
             doc.mesh(mesh_id).unwrap().num_faces() > before,
             "more panels"
@@ -1023,8 +1574,179 @@ mod tests {
         assert_eq!(kept.params.get("panels"), Some(&PropertyValue::Int(4)));
 
         assert!(h.undo(&mut doc));
-        let (lo, hi) = doc.object_world_bounds(id).unwrap();
-        assert!((hi.x - lo.x - 1.02).abs() < 1e-4, "undone: {lo} {hi}");
+        assert!((hole_width(&doc, id) - 1.02).abs() < 1e-4, "undone");
+    }
+
+    /// Whatever is chosen of whatever there is to choose, an element is a
+    /// closed solid, and each of its materials is on something.
+    #[test]
+    fn every_choice_makes_a_whole_element() {
+        let (r, ..) = setup();
+        for id in ELEMENTS {
+            let info = r.get(id).unwrap();
+            let mut lines = vec![info.defaults()];
+            for desc in info.schema {
+                let choices: Vec<PropertyValue> = match info.defaults().get(desc.name) {
+                    Some(PropertyValue::Bool(b)) => vec![PropertyValue::Bool(!b)],
+                    Some(PropertyValue::Enum(_)) => {
+                        let PropertyKind::Enum { variants } = desc.kind else {
+                            unreachable!("{}", desc.name)
+                        };
+                        (0..variants.len() as u32)
+                            .map(PropertyValue::Enum)
+                            .collect()
+                    }
+                    Some(PropertyValue::Int(n)) => vec![1, 3, n + 1]
+                        .into_iter()
+                        .map(PropertyValue::Int)
+                        .collect(),
+                    _ => continue,
+                };
+                // Each with each of what was chosen so far.
+                for line in lines.clone() {
+                    for choice in &choices {
+                        let mut line = line.clone();
+                        line.set(desc.name, choice.clone());
+                        lines.push(line);
+                    }
+                }
+                lines.truncate(400);
+            }
+            for line in lines {
+                let told = line.to_script_call(id);
+                let built = build_line(id, &line).unwrap_or_else(|e| panic!("{told}: {e:?}"));
+                let whole = kreate_mesh::measure::mass_properties(&built.mesh, |p| p);
+                assert!(whole.closed && whole.volume > 0.0, "{told}");
+                let used = used_slots(&built.mesh, built.slots.len());
+                let door = matches!(id, "object.add_door" | "object.add_window");
+                assert!(used.last() == Some(&true), "{told}");
+                assert!(door || !used.contains(&false), "{told}");
+            }
+        }
+    }
+
+    /// What a panel leaves out is something there is.
+    #[test]
+    fn what_does_nothing_is_a_parameter() {
+        let (r, ..) = setup();
+        let left_out = |id: &str, pairs: &[(&'static str, PropertyValue)]| {
+            let info = r.get(id).unwrap();
+            let mut p = info.defaults();
+            for (name, value) in pairs {
+                p.set(name, value.clone());
+            }
+            let names = info.schema.iter().map(|d| d.name);
+            names
+                .filter(|name| !answers(id, &p, name))
+                .collect::<Vec<_>>()
+        };
+        use PropertyValue::{Bool, Enum};
+        let door = [
+            ("style", Enum(1)),
+            ("sliding", Bool(true)),
+            ("handle", Enum(3)),
+        ];
+        assert_eq!(
+            left_out("object.add_door", &door),
+            ["panels", "panel_columns", "swing", "handle_height"]
+        );
+        assert_eq!(
+            left_out("object.add_window", &[("style", Enum(0))]),
+            ["sashes", "open", "swing"]
+        );
+        assert_eq!(
+            left_out(
+                "object.add_stairs",
+                &[("shape", Enum(3)), ("railing", Enum(0))]
+            ),
+            [
+                "solid",
+                "waist",
+                "stringers",
+                "railing_style",
+                "railing_height"
+            ]
+        );
+        assert_eq!(left_out("object.add_stairs", &[]), ["turn", "stringers"]);
+        assert_eq!(
+            left_out("object.add_column", &[("style", Enum(3))]),
+            ["round", "taper", "segments"]
+        );
+        assert_eq!(
+            left_out("object.add_column", &[("style", Enum(2))]),
+            ["round"]
+        );
+        assert_eq!(
+            left_out("object.add_railing", &[("style", Enum(1))]),
+            ["spacing", "baluster_width"]
+        );
+        assert_eq!(left_out("object.add_roof", &[]), ["parapet"]);
+        assert_eq!(
+            left_out("object.add_roof", &[("kind", Enum(3))]),
+            ["rise", "fascia", "gutters", "downpipes", "end_walls"]
+        );
+        assert!(left_out("object.add_wall", &[]).is_empty());
+    }
+
+    /// A roof changed from tiles to slates is made of slate; one somebody
+    /// painted stays as painted, and what they gave its boards goes with the
+    /// boards when the slots before them come and go.
+    #[test]
+    fn what_nobody_chose_follows_the_style() {
+        let (r, mut h, mut doc) = setup();
+        let names = |doc: &Document, id: ObjectId| -> Vec<String> {
+            let mesh = doc.object(id).and_then(|o| o.mesh()).unwrap();
+            let slots = doc.mesh_slots(mesh).iter();
+            slots
+                .map(|m| doc.material(m.unwrap()).unwrap().name.clone())
+                .collect()
+        };
+        let mut set = |doc: &mut Document, id: ObjectId, pairs: &[(&'static str, u32)]| {
+            let line = doc.object(id).unwrap().generator.clone().unwrap();
+            let mut call = read_line(&line).unwrap();
+            for (name, value) in pairs {
+                call.params.set(name, PropertyValue::Enum(*value));
+            }
+            let line = PropertyValue::Text(call.params.to_script_call(call.op_id));
+            run(&r, &mut h, doc, "object.arch_set", &[("call", line)]).unwrap();
+        };
+        let mut h2 = History::new();
+        run(&r, &mut h2, &mut doc, "object.add_roof", &[]).unwrap();
+        let roof = doc.selection.active.unwrap();
+        assert_eq!(names(&doc, roof)[0], "Roof Tiles");
+        set(&mut doc, roof, &[("covering", 1)]);
+        assert_eq!(names(&doc, roof)[0], "Roof Slates");
+        let mesh = doc.object(roof).unwrap().mesh().unwrap();
+        let mine = doc.add_material(Material {
+            name: "Mine".into(),
+            ..Default::default()
+        });
+        let mut slots = doc.mesh_slots(mesh).to_vec();
+        slots[0] = Some(mine);
+        doc.set_mesh_slots(mesh, slots);
+        set(&mut doc, roof, &[("covering", 2)]);
+        assert_eq!(names(&doc, roof)[0], "Mine");
+
+        run(&r, &mut h2, &mut doc, "object.add_stairs", &[]).unwrap();
+        let stairs = doc.selection.active.unwrap();
+        let mesh = doc.object(stairs).unwrap().mesh().unwrap();
+        let at = |names: &[String], name: &str| names.iter().position(|n| n == name);
+        let treads = at(&names(&doc, stairs), "Stair Treads").unwrap();
+        assert!(treads > 0, "over the concrete");
+        let mut slots = doc.mesh_slots(mesh).to_vec();
+        slots[treads] = Some(mine);
+        doc.set_mesh_slots(mesh, slots);
+        // Round a pole there is no concrete, and the treads come first.
+        set(&mut doc, stairs, &[("shape", 3)]);
+        let spiral = names(&doc, stairs);
+        assert_eq!(spiral[0], "Mine", "{spiral:?}");
+        assert!(at(&spiral, "Concrete").is_none(), "{spiral:?}");
+        set(&mut doc, stairs, &[("shape", 0)]);
+        assert_eq!(names(&doc, stairs)[treads], "Mine");
+        let f = stair_figures(&doc, stairs).unwrap();
+        assert!((f.riser - 0.18).abs() < 1e-9 && (f.going - 0.24).abs() < 1e-9);
+        assert!((f.stride - 0.6).abs() < 1e-9 && f.pitch < 0.65);
+        assert!(stair_figures(&doc, roof).is_none());
     }
 
     /// A line from a file with sizes past the limits is held to them.
