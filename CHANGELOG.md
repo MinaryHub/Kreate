@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.35.1] - 2026-12-29
+
 ### Fixed
 
 - **A room's floor, ceiling, doors and windows were listed twice** in the Outliner, under the room and beside it, until the file was saved and opened again. So were the parts of a model brought in under one name.
@@ -2275,7 +2277,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.35.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.35.1...HEAD
+[0.35.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.35.1
 [0.35.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.35.0
 [0.34.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.34.0
 [0.33.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.33.1
