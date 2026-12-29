@@ -1,5 +1,5 @@
-//! Generates repository screenshots (`screenshots/01..09.png`) and multi-frame
-//! animation sequences (`target/gif-frames/{overview,gears,humanoid}/`) using
+//! Generates repository screenshots (`screenshots/01..12.png`) and multi-frame
+//! animation sequences (`target/gif-frames/{overview,gears,walk,wind,roofs}/`) using
 //! the real application shell, operators, studio HDRI PBR/path-traced renderer,
 //! material preview orb, and overlays.
 //!
@@ -18,9 +18,7 @@ use kreate_ops::{History, OperatorRegistry, PropertyMap, PropertyValue as V};
 use kreate_render::studio::Preset as StudioPreset;
 use kreate_render::viewport::{Draw, ShadingMode, Viewport};
 use kreate_render::{Camera, GpuOptions, Projection, RenderMeshCpu};
-use kreate_scene::animation::{bone_path, Action, Interpolation};
-use kreate_scene::armature::{Armature, Bone};
-use kreate_scene::document::{Collection, Material, Object, ObjectData, ObjectId};
+use kreate_scene::document::{Collection, Material, ObjectData, ObjectId};
 use kreate_scene::material_library;
 use kreate_scene::Document;
 
@@ -47,6 +45,10 @@ struct ShotSpec<'a> {
     rotation: DQuat,
     ortho: bool,
     title: &'a str,
+    /// The scene camera it is seen through, in place of the four above.
+    through: Option<&'a str>,
+    /// How far down the editor at the lower right is scrolled, in points.
+    scroll: f32,
 }
 
 struct MediaRig {
@@ -148,8 +150,8 @@ impl MediaRig {
         })
     }
 
-    fn sync_environment(&mut self, preset: Option<StudioPreset>) {
-        if self.loaded_env == preset {
+    fn sync_environment(&mut self, preset: Option<StudioPreset>, doc: &Document) {
+        if self.loaded_env == preset && preset.is_some() {
             return;
         }
         match preset {
@@ -163,10 +165,19 @@ impl MediaRig {
                     &pixels,
                 );
             }
-            None => {
-                self.viewport
-                    .clear_environment(&self.gpu.device, &self.gpu.queue);
-            }
+            // The scene's own sky.
+            None => match kreate::environment::background_image(doc) {
+                Some(sky) => self.viewport.set_environment(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    sky.width(),
+                    sky.height(),
+                    &kreate::environment::pixels_of(sky),
+                ),
+                None => self
+                    .viewport
+                    .clear_environment(&self.gpu.device, &self.gpu.queue),
+            },
         }
         self.loaded_env = preset;
     }
@@ -201,15 +212,32 @@ impl MediaRig {
             fps: spec.doc.playback.fps,
             playing: false,
             autokey: false,
-            keys: Vec::new(),
+            keys: {
+                let mut keys: Vec<f64> = kreate_ops::ops::anim::shown_actions(spec.doc)
+                    .into_iter()
+                    .filter_map(|a| spec.doc.action(a))
+                    .flat_map(|a| a.key_frames())
+                    .collect();
+                keys.sort_by(f64::total_cmp);
+                keys.dedup();
+                keys
+            },
             markers: Vec::new(),
             active_camera: false,
         };
+        let through = spec.through.map(|name| {
+            let camera = kreate::stills::camera_of(spec.doc, Some(name));
+            camera.unwrap_or_else(|| panic!("no camera called {name}"))
+        });
+        state.view_status.camera_view = through.is_some();
+        state.view_status.active_camera_name = spec.through.unwrap_or_default().into();
         if spec.edit_mode {
             state.uv = kreate_ops::ops::mesh::target_mesh(spec.doc)
                 .and_then(|mesh| spec.doc.mesh(mesh))
                 .map(|mesh| kreate::uvview::from_bmesh(&mesh.to_bmesh()).unwrap_or_default());
         }
+        state.view_status.overlays.grid = spec.shading != ShadingMode::Rendered;
+        state.view_status.overlays.outline = true;
         arrange(&mut state);
 
         self.viewport.shading = spec.shading;
@@ -217,9 +245,11 @@ impl MediaRig {
         self.viewport.path_trace_when_still = false;
         self.viewport.path_trace_denoise = spec.path_trace;
         self.viewport.path_trace_clean = spec.path_trace;
-        self.viewport.path_trace_bounces = 4;
+        // A room is lit by what its walls hand on; a pot on a table hardly.
+        self.viewport.path_trace_bounces = if through.is_some() { 8 } else { 4 };
         self.viewport.sample_cap = Some(spec.samples.max(1));
-        self.viewport.show_grid = spec.shading != ShadingMode::Rendered;
+        self.viewport.show_grid = state.view_status.overlays.grid;
+        self.viewport.show_outline = state.view_status.overlays.outline;
         self.viewport.show_ground_shadow = spec.shading != ShadingMode::Rendered;
         self.viewport.show_elements = spec.edit_mode;
         self.viewport.show_wireframe = spec.edit_mode;
@@ -242,9 +272,24 @@ impl MediaRig {
         // Warm up egui layout, compute exact viewport size, and check if a
         // Material Preview orb was requested so we can render it before the
         // final UI pass.
-        for pass in 0..4 {
+        let passes = if spec.scroll > 0.0 { 24 } else { 4 };
+        for pass in 0..passes {
             let mut input = raw_input.clone();
             input.time = Some(pass as f64 * 0.25);
+            // The wheel turned over the panel, and the pointer gone again.
+            if spec.scroll > 0.0 && pass == 3 {
+                let over = egui::pos2(self.w as f32 * 0.9, self.h as f32 * 0.8);
+                input.events.push(egui::Event::PointerMoved(over));
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -spec.scroll),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            if spec.scroll > 0.0 && pass == passes - 4 {
+                input.events.push(egui::Event::PointerGone);
+            }
             camera.rotation = spec.rotation;
             camera.projection = if spec.ortho {
                 Projection::Orthographic
@@ -252,6 +297,10 @@ impl MediaRig {
                 Projection::Perspective
             };
             camera.frame_sphere(spec.centre, spec.radius, self.viewport.aspect());
+            if let Some(through) = through {
+                let aspect = self.viewport.aspect();
+                camera = kreate::stills::view_through(spec.doc, through, camera, aspect);
+            }
             state.camera_rotation = camera.rotation;
             if viewport_rect.width() > 0.0 {
                 state.projector = Some(kreate_ui::object_glyph::Projector {
@@ -330,7 +379,7 @@ impl MediaRig {
                 )
             });
 
-            self.sync_environment(preview_room);
+            self.sync_environment(preview_room, spec.doc);
             self.viewport.backdrop = if use_preview_rig {
                 Some([[0.09, 0.105, 0.135], [0.17, 0.19, 0.23]])
             } else if preview_room.is_some() {
@@ -348,7 +397,17 @@ impl MediaRig {
                 kreate_render::display::Display {
                     view: kreate_math::ViewTransform::AgX,
                     exposure: light.as_ref().map_or_else(
-                        || scenelights::shot_exposure(spec.doc, 24.0, camera.pivot) as f32,
+                        || {
+                            // As the camera has it, where it is seen through one.
+                            let metering = scenelights::Metering::of(
+                                spec.doc,
+                                through,
+                                None,
+                                24.0,
+                                camera.pivot,
+                            );
+                            metering.shot(None).exposure as f32
+                        },
                         |p| p.exposure,
                     ),
                 },
@@ -372,7 +431,15 @@ impl MediaRig {
         }
 
         let mut cache = kreate_scene::modifier::ModifierCache::new();
-        let eval_ctx = kreate_scene::modifier::EvalCtx::still();
+        let playback = spec.doc.playback;
+        let sculpted = (spec.mode.acts_on() == kreate_ops::mode::ActsOn::Sculpt)
+            .then_some(spec.doc.selection.active)
+            .flatten();
+        let eval_ctx = kreate_scene::modifier::EvalCtx {
+            time: kreate_math::SceneTime::new(playback.frame, playback.fps).unwrap_or_default(),
+            shaping: sculpted,
+            bare: sculpted.is_some(),
+        };
         let mut evaluated_meshes: Vec<(ObjectId, Arc<kreate_mesh::MeshData>)> = Vec::new();
         let uploaded: Vec<(ObjectId, kreate_render::GpuMesh, u32, Vec<u32>)> = spec
             .doc
@@ -380,9 +447,7 @@ impl MediaRig {
             .filter(|(id, _)| spec.doc.is_shown(*id))
             .filter_map(|(id, _)| {
                 let mesh = cache.evaluated(spec.doc, id, &eval_ctx)?;
-                let sculpting = spec.mode.acts_on() == kreate_ops::mode::ActsOn::Sculpt
-                    && spec.doc.selection.active == Some(id);
-                let mesh = if sculpting {
+                let mesh = if sculpted == Some(id) && state.sculpt.show_overlay {
                     kreate::sculptview::SculptDisplay::default()
                         .show(&mesh)
                         .unwrap_or(mesh)
@@ -500,6 +565,11 @@ impl MediaRig {
                     .with_material(*mat_idx)
                     .with_materials(slots)
                     .selected(show_selected)
+                    .active(show_selected && spec.doc.selection.active == Some(*id))
+                    .shape_only(spec.doc.object(*id).is_some_and(|o| {
+                        let made = o.generator.as_deref();
+                        made.is_some_and(kreate_ops::ops::arch::is_element)
+                    }))
             })
             .collect();
 
@@ -531,7 +601,7 @@ impl MediaRig {
 
         // Accumulate temporal supersampling or path-traced samples cleanly.
         // The traced one is cleaned at the end, on a thread of its own.
-        let patience = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let patience = std::time::Instant::now() + std::time::Duration::from_secs(600);
         loop {
             let mut vp_enc =
                 self.gpu
@@ -706,11 +776,6 @@ fn smooth_shade(mesh: &mut kreate_mesh::MeshData) {
         kreate_mesh::attribute::Domain::Face,
         kreate_mesh::attribute::AttrData::Bool(Arc::new(vec![true; nf])),
     );
-}
-
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 fn world_basis() -> [Vec3; 3] {
@@ -1306,166 +1371,6 @@ fn build_edit_mode_scene(r: &OperatorRegistry) -> (Document, History, DVec3) {
     (doc, h, DVec3::new(0.0, 0.0, 0.124))
 }
 
-// --- Scene 4: Smooth Classical Digital Clay Bust + Symmetry Dots -------------
-
-fn build_sculpt_scene() -> (Document, History, DVec3) {
-    let mut h = History::new();
-    let mut doc = Document::new();
-    kreate::startup::starting_scene(&mut doc);
-    let cube = doc
-        .objects()
-        .find(|(_, o)| o.mesh().is_some())
-        .map(|(id, _)| id);
-    if let Some(cube) = cube {
-        doc.remove_object(cube);
-    }
-    doc.design.length_unit = kreate_reflect::LengthUnit::Millimetres;
-
-    // Classical sculpted terracotta bust: purely C-infinity smooth transitions
-    // (cranium -> face -> jaw -> graceful neck -> flared shoulders!)
-    let mut mesh = kreate_mesh::primitives::uv_sphere(1.0, 128, 96);
-    for p in mesh.positions_mut() {
-        let u = *p; // unit sphere, facing -Y, Z up
-        let mut q = u;
-
-        // Vertical proportion: elongated classical head + neck + shoulders
-        let head_w = 0.86 - 0.14 * smoothstep(0.15, -0.58, u.z);
-        let head_d = 0.96 - 0.10 * smoothstep(0.10, -0.55, u.z);
-        q.x *= head_w;
-        q.y *= head_d;
-        q.z *= 1.18;
-
-        // Smooth neck pinch & shoulder flare below chin (no discontinuity!)
-        let neck_band = smoothstep(-0.42, -0.68, u.z) * (1.0 - smoothstep(-0.74, -0.94, u.z));
-        let shoulder_flare = smoothstep(-0.72, -0.98, u.z);
-        let nx_scale = 1.0 - 0.44 * neck_band + 0.52 * shoulder_flare;
-        let ny_scale = 1.0 - 0.38 * neck_band + 0.16 * shoulder_flare;
-        q.x *= nx_scale;
-        q.y *= ny_scale;
-        q.z -= 0.36 * smoothstep(-0.50, -1.0, u.z);
-        // Shift neck slightly back (+Y) relative to chin for natural posture
-        q.y += 0.14 * smoothstep(-0.46, -0.78, u.z);
-
-        // Front-facing mask (-Y side)
-        let front = smoothstep(-0.15, -0.65, u.y);
-
-        // Forehead & brow ridge
-        let brow =
-            (-((u.z - 0.24).powi(2) / 0.013) - ((u.x.abs() - 0.20).powi(2) / 0.085)).exp() * front;
-        q.y -= 0.125 * brow;
-
-        // Deep smooth eye sockets
-        let eye =
-            (-((u.x.abs() - 0.27).powi(2) / 0.019) - ((u.z - 0.12).powi(2) / 0.011)).exp() * front;
-        q.y += 0.165 * eye;
-
-        // Subtle eyeball/eyelid contour inside socket
-        let lid =
-            (-((u.x.abs() - 0.27).powi(2) / 0.008) - ((u.z - 0.115).powi(2) / 0.004)).exp() * front;
-        q.y -= 0.055 * lid;
-
-        // Sculpted nose bridge, tip & nostrils
-        let nose_bridge = (-(u.x.powi(2) / 0.0075) - ((u.z - 0.04).powi(2) / 0.038)).exp() * front;
-        let nose_tip = (-(u.x.powi(2) / 0.010) - ((u.z + 0.09).powi(2) / 0.0085)).exp() * front;
-        let alar = (-((u.x.abs() - 0.105).powi(2) / 0.0038) - ((u.z + 0.11).powi(2) / 0.0038))
-            .exp()
-            * front;
-        q.y -= 0.21 * nose_bridge + 0.20 * nose_tip + 0.065 * alar;
-
-        // High cheekbones & gentle jaw definition
-        let cheek =
-            (-((u.x.abs() - 0.44).powi(2) / 0.038) - ((u.z + 0.03).powi(2) / 0.028)).exp() * front;
-        q.x += u.x.signum() * 0.085 * cheek;
-        q.y -= 0.11 * cheek;
-
-        // Upper & lower sculpted lips + mouth crease
-        let upper_lip = (-(u.x.powi(2) / 0.025) - ((u.z + 0.24).powi(2) / 0.0032)).exp() * front;
-        let mouth_cut = (-(u.x.powi(2) / 0.024) - ((u.z + 0.275).powi(2) / 0.0012)).exp() * front;
-        let lower_lip = (-(u.x.powi(2) / 0.022) - ((u.z + 0.31).powi(2) / 0.0038)).exp() * front;
-        let chin = (-(u.x.powi(2) / 0.026) - ((u.z + 0.43).powi(2) / 0.015)).exp() * front;
-        q.y -= 0.105 * upper_lip + 0.095 * lower_lip + 0.135 * chin;
-        q.y += 0.065 * mouth_cut;
-
-        // Subtle sculpted ear forms on +/-X sides
-        let ear = (-((u.x.abs() - 0.85).powi(2) / 0.028)
-            - ((u.z + 0.02).powi(2) / 0.030)
-            - ((u.y - 0.06).powi(2) / 0.018))
-            .exp();
-        q.x += u.x.signum() * 0.095 * ear;
-
-        // Subtle smooth classical hair crown
-        let crown = smoothstep(0.24, 0.56, u.z);
-        let wave = (u.x * 9.0 + u.y * 5.0).sin() * 0.012 + (u.y * 8.0).cos() * 0.008;
-        q += u * (0.032 * crown + wave * crown);
-
-        *p = q * 0.115 + Vec3::new(0.0, 0.0, 0.22);
-    }
-    smooth_shade(&mut mesh);
-
-    // Find exact surface vertex near right cheekbone (+X) for crisp symmetry dots!
-    let target = Vec3::new(0.054, -0.088, 0.215);
-    let hover_v = mesh
-        .positions()
-        .iter()
-        .min_by(|a, b| {
-            a.distance_squared(target)
-                .total_cmp(&b.distance_squared(target))
-        })
-        .copied()
-        .unwrap_or(target);
-
-    let bust = doc.add_mesh_object("Classical Clay Bust", mesh);
-    assign_mat(
-        &mut doc,
-        bust,
-        Material {
-            name: "Terracotta Sculpt Clay".into(),
-            base_color: Srgb::new(0.74, 0.43, 0.30).as_reflectance(),
-            metallic: 0.0,
-            roughness: 0.46,
-            layers: kreate_scene::shader::SurfaceLayers {
-                coat: 0.15,
-                coat_roughness: 0.35,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    );
-
-    // Dark slate museum pedestal under the bust
-    let mut plinth_mesh = kreate_mesh::primitives::cylinder(0.082, 0.048, 64);
-    for p in plinth_mesh.positions_mut() {
-        p.z += 0.024;
-    }
-    smooth_shade(&mut plinth_mesh);
-    let plinth = doc.add_mesh_object("Sculptor Plinth", plinth_mesh);
-    assign_mat(
-        &mut doc,
-        plinth,
-        physical_mat("granite", "Dark Granite Plinth"),
-    );
-
-    doc.selection.clear();
-    doc.selection.add(bust);
-    doc.selection.active = Some(bust);
-
-    let mut reg = OperatorRegistry::new();
-    kreate_ops::register_builtin(&mut reg);
-    run_op(
-        &reg,
-        &mut h,
-        &mut doc,
-        Mode::Object,
-        "object.select",
-        &[
-            ("name", V::Text("Classical Clay Bust".into())),
-            ("extend", V::Bool(false)),
-        ],
-    );
-
-    (doc, h, hover_v.as_dvec3())
-}
-
 // --- Scene 5: Parametric 2D Sketch + Extruded Solid + Feature Edit -----------
 
 fn build_sketch_cad_scene(
@@ -1577,394 +1482,279 @@ fn build_sketch_cad_scene(
     (doc, h, sketch, body_out)
 }
 
-// --- Scene 6: Articulated Humanoid Robot Rig (FIXED Bone Parenting!) ---------
+// --- Scenes written as a script ----------------------------------------------
 
-fn build_humanoid_scene(phase: f64) -> (Document, History, ObjectId, DVec3) {
-    let h = History::new();
-    let mut doc = Document::new();
-    kreate::startup::starting_scene(&mut doc);
-    let cube = doc
-        .objects()
-        .find(|(_, o)| o.mesh().is_some())
-        .map(|(id, _)| id);
-    if let Some(cube) = cube {
-        doc.remove_object(cube);
-    }
-    doc.design.length_unit = kreate_reflect::LengthUnit::Millimetres;
+/// A document made by lines of script, as the console makes one.
+struct Written {
+    r: OperatorRegistry,
+    doc: Document,
+    h: History,
+}
 
-    // 1. Build articulated humanoid armature in REST POSE first!
-    let mut arm = Armature::new("HumanoidRig");
-    arm.in_front = true;
-    arm.bones.clear();
-    let add_b = |arm: &mut Armature,
-                 name: &str,
-                 parent: Option<&str>,
-                 head: DVec3,
-                 tail: DVec3,
-                 connected: bool| {
-        let p_idx = parent.and_then(|p| arm.bone_index(p));
-        arm.add_bone(Bone {
-            name: name.into(),
-            parent: p_idx,
-            head,
-            tail,
-            connected,
-            ..Default::default()
-        });
-    };
-
-    add_b(
-        &mut arm,
-        "Hips",
-        None,
-        DVec3::new(0.0, 0.0, 0.92),
-        DVec3::new(0.0, 0.0, 1.08),
-        false,
-    );
-    add_b(
-        &mut arm,
-        "Chest",
-        Some("Hips"),
-        DVec3::new(0.0, 0.0, 1.08),
-        DVec3::new(0.0, 0.0, 1.44),
-        true,
-    );
-    add_b(
-        &mut arm,
-        "Head",
-        Some("Chest"),
-        DVec3::new(0.0, 0.0, 1.46),
-        DVec3::new(0.0, 0.0, 1.70),
-        false,
-    );
-
-    for (suf, sx) in [(".L", 1.0), (".R", -1.0)] {
-        add_b(
-            &mut arm,
-            &format!("UpperArm{suf}"),
-            Some("Chest"),
-            DVec3::new(sx * 0.22, 0.0, 1.38),
-            DVec3::new(sx * 0.48, 0.0, 1.32),
-            false,
-        );
-        add_b(
-            &mut arm,
-            &format!("Forearm{suf}"),
-            Some(&format!("UpperArm{suf}")),
-            DVec3::new(sx * 0.48, 0.0, 1.32),
-            DVec3::new(sx * 0.72, 0.0, 1.30),
-            true,
-        );
-        add_b(
-            &mut arm,
-            &format!("Hand{suf}"),
-            Some(&format!("Forearm{suf}")),
-            DVec3::new(sx * 0.72, 0.0, 1.30),
-            DVec3::new(sx * 0.84, 0.0, 1.30),
-            true,
-        );
-        add_b(
-            &mut arm,
-            &format!("Thigh{suf}"),
-            Some("Hips"),
-            DVec3::new(sx * 0.12, 0.0, 0.90),
-            DVec3::new(sx * 0.13, 0.0, 0.48),
-            false,
-        );
-        add_b(
-            &mut arm,
-            &format!("Shin{suf}"),
-            Some(&format!("Thigh{suf}")),
-            DVec3::new(sx * 0.13, 0.0, 0.48),
-            DVec3::new(sx * 0.13, 0.0, 0.06),
-            true,
-        );
-        add_b(
-            &mut arm,
-            &format!("Foot{suf}"),
-            Some(&format!("Shin{suf}")),
-            DVec3::new(sx * 0.13, 0.0, 0.06),
-            DVec3::new(sx * 0.13, -0.15, 0.02),
-            true,
-        );
-    }
-
-    let arm_id = doc.add_armature(arm);
-    // Add rig in REST pose BEFORE parenting meshes so parent_inverse matches rest!
-    let rig = doc.add_object(Object::new("Atlas Humanoid", ObjectData::Armature(arm_id)));
-
-    let armor_white = doc.add_material(physical_mat("car_paint_white", "Titanium Ceramic Armor"));
-    let joint_cobalt = doc.add_material(physical_mat(
-        "anodized_aluminum_blue",
-        "Cobalt Actuator Housing",
-    ));
-    let joint_dark = doc.add_material(physical_mat(
-        "anodized_aluminum_black",
-        "Carbon Servo Joint",
-    ));
-    let visor_cyan = doc.add_material(Material {
-        name: "Cyan Optic Visor".into(),
-        base_color: Srgb::new(0.10, 0.88, 1.0).as_reflectance(),
-        emission: Srgb::new(0.18, 0.92, 1.0).as_reflectance(),
-        emission_strength: 6.0,
-        roughness: 0.10,
-        ..Default::default()
-    });
-
-    let (_, arm_ref) = doc.armature_of(rig).unwrap();
-    let bone_frames: Vec<(String, kreate_math::DAffine3, f64)> = arm_ref
-        .bones
-        .iter()
-        .map(|b| (b.name.clone(), b.rest(), b.length()))
-        .collect();
-
-    let add_limb = |doc: &mut Document,
-                    name: &str,
-                    bone: &str,
-                    sx: f32,
-                    sy: f32,
-                    sz: f32,
-                    mat: kreate_scene::document::MaterialId| {
-        let (_, frame, len) = bone_frames.iter().find(|(n, _, _)| n == bone).unwrap();
-        let mut m = kreate_mesh::primitives::cube(2.0);
-        for p in m.positions_mut() {
-            *p = Vec3::new(p.x * sx, (p.y + 1.0) * 0.5 * (*len as f32) * sy, p.z * sz);
+impl Written {
+    fn new() -> Self {
+        let mut r = OperatorRegistry::new();
+        kreate_ops::register_builtin(&mut r);
+        Self {
+            r,
+            doc: Document::new(),
+            h: History::new(),
         }
-        let mid = doc.add_mesh(m);
-        doc.set_mesh_slot(mid, 0, Some(mat));
-        let mut obj = Object::new(name, ObjectData::Mesh(mid));
-        obj.transform = kreate_math::DTransform::from_affine(*frame);
-        let oid = doc.add_object(obj);
-        doc.set_parent_bone(oid, rig, bone).expect("bone parent");
-    };
+    }
 
-    let add_joint_sphere = |doc: &mut Document,
-                            name: &str,
-                            bone: &str,
-                            radius: f32,
-                            mat: kreate_scene::document::MaterialId| {
-        let (_, frame, _) = bone_frames.iter().find(|(n, _, _)| n == bone).unwrap();
-        let mut m = kreate_mesh::primitives::uv_sphere(radius, 24, 16);
-        smooth_shade(&mut m);
-        let mid = doc.add_mesh(m);
-        doc.set_mesh_slot(mid, 0, Some(mat));
-        let mut obj = Object::new(name, ObjectData::Mesh(mid));
-        obj.transform = kreate_math::DTransform::from_affine(*frame);
-        let oid = doc.add_object(obj);
-        doc.set_parent_bone(oid, rig, bone).expect("bone parent");
-    };
-
-    add_limb(
-        &mut doc,
-        "Pelvis Chassis",
-        "Hips",
-        0.145,
-        0.94,
-        0.095,
-        joint_dark,
-    );
-    add_limb(
-        &mut doc,
-        "Torso Armor",
-        "Chest",
-        0.195,
-        0.92,
-        0.125,
-        armor_white,
-    );
-    add_limb(&mut doc, "Helmet", "Head", 0.105, 0.88, 0.11, armor_white);
-    // Glowing Cyan Visor on Head
-    {
-        let (_, frame, len) = bone_frames.iter().find(|(n, _, _)| n == "Head").unwrap();
-        let mut m = kreate_mesh::primitives::cube(2.0);
-        for p in m.positions_mut() {
-            *p = Vec3::new(
-                p.x * 0.096,
-                (*len as f32) * 0.54 + p.y * 0.032,
-                0.108 + p.z * 0.022,
-            );
+    fn run(&mut self, mode: Mode, lines: &str) {
+        let lines = lines.lines().map(str::trim);
+        for line in lines.filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let apart = kreate_ops::script::take_apart(&self.r, line)
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
+            let ctx = Context { mode };
+            self.h
+                .run_line(&self.r, &mut self.doc, None, &ctx, &apart)
+                .unwrap_or_else(|e| panic!("{line}: {e}"));
         }
-        let mid = doc.add_mesh(m);
-        doc.set_mesh_slot(mid, 0, Some(visor_cyan));
-        let mut obj = Object::new("Optic Visor", ObjectData::Mesh(mid));
-        obj.transform = kreate_math::DTransform::from_affine(*frame);
-        let oid = doc.add_object(obj);
-        doc.set_parent_bone(oid, rig, "Head").unwrap();
     }
 
-    for suf in [".L", ".R"] {
-        add_joint_sphere(
-            &mut doc,
-            &format!("Shoulder Servo{suf}"),
-            &format!("UpperArm{suf}"),
-            0.068,
-            joint_dark,
-        );
-        add_limb(
-            &mut doc,
-            &format!("UpperArm Plate{suf}"),
-            &format!("UpperArm{suf}"),
-            0.054,
-            0.88,
-            0.054,
-            armor_white,
-        );
-        add_joint_sphere(
-            &mut doc,
-            &format!("Elbow Servo{suf}"),
-            &format!("Forearm{suf}"),
-            0.054,
-            joint_dark,
-        );
-        add_limb(
-            &mut doc,
-            &format!("Forearm Plate{suf}"),
-            &format!("Forearm{suf}"),
-            0.046,
-            0.88,
-            0.046,
-            joint_cobalt,
-        );
-        add_limb(
-            &mut doc,
-            &format!("Hand Manipulator{suf}"),
-            &format!("Hand{suf}"),
-            0.038,
-            0.88,
-            0.026,
-            armor_white,
-        );
-        add_joint_sphere(
-            &mut doc,
-            &format!("Hip Servo{suf}"),
-            &format!("Thigh{suf}"),
-            0.072,
-            joint_dark,
-        );
-        add_limb(
-            &mut doc,
-            &format!("Thigh Actuator{suf}"),
-            &format!("Thigh{suf}"),
-            0.072,
-            0.90,
-            0.072,
-            armor_white,
-        );
-        add_joint_sphere(
-            &mut doc,
-            &format!("Knee Servo{suf}"),
-            &format!("Shin{suf}"),
-            0.062,
-            joint_dark,
-        );
-        add_limb(
-            &mut doc,
-            &format!("Shin Guard{suf}"),
-            &format!("Shin{suf}"),
-            0.058,
-            0.90,
-            0.062,
-            joint_cobalt,
-        );
-        add_limb(
-            &mut doc,
-            &format!("Foot Boot{suf}"),
-            &format!("Foot{suf}"),
-            0.066,
-            0.96,
-            0.042,
-            armor_white,
-        );
+    fn called(&self, name: &str) -> ObjectId {
+        let mut all = self.doc.objects();
+        all.find(|(_, o)| o.name == name)
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| panic!("no object called {name}"))
     }
 
-    // 2. NOW apply the animated pose — every parented mesh tracks its bone accurately!
-    let wave = phase.sin();
-    let cos_p = phase.cos();
-    let rig_obj = doc.object_mut(rig).unwrap();
-    rig_obj.pose.entry("Hips").transform.translation =
-        DVec3::new(0.03 * wave, 0.0, 0.015 * cos_p.abs());
-    rig_obj.pose.entry("Chest").transform.rotation =
-        DQuat::from_rotation_z(0.10 * wave) * DQuat::from_rotation_x(-0.06);
-    rig_obj.pose.entry("Head").transform.rotation = DQuat::from_rotation_z(-0.14 * wave);
-    // Left arm raised in an expressive greeting/wave!
-    rig_obj.pose.entry("UpperArm.L").transform.rotation =
-        DQuat::from_rotation_y(-0.55 - 0.12 * wave) * DQuat::from_rotation_z(-0.28);
-    rig_obj.pose.entry("Forearm.L").transform.rotation =
-        DQuat::from_rotation_z(-0.92 + 0.36 * wave);
-    rig_obj.pose.entry("Forearm.L").selected = true;
-    rig_obj.pose.active = Some("Forearm.L".into());
-    // Right arm relaxed athletic guard
-    rig_obj.pose.entry("UpperArm.R").transform.rotation =
-        DQuat::from_rotation_y(0.95) * DQuat::from_rotation_x(-0.22 * wave);
-    rig_obj.pose.entry("Forearm.R").transform.rotation = DQuat::from_rotation_z(0.55);
-    // Subtle athletic stance in legs
-    rig_obj.pose.entry("Thigh.L").transform.rotation = DQuat::from_rotation_x(-0.14 + 0.08 * wave);
-    rig_obj.pose.entry("Shin.L").transform.rotation = DQuat::from_rotation_x(0.22);
-    rig_obj.pose.entry("Thigh.R").transform.rotation = DQuat::from_rotation_x(0.12 - 0.08 * wave);
-    rig_obj.pose.entry("Shin.R").transform.rotation = DQuat::from_rotation_x(0.16);
+    fn choose(&mut self, id: ObjectId) {
+        self.doc.selection.clear();
+        self.doc.selection.add(id);
+        self.doc.selection.active = Some(id);
+    }
 
-    // Keyframe action for Dope Sheet & Timeline
-    let mut action = Action::new("WaveCycle");
-    for bone_name in [
-        "Hips",
-        "Chest",
-        "UpperArm.L",
-        "Forearm.L",
-        "Thigh.L",
-        "Thigh.R",
+    /// The skeleton of the person called `name`.
+    fn skeleton_of(&self, name: &str) -> ObjectId {
+        let skin = self.doc.object(self.called(name)).and_then(|o| o.skin);
+        skin.and_then(|uid| self.doc.object_by_uid(uid))
+            .expect("a person with a skeleton")
+    }
+
+    /// Goes to a frame, as the timeline does.
+    fn go_to(&mut self, frame: f64) {
+        self.doc.playback.frame = frame;
+        kreate::evaluate::pose(&mut self.doc, frame);
+        kreate::evaluate::settle(&mut self.doc);
+    }
+}
+
+/// Three Scanned Persons, each with a hairstyle, the middle one chosen.
+fn build_people_scene() -> Written {
+    let mut w = Written::new();
+    for (name, person, hair) in [
+        (
+            "Walter",
+            "gender=1, age=66, individual=7, european=1, asian=0, african=0, face_age=0.6, \
+             beard=0.35, skin_color=(0.52, 0.32, 0.24), hair_color=(0.5, 0.48, 0.45), \
+             location=(-0.46, 0.22, 0), rotation=(0, 0, 0.2)",
+            "style=\"short\"",
+        ),
+        (
+            "Amara",
+            "gender=0, age=31, individual=2, african=1, asian=0, european=0, \
+             skin_color=(0.12, 0.055, 0.032), lip_color=(0.2, 0.06, 0.05), \
+             hair_color=(0.012, 0.009, 0.007), location=(0.46, 0.22, 0), rotation=(0, 0, -0.1)",
+            "style=\"curly\"",
+        ),
+        (
+            "Jina",
+            "gender=0, age=28, individual=1, asian=1, european=0, african=0, \
+             skin_color=(0.6, 0.39, 0.29), hair_color=(0.05, 0.022, 0.012), mouth_corners=0.3",
+            "style=\"long\"",
+        ),
     ] {
-        for f in [1.0, 12.0, 24.0, 36.0, 48.0] {
-            for c in 0..4u8 {
-                action
-                    .curve_mut(&bone_path(bone_name, "rotation_quaternion"), c)
-                    .insert(f, if c == 0 { 1.0 } else { 0.15 }, Interpolation::Bezier);
-            }
-        }
+        w.run(
+            Mode::Object,
+            &format!(
+                "kreate.ops.object.add_human(name=\"{name}\", model=\"scanned\", {person})
+                 kreate.ops.object.add_hairstyle(object=\"{name}\", {hair})"
+            ),
+        );
     }
-    action.select_all_with(|_| false);
-    action.select_range(
-        Some(&bone_path("Forearm.L", "rotation_quaternion")),
-        12.0,
-        24.0,
-        true,
+    w
+}
+
+/// A person walking on the spot, 24 frames a round, keyed at every eighth of
+/// one. The keys repeat; the hair is baked over three rounds, the last of
+/// which is the one shown.
+fn build_walk_scene() -> Written {
+    let mut w = Written::new();
+    w.run(
+        Mode::Object,
+        "kreate.ops.object.add_human(name=\"Jina\", model=\"scanned\", skeleton=True, \
+         gender=0, age=28, individual=1, asian=1, european=0, african=0, \
+         skin_color=(0.6, 0.39, 0.29), hair_color=(0.05, 0.022, 0.012))
+         kreate.ops.object.add_hairstyle(object=\"Jina\", style=\"bob\")",
     );
-    let act_id = doc.add_action(action);
-    doc.object_mut(rig).unwrap().action = Some(act_id);
+    w.doc.playback.fps = 24.0;
+    let skeleton = w.skeleton_of("Jina");
+    w.choose(skeleton);
+    let (foot, thigh, shin) = {
+        let (_, bones) = w.doc.armature_of(skeleton).expect("an armature");
+        let bone = |name: &str| &bones.bones[bones.bone_index(name).expect("a bone")];
+        let foot = bone("Foot.L");
+        (
+            (foot.tail - foot.head).normalize(),
+            bone("Thigh.L").length(),
+            bone("Shin.L").length(),
+        )
+    };
+    // The left leg over a round from where its heel comes down, in degrees:
+    // the hip bent, the knee bent, the foot's toes up. The right leg is half
+    // a round behind.
+    const HIP: [f64; 8] = [27.0, 21.0, 7.0, -7.0, -14.0, -2.0, 19.0, 30.0];
+    const KNEE: [f64; 8] = [4.0, 17.0, 9.0, 5.0, 14.0, 44.0, 58.0, 26.0];
+    const TOES: [f64; 8] = [18.0, 0.0, 0.0, 0.0, -24.0, -52.0, -24.0, 6.0];
+    let ahead = |degrees: f64| {
+        let (s, c) = degrees.to_radians().sin_cos();
+        DVec3::new(0.0, -s, -c)
+    };
+    for step in 0..=8usize {
+        let at = |of: &[f64; 8], behind: usize| of[(step + behind) % 8];
+        // As low as the longer leg lets the hips be.
+        let reach = [0, 4].map(|behind| {
+            let hip = at(&HIP, behind);
+            let knee = hip - at(&KNEE, behind);
+            thigh * hip.to_radians().cos() + shin * knee.to_radians().cos()
+        });
+        let low = thigh + shin - reach[0].max(reach[1]);
+        let turn = (step as f64 / 8.0 * std::f64::consts::TAU).cos();
+        let mut lines = vec![
+            format!(
+                "kreate.ops.pose.set_bone(bone=\"Hips\", location=(0, {}, 0), rotation=(0, {}deg, 0))",
+                -low,
+                5.0 * turn
+            ),
+            format!(
+                "kreate.ops.pose.set_bone(bone=\"Chest\", rotation=(0, {}deg, 0))",
+                -9.0 * turn
+            ),
+            format!(
+                "kreate.ops.pose.set_bone(bone=\"Neck\", rotation=(0, {}deg, 0))",
+                4.0 * turn
+            ),
+        ];
+        let mut point = |bone: &str, side: &str, way: DVec3| {
+            lines.push(format!(
+                "kreate.ops.pose.point_at(bone=\"{bone}.{side}\", direction=({}, {}, {}))",
+                way.x, way.y, way.z
+            ));
+        };
+        for (side, x, behind) in [("L", 1.0, 0usize), ("R", -1.0, 4)] {
+            let hip = at(&HIP, behind);
+            let knee = at(&KNEE, behind);
+            point("Thigh", side, ahead(hip) + DVec3::X * 0.03 * x);
+            point("Shin", side, ahead(hip - knee));
+            let toes = DQuat::from_rotation_x(-at(&TOES, behind).to_radians());
+            point("Foot", side, toes * DVec3::new(foot.x * x, foot.y, foot.z));
+            // The arm goes with the other leg.
+            let swing = -22.0 * turn * x;
+            point("UpperArm", side, ahead(swing - 3.0) + DVec3::X * 0.2 * x);
+            point("ForeArm", side, ahead(swing + 20.0) + DVec3::X * 0.05 * x);
+            point("Hand", side, ahead(swing + 24.0));
+        }
+        let frame = 1 + 3 * step;
+        lines.push(format!(
+            "kreate.ops.anim.keyframe_insert(frame={frame}, what=\"rotation\", \
+             bones=\"Hips, Chest, Neck, UpperArm*, ForeArm*, Hand.*, Thigh*, Shin*, Foot*\")"
+        ));
+        lines.push(format!(
+            "kreate.ops.anim.keyframe_insert(frame={frame}, what=\"location\", bones=\"Hips\")"
+        ));
+        w.run(Mode::Pose, &lines.join("\n"));
+    }
+    w.run(
+        Mode::Pose,
+        "kreate.ops.anim.keys_select_all(action=\"select\")
+         kreate.ops.anim.keys_extrapolation(extrapolation=\"cyclic\")
+         kreate.ops.anim.keys_select_all(action=\"deselect\")
+         kreate.ops.physics.world_set(frame_start=1, frame_end=72)",
+    );
+    w.go_to(1.0);
+    w.run(Mode::Object, "kreate.ops.physics.bake(only=\"particles\")");
+    w.doc.playback.start = 1;
+    w.doc.playback.end = 72;
+    let rig = w.doc.object_mut(skeleton).expect("the skeleton");
+    rig.pose.entry("ForeArm.L").selected = true;
+    rig.pose.active = Some("ForeArm.L".into());
+    w.choose(skeleton);
+    w
+}
 
-    let frame = 1.0 + (phase / std::f64::consts::TAU) * 47.0;
-    doc.playback.fps = 24.0;
-    doc.playback.start = 1;
-    doc.playback.end = 48;
-    doc.playback.frame = frame;
+/// Long hair in a gusty wind, baked.
+fn build_wind_scene() -> Written {
+    let mut w = Written::new();
+    w.run(
+        Mode::Object,
+        "kreate.ops.object.add_human(name=\"Jina\", model=\"scanned\", \
+         gender=0, age=28, individual=1, asian=1, european=0, african=0, \
+         skin_color=(0.6, 0.39, 0.29), hair_color=(0.05, 0.022, 0.012))
+         kreate.ops.object.add_hairstyle(object=\"Jina\", style=\"long\")",
+    );
+    w.doc.playback.fps = 24.0;
+    w.run(
+        Mode::Object,
+        "kreate.ops.physics.world_set(wind=(5, 1.5, 0), gusts=0.7, frame_start=1, frame_end=96)
+         kreate.ops.physics.bake(only=\"particles\")",
+    );
+    w.doc.playback.start = 1;
+    w.doc.playback.end = 96;
+    let person = w.called("Jina");
+    w.choose(person);
+    w
+}
 
-    let posed = doc.posed_bones(rig);
-    let (_, arm_ref) = doc.armature_of(rig).unwrap();
-    let fa_idx = arm_ref.bone_index("Forearm.L").unwrap();
-    let gizmo_pos = posed[fa_idx].translation;
-
-    doc.selection.clear();
-    doc.selection.add(rig);
-    doc.selection.active = Some(rig);
-
-    (doc, h, rig, gizmo_pos)
+/// The house, its roof the one described, and chosen.
+fn build_villa_scene(roof: &str) -> Written {
+    let mut w = Written::new();
+    w.run(Mode::Object, include_str!("media/villa.py"));
+    if !roof.is_empty() {
+        let line = format!("kreate.ops.object.add_roof({roof})");
+        let line = V::Text(line);
+        let id = w.called("Roof");
+        w.choose(id);
+        run_op(
+            &w.r,
+            &mut w.h,
+            &mut w.doc,
+            Mode::Object,
+            "object.arch_set",
+            &[("call", line)],
+        );
+    }
+    let roof = w.called("Roof");
+    w.choose(roof);
+    w
 }
 
 #[test]
 #[ignore]
 fn generate_screenshots_and_frames() {
     generate_screenshots();
+    generate_sculpt();
+    generate_pose();
     generate_people();
+    generate_architecture();
+    generate_hair();
     generate_gif_frames();
+    generate_written_gif_frames();
+}
+
+fn shots_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../screenshots")
 }
 
 #[test]
 #[ignore]
 fn generate_screenshots() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let shots_dir = repo_root.join("screenshots");
+    let shots_dir = shots_dir();
 
     // =========================================================================
-    // 1. Render all 8 Full-HD (1920 x 1080) Repository Screenshots
+    // 1. The Full-HD (1920 x 1080) pictures of parts and of the workspaces
     // =========================================================================
     let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
     let r = {
@@ -1994,6 +1784,8 @@ fn generate_screenshots() {
                 rotation: rot,
                 ortho: false,
                 title: "*gearbox_assembly.kreate",
+                through: None,
+                scroll: 0.0,
             },
             &shots_dir.join("01-mechanical.png"),
             |state| {
@@ -2023,6 +1815,8 @@ fn generate_screenshots() {
                 rotation: rot,
                 ortho: false,
                 title: "studio_ceramics.kreate",
+                through: None,
+                scroll: 0.0,
             },
             &shots_dir.join("02-rendered.png"),
             |state| {
@@ -2055,6 +1849,8 @@ fn generate_screenshots() {
                 rotation: rot,
                 ortho: false,
                 title: "*gearbox_ai_session.kreate",
+                through: None,
+scroll: 0.0,
             },
             &shots_dir.join("03-ai-assistant.png"),
             |state| {
@@ -2134,6 +1930,8 @@ fn generate_screenshots() {
                 rotation: rot,
                 ortho: false,
                 title: "*telemetry_housing.kreate",
+                through: None,
+                scroll: 0.0,
             },
             &shots_dir.join("04-edit-mode.png"),
             |state| {
@@ -2145,35 +1943,6 @@ fn generate_screenshots() {
                 }
                 state.tools.transform_gizmo = 1;
                 state.gizmo_target = Some((gizmo_pos, world_basis()));
-            },
-        );
-    }
-
-    // 05-sculpt.png — Classical Digital Clay Sculpting with Live X-Symmetry
-    {
-        let (doc, h, hover) = build_sculpt_scene();
-        let rot = DQuat::from_rotation_z(-0.34) * DQuat::from_rotation_x(1.40);
-        hd.render_to_png(
-            &ShotSpec {
-                doc: &doc,
-                history: &h,
-                locale: "en",
-                mode: Mode::Sculpt,
-                edit_mode: false,
-                shading: ShadingMode::Material,
-                path_trace: false,
-                samples: STILL,
-                studio_preset: Some(StudioPreset::Studio),
-                centre: DVec3::new(0.0, 0.0, 0.205),
-                radius: 0.155,
-                rotation: rot,
-                ortho: false,
-                title: "*classical_bust.kreate",
-            },
-            &shots_dir.join("05-sculpt.png"),
-            |state| {
-                state.sculpt.mirror_x = true;
-                state.sculpt_hover_world = Some(hover);
             },
         );
     }
@@ -2205,6 +1974,8 @@ fn generate_screenshots() {
                 rotation: rot,
                 ortho: false,
                 title: "*mounting_bracket.kreate",
+                through: None,
+                scroll: 0.0,
             },
             &shots_dir.join("06-sketch-cad.png"),
             |state| {
@@ -2271,6 +2042,8 @@ fn generate_screenshots() {
                 rotation: rot,
                 ortho: false,
                 title: "gearbox_production.kreate",
+                through: None,
+                scroll: 0.0,
             },
             &shots_dir.join("07-drawing-print.png"),
             |state| {
@@ -2296,114 +2069,249 @@ fn generate_screenshots() {
                 state.sheet.number = "KR-2026-042".into();
                 state.sheet.material = "6061-T6 / C360 Brass".into();
                 state.sheet.author = "MinaryHub".into();
-                state.sheet.date = "2026-12-27".into();
-            },
-        );
-    }
-
-    // 08-humanoid.png — Articulated Humanoid Rigging, Pose Mode & Dope Sheet
-    {
-        let (doc, h, _, gizmo_pos) = build_humanoid_scene(0.75);
-        let rot = DQuat::from_rotation_z(-0.34) * DQuat::from_rotation_x(1.38);
-        hd.render_to_png(
-            &ShotSpec {
-                doc: &doc,
-                history: &h,
-                locale: "en",
-                mode: Mode::Pose,
-                edit_mode: false,
-                shading: ShadingMode::Material,
-                path_trace: false,
-                samples: STILL,
-                studio_preset: Some(StudioPreset::Studio),
-                centre: DVec3::new(0.06, 0.0, 0.90),
-                radius: 0.78,
-                rotation: rot,
-                ortho: false,
-                title: "atlas_humanoid.kreate",
-            },
-            &shots_dir.join("08-humanoid.png"),
-            |state| {
-                state.switch_workspace(4); // Animation workspace (Dope Sheet + Timeline)
-                let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
-                for area in areas {
-                    state.set_properties_tab(area, kreate::shell::PropertiesTab::Bone);
-                }
-                state.tools.transform_gizmo = 2; // 3D Rotate Gizmo on active bone!
-                state.gizmo_target = Some((gizmo_pos, world_basis()));
+                state.sheet.date = "2026-12-29".into();
             },
         );
     }
 }
 
-/// 09-people.png: three people from `object.add_human`, and the panel their
-/// sliders are in.
+/// What most of the pictures have in common: object mode, the material
+/// preview in the studio, seen from a little above.
+fn shot<'a>(w: &'a Written, title: &'a str) -> ShotSpec<'a> {
+    ShotSpec {
+        doc: &w.doc,
+        history: &w.h,
+        locale: "en",
+        mode: Mode::Object,
+        edit_mode: false,
+        shading: ShadingMode::Material,
+        path_trace: false,
+        samples: STILL,
+        studio_preset: Some(StudioPreset::Studio),
+        centre: DVec3::ZERO,
+        radius: 1.0,
+        rotation: DQuat::from_rotation_x(1.4),
+        ortho: false,
+        title,
+        through: None,
+        scroll: 0.0,
+    }
+}
+
+/// Every Properties editor on `tab`.
+fn show_tab(state: &mut kreate::shell::ShellState, tab: kreate::shell::PropertiesTab) {
+    let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
+    for area in areas {
+        state.set_properties_tab(area, tab);
+    }
+}
+
+/// The walk as it is shown: pose mode in the Animation workspace.
+fn walk_shot(w: &Written) -> ShotSpec<'_> {
+    ShotSpec {
+        mode: Mode::Pose,
+        centre: DVec3::new(0.0, 0.0, 0.80),
+        radius: 0.80,
+        rotation: DQuat::from_rotation_z(0.95) * DQuat::from_rotation_x(1.42),
+        ..shot(w, "walk_cycle.kreate")
+    }
+}
+
+fn arrange_walk(state: &mut kreate::shell::ShellState, w: &Written) {
+    state.switch_workspace(4); // Animation workspace (Dope Sheet + Timeline)
+    show_tab(state, kreate::shell::PropertiesTab::Bone);
+    state.tools.transform_gizmo = 2; // the rotate gizmo on the active bone
+    let skeleton = w.skeleton_of("Jina");
+    let (_, bones) = w.doc.armature_of(skeleton).expect("an armature");
+    let bone = bones.bone_index("ForeArm.L").expect("a forearm");
+    let at = w.doc.world_transform(skeleton) * w.doc.posed_bones(skeleton)[bone];
+    state.gizmo_target = Some((at.translation, world_basis()));
+}
+
+fn wind_shot(w: &Written) -> ShotSpec<'_> {
+    ShotSpec {
+        centre: DVec3::new(0.10, 0.0, 1.47),
+        radius: 0.24,
+        rotation: DQuat::from_rotation_z(-0.42) * DQuat::from_rotation_x(1.5),
+        ..shot(w, "wind.kreate")
+    }
+}
+
+fn arrange_wind(state: &mut kreate::shell::ShellState) {
+    show_tab(state, kreate::shell::PropertiesTab::Physics);
+    // Round every strand, it hides the hair.
+    state.view_status.overlays.outline = false;
+}
+
+fn villa_shot(w: &Written) -> ShotSpec<'_> {
+    ShotSpec {
+        centre: DVec3::new(2.5, -1.4, 2.0),
+        radius: 5.5,
+        rotation: DQuat::from_rotation_z(0.62) * DQuat::from_rotation_x(1.30),
+        scroll: 440.0,
+        ..shot(w, "garden_house.kreate")
+    }
+}
+
+fn arrange_villa(state: &mut kreate::shell::ShellState) {
+    show_tab(state, kreate::shell::PropertiesTab::Object);
+    state.view_status.overlays.grid = false;
+}
+
+/// 05-sculpt.png: brush strokes on a Scanned Person, both sides at once.
+#[test]
+#[ignore]
+fn generate_sculpt() {
+    let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
+    let mut w = Written::new();
+    w.run(Mode::Object, include_str!("media/ogre.py"));
+    let ogre = w.called("Ogre");
+    w.choose(ogre);
+    hd.render_to_png(
+        &ShotSpec {
+            mode: Mode::Sculpt,
+            centre: DVec3::new(0.0, -0.02, 1.78),
+            radius: 0.20,
+            rotation: DQuat::from_rotation_z(0.36) * DQuat::from_rotation_x(1.5),
+            ..shot(&w, "*ogre.kreate")
+        },
+        &shots_dir().join("05-sculpt.png"),
+        |state| {
+            state.sculpt.mirror_x = true;
+            state.sculpt.show_overlay = false;
+            state.sculpt_hover_world = Some(DVec3::new(0.032, -0.137, 1.862));
+        },
+    );
+}
+
+/// 08-pose.png: a walk in pose mode, its keys in the Dope Sheet.
+#[test]
+#[ignore]
+fn generate_pose() {
+    let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
+    let mut w = build_walk_scene();
+    w.go_to(50.0);
+    hd.render_to_png(&walk_shot(&w), &shots_dir().join("08-pose.png"), |state| {
+        arrange_walk(state, &w)
+    });
+}
+
+/// 09-people.png: three Scanned Persons, and the panel their sliders and
+/// hairstyles are in.
 #[test]
 #[ignore]
 fn generate_people() {
-    let shots_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../screenshots");
     let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
-    let mut r = OperatorRegistry::new();
-    kreate_ops::register_builtin(&mut r);
-    let mut doc = Document::new();
-    let mut h = History::new();
-    for line in [
-        "kreate.ops.object.add_human(gender=1, age=68, weight=0.6, beard=0.9, \
-         hair_color=(0.55, 0.53, 0.5), european=1, asian=0, african=0, nose_hump=0.6, \
-         face_age=0.8, skin_color=(0.5, 0.3, 0.22), location=(-0.62, 0.35, 0))",
-        "kreate.ops.object.add_human(gender=1, age=30, muscle=0.75, african=1, asian=0, \
-         european=0, skin_color=(0.11, 0.05, 0.03), lip_color=(0.16, 0.05, 0.04), \
-         hair_color=(0.01, 0.01, 0.01), beard=0.35, location=(0.6, 0.35, 0))",
-        "kreate.ops.object.add_human(gender=0, age=27, asian=1, european=0, african=0, \
-         hair_color=(0.02, 0.015, 0.012), skin_color=(0.58, 0.36, 0.26), mouth_corners=0.4)",
-    ] {
-        let call = kreate_ops::script::parse_call(&r, line).expect("it reads");
-        h.dispatch(
-            &r,
-            &mut doc,
-            &Context { mode: Mode::Object },
-            call.op_id,
-            &call.params,
-        )
-        .expect("a person");
-    }
-    // Changed once in the panel, which is what is open then.
-    let line = doc.selection.active.and_then(|id| doc.object(id));
-    let line = line.and_then(|o| o.generator.clone()).expect("a line");
-    run_op(
-        &r,
-        &mut h,
-        &mut doc,
-        Mode::Object,
-        "object.human_set",
-        &[("call", V::Text(line))],
-    );
-    let rot = DQuat::from_rotation_z(0.12) * DQuat::from_rotation_x(1.5);
+    let w = build_people_scene();
     hd.render_to_png(
         &ShotSpec {
-            doc: &doc,
-            history: &h,
-            locale: "en",
-            mode: Mode::Object,
-            edit_mode: false,
-            shading: ShadingMode::Material,
-            path_trace: false,
-            samples: STILL,
-            studio_preset: Some(StudioPreset::Studio),
-            centre: DVec3::new(0.0, 0.1, 1.42),
-            radius: 0.42,
-            rotation: rot,
-            ortho: false,
-            title: "people.kreate",
+            centre: DVec3::new(0.0, 0.1, 1.46),
+            radius: 0.31,
+            rotation: DQuat::from_rotation_z(0.0) * DQuat::from_rotation_x(1.5),
+            ..shot(&w, "people.kreate")
         },
-        &shots_dir.join("09-people.png"),
+        &shots_dir().join("09-people.png"),
         |state| {
-            let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
-            for area in areas {
-                state.set_properties_tab(area, kreate::shell::PropertiesTab::Object);
-            }
+            show_tab(state, kreate::shell::PropertiesTab::Object);
+            state.view_status.overlays.outline = false;
         },
     );
+}
+
+/// 10-architecture.png: a house of building elements, and the settings of its
+/// roof. 11-interior.png: a room by the light of the sun and the sky.
+#[test]
+#[ignore]
+fn generate_architecture() {
+    let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
+    let w = build_villa_scene("");
+    hd.render_to_png(
+        &villa_shot(&w),
+        &shots_dir().join("10-architecture.png"),
+        arrange_villa,
+    );
+    let mut w = Written::new();
+    w.run(Mode::Object, include_str!("media/living_room.py"));
+    let window = w.called("Garden Window");
+    w.choose(window);
+    hd.render_to_png(
+        &ShotSpec {
+            shading: ShadingMode::Rendered,
+            path_trace: true,
+            samples: 512,
+            studio_preset: None,
+            through: Some("Shot"),
+            scroll: 440.0,
+            ..shot(&w, "living_room.kreate")
+        },
+        &shots_dir().join("11-interior.png"),
+        |state| show_tab(state, kreate::shell::PropertiesTab::Object),
+    );
+}
+
+/// 12-hair-wind.png: long hair in the wind, and the settings it hangs by.
+#[test]
+#[ignore]
+fn generate_hair() {
+    let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
+    let mut w = build_wind_scene();
+    w.go_to(60.0);
+    hd.render_to_png(
+        &wind_shot(&w),
+        &shots_dir().join("12-hair-wind.png"),
+        arrange_wind,
+    );
+}
+
+/// The GIFs of what is made by a script: `walk`, `wind` and `roofs`.
+#[test]
+#[ignore]
+fn generate_written_gif_frames() {
+    let frames = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/gif-frames");
+    let mut anim = MediaRig::new(1280, 720).expect("GPU adapter available");
+
+    // The last of the three rounds that were baked, which meets its start.
+    let mut w = build_walk_scene();
+    for i in 0..24 {
+        w.go_to(49.0 + f64::from(i));
+        anim.render_to_png(
+            &walk_shot(&w),
+            &frames.join(format!("walk/frame-{i:03}.png")),
+            |state| arrange_walk(state, &w),
+        );
+    }
+
+    let mut w = build_wind_scene();
+    for i in 0..32 {
+        w.go_to(24.0 + 2.0 * f64::from(i));
+        anim.render_to_png(
+            &wind_shot(&w),
+            &frames.join(format!("wind/frame-{i:03}.png")),
+            arrange_wind,
+        );
+    }
+
+    // The roof of the house, one setting after another.
+    let gable = |rise: f64| format!("kind=\"gable\", covering=\"tiles\", rise={rise:.2}");
+    let mut roofs: Vec<String> = (0..=8).map(|i| gable(1.6 + 0.2 * f64::from(i))).collect();
+    roofs.extend((1..=3).map(|i| gable(3.2 - 0.267 * f64::from(i))));
+    let hip = |covering: &str, rise: f64| {
+        format!("kind=\"hip\", covering=\"{covering}\", rise={rise:.2}")
+    };
+    for (covering, n) in [("tiles", 3), ("slates", 3), ("metal", 3)] {
+        roofs.extend((0..n).map(|_| hip(covering, 2.4)));
+    }
+    roofs.extend((1..=4).map(|i| hip("metal", 2.4 - 0.2 * f64::from(i))));
+    for (i, roof) in roofs.iter().enumerate() {
+        let w = build_villa_scene(&format!(
+            "{roof}, width=8.5, length=7.5, end_walls=0.25, downpipes=2.8, location=(0, 0, 2.8)"
+        ));
+        anim.render_to_png(
+            &villa_shot(&w),
+            &frames.join(format!("roofs/frame-{i:03}.png")),
+            arrange_villa,
+        );
+    }
 }
 
 #[test]
@@ -2451,6 +2359,8 @@ fn generate_gif_frames() {
                 rotation: rot,
                 ortho: false,
                 title: "*gearbox_assembly.kreate",
+                through: None,
+                scroll: 0.0,
             },
             &gears_dir.join(format!("frame-{i:03}.png")),
             |state| {
@@ -2460,46 +2370,7 @@ fn generate_gif_frames() {
         );
     }
 
-    // GIF 2: `humanoid` — 20-frame seamless articulated humanoid pose & timeline loop
-    let hum_dir = frames_root.join("humanoid");
-    let hum_frames = 20usize;
-    for i in 0..hum_frames {
-        let t = i as f64 / hum_frames as f64;
-        let phase = t * std::f64::consts::TAU;
-        let (doc, h, _, gizmo_pos) = build_humanoid_scene(phase);
-        let rot = DQuat::from_rotation_z(-0.34 + 0.16 * phase.sin())
-            * DQuat::from_rotation_x(1.38 + 0.04 * phase.cos());
-        anim.render_to_png(
-            &ShotSpec {
-                doc: &doc,
-                history: &h,
-                locale: "en",
-                mode: Mode::Pose,
-                edit_mode: false,
-                shading: ShadingMode::Material,
-                path_trace: false,
-                samples: STILL,
-                studio_preset: Some(StudioPreset::Studio),
-                centre: DVec3::new(0.06, 0.0, 0.90),
-                radius: 0.78,
-                rotation: rot,
-                ortho: false,
-                title: "atlas_humanoid.kreate",
-            },
-            &hum_dir.join(format!("frame-{i:03}.png")),
-            |state| {
-                state.switch_workspace(4);
-                let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
-                for area in areas {
-                    state.set_properties_tab(area, kreate::shell::PropertiesTab::Bone);
-                }
-                state.tools.transform_gizmo = 2;
-                state.gizmo_target = Some((gizmo_pos, world_basis()));
-            },
-        );
-    }
-
-    // GIF 3: `overview` — 24-frame Parametric 2D Sketch -> 3D Extrude -> Live Resize
+    // GIF 2: `overview` — 24-frame Parametric 2D Sketch -> 3D Extrude -> Live Resize
     let ov_dir = frames_root.join("overview");
     let ov_frames = 24usize;
     for i in 0..ov_frames {
@@ -2543,6 +2414,8 @@ fn generate_gif_frames() {
                 rotation: rot,
                 ortho: i == 0,
                 title: "*parametric_bracket.kreate",
+                through: None,
+                scroll: 0.0,
             },
             &ov_dir.join(format!("frame-{i:03}.png")),
             |state| {

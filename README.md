@@ -17,51 +17,62 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
   DXF) with third/first-angle projections, section views and ISO 1101 GD&T
   feature control frames, plus 3D print-bed volume checks and manifold mesh
   repair.
+- **Architecture** — rooms and walls that open for the doors and windows set in
+  them, stairs, railings, columns and roofs, each with its real parts and
+  materials: hinges and handles, sashes and double glazing, tiles, gutters and
+  skirting boards. The sun stands where it does at a place, a day and an hour.
 - **Sculpt** — a full brush set (Clay Strips, Crease, Flatten, Snake Hook,
   Mask, Face Sets …), live 3D X-symmetry mirror preview, pen pressure, Voxel
   Remesh and dynamic topology.
-- **People** — a person from the Add menu, with sliders for age, height, build
-  and every part of the face, ready to sculpt, to pose on a 51-bone skeleton
-  and to animate with the 52 expressions of face tracking. They move from motion
-  capture files or from words, and speak a recording with an optional download.
+- **People** — a person from the Add menu, drawn or made from scans of adults,
+  with sliders for age, height and build, hairstyles that hang and move, ready
+  to sculpt, to pose on a 51-bone skeleton and to animate with the 52
+  expressions of face tracking. They move from motion capture files or from
+  words, and speak a recording with an optional download.
 - **Shade & Path-Traced Render** — procedural shader node graphs, a physical
   material library with real densities and surface finishes, real-time studio
   HDRI reflections, and a GPU compute path tracer with denoising that runs the
   exact same node graphs as the viewport.
 - **Rig & Animate** — armatures, IK, bone constraints, Dope Sheet, timeline
-  with custom FPS, and physics for rigid bodies, cloth, hair and fluids. Robots from
-  URDF, and assemblies with joints, are posed with an armature, simulated with
-  their motors, and written to URDF for robot simulators.
+  with custom FPS, and physics for rigid bodies, cloth, hair in the wind and
+  fluids. Robots from URDF, and assemblies with joints, are posed with an
+  armature, simulated with their motors, and written to URDF for robot
+  simulators.
 - **Built-in AI Assistant & MCP** — chat directly inside Kreate with **Claude**,
   **Gemini**, **ChatGPT**, **EXAONE**, or local **Ollama** (with in-UI API key
   management, tool-call traces, `@Selection` context, and one-click turn undo),
   or drive Kreate externally through `kreate-mcp`. Every AI edit runs through
   the same undoable operator pipeline as manual tools.
-- **Files & Assets** — glTF, FBX and USD (rigged and animated), OBJ, COLLADA,
-  STL, 3MF, PLY, OFF, STEP, URDF and DXF in; glTF, FBX, USD, USDZ, OBJ, STL,
-  3MF, STEP, URDF, PDF and DXF out; a STEP part keeps its exact surfaces from
-  the one CAD program to the next; versioned `.kreate` project files; local
-  folders, and free assets from Poly Haven, ambientCG, NVIDIA and Objaverse.
+- **Files & Assets** — glTF (Draco and meshopt too), FBX and USD (rigged and
+  animated), OBJ, COLLADA, STL, 3MF, PLY, OFF, STEP, URDF and DXF in; glTF, FBX,
+  USD, USDZ, OBJ, STL, 3MF, STEP, URDF, PDF and DXF out; a STEP part keeps its
+  exact surfaces from the one CAD program to the next; versioned `.kreate`
+  project files; local folders, free assets from Poly Haven, ambientCG, NVIDIA
+  and Objaverse, and models made from words or a picture with TRELLIS.2.
 - **Shared Editing** — real-time collaborative scene editing through a built-in
   relay or standalone `kreate-relay`.
 
 ## Motion & Screenshots
 
-| Meshing Helical Gearbox | Articulated Humanoid Rig |
+| A Roof, One Setting after Another | Long Hair in the Wind |
 |---|---|
-| ![Meshing helical gear train](screenshots/gears-motion.gif) | ![Humanoid rig pose animation](screenshots/humanoid-rig.gif) |
+| ![A house whose roof changes its rise, its shape and its covering](screenshots/roof-settings.gif) | ![A person's long hair blown by gusts of wind](screenshots/hair-wind.gif) |
+| **A Person Walking, in Pose Mode** | **Meshing Helical Gearbox** |
+| ![A walk cycle on a scanned person's skeleton](screenshots/person-walk.gif) | ![Meshing helical gear train](screenshots/gears-motion.gif) |
 
-| Mechanical CAD & Studio Reflections | Path-Traced PBR & Shader Nodes |
+| Architecture with Its Real Parts | An Interior, Path-Traced by Sun and Sky |
 |---|---|
+| ![A garden house and the settings of its tiled roof](screenshots/10-architecture.png) | ![A living room lit by the afternoon sun, and the settings of its window](screenshots/11-interior.png) |
+| **People from Scans, with Hairstyles** | **Hair & Wind** |
+| ![Three people and the Person panel](screenshots/09-people.png) | ![Long hair in the wind and its settings in the Physics tab](screenshots/12-hair-wind.png) |
+| **3D Sculpting with Live X-Symmetry** | **Pose Mode, Rigging & Dope Sheet** |
+| ![An ogre sculpted from a scanned person, both sides at once](screenshots/05-sculpt.png) | ![A walk in Pose Mode and its keys in the Dope Sheet](screenshots/08-pose.png) |
+| **Mechanical CAD & Studio Reflections** | **Path-Traced PBR & Shader Nodes** |
 | ![Precision helical gearbox assembly](screenshots/01-mechanical.png) | ![Path-traced ceramics and Shader Editor](screenshots/02-rendered.png) |
+| **Parametric 2D Sketch & Solid Features** | **3D Print Bed & Engineering Drawing (GD&T)** |
+| ![Parametric sketch and Extrude feature edit](screenshots/06-sketch-cad.png) | ![3D Print Bed check and Drawing Sheet GD&T dialog](screenshots/07-drawing-print.png) |
 | **Built-in AI Assistant (EXAONE / Claude / …)** | **Hard-Surface Edit Mode & UV Editor** |
 | ![Built-in AI Chat and live script console](screenshots/03-ai-assistant.png) | ![Edit Mode and UV Editing workspace](screenshots/04-edit-mode.png) |
-| **3D Sculpting with Live X-Symmetry** | **Parametric 2D Sketch & Solid Features** |
-| ![Classical clay bust sculpting with symmetry](screenshots/05-sculpt.png) | ![Parametric sketch and Extrude feature edit](screenshots/06-sketch-cad.png) |
-| **3D Print Bed & Engineering Drawing (GD&T)** | **Pose Mode, Rigging & Dope Sheet** |
-| ![3D Print Bed check and Drawing Sheet GD&T dialog](screenshots/07-drawing-print.png) | ![Humanoid Pose Mode and Dope Sheet](screenshots/08-humanoid.png) |
-| **People, Made with Sliders** | |
-| ![Three people and the Person panel](screenshots/09-people.png) | |
 
 ## Without a window
 
