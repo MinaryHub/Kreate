@@ -12023,7 +12023,7 @@ fn draw_assets(ui: &mut Ui, state: &mut ShellState) {
             )),
             crate::assets::Source::Generated => Some((
                 t("asset-credit-generated"),
-                "https://huggingface.co/microsoft/TRELLIS-image-large".to_string(),
+                "https://huggingface.co/microsoft/TRELLIS.2-4B".to_string(),
             )),
             crate::assets::Source::Local => None,
         },
