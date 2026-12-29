@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-29
+
 ### Added
 
 - **Doors, windows, stairs, railings, columns and roofs as they are built**, in place of plain blocks. Each has its real parts, with a material on every part:
@@ -2269,7 +2271,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.34.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.35.0...HEAD
+[0.35.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.35.0
 [0.34.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.34.0
 [0.33.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.33.1
 [0.33.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.33.0
