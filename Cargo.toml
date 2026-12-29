@@ -132,6 +132,11 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 # Vertex-cache optimisation and meshlet clustering. Builds through `cc`, not
 # cmake — which is why it is usable here at all, since cmake is not installed.
 meshopt = "0.6.2"
+# Google's Draco, rewritten in safe Rust: compressed meshes in a glTF. Reading
+# alone, with what older encoders wrote.
+draco-core = { version = "=2.8.0", default-features = false, features = ["decoder", "edgebreaker_valence_decode", "legacy_bitstream_decode"] }
+# Basis Universal in Rust: the KTX2 pictures of a glTF.
+basisu = "=0.1.1"
 smallvec = { version = "1.13", features = ["union", "const_generics"] }
 arrayvec = "0.7"
 indexmap = "2.5"

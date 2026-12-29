@@ -143,12 +143,15 @@ fn guarded<T>(read: impl FnOnce() -> Result<T, GltfError>) -> Result<T, GltfErro
 /// cannot do — [`parse_gltf_file`] does. `import_slice` handles embedded base64
 /// buffers and `.glb`.
 pub fn parse_gltf(bytes: &[u8], options: &GltfOptions) -> Result<ImportScene, GltfError> {
-    guarded(|| read(parsed(bytes)?, None, options))
+    guarded(|| {
+        let (document, buffers) = opened(bytes, None)?;
+        from_imported(document, buffers, None, options)
+    })
 }
 
 /// A file's description of itself. Where it cannot be read, because of what
 /// the file says nobody can read it without, if it does.
-fn parsed(bytes: &[u8]) -> Result<gltf::Gltf, GltfError> {
+pub(crate) fn parsed(bytes: &[u8]) -> Result<gltf::Gltf, GltfError> {
     gltf::Gltf::from_slice(bytes)
         .map_err(|e| needs(bytes).map_or(GltfError::Parse(e), GltfError::Needs))
 }
@@ -157,21 +160,11 @@ fn needs(bytes: &[u8]) -> Option<String> {
     let packed = gltf::binary::Glb::from_slice(bytes).ok();
     let json = packed.as_ref().map_or(bytes, |g| g.json.as_ref());
     let root: serde_json::Value = serde_json::from_slice(json).ok()?;
-    let needed = root.get("extensionsRequired")?.as_array()?;
-    let known = [
-        ("KHR_draco_mesh_compression", "Draco compression"),
-        ("EXT_meshopt_compression", "meshopt compression"),
-        ("KHR_mesh_quantization", "quantized meshes"),
-        ("KHR_texture_basisu", "KTX2 pictures"),
-        ("EXT_texture_webp", "WebP pictures"),
-        ("EXT_texture_avif", "AVIF pictures"),
-    ];
-    let named = known
-        .iter()
-        .filter(|(name, _)| needed.iter().any(|n| n.as_str() == Some(name)))
-        .map(|(_, said)| *said);
-    let named: Vec<&str> = named.collect();
-    (!named.is_empty()).then(|| named.join(" and "))
+    let needed = root.get("extensionsRequired")?.as_array()?.iter();
+    let read = gltf::json::extensions::ENABLED_EXTENSIONS;
+    let unread = needed.filter_map(|n| n.as_str().filter(|n| !read.contains(n)));
+    let unread: Vec<&str> = unread.collect();
+    (!unread.is_empty()).then(|| unread.join(" and "))
 }
 
 /// Reads a `.gltf` or `.glb` from disk, with the buffers and images it names
@@ -185,36 +178,41 @@ fn needs(bytes: &[u8]) -> Option<String> {
 /// buffer elsewhere is refused with the file; a picture elsewhere is looked
 /// for beside it by its name alone, and is otherwise a note.
 pub fn parse_gltf_file(path: &Path, options: &GltfOptions) -> Result<ImportScene, GltfError> {
-    let file = {
-        let bytes = std::fs::read(path).map_err(|e| GltfError::Parse(gltf::Error::Io(e)))?;
-        guarded(|| parsed(&bytes))?
-    };
-    for buffer in file.buffers() {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    guarded(|| {
+        let (document, buffers) = {
+            let bytes = std::fs::read(path).map_err(|e| GltfError::Parse(gltf::Error::Io(e)))?;
+            opened(&bytes, Some(folder))?
+        };
+        from_imported(document, buffers, Some(folder), options)
+    })
+}
+
+/// A file and its buffers, unpacked if it is compressed, the parts it names
+/// read from `folder`.
+fn opened(
+    bytes: &[u8],
+    folder: Option<&Path>,
+) -> Result<(gltf::Document, Vec<gltf::buffer::Data>), GltfError> {
+    if let Some(plain) = crate::gltf_unpack::plain(bytes, folder)? {
+        return Ok(plain);
+    }
+    let gltf::Gltf { document, blob } = parsed(bytes)?;
+    for buffer in document.buffers().filter(|_| folder.is_some()) {
         if let gltf::buffer::Source::Uri(uri) = buffer.source() {
             if !beside(uri) {
                 return Err(GltfError::Outside(uri.to_string()));
             }
         }
     }
-    let folder = path.parent().unwrap_or(Path::new("."));
-    guarded(|| read(file, Some(folder), options))
-}
-
-/// A whole file, the parts it names read from `folder`.
-fn read(
-    file: gltf::Gltf,
-    folder: Option<&Path>,
-    options: &GltfOptions,
-) -> Result<ImportScene, GltfError> {
-    let gltf::Gltf { document, blob } = file;
     let buffers = gltf::import_buffers(&document, folder, blob)?;
-    from_imported(document, buffers, folder, options)
+    Ok((document, buffers))
 }
 
 /// Whether a glTF reference stays with its file: embedded, or a relative
 /// path that does not climb out of the file's folder — neither as it is
 /// written nor as it is read, when `%2e` is a dot.
-fn beside(uri: &str) -> bool {
+pub(crate) fn beside(uri: &str) -> bool {
     let stays = |path: &str| {
         // A scheme (`file:`, `http:`), a drive letter, or a root.
         !path.contains(':') && !path.starts_with(['/', '\\']) && !crate::scene_file::climbs(path)

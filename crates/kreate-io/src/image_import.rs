@@ -27,10 +27,12 @@
 //!
 //! # Which decoders are on
 //!
-//! PNG and JPEG because that is what a texture arrives as, and Radiance HDR
-//! because that is what an environment arrives as. Nothing else, deliberately:
-//! every additional decoder is parsing surface for a file somebody was handed,
-//! and this crate's whole job is reading files from elsewhere.
+//! PNG and JPEG because that is what a texture arrives as, WebP and KTX2
+//! because that is what one made for a web page or a game does, and Radiance
+//! HDR and EXR because that is what an environment arrives as. Nothing else,
+//! deliberately: every additional decoder is parsing surface for a file
+//! somebody was handed, and this crate's whole job is reading files from
+//! elsewhere.
 
 use crate::ir::{ImportImage, ImportMaterial};
 use half::f16;
@@ -38,6 +40,9 @@ use kreate_scene::image::{ColorSpace, Image, PixelFormat, Source, Tile, TILE};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// What [`load_image`] reads, as files of it are called.
+pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "ktx2", "hdr", "exr"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ImageError {
@@ -62,10 +67,15 @@ pub fn load_image(bytes: &[u8], name: &str, space: ColorSpace) -> Result<Image, 
     // From the bytes and not from the extension. A file's name is what somebody
     // typed and its magic is what it is, and the two disagree often enough that
     // trusting the name means refusing files that are fine.
-    let format =
-        image::guess_format(bytes).map_err(|e| ImageError::UnknownFormat(e.to_string()))?;
-    let decoded = image::load_from_memory_with_format(bytes, format)
-        .map_err(|e| ImageError::Decode(e.to_string()))?;
+    let decoded = if bytes.starts_with(&KTX2) {
+        let pixels = ktx2(bytes).ok_or_else(|| ImageError::Decode("damaged KTX2".to_string()))?;
+        image::DynamicImage::ImageRgba8(pixels)
+    } else {
+        let format =
+            image::guess_format(bytes).map_err(|e| ImageError::UnknownFormat(e.to_string()))?;
+        image::load_from_memory_with_format(bytes, format)
+            .map_err(|e| ImageError::Decode(e.to_string()))?
+    };
 
     // A float source keeps its range, and that is the entire reason an
     // environment is worth importing at all: §2.1's working space has no upper
@@ -121,6 +131,39 @@ pub fn load_image(bytes: &[u8], name: &str, space: ColorSpace) -> Result<Image, 
     Ok(out)
 }
 
+/// What a KTX2 file begins with.
+const KTX2: [u8; 12] = *b"\xabKTX 20\xbb\r\n\x1a\n";
+
+/// The picture in a KTX2 file, as Basis Universal packs one for a graphics
+/// card. `None` for one packed another way, and one that cannot be read.
+fn ktx2(bytes: &[u8]) -> Option<image::RgbaImage> {
+    use basisu::{DecodeFlags, TargetFormat, Transcoder};
+    /// The widest a graphics card takes.
+    const MOST: u32 = 16384;
+    let read = || {
+        let file = Transcoder::new(bytes).ok()?;
+        let (width, height) = file.base_dimensions();
+        if width > MOST || height > MOST || width * height > MOST * MOST / 2 {
+            return None;
+        }
+        let pixels = file.transcode(0, TargetFormat::Rgba32, DecodeFlags::NONE);
+        image::RgbaImage::from_raw(width, height, pixels.ok()?)
+    };
+    // Its sums are checked by nobody but the language: of twenty thousand
+    // files damaged on purpose two ended in a number too large. That costs
+    // the picture, and not the model it is on.
+    std::panic::catch_unwind(read).ok()?
+}
+
+/// The pixels of a picture that a model came with, by its bytes whatever its
+/// file is called.
+fn pixels_of(bytes: &[u8]) -> Option<image::RgbaImage> {
+    match bytes.starts_with(&KTX2) {
+        true => ktx2(bytes),
+        false => Some(image::load_from_memory(bytes).ok()?.into_rgba8()),
+    }
+}
+
 /// Pixels row after row, of so many numbers each.
 struct Rows<'a, T> {
     all: &'a [T],
@@ -163,7 +206,7 @@ pub fn load_image_file(path: &std::path::Path, space: ColorSpace) -> Result<Imag
 /// and known by its bytes whatever its file is called. `None` where it cannot
 /// be read.
 pub(crate) fn unpack(name: &str, bytes: &[u8]) -> Option<ImportImage> {
-    let pixels = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let pixels = pixels_of(bytes)?;
     Some(ImportImage {
         name: name.to_string(),
         width: pixels.width(),
@@ -202,7 +245,7 @@ pub(crate) fn unpack_tiles(
     };
     // No larger than there is room for, before the next one is unpacked.
     let read = |(at, bytes): ([u32; 2], Vec<u8>)| {
-        let tile = image::load_from_memory(&bytes).ok()?.into_rgba8();
+        let tile = pixels_of(&bytes)?;
         let size = [tile.width(), tile.height()];
         let fits = |side: usize| (MOST / count[side]) as f32 / size[side].max(1) as f32;
         let fits = fits(0).min(fits(1)).min(1.0);

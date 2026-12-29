@@ -464,7 +464,7 @@ const SCENES: &[&str] = &[
     "urdf", "step", "stp", "dxf", "kreate",
 ];
 const ENVIRONMENTS: &[&str] = &["hdr", "exr"];
-const IMAGES: &[&str] = &["png", "jpg", "jpeg"];
+const IMAGES: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
 /// Which map an image file is, by the words texture sites put in its name.
 fn map_role(name: &str) -> Option<&'static str> {

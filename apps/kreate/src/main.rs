@@ -11115,7 +11115,7 @@ impl App {
                 Command::PickBrushImage => {
                     let title = self.ui.catalog.get("sculpt-alpha");
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Image", &["png", "jpg", "jpeg", "hdr", "exr"])
+                        .add_filter("Image", kreate_io::image_import::EXTENSIONS)
                         .set_title(title)
                         .pick_file()
                     {
@@ -12160,7 +12160,7 @@ impl App {
     /// started using in the meantime.
     fn pick_world_image(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Environment", &["hdr", "exr", "png", "jpg", "jpeg"])
+            .add_filter("Environment", kreate_io::image_import::EXTENSIONS)
             .set_title("Environment")
             .pick_file()
         else {
@@ -12565,7 +12565,7 @@ impl App {
             return;
         };
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Image", &["png", "jpg", "jpeg", "hdr", "exr"])
+            .add_filter("Image", kreate_io::image_import::EXTENSIONS)
             .set_title(match slot {
                 kreate_scene::MaterialMap::BaseColor => "Base Colour",
                 kreate_scene::MaterialMap::MetallicRoughness => "Metallic / Roughness",
@@ -12713,7 +12713,7 @@ impl App {
             .map(|g| g.image_space(node as usize))
             .unwrap_or(kreate_scene::ColorSpace::Srgb);
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Image", &["png", "jpg", "jpeg", "hdr", "exr"])
+            .add_filter("Image", kreate_io::image_import::EXTENSIONS)
             .set_title("Image Texture")
             .pick_file()
         else {

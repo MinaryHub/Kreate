@@ -3,7 +3,7 @@
 //! A model without one of them is still a model.
 
 use glam::Vec2;
-use kreate_io::gltf_import::{parse_gltf, parse_gltf_file, GltfOptions};
+use kreate_io::gltf_import::{parse_gltf_file, GltfOptions};
 use kreate_io::ir::{ImportScene, LossyNote};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -261,11 +261,19 @@ fn maps_that_lie_another_way_are_laid_alike_or_left_out() {
 
 #[test]
 fn a_file_that_needs_what_nothing_here_reads_says_what() {
-    let mut root = square("a.webp");
-    root["extensionsUsed"] = json!(["KHR_draco_mesh_compression", "EXT_texture_webp"]);
+    let mut root = square("a.png");
+    root["extensionsUsed"] = json!([
+        "KHR_mesh_quantization",
+        "EXT_mesh_gpu_instancing",
+        "ACME_smoke"
+    ]);
     root["extensionsRequired"] = root["extensionsUsed"].clone();
-    root["textures"] = json!([{ "extensions": { "EXT_texture_webp": { "source": 0 } } }]);
-    let refused = parse_gltf(root.to_string().as_bytes(), &GltfOptions::default());
-    let why = refused.expect_err("not read").to_string();
-    assert!(why.contains("Draco compression and WebP pictures"), "{why}");
+    let folder = Folder::new("needs");
+    folder.put("in/square.bin", &numbers());
+    let why = folder.read(&root).expect_err("not read");
+    let named = "written with EXT_mesh_gpu_instancing and ACME_smoke,";
+    assert!(why.contains(named), "{why}");
+    // How a surface looks is no reason not to have the model.
+    root["extensionsRequired"] = json!(["KHR_materials_volume"]);
+    folder.read(&root).expect("read");
 }

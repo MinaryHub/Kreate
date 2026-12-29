@@ -22,6 +22,7 @@ pub mod fbx;
 pub mod fbx_export;
 pub mod gltf_export;
 pub mod gltf_import;
+mod gltf_unpack;
 pub mod ies;
 pub mod image_import;
 pub mod ir;
