@@ -178,8 +178,9 @@ impl Shapers {
                 space.download(&made[0][1], dest)
             };
             // It takes seconds, which are lent to anybody a few times a day:
-            // the token goes along only when those are used up, not because
-            // something else went wrong, and its time is left for the model.
+            // the token goes along only when the Space says that those are
+            // used up, which the window tells, and not after any other error.
+            // Its time is left for the model.
             let nameless = Space::new(self.cutter.url, self.cutter.session.clone());
             cut_by(&nameless).or_else(|why| match is_used_up(&why) {
                 true => cut_by(&self.cutter),
@@ -228,9 +229,10 @@ impl Shapers {
     }
 }
 
-/// Whether what a Space said is that Hugging Face lends it no more time.
+/// Whether what a Space said is that Hugging Face lends no more time. One that
+/// gives no reason has not said so.
 fn is_used_up(why: &str) -> bool {
-    why.contains("ZeroGPU") || why.contains("did not lend the GPU time")
+    why.starts_with("the Space said: ") && why.contains("ZeroGPU")
 }
 
 /// A picture off the disk, whatever its name says it is.
@@ -685,10 +687,13 @@ mod tests {
                     "/gradio_api/queue/data" => {
                         let last = &heard.last().unwrap().0;
                         let (_, answer) = answers.iter().find(|(n, _)| n == last).unwrap();
+                        // The cutter gives a reason, the others none.
+                        let used_up = "You have exceeded your ZeroGPU runs limit.";
+                        let why = (last == "image" && answer.is_none()).then_some(used_up);
                         let done = json!({
                             "msg": "process_completed",
                             "success": answer.is_some(),
-                            "output": { "data": answer, "error": null },
+                            "output": { "data": answer, "error": why },
                         });
                         format!("data: {done}\n\n")
                     }
@@ -844,9 +849,12 @@ mod tests {
         let (made, [cutter, newer, older], _) = shaped(false, true, false, true, true);
         assert_eq!(made.unwrap(), "older.glb");
         let (nameless, signed) = ("upload [2000,900]", "signed upload [2000,900]");
-        // As it says when there is no more time without a token.
-        let said = "the Space said: You have exceeded your ZeroGPU runs limit.";
-        assert!(is_used_up(said) && !is_used_up("the Space said: no such picture"));
+        // Not for anything else that goes wrong.
+        let other = [
+            "the Space said: no such picture",
+            "Hugging Face did not lend the GPU time this needs; try again in a while",
+        ];
+        assert!(!other.iter().any(|why| is_used_up(why)));
         assert_eq!(cutter, [nameless, "image", signed, "image"]);
         assert!(newer.is_empty());
         assert_eq!(older[1], signed);
