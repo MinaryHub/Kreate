@@ -10,6 +10,10 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A room's floor, ceiling, doors and windows were listed twice** in the Outliner, under the room and beside it, until the file was saved and opened again. So were the parts of a model brought in under one name.
+
 ## [0.35.0] - 2026-12-29
 
 ### Added

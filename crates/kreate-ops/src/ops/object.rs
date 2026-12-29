@@ -3376,8 +3376,11 @@ impl Operator for Import {
             empty.transform.scale = DVec3::splat(factor);
             let holder = d.add_object(empty);
             for root in &roots {
+                // The holder was made just now, so none of them is above it.
+                if d.hang_from(*root, holder).is_err() {
+                    continue;
+                }
                 if let Some(object) = d.object_mut(*root) {
-                    object.parent = Some(holder);
                     object.transform.translation -= foot;
                 }
             }

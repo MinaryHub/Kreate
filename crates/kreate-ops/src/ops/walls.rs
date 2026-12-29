@@ -5,7 +5,7 @@
 //! resized, copied or deleted, its hole follows, with nothing hidden in the
 //! document to keep in step.
 
-use kreate_math::{DAffine3, DQuat, DVec2, DVec3, Vec2};
+use kreate_math::{DQuat, DVec2, DVec3, Vec2};
 use kreate_mesh::arch;
 use kreate_reflect::{OpParams as _, PropertyMap, PropertyValue};
 use kreate_scene::document::MaterialId;
@@ -202,10 +202,8 @@ fn set_in(
         }
     }
     let foot = run.from + run.along * x;
+    d.hang_from(id, wall).map_err(|e| not(&e.to_string()))?;
     let o = d.object_mut(id).ok_or_else(|| not("it is gone"))?;
-    o.parent = Some(wall);
-    o.parent_bone = None;
-    o.parent_inverse = DAffine3::IDENTITY;
     o.transform.translation = foot.extend(0.0);
     o.transform.rotation = DQuat::from_rotation_z(run.along.y.atan2(run.along.x));
     let o = d.object_mut(wall).ok_or_else(|| not("the wall is gone"))?;
@@ -471,8 +469,9 @@ fn fit_slabs(d: &mut Document, room: ObjectId, params: &AddRoomParams) -> Result
                 let id = d.add_mesh_object(name, built.mesh);
                 let mesh = d.object(id).and_then(|o| o.mesh()).expect("a mesh");
                 d.set_mesh_slots(mesh, vec![finish]);
+                d.hang_from(id, room)
+                    .map_err(|e| OpError::Failed(e.to_string()))?;
                 let o = d.object_mut(id).expect("just added");
-                o.parent = Some(room);
                 o.generator = Some(generator_line(line.op_id, &line.params));
                 id
             }
@@ -776,6 +775,20 @@ mod tests {
         assert!(b.1.undo(&mut b.2));
         near(at(&b).x, 2.1);
         near(b.volume(room), whole(4.0, 5.0, 0.2) - DOOR * 0.2);
+    }
+
+    /// A room's floor and ceiling, and the doors and windows set in it, are
+    /// under it in the outliner and nowhere else.
+    #[test]
+    fn a_rooms_parts_are_listed_once() {
+        let mut b = Bench::new();
+        let room = b.run("kreate.ops.object.add_room(width=4, length=5, ceiling=True)");
+        b.run("kreate.ops.object.add_door(location=(1.9, 1, 0), in_wall=True)");
+        b.run("kreate.ops.object.add_window(location=(-1.9, 1, 0), in_wall=True)");
+        let listed = b.2.hierarchy();
+        assert_eq!(listed.len(), b.2.object_count());
+        assert_eq!(listed[0], (room, 0));
+        assert!(listed[1..].iter().all(|(_, depth)| *depth == 1));
     }
 
     #[test]

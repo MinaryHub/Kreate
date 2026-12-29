@@ -1867,6 +1867,21 @@ impl Document {
         Ok(())
     }
 
+    /// Hangs `id` from `parent`, its own transform left as it is and read from
+    /// the parent's origin from now on: what an operator that has just made a
+    /// part, or is about to place it, wants. [`Document::set_parent`] keeps it
+    /// where it stands instead.
+    ///
+    /// Written straight into the object, a parent left it among the
+    /// [`Document::roots`] too, and the outliner showed it twice.
+    pub fn hang_from(&mut self, id: ObjectId, parent: ObjectId) -> Result<(), ReparentError> {
+        self.set_parent(id, Some(parent))?;
+        if let Some(o) = self.object_mut(id) {
+            o.parent_inverse = DAffine3::IDENTITY;
+        }
+        Ok(())
+    }
+
     /// Parents `id` to bone `bone` of the armature object `armature`, where it
     /// stands: from now on it moves as the bone does. Blender's Ctrl+P ▸
     /// Bone.
@@ -4074,6 +4089,23 @@ mod tests {
         assert_eq!(d.roots(), &[a]);
         d.set_parent(b, None).unwrap();
         assert_eq!(d.roots().len(), 2);
+    }
+
+    /// Hung from another, an object is read from there, and is no longer one
+    /// of those at the top.
+    #[test]
+    fn what_hangs_from_another_is_not_at_the_top() {
+        let mut d = Document::new();
+        let a = d.add_object(Object::new("A", ObjectData::Empty));
+        let b = d.add_object(Object::new("B", ObjectData::Empty));
+        for (id, x) in [(a, 5.0), (b, 1.0)] {
+            d.object_mut(id).unwrap().transform.translation = DVec3::new(x, 0.0, 0.0);
+        }
+        d.hang_from(b, a).unwrap();
+        assert_eq!(d.roots(), &[a]);
+        assert_eq!(d.hierarchy(), vec![(a, 0), (b, 1)]);
+        assert_eq!(d.world_transform(b).translation.x, 6.0);
+        assert_eq!(d.hang_from(a, b), Err(ReparentError::WouldCycle));
     }
 
     #[test]
