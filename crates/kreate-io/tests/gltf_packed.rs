@@ -444,6 +444,12 @@ fn a_few_bytes_are_not_a_billion_numbers() {
         file.root["accessors"][0]["count"] = json!(count);
         refused(file);
     }
+    // Noughts that are nowhere in the file, though they would fit in memory.
+    let mut file = quantized();
+    let accessor = file.root["accessors"][0].as_object_mut().expect("one");
+    accessor.remove("bufferView");
+    accessor.insert("count".into(), json!(1 << 26));
+    refused(file);
     // One that is nowhere in the buffer.
     let mut file = by_meshopt("EXT_meshopt_compression");
     file.root.pointer_mut(how).expect("there")["byteOffset"] = json!(u64::MAX);

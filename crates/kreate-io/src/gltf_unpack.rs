@@ -355,22 +355,43 @@ impl File {
                 parts.push(part);
             }
         }
+        // Side by side, each in as much room as such a part takes, set aside
+        // before: together they are never more than there is.
         let room = Mutex::new(self.room);
         let left = || room.lock().unwrap_or_else(PoisonError::into_inner);
-        let unpacked = parts
-            .into_par_iter()
+        let done: Vec<Option<draco::Unpacked>> = parts
+            .par_iter()
             .map(|p| {
-                let most = *left();
-                let done = draco::unpack(p.data, &p.ids, most)
-                    .map_err(|why| wrong(p.mesh, p.primitive, &why))?;
-                let mut left = left();
-                *left = left.checked_sub(done.size()).ok_or_else(too_large)?;
-                drop(left);
-                let names: Vec<String> = p.names.iter().map(|n| n.to_string()).collect();
-                Ok((p.mesh, p.primitive, names, done))
+                let aside = p.data.len().saturating_mul(32).saturating_add(1 << 24);
+                {
+                    let mut left = left();
+                    *left = left.checked_sub(aside)?;
+                }
+                let done = draco::unpack(p.data, &p.ids, aside).ok();
+                *left() += aside - done.as_ref().map_or(0, draco::Unpacked::size);
+                done
             })
-            .collect::<Result<Vec<_>, GltfError>>()?;
-        self.room = *left();
+            .collect();
+        let mut room = *left();
+        let mut unpacked = Vec::with_capacity(parts.len());
+        for (p, done) in parts.into_iter().zip(done) {
+            // One that takes more is unpacked by itself. A flat sheet of a
+            // million squares packs into next to nothing; a few bytes that say
+            // they are a billion do not.
+            let done = match done {
+                Some(done) => done,
+                None => {
+                    let most = p.data.len().saturating_mul(4096).saturating_add(1 << 27);
+                    let done = draco::unpack(p.data, &p.ids, most.min(room))
+                        .map_err(|why| wrong(p.mesh, p.primitive, &why))?;
+                    room -= done.size();
+                    done
+                }
+            };
+            let names: Vec<String> = p.names.iter().map(|n| n.to_string()).collect();
+            unpacked.push((p.mesh, p.primitive, names, done));
+        }
+        self.room = room;
 
         // The accessors in a file so packed say what its numbers are and not
         // where. Those are what is filled in, each once: the library refuses a
@@ -580,6 +601,14 @@ impl File {
         let size = count.checked_mul(each * 4);
         let left = size.and_then(|size| self.room.checked_sub(size));
         let left = left.ok_or_else(too_large)?;
+        // One that names no bytes is all noughts, or all but a few: a shape
+        // key's, as many as the points of its mesh, which are in the file.
+        if accessor.get("bufferView").is_none() {
+            let there = self.buffers.iter().map(|b| b.len()).sum::<usize>();
+            if count > there {
+                return Err(too_large());
+            }
+        }
         let mut numbers = self.numbers(accessor, count, each).ok_or_else(wrong)?;
         self.room = left;
         for n in &mut numbers {

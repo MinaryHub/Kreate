@@ -169,12 +169,22 @@ impl Shapers {
         let mut cut = read_picture(picture)?;
         // One that is transparent already was cut out by somebody.
         if cut.pixels().all(|p| p.0[3] == 255) {
-            let sent = self.cutter.upload(picture)?;
-            // Its size left to the network's own, and its first weights.
-            let inputs = serde_json::json!([sent, "", "BiRefNet"]);
-            let made = self.cutter.run("image", inputs, progress)?;
-            // The picture as it was, and cut out.
-            self.cutter.download(&made[0][1], dest)?;
+            let cut_by = |space: &Space| {
+                let sent = space.upload(picture)?;
+                // Its size left to the network's own, and its first weights.
+                let inputs = serde_json::json!([sent, "", "BiRefNet"]);
+                let made = space.run("image", inputs, progress)?;
+                // The picture as it was, and cut out.
+                space.download(&made[0][1], dest)
+            };
+            // It takes seconds, which are lent to anybody: the token goes
+            // along only where they are not, and its time is left for the
+            // model.
+            let nameless = Space::new(self.cutter.url, self.cutter.session.clone());
+            cut_by(&nameless).or_else(|why| {
+                tracing::info!("asking again with the token: {why}");
+                cut_by(&self.cutter)
+            })?;
             cut = read_picture(dest)?;
         }
         let cut = trimmed(&cut).ok_or("nothing stands out in the picture")?;
@@ -628,7 +638,7 @@ mod tests {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
                 let mut lines = std::io::BufReader::new(stream.try_clone().unwrap());
-                let (mut path, mut length) = (String::new(), 0);
+                let (mut path, mut length, mut signed) = (String::new(), 0, false);
                 loop {
                     let mut line = String::new();
                     if lines.read_line(&mut line).unwrap_or(0) < 3 {
@@ -639,6 +649,8 @@ mod tests {
                         path = line.split(' ').nth(1).unwrap_or_default().to_string();
                     } else if let Some(n) = line.strip_prefix("content-length:") {
                         length = n.trim().parse().unwrap();
+                    } else if line == "authorization: bearer hf_x" {
+                        signed = true;
                     }
                 }
                 let mut body = vec![0; length];
@@ -655,7 +667,8 @@ mod tests {
                         let png = body.windows(4).position(|w| w == b"\x89PNG").unwrap();
                         let picture = image::load_from_memory(&body[png..]).unwrap();
                         let size = json!([picture.width(), picture.height()]);
-                        heard.push(("upload".into(), size));
+                        let name = if signed { "signed upload" } else { "upload" };
+                        heard.push((name.into(), size));
                         json!(["/tmp/sent.png"]).to_string()
                     }
                     "/gradio_api/queue/join" => {
@@ -785,7 +798,7 @@ mod tests {
             let a = a.lock().unwrap();
             a.iter()
                 .map(|(name, with)| match name.as_str() {
-                    "upload" => format!("upload {with}"),
+                    "upload" | "signed upload" => format!("{name} {with}"),
                     _ => name.clone(),
                 })
                 .collect()
@@ -797,11 +810,11 @@ mod tests {
     fn a_picture_is_cut_out_and_shaped_by_the_newer_one() {
         let (made, [cutter, newer, older], said) = shaped(false, true, true, true, true);
         assert_eq!(made.unwrap(), "newer.glb");
-        assert_eq!(cutter, ["upload [2000,900]", "image"]);
+        assert_eq!(cutter, ["upload [2000,900]", "image"], "without the token");
         // The object alone, as large as it is looked at.
         let all = [
             "start_session",
-            "upload [1024,483]",
+            "signed upload [1024,483]",
             "preprocess_image",
             "generate_glb",
         ];
@@ -819,14 +832,16 @@ mod tests {
         let (made, [_, newer, older], said) = shaped(false, true, true, false, true);
         assert_eq!(made.unwrap(), "older.glb");
         assert_eq!(newer.last().unwrap(), "generate_glb");
-        assert_eq!(older[1], "upload [1024,483]", "what is cut out already");
+        assert_eq!(older[1], "signed upload [1024,483]", "cut out already");
         let all = ["cutting", "shaping", "older", "shaping"].map(|s| format!("asset-gen-{s}"));
         assert_eq!(said, all);
         // Not cut out: the newer one's Space is not to do it.
-        let (made, [_, newer, older], _) = shaped(false, true, false, true, true);
+        let (made, [cutter, newer, older], _) = shaped(false, true, false, true, true);
         assert_eq!(made.unwrap(), "older.glb");
+        let (nameless, signed) = ("upload [2000,900]", "signed upload [2000,900]");
+        assert_eq!(cutter, [nameless, "image", signed, "image"]);
         assert!(newer.is_empty());
-        assert_eq!(older[1], "upload [2000,900]");
+        assert_eq!(older[1], signed);
         // Without a token only the older one is asked, and says what helps.
         let (made, [cutter, newer, _], _) = shaped(false, false, true, true, false);
         assert!(made.unwrap_err().contains("token raises the limit"));
