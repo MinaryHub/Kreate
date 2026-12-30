@@ -1,0 +1,10 @@
+# The house on paper: its plan, two of its sides, and what is to be ordered.
+kreate.ops.sheet.new(name="Plans", paper="A2", landscape=True, scale="1:50", views="plan 1F, front, right, doors, windows", title="Family house", number="A-101", author="MinaryHub", date="2026-12-30")
+kreate.ops.sheet.set(id=1, property="at", value="180, 235")
+kreate.ops.sheet.set(id=2, property="scale", value="1:100")
+kreate.ops.sheet.set(id=2, property="at", value="455, 372")
+kreate.ops.sheet.set(id=3, property="scale", value="1:100")
+kreate.ops.sheet.set(id=3, property="at", value="455, 258")
+kreate.ops.sheet.set(id=4, property="at", value="455, 159")
+kreate.ops.sheet.set(id=5, property="at", value="455, 98")
+kreate.ops.object.select_all(action="deselect")

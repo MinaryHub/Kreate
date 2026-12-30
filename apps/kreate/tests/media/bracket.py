@@ -12,6 +12,5 @@ kreate.ops.feature.extrude(distance=-1mm, operation="cut", target="Bracket", thr
 kreate.ops.draft.new(plane="face", object="Bracket", at=(30mm, 15mm, 10mm), name="Bolts")
 kreate.ops.draft.point(at=(0, 0, 0))
 kreate.ops.feature.hole(size="M5", kind="counterbore", target="Bracket")
-kreate.ops.feature.pattern(body="Bracket", count=2, step=(-60mm, 0, 0))
-kreate.ops.feature.pattern(body="Bracket", count=2, step=(0, -30mm, 0))
+kreate.ops.feature.pattern(body="Bracket", count=2, step=(-60mm, 0, 0), count2=2, step2=(0, -30mm, 0))
 kreate.ops.sheet.new(name="Bracket", paper="A3", landscape=True, projection="third", views="front, top, right, iso, section right", title="Bracket", number="KR-001", material="6061-T6", general="ISO 2768-mK")

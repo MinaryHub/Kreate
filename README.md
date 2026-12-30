@@ -60,23 +60,31 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
 
 ## Motion & Screenshots
 
-| A Roof, One Setting after Another | Long Hair in the Wind |
+| A House Drawn by Its Walls | A Roof, One Setting after Another |
 |---|---|
-| ![A house whose roof changes its rise, its shape and its covering](screenshots/roof-settings.gif) | ![A person's long hair blown by gusts of wind](screenshots/hair-wind.gif) |
-| **A Person Walking, in Pose Mode** | **Meshing Helical Gearbox** |
-| ![A walk cycle on a scanned person's skeleton](screenshots/person-walk.gif) | ![Meshing helical gear train](screenshots/gears-motion.gif) |
+| ![Walls clicked along the grid, then doors, windows and the roof](screenshots/draw-walls.gif) | ![A house whose roof changes its rise, its shape and its covering](screenshots/roof-settings.gif) |
+| **One Part, a Table of Its Sizes** | **Meshing Helical Gearbox** |
+| ![A pipe flange switched between three sizes](screenshots/part-sizes.gif) | ![Meshing helical gear train](screenshots/gears-motion.gif) |
+| **A Person Walking, in Pose Mode** | **Long Hair in the Wind** |
+| ![A walk cycle on a scanned person's skeleton](screenshots/person-walk.gif) | ![A person's long hair blown by gusts of wind](screenshots/hair-wind.gif) |
 
-| Architecture with Its Real Parts | An Interior, Path-Traced by Sun and Sky |
+| Walls on a Grid, Storey by Storey | Floor Plan, Elevations & Schedules |
 |---|---|
+| ![A wall being drawn in plan, beside the storeys and the grid of the building](screenshots/15-draw-walls.png) | ![A sheet with a dimensioned floor plan, two elevations and the door and window schedules](screenshots/16-floor-plan.png) |
+| **Architecture with Its Real Parts** | **An Interior, Path-Traced by Sun and Sky** |
 | ![A garden house and the settings of its tiled roof](screenshots/10-architecture.png) | ![A living room lit by the afternoon sun, and the settings of its window](screenshots/11-interior.png) |
+| **Engineering Drawing with Tolerances** | **Parameters & Configurations** |
+| ![A sheet with a flange, its section, a detail, a datum and tolerances](screenshots/13-drawing-sheet.png) | ![A flange, its parameters and the table of its sizes](screenshots/14-configurations.png) |
+| **Parts to Standards** | **Parametric 2D Sketch & Solid Features** |
+| ![Frame profiles, a shaft with its key and bearing, screws, pins and rings](screenshots/18-standard-parts.png) | ![Parametric sketch and Extrude feature edit](screenshots/06-sketch-cad.png) |
+| **Mechanical CAD & Studio Reflections** | **3D Print Bed Check** |
+| ![Precision helical gearbox assembly](screenshots/01-mechanical.png) | ![A flange in the build volume of a printer and what the check says of it](screenshots/07-print-bed.png) |
+| **Pose Library, Onion Skin & Sound** | **Animating beside a Film** |
+| ![A walk in Pose Mode with the poses before and after it, and a voice on the timeline](screenshots/08-pose.png) | ![A walk keyed next to the reference film it follows](screenshots/17-reference.png) |
 | **People from Scans, with Hairstyles** | **Hair & Wind** |
 | ![Three people and the Person panel](screenshots/09-people.png) | ![Long hair in the wind and its settings in the Physics tab](screenshots/12-hair-wind.png) |
-| **3D Sculpting with Live X-Symmetry** | **Pose Mode, Rigging & Dope Sheet** |
-| ![An ogre sculpted from a scanned person, both sides at once](screenshots/05-sculpt.png) | ![A walk in Pose Mode and its keys in the Dope Sheet](screenshots/08-pose.png) |
-| **Mechanical CAD & Studio Reflections** | **Path-Traced PBR & Shader Nodes** |
-| ![Precision helical gearbox assembly](screenshots/01-mechanical.png) | ![Path-traced ceramics and Shader Editor](screenshots/02-rendered.png) |
-| **Parametric 2D Sketch & Solid Features** | **3D Print Bed & Engineering Drawing (GD&T)** |
-| ![Parametric sketch and Extrude feature edit](screenshots/06-sketch-cad.png) | ![3D Print Bed check and Drawing Sheet GD&T dialog](screenshots/07-drawing-print.png) |
+| **3D Sculpting with Live X-Symmetry** | **Path-Traced PBR & Shader Nodes** |
+| ![An ogre sculpted from a scanned person, both sides at once](screenshots/05-sculpt.png) | ![Path-traced ceramics and Shader Editor](screenshots/02-rendered.png) |
 | **Built-in AI Assistant (EXAONE / Claude / …)** | **Hard-Surface Edit Mode & UV Editor** |
 | ![Built-in AI Chat and live script console](screenshots/03-ai-assistant.png) | ![Edit Mode and UV Editing workspace](screenshots/04-edit-mode.png) |
 
