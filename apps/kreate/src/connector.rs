@@ -1764,7 +1764,7 @@ impl App {
         &mut self,
         path: &std::path::Path,
         params: &serde_json::Value,
-    ) -> Result<crate::Exported, String> {
+    ) -> Result<super::Exported, String> {
         let Some(sheet) = params.get("sheet").and_then(|v| v.as_str()) else {
             let metres = self.doc.design.length_unit.metres();
             return self.make_export(path, false, metres);
@@ -1778,7 +1778,7 @@ impl App {
                 ))
             }
         };
-        Ok(crate::Exported {
+        Ok(super::Exported {
             bytes: self.sheets_as(sheet, pdf)?,
             beside: Vec::new(),
             notes: Vec::new(),
