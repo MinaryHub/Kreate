@@ -30,6 +30,7 @@ pub mod keys_copy;
 pub mod keys_set;
 pub mod look_at;
 pub mod marker;
+pub mod material;
 pub mod mech;
 pub mod mesh;
 pub mod modifier;
@@ -152,6 +153,7 @@ pub fn register_builtin(registry: &mut crate::operator::OperatorRegistry) {
     keys_set::register(registry);
     look_at::register(registry);
     marker::register(registry);
+    material::register(registry);
     mech::register(registry);
     parts::register(registry);
     mesh::register(registry);

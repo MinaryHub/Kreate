@@ -20,6 +20,8 @@ use kreate_render::{Camera, GpuMesh, Picture, RenderMeshCpu, ShadingMode};
 use kreate_scene::document::MaterialId;
 use kreate_scene::Document;
 
+use crate::shell::materials::{stamps, MaterialsWindow, Shot, Stuff};
+
 /// The picture's side, in pixels: twice the panel's, for a sharp ball on a
 /// high-density screen.
 pub const SIZE: u32 = 256;
@@ -197,6 +199,8 @@ struct Drawn {
 }
 
 pub struct MaterialPreview {
+    /// The picture's side, in pixels.
+    side: u32,
     viewport: Viewport,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -224,29 +228,24 @@ impl MaterialPreview {
         queue: &wgpu::Queue,
         renderer: &mut egui_wgpu::Renderer,
     ) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("material preview"),
-            size: wgpu::Extent3d {
-                width: SIZE,
-                height: SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: Self::FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[Self::SAMPLED_AS],
-        });
+        Self::sized(device, queue, renderer, SIZE)
+    }
+
+    /// One that draws pictures of another size than the panel's.
+    pub fn sized(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &mut egui_wgpu::Renderer,
+        side: u32,
+    ) -> Self {
+        let texture = Self::empty(device, side, wgpu::TextureUsages::RENDER_ATTACHMENT);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampled = texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(Self::SAMPLED_AS),
             ..Default::default()
         });
         let id = renderer.register_native_texture(device, &sampled, wgpu::FilterMode::Linear);
-        let mut viewport = Viewport::new(device, Self::FORMAT, SIZE, SIZE);
+        let mut viewport = Viewport::new(device, Self::FORMAT, side, side);
         viewport.shading = ShadingMode::Material;
         viewport.show_grid = false;
         viewport.show_ground_shadow = false;
@@ -265,6 +264,7 @@ impl MaterialPreview {
             ..Camera::default()
         };
         Self {
+            side,
             viewport,
             texture,
             view,
@@ -335,9 +335,47 @@ impl MaterialPreview {
         self
     }
 
-    /// The picture, `SIZE` square, for copying out.
+    fn empty(device: &wgpu::Device, side: u32, also: wgpu::TextureUsages) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("material preview"),
+            size: wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Self::FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | also,
+            view_formats: &[Self::SAMPLED_AS],
+        })
+    }
+
+    /// The picture, for copying out.
     pub fn texture(&self) -> &wgpu::Texture {
         &self.texture
+    }
+
+    /// A copy of the picture that stays as it is when the next one is drawn,
+    /// for the interface to show.
+    pub fn keep(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        renderer: &mut egui_wgpu::Renderer,
+    ) -> egui::TextureId {
+        let kept = Self::empty(device, self.side, wgpu::TextureUsages::COPY_DST);
+        encoder.copy_texture_to_texture(
+            self.texture.as_image_copy(),
+            kept.as_image_copy(),
+            kept.size(),
+        );
+        let sampled = kept.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(Self::SAMPLED_AS),
+            ..Default::default()
+        });
+        renderer.register_native_texture(device, &sampled, wgpu::FilterMode::Linear)
     }
 
     /// Whether the picture still has frames to add, or its material a shader
@@ -437,6 +475,78 @@ impl MaterialPreview {
         self.viewport.render(encoder, &self.view, &draws);
         true
     }
+}
+
+/// Draws the Materials window's pictures of what is in this design and in My
+/// Materials, one after another as they are looked at.
+pub struct Shooter(MaterialPreview);
+
+/// A picture's side, in pixels, and how often one is drawn into in a frame:
+/// one takes sixteen to be smooth.
+const SMALL: u32 = 128;
+const DRAWS: usize = 6;
+
+/// Goes on with the first picture the window wants, and hands over one that is
+/// done. Whether there is more to do.
+pub fn shoot(
+    shooter: &mut Option<Shooter>,
+    gpu: &kreate_render::Gpu,
+    renderer: &mut egui_wgpu::Renderer,
+    window: &mut MaterialsWindow,
+    doc: &Document,
+) -> bool {
+    // Those of the last frame go in the next one: the interface that is about
+    // to be drawn may have been laid out before they were given up.
+    let gone = std::mem::replace(&mut window.fading, std::mem::take(&mut window.spent));
+    for id in gone {
+        renderer.free_texture(&id);
+    }
+    let Some(stuff) = window.wanted.first().copied() else {
+        return false;
+    };
+    let Some(material) = window.material(doc, stuff) else {
+        window.wanted.remove(0);
+        return !window.wanted.is_empty();
+    };
+    let of = match stuff {
+        Stuff::Own(id) | Stuff::Mine(id) => PreviewOf::Material(id),
+        Stuff::Library(id) => PreviewOf::Physical(id),
+    };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let Shooter(preview) = shooter.get_or_insert_with(|| {
+        Shooter(MaterialPreview::sized(device, queue, renderer, SMALL).build_aside())
+    });
+    let encoder = || device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut done = false;
+    for _ in 0..DRAWS {
+        let mut encoder = encoder();
+        // As the library's pictures were made, whatever the view is shown in.
+        let view = kreate_math::ViewTransform::AgX;
+        let home = window.home(doc, stuff);
+        let drew = preview.draw(device, queue, &mut encoder, home, of, view);
+        queue.submit([encoder.finish()]);
+        if !drew || !preview.accumulating() {
+            done = true;
+            break;
+        }
+    }
+    if !done {
+        return true;
+    }
+    let mut encoder = encoder();
+    let texture = preview.keep(device, &mut encoder, renderer);
+    queue.submit([encoder.finish()]);
+    let stamps = stamps(window.home(doc, stuff), &material);
+    let shot = Shot {
+        texture,
+        of: material,
+        stamps,
+    };
+    let old = window.shots.insert(stuff, shot);
+    window.spent.extend(old.map(|s| s.texture));
+    window.wanted.remove(0);
+    // One more frame, to show it.
+    true
 }
 
 #[cfg(test)]

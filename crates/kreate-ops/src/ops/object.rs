@@ -1371,6 +1371,9 @@ pub struct SetMaterialParams {
     /// set the material".
     #[param(min = 0.0)]
     pub slot: u32,
+    /// The material by its name or its uid, instead of by a slot: one that no
+    /// selected object has can be changed too.
+    pub material: String,
     /// The base colour: a reflectance, bounded by one.
     ///
     /// For a dielectric this is the diffuse albedo and for a metal the specular
@@ -1483,6 +1486,7 @@ impl Default for SetMaterialParams {
     fn default() -> Self {
         Self {
             slot: 0,
+            material: String::new(),
             color: [0.8, 0.8, 0.8],
             metallic: 0.0,
             roughness: 0.5,
@@ -1543,17 +1547,17 @@ impl Operator for SetMaterial {
         "Set Material"
     }
     fn poll(_ctx: &Context, doc: &Document) -> bool {
-        active_slot_count(doc) > 0
+        active_slot_count(doc) > 0 || doc.materials().next().is_some()
     }
 
     const KEEPS: bool = true;
     fn current(_ctx: &Context, doc: &Document, given: &PropertyMap) -> Option<Self::Params> {
-        let slot = match given.get("slot") {
-            Some(kreate_reflect::PropertyValue::Int(i)) => u32::try_from(*i).ok()?,
-            _ => 0,
-        };
-        let material = doc.material(doc.material_id_at(doc.selection.active?, slot as usize)?)?;
-        Some(material_params(material, slot))
+        let (called, slot) = super::material::which(given);
+        let id = super::material::meant(doc, &called, slot)?;
+        Some(SetMaterialParams {
+            material: called,
+            ..material_params(doc.material(id)?, slot)
+        })
     }
 
     fn execute(
@@ -1561,8 +1565,12 @@ impl Operator for SetMaterial {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let Some(id) = material_in_slot(doc.document(), params.slot) else {
-            return Ok(OpResult::Cancelled);
+        let called = params.material.trim();
+        let Some(id) = super::material::meant(doc.document(), called, params.slot) else {
+            return match called {
+                "" => Ok(OpResult::Cancelled),
+                called => Err(super::material::unknown(doc.document(), called)),
+            };
         };
         let d = doc.document_mut();
         let Some(material) = d.material_mut(id) else {
@@ -2366,8 +2374,29 @@ impl Operator for RemoveMaterialSlot {
         if params.slot as usize >= slots.len() {
             return Ok(OpResult::Cancelled);
         }
-        slots.remove(params.slot as usize);
-        doc.document_mut().set_mesh_slots(mesh, slots);
+        let gone = params.slot as usize;
+        slots.remove(gone);
+        let d = doc.document_mut();
+        d.set_mesh_slots(mesh, slots);
+        // And what each object that shows the mesh says of its slots.
+        let users: Vec<ObjectId> = d
+            .objects()
+            .filter(|(_, o)| o.mesh() == Some(mesh))
+            .filter(|(_, o)| o.material_overrides.len() > gone || !o.looks.is_empty())
+            .map(|(id, _)| id)
+            .collect();
+        for id in users {
+            let Some(o) = d.object_mut(id) else { continue };
+            for own in [&mut o.material_overrides, &mut o.looks.slots] {
+                if gone < own.len() {
+                    own.remove(gone);
+                }
+            }
+            o.looks.faces.retain(|f| f.slot as usize != gone);
+            for f in &mut o.looks.faces {
+                f.slot -= u32::from(f.slot as usize > gone);
+            }
+        }
         Ok(OpResult::Finished)
     }
 }
@@ -2495,7 +2524,8 @@ impl Operator for SelectByMaterial {
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct ApplyPhysicalMaterialParams {
     /// The library entry, by id: `oak`, `aluminum`, `abs_black`. See
-    /// `kreate_scene::material_library::LIBRARY`.
+    /// `kreate_scene::material_library::LIBRARY`. Or a material that is there
+    /// already, by its name or its uid.
     pub preset: String,
     /// What to call the material: one of this stuff that has the name already
     /// is used again, and else a new one made. Empty is the entry's own name
@@ -2516,7 +2546,7 @@ pub struct ApplyPhysicalMaterialParams {
 pub struct ApplyPhysicalMaterial;
 
 /// The meshes it acts on: the selected ones, or the active one.
-fn physical_targets(doc: &Document) -> Vec<MeshId> {
+pub(super) fn physical_targets(doc: &Document) -> Vec<MeshId> {
     let mut meshes: Vec<MeshId> = doc
         .selection
         .objects
@@ -2532,7 +2562,7 @@ fn physical_targets(doc: &Document) -> Vec<MeshId> {
 /// The document's material of a library entry, made if it has none yet, and
 /// whether it was: the one called `name`, or without a name the one that is
 /// still as the library makes it.
-fn library_material(
+pub(super) fn library_material(
     d: &mut Document,
     entry: &kreate_scene::material_library::PhysicalMaterial,
     name: &str,
@@ -2585,7 +2615,13 @@ impl Operator for ApplyPhysicalMaterial {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let Some(entry) = kreate_scene::material_library::find(params.preset.trim()) else {
+        let preset = params.preset.trim();
+        let entry = kreate_scene::material_library::find(preset);
+        let own = match entry {
+            Some(_) => None,
+            None => material_named(doc.document(), preset),
+        };
+        if entry.is_none() && own.is_none() {
             let ids: Vec<&str> = kreate_scene::material_library::LIBRARY
                 .iter()
                 .map(|m| m.id)
@@ -2610,13 +2646,32 @@ impl Operator for ApplyPhysicalMaterial {
                 "a part has {have} slot(s); slot {slot} would leave a gap"
             )));
         }
+        if let Some(entry) = entry.filter(|e| !e.category.is_stuff()) {
+            return Err(OpError::Failed(format!(
+                "{} is only a look: material.apply_appearance(material={:?}) puts it on",
+                entry.id, entry.id
+            )));
+        }
         let d = doc.document_mut();
-        let (material, mut changed) = library_material(d, entry, &params.name);
+        let (material, mut changed) = match (entry, own) {
+            (Some(entry), _) => library_material(d, entry, &params.name),
+            (None, Some(own)) => (own, false),
+            (None, None) => return Ok(OpResult::Cancelled),
+        };
         for mesh in meshes {
-            if d.mesh_slots(mesh).get(slot) != Some(&Some(material)) {
-                d.set_mesh_slot(mesh, slot, Some(material));
-                changed = true;
+            for slot in super::material::same_stuff(d, mesh, slot) {
+                if d.mesh_slots(mesh).get(slot) != Some(&Some(material)) {
+                    d.set_mesh_slot(mesh, slot, Some(material));
+                    changed = true;
+                }
             }
+        }
+        changed |= super::material::own_word(d, slot, material);
+        let looks = super::material::painted_over(d, slot);
+        if !looks.is_empty() {
+            crate::report::say(format!(
+                "it keeps its own appearance, {looks}: material.clear_appearance shows the stuff"
+            ));
         }
         Ok(if changed {
             OpResult::Finished
@@ -2687,18 +2742,28 @@ impl Operator for LinkMaterial {
                 slots.len()
             )));
         }
-        let held = slots.get(slot).copied().flatten();
+        let active = doc.document().selection.active;
         let d = doc.document_mut();
         let material = match (there, of_library) {
             (Some(material), _) => material,
             (None, Some(entry)) => library_material(d, entry, "").0,
             (None, None) => return Ok(OpResult::Cancelled),
         };
-        if held == Some(material) {
+        // What is chosen is what is seen: a look over the slot, and this
+        // object's own word on it, give way.
+        let seen = active.and_then(|id| d.material_id_at(id, slot));
+        let held = d.mesh_slots(mesh).get(slot).copied().flatten();
+        if held == Some(material) && seen == held {
             crate::report::say(format!("slot {slot} already holds that material"));
             return Ok(OpResult::Cancelled);
         }
         d.set_mesh_slot(mesh, slot, Some(material));
+        if let Some(o) = active.and_then(|id| d.object_mut(id)) {
+            o.looks.set(slot, None);
+            if let Some(own) = o.material_overrides.get_mut(slot) {
+                *own = None;
+            }
+        }
         Ok(OpResult::Finished)
     }
 }
@@ -2792,6 +2857,7 @@ pub fn material_params(material: &kreate_scene::Material, slot: u32) -> SetMater
     let layers = material.surface_layers();
     SetMaterialParams {
         slot,
+        material: String::new(),
         color: [c.r as f64, c.g as f64, c.b as f64],
         metallic: material.metallic as f64,
         roughness: material.roughness as f64,
@@ -4503,11 +4569,10 @@ pub struct Join;
 /// parts' faces in the order the join puts them. The first part is the one
 /// joined into: its slots keep their numbers, and an arrival's material that
 /// it already has is not listed twice. `None` when no part shows a material.
-#[allow(clippy::type_complexity)]
 fn joined_slots(
     doc: &Document,
     parts: &[(ObjectId, &kreate_mesh::MeshData)],
-) -> Option<(Vec<Option<kreate_scene::MaterialId>>, Vec<i32>)> {
+) -> Option<JoinedSlots> {
     let (target, _) = *parts.first()?;
     let object = doc.object(target)?;
     let mut slots = doc.mesh_slots(object.mesh()?).to_vec();
@@ -4529,29 +4594,50 @@ fn joined_slots(
         .collect();
     // Past everything the target's own faces and overrides number.
     let reach = own[0].iter().map(|s| s + 1).max().unwrap_or(1);
-    let span = slots.len().max(object.material_overrides.len()).max(reach);
+    let span = slots
+        .len()
+        .max(object.material_overrides.len())
+        .max(object.looks.slots.len())
+        .max(reach);
     slots.resize(span, None);
-    // What each slot shows on the target, which an override may have changed.
-    let mut shown: Vec<_> = (0..span).map(|s| doc.material_id_at(target, s)).collect();
+    // What each slot is of and shows on the target, which an override and a
+    // look may have changed.
+    let of = |id, slot| (doc.made_of(id, slot), doc.material_id_at(id, slot));
+    let mut shown: Vec<_> = (0..span).map(|s| of(target, s)).collect();
+    let mut looks = Vec::new();
     let mut faces: Vec<i32> = own[0].iter().map(|s| *s as i32).collect();
     for ((id, _), own) in parts.iter().zip(&own).skip(1) {
         let mut place: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
         for slot in own {
             let at = *place.entry(*slot).or_insert_with(|| {
-                let material = doc.material_id_at(*id, *slot);
-                shown
-                    .iter()
-                    .position(|m| *m == material)
-                    .unwrap_or_else(|| {
-                        shown.push(material);
-                        slots.push(material);
-                        shown.len() - 1
-                    })
+                let (made, seen) = of(*id, *slot);
+                let there = shown.iter().position(|m| *m == (made, seen));
+                there.unwrap_or_else(|| {
+                    shown.push((made, seen));
+                    slots.push(made);
+                    if made != seen {
+                        looks.push((shown.len() - 1, seen));
+                    }
+                    shown.len() - 1
+                })
             });
             faces.push(at as i32);
         }
     }
-    shown.iter().any(Option::is_some).then_some((slots, faces))
+    let any = shown.iter().any(|(_, seen)| seen.is_some());
+    any.then_some(JoinedSlots {
+        slots,
+        faces,
+        looks,
+    })
+}
+
+/// See [`joined_slots`].
+struct JoinedSlots {
+    slots: Vec<Option<kreate_scene::MaterialId>>,
+    faces: Vec<i32>,
+    /// Slots that came with a look over what they are made of.
+    looks: Vec<(usize, Option<kreate_scene::MaterialId>)>,
 }
 
 impl Operator for Join {
@@ -4651,7 +4737,12 @@ impl Operator for Join {
         };
 
         let d = doc.document_mut();
-        if let Some((slots, faces)) = slots {
+        if let Some(JoinedSlots {
+            slots,
+            faces,
+            looks,
+        }) = slots
+        {
             // Over what the join numbered: it keeps the parts' groups apart
             // without knowing what they show.
             joined.attributes_mut().insert(
@@ -4660,6 +4751,11 @@ impl Operator for Join {
                 kreate_mesh::attribute::AttrData::I32(std::sync::Arc::new(faces)),
             );
             d.set_mesh_slots(target_mesh, slots);
+            if let Some(o) = d.object_mut(active).filter(|_| !looks.is_empty()) {
+                for (slot, look) in looks {
+                    o.looks.set(slot, look);
+                }
+            }
         }
         if let Some(slot) = d.mesh_mut(target_mesh) {
             *slot = joined;
@@ -5392,6 +5488,9 @@ pub struct RenameMaterialParams {
     /// Which of the active object's slots holds the material.
     #[param(min = 0.0)]
     pub slot: u32,
+    /// The material by its name or its uid, instead of by a slot.
+    pub material: String,
+    /// What it is to be called.
     pub name: String,
 }
 
@@ -5411,9 +5510,7 @@ impl Operator for RenameMaterial {
         "Rename Material"
     }
     fn poll(_ctx: &Context, doc: &Document) -> bool {
-        doc.selection
-            .active
-            .is_some_and(|id| doc.material_id_at(id, 0).is_some())
+        doc.materials().next().is_some()
     }
 
     fn execute(
@@ -5422,11 +5519,12 @@ impl Operator for RenameMaterial {
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
         let d = doc.document();
-        let Some(active) = d.selection.active else {
-            return Ok(OpResult::Cancelled);
-        };
-        let Some(id) = d.material_id_at(active, params.slot as usize) else {
-            return Ok(OpResult::Cancelled);
+        let called = params.material.trim();
+        let Some(id) = super::material::meant(d, called, params.slot) else {
+            return match called {
+                "" => Ok(OpResult::Cancelled),
+                called => Err(super::material::unknown(d, called)),
+            };
         };
         let base = params.name.trim();
         if base.is_empty() || d.material(id).is_some_and(|m| m.name == base) {

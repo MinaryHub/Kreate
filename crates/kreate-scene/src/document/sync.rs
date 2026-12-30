@@ -540,6 +540,7 @@ impl Document {
                 .iter()
                 .map(|s| s.and_then(|m| materials.get(&m).copied()))
                 .collect();
+            copy.looks = object.looks.named(|m| materials.get(&m).copied());
             copy.action = object.action.and_then(|a| actions.get(&a).copied());
             copy.nla = object
                 .nla
@@ -739,6 +740,7 @@ impl Carry<'_> {
                 .iter()
                 .map(|s| s.and_then(|m| self.material(m)))
                 .collect();
+            copy.looks = source.looks.named(|m| self.material(m));
             copy.action = source.action.and_then(|a| self.action(a));
             copy.nla = source
                 .nla

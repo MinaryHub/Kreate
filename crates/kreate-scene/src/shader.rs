@@ -570,10 +570,26 @@ pub enum WaveKind {
     Bands,
     /// Around the object's origin: wood.
     Rings,
+    /// Threads over one and under one, a cell to a thread: cloth. Over a half
+    /// where the thread along the first way lies on top, under it where the
+    /// other does, and further from it the higher it stands there.
+    Weave,
+    /// The same over two and under two, each row a step on: denim, carbon
+    /// fibre.
+    Twill,
 }
 
 impl WaveKind {
-    pub const ALL: [Self; 2] = [Self::Bands, Self::Rings];
+    pub const ALL: [Self; 4] = [Self::Bands, Self::Rings, Self::Weave, Self::Twill];
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Bands => "bands",
+            Self::Rings => "rings",
+            Self::Weave => "weave",
+            Self::Twill => "twill",
+        }
+    }
 
     pub fn index(self) -> u32 {
         Self::ALL.iter().position(|o| *o == self).unwrap_or(0) as u32

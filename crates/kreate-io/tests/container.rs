@@ -286,12 +286,13 @@ fn a_newer_minor_version_is_still_readable() {
     // Minor bumps are additive. A reader that refused them would turn every
     // additive change into a compatibility break.
     let manifest = Manifest {
-        version_minor: 7,
+        version_minor: container::VERSION_MINOR + 1,
         ..Manifest::default()
     };
     let bytes = container::write(&sample(), &manifest, &[]).expect("writes");
     let loaded = container::read(Cursor::new(bytes)).expect("a newer minor version must open");
-    assert_eq!(loaded.manifest.version_minor, 7);
+    let newer = container::VERSION_MINOR + 1;
+    assert_eq!(loaded.manifest.version_minor, newer);
 }
 
 #[test]
@@ -937,6 +938,8 @@ fn a_material_that_never_touched_the_new_fields_writes_none_of_them() {
         action: None,
         density: None,
         physical: None,
+        engineering: Default::default(),
+        grain: Default::default(),
         extra: Default::default(),
     };
     let text = serde_json::to_string(&record).expect("serialises");

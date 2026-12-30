@@ -2796,6 +2796,8 @@ impl Operator for ToMesh {
         }
         let object = d.object_mut(body).expect("a body");
         object.features.clear();
+        // Its painted faces name their slots themselves now.
+        object.looks.faces.clear();
         // A newer build's features, never run here, go with the history.
         object.foreign_features.clear();
         Ok(OpResult::Finished)

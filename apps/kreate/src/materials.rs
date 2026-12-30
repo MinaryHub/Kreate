@@ -549,8 +549,8 @@ impl TracerMaterials {
     }
 }
 
-/// The kinds of material the library's are, each once: some ten of them,
-/// for half a hundred materials.
+/// The kinds of material the library's are, each once: some twenty of them,
+/// for a hundred and more materials.
 fn library() -> PtTrials<'static> {
     static KINDS: OnceLock<(Vec<PtShape>, Uses)> = OnceLock::new();
     let (shapes, uses) = KINDS.get_or_init(|| {
@@ -704,7 +704,7 @@ mod tests {
         }
         // Far fewer than there are materials, which is what makes one shader
         // for them all worth the building.
-        assert!(all.shapes.len() < 16, "{} kinds", all.shapes.len());
+        assert!(all.shapes.len() < 24, "{} kinds", all.shapes.len());
         assert!(!all.uses.contains(Uses::SMOKE), "nor more than they need");
     }
 

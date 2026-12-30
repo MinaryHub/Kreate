@@ -53,7 +53,8 @@ impl Document {
             weight.volume += piece.volume;
             let mut worn: Vec<(Option<f64>, f64)> = Vec::new();
             for (face, area) in &piece.faces {
-                let density = self.known_density(self.material_at(id, slot_of(mesh, *face)));
+                let of = self.made_of(id, slot_of(mesh, *face));
+                let density = self.known_density(of.and_then(|m| self.material(m)));
                 match worn.iter_mut().find(|(d, _)| *d == density) {
                     Some((_, sum)) => *sum += area,
                     None => worn.push((density, *area)),
@@ -77,7 +78,8 @@ impl Document {
         weight
     }
 
-    /// The names of the materials an object wears, most of it first.
+    /// The names of the materials an object is made of, most of it first:
+    /// painted red, a steel part is steel.
     pub fn materials_worn(&self, id: ObjectId, mesh: &MeshData) -> Vec<String> {
         let mut worn: Vec<(usize, f64)> = Vec::new();
         for face in 0..mesh.num_faces() as usize {
@@ -91,7 +93,8 @@ impl Document {
         worn.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut names: Vec<String> = Vec::new();
         for (slot, _) in worn {
-            if let Some(m) = self.material_at(id, slot) {
+            let of = self.made_of(id, slot).and_then(|m| self.material(m));
+            if let Some(m) = of {
                 if !names.contains(&m.name) {
                     names.push(m.name.clone());
                 }

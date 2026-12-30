@@ -1781,7 +1781,11 @@ pub(super) fn rebuild(
         .collect();
     *d.mesh_mut(mesh_id).expect("the element's mesh") = built.mesh;
     d.set_mesh_slots(mesh_id, slots);
-    d.object_mut(id).expect("the element").generator = Some(line);
+    let element = d.object_mut(id).expect("the element");
+    // How its parts were painted goes with the parts too.
+    let look = |part| element.looks.of(was.iter().position(|s| s.part == part)?);
+    element.looks.slots = built.slots.iter().map(|s| look(s.part)).collect();
+    element.generator = Some(line);
     Ok(())
 }
 

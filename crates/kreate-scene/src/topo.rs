@@ -542,7 +542,7 @@ pub enum Body<'a> {
 }
 
 /// The point of a triangle nearest to `p`.
-fn nearest_on([a, b, c]: [DVec3; 3], p: DVec3) -> DVec3 {
+pub(crate) fn nearest_on([a, b, c]: [DVec3; 3], p: DVec3) -> DVec3 {
     let n = (b - a).cross(c - a);
     let size = n.length_squared();
     if size > 0.0 {
@@ -632,10 +632,14 @@ pub fn resolve_face_indices(refs: &[FaceRef], sigs: &[FaceSignature]) -> Vec<u32
 /// Where a face has gone.
 #[derive(Clone, Copy, Debug)]
 pub struct Under {
+    /// Which of the mesh's faces it is.
+    pub face: u32,
     /// What of its plane is under the point asked for.
     pub at: DVec3,
     pub normal: DVec3,
     pub area: f64,
+    /// How far beside the face that point of its plane lies: nought on it.
+    pub beside: f64,
 }
 
 /// The face of `mesh` that is under `at`, along the way it was `facing`: the
@@ -672,9 +676,11 @@ pub fn face_under(mesh: &MeshData, at: DVec3, facing: DVec3, any_part: bool) -> 
         // Where the way through `at` meets its plane.
         let off = (first - at).dot(normal) / straight;
         let found = Under {
+            face: f,
             at: at + facing * off,
             normal,
             area: square.length() * 0.5,
+            beside: 0.0,
         };
         if any_part && still(size, at, facing, &found) {
             return Some(found);
@@ -686,7 +692,8 @@ pub fn face_under(mesh: &MeshData, at: DVec3, facing: DVec3, any_part: bool) -> 
         let along = beside(found.at, normal, ring.iter().map(|v| point(*v)));
         let score = least + along * ALONG;
         if best.is_none_or(|(b, _)| score < b) {
-            best = Some((score, found));
+            let beside = along;
+            best = Some((score, Under { beside, ..found }));
         }
     }
     best.map(|(_, found)| found)

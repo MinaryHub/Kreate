@@ -23,6 +23,7 @@
 use egui::Ui;
 use kreate_i18n::{Catalog, TextKind};
 
+use crate::assets::DraggedMaterial;
 use crate::{Command, CommandQueue};
 
 /// What an object is, for the row's icon and summary.
@@ -597,14 +598,18 @@ struct DraggedObjects(Vec<u32>);
 /// Outlines a row something can be dropped on while a drag hovers it.
 fn drop_highlight(ui: &Ui, response: &egui::Response) {
     if response.dnd_hover_payload::<DraggedObjects>().is_some() {
-        let theme = crate::theme::from_ui(ui);
-        ui.painter().rect_stroke(
-            response.rect.expand(1.0),
-            2.0,
-            egui::Stroke::new(1.5, theme.accent),
-            egui::StrokeKind::Outside,
-        );
+        highlight(ui, response);
     }
+}
+
+fn highlight(ui: &Ui, response: &egui::Response) {
+    let theme = crate::theme::from_ui(ui);
+    ui.painter().rect_stroke(
+        response.rect.expand(1.0),
+        2.0,
+        egui::Stroke::new(1.5, theme.accent),
+        egui::StrokeKind::Outside,
+    );
 }
 
 /// What is being renamed in place, and the text typed so far.
@@ -1224,6 +1229,23 @@ fn draw_object_row(
                     parent: row.id,
                 });
             }
+        }
+    }
+    // A material out of the Materials window, on what can have one.
+    if matches!(row.kind, RowKind::Mesh { .. }) {
+        if drawn
+            .response
+            .dnd_hover_payload::<DraggedMaterial>()
+            .is_some()
+        {
+            highlight(ui, &drawn.response);
+        }
+        if drawn
+            .response
+            .dnd_release_payload::<DraggedMaterial>()
+            .is_some()
+        {
+            queue.push(Command::MaterialOnto { object: row.id });
         }
     }
     let full_rect =

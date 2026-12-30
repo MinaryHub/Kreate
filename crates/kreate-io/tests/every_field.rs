@@ -76,6 +76,15 @@ fn every_field_of_an_object_is_saved() {
             name: "Bolt".into(),
         },
         material_overrides: std::iter::once(Some(material)).collect(),
+        looks: kreate_scene::looks::Looks {
+            slots: vec![None, Some(material)],
+            faces: vec![kreate_scene::looks::FaceSlot {
+                at: [0.25, 0.5, 1.0],
+                normal: [0.0, 0.0, 1.0],
+                area: 0.75,
+                slot: 1,
+            }],
+        },
         uid: Uid::NONE,
         modifiers: vec![
             kreate_scene::modifier::ModifierInstance {
@@ -689,6 +698,18 @@ fn every_material_setting_is_saved() {
         action: Some(action),
         density: Some(7850.0),
         physical: Some("steel".into()),
+        engineering: {
+            use kreate_scene::engineering::{Engineering, Property};
+            let mut own = Engineering::default();
+            for (at, property) in Property::ALL.into_iter().enumerate() {
+                own.set(property, Some(0.25 + at as f64 * 0.01));
+            }
+            own
+        },
+        grain: kreate_scene::document::Grain {
+            scale: 2.0,
+            turn: [10.0, 20.0, 30.0],
+        },
         linkage: Linkage::Local,
         uid: Uid::NONE,
     });

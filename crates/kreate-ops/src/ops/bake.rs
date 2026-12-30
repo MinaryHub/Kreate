@@ -303,14 +303,15 @@ impl Operator for BakeTextures {
                 BakeKind::Height | BakeKind::Curvature => None,
             } {
                 if let Some(mesh_id) = d.object(target_id).and_then(|o| o.mesh()) {
-                    let mat_id = match d.mesh_slots(mesh_id).first().copied().flatten() {
+                    // The one it shows, as that is the one the picture is of.
+                    let mat_id = match d.material_id_at(target_id, 0) {
                         Some(id) => id,
                         None => {
                             let m = d.add_material(Material {
                                 name: format!("{target_name} Material"),
                                 ..Material::default()
                             });
-                            d.set_mesh_slots(mesh_id, vec![Some(m)]);
+                            d.set_mesh_slot(mesh_id, 0, Some(m));
                             m
                         }
                     };

@@ -808,16 +808,26 @@ impl Emitter<'_> {
                 let [s, w, d, ds] = self.numbers(node, slot)?;
                 // Which way the stripes run is the shape, like a Math node's
                 // operation: it changes what the code does, not a number in it.
-                let rings = match kind {
-                    WaveKind::Bands => "false",
-                    WaveKind::Rings => "true",
-                };
                 let at = self.input_expr(node, 4, "geometry.position")?;
                 let wide = self.wide(node, 4, &s);
-                let _ = writeln!(
-                    self.body,
-                    "    let n{node}_f = kr_wave({at} * {s}, {rings}, {w}, {d}, {ds}, {wide});"
-                );
+                let wave =
+                    |rings: bool| format!("kr_wave({at} * {s}, {rings}, {w}, {d}, {ds}, {wide})");
+                let cloth = |twill: bool| {
+                    // The way the surface looks in the pattern's own space,
+                    // which a Mapping node may have turned.
+                    let across = match self.reach(node, 4) {
+                        Some((dx, dy)) => format!("cross({dx}, {dy})"),
+                        None => "vec3<f32>(0.0)".into(),
+                    };
+                    format!("kr_weave({at} * {s}, {across}, geometry.normal, {twill}, {wide})")
+                };
+                let f = match kind {
+                    WaveKind::Bands => wave(false),
+                    WaveKind::Rings => wave(true),
+                    WaveKind::Weave => cloth(false),
+                    WaveKind::Twill => cloth(true),
+                };
+                let _ = writeln!(self.body, "    let n{node}_f = {f};");
                 let _ = writeln!(self.body, "    let n{node}_c = vec3<f32>(n{node}_f);");
             }
             NodeKind::ColorRamp {
@@ -1623,6 +1633,39 @@ fn kr_wave(p: vec3<f32>, rings: bool, distortion: f32, detail: f32, detail_scale
     }
     let shown = select(kr_shown(wide * 3.0, false), 1.0, look);
     return 0.5 + 0.5 * shown * sin(n - 1.5707963);
+}
+
+// Threads over and under each other, a cell to a thread, in whichever of the
+// three planes the surface lies nearest to (`across`, its normal in the
+// pattern's space, however long; `normal` where that is not known). A half in
+// the gaps between them, and all over where one look takes in many threads:
+// as far above it for the one way's as below it for the other's.
+fn kr_weave(p: vec3<f32>, across: vec3<f32>, normal: vec3<f32>, twill: bool, wide: f32, look: bool) -> f32 {
+    let shown = kr_shown(wide * 2.0, false);
+    if shown <= 0.0 {
+        return 0.5;
+    }
+    let n = abs(select(normal, across, dot(across, across) > 0.0));
+    var at = p.xy;
+    if n.x > max(n.y, n.z) {
+        at = p.yz;
+    } else if n.y > n.z {
+        at = p.xz;
+    }
+    // Off the integers, so a flat side lying on one does not flicker.
+    at = at + vec2<f32>(1e-4);
+    let cell = floor(at);
+    let f = at - cell;
+    // Which step of its repeat the cell is, and for how many a thread is up.
+    let up = select(1.0, 2.0, twill);
+    let turn = cell.x + cell.y;
+    let step = turn - 2.0 * up * floor(turn / (2.0 * up));
+    let first = step < up;
+    let across_it = 2.0 * select(f.x, f.y, first) - 1.0;
+    let along = 2.0 * select(step - up + f.y, step + f.x, first) / up - 1.0;
+    let round = 1.0 - across_it * across_it;
+    let dive = 1.0 - along * along * along * along;
+    return 0.5 + select(-0.5, 0.5, first) * round * dive * shown;
 }
 "#;
 

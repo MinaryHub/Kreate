@@ -92,6 +92,11 @@ pub fn korchestra_path() -> Option<PathBuf> {
 /// platform (on Windows it asks for `MOVEFILE_REPLACE_EXISTING`), so until
 /// the rename succeeds the old contents stay where the next load looks.
 pub fn write_atomic(path: &Path, contents: &str) -> Result<(), std::io::Error> {
+    write_bytes_atomic(path, contents.as_bytes())
+}
+
+/// The same, for a file that is not text.
+pub fn write_bytes_atomic(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -108,7 +113,7 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<(), std::io::Error> {
     tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let temporary = path.with_file_name(tmp_name);
     let written = std::fs::File::create(&temporary).and_then(|mut file| {
-        file.write_all(contents.as_bytes())?;
+        file.write_all(contents)?;
         file.sync_all()
     });
     let result = written.and_then(|()| std::fs::rename(&temporary, path));

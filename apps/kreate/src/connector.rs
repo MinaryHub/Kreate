@@ -2202,6 +2202,14 @@ impl App {
                             .filter_map(|m| doc.material(m).map(|mat| json!({ "name": mat.name, "uid": doc.material_uid(m).map(|u| u.raw()) })))
                             .collect();
                         v["materials"] = json!(slots);
+                        // What each slot is made of, where it is painted over.
+                        if doc.object(id).is_some_and(|o| !o.looks.is_empty()) {
+                            let made: Vec<_> = (0..slots.len())
+                                .map(|slot| doc.made_of(id, slot).and_then(|m| doc.material(m)))
+                                .map(|m| json!(m.map(|m| m.name.as_str())))
+                                .collect();
+                            v["made_of"] = json!(made);
+                        }
                         if self.modifiers.boolean_failed(id) {
                             v["boolean_failed"] = json!(true);
                             v["warning"] = json!(
@@ -2312,6 +2320,7 @@ impl App {
                 // Its pictures, by the names material.set_image has for them,
                 // and what else its nodes read.
                 let graph = m.graph.as_ref();
+                let stuff = m;
                 let m = &m.flat().material;
                 let name = |id| doc.image(id).map(|i| i.name.clone());
                 let read = graph.map(|g| g.images()).unwrap_or_default();
@@ -2327,7 +2336,7 @@ impl App {
                     .iter()
                     .filter_map(|(tag, image)| Some((tag.to_string(), json!(name(*image)?))));
                 let maps: serde_json::Map<_, _> = maps.collect();
-                json!({
+                let mut v = json!({
                     "name": m.name,
                     "uid": doc.material_uid(mid).map(|u| u.raw()),
                     "users": users.get(&mid).copied().unwrap_or(0),
@@ -2342,7 +2351,16 @@ impl App {
                     "transmission": m.transmission,
                     "ior": m.ior,
                     "uses_nodes": graph.is_some(),
-                })
+                    "library": stuff.physical.as_deref(),
+                    "density_kg_m3": stuff.density,
+                });
+                if !compact {
+                    let figures = kreate_scene::material_library::engineering_of(stuff);
+                    for (property, value) in figures.iter() {
+                        v[property.tag()] = json!(value);
+                    }
+                }
+                v
             })
             .collect();
         json!({

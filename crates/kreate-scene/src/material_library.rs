@@ -21,7 +21,8 @@
 
 use kreate_math::{SceneRgb, Srgb};
 
-use crate::document::{Material, MaterialMap};
+use crate::document::{Grain, Material, MaterialMap};
+use crate::engineering::{typical, Engineering};
 use crate::shader::{Link, MathOp, Node, NodeKind, RampMode, ShaderGraph, WaveKind, RAMP_STOPS};
 
 /// Which shelf of the library a material is on.
@@ -35,18 +36,33 @@ pub enum Category {
     Rubber,
     /// Paint over metal: a car's, under its clear coat; a powder coat.
     Paint,
+    /// Fibres in resin.
+    Composite,
+    /// Cloth and felt.
+    Fabric,
+    /// What shines by itself: an LED, a screen.
+    Light,
 }
 
 impl Category {
-    pub const ALL: [Category; 7] = [
+    pub const ALL: [Category; 10] = [
         Category::Metal,
         Category::Plastic,
+        Category::Composite,
         Category::Paint,
         Category::Wood,
         Category::Glass,
         Category::Stone,
+        Category::Fabric,
         Category::Rubber,
+        Category::Light,
     ];
+
+    /// Whether what is on it is stuff a part can be made of, and not only a
+    /// look one can have.
+    pub fn is_stuff(self) -> bool {
+        self != Category::Light
+    }
 
     /// The catalogue key of its name.
     pub fn name_key(self) -> &'static str {
@@ -58,6 +74,9 @@ impl Category {
             Category::Stone => "physical-category-stone",
             Category::Rubber => "physical-category-rubber",
             Category::Paint => "physical-category-paint",
+            Category::Composite => "physical-category-composite",
+            Category::Fabric => "physical-category-fabric",
+            Category::Light => "physical-category-light",
         }
     }
 }
@@ -94,6 +113,26 @@ pub enum Finish {
     Leather,
     /// Fine bumps that scatter what is seen through: frosted glass.
     Frosted,
+    /// Pale veins in a dark stone.
+    PaleVeins,
+    /// Chips of several stones, ground flat.
+    Terrazzo,
+    /// Square tiles in grout, laid up Z.
+    Tiles,
+    /// Large square tiles in grout, laid in XY: a floor's.
+    FloorTiles,
+    /// The flowers zinc freezes into on steel.
+    Spangle,
+    /// Threads over one and under one, a millimetre apart.
+    Cloth,
+    /// Coloured threads over white ones, two at a time.
+    Denim,
+    /// Tows two millimetres wide, over two and under two.
+    Carbon,
+    /// Matted fibres.
+    Felt,
+    /// Pressed granules.
+    Cork,
 }
 
 /// One entry in the library.
@@ -115,6 +154,10 @@ pub struct PhysicalMaterial {
     /// What gives paint its second, sharper highlight over the colour's
     /// own soft one.
     pub coat: f32,
+    /// How much its nap catches the light from the side, nought to one.
+    pub sheen: f32,
+    /// How bright it shines by itself, in nits.
+    pub glow: f32,
 }
 
 impl PhysicalMaterial {
@@ -152,6 +195,16 @@ impl PhysicalMaterial {
             material.layers.coat = self.coat;
             material.layers.coat_roughness = 0.03;
         }
+        if self.sheen > 0.0 {
+            let nap = shade(material.base_color, 0.5);
+            let pale = |c: f32| (c + 0.5) * self.sheen;
+            material.layers.sheen_color = SceneRgb::new(pale(nap.r), pale(nap.g), pale(nap.b));
+            material.layers.sheen_roughness = 0.4;
+        }
+        if self.glow > 0.0 {
+            material.emission = material.base_color;
+            material.emission_strength = self.glow;
+        }
         material.graph = finish_graph(&material, self.finish, read);
         material
     }
@@ -164,6 +217,18 @@ impl PhysicalMaterial {
     /// Under a clear coat.
     const fn coated(mut self) -> Self {
         self.coat = 1.0;
+        self
+    }
+
+    /// With a nap, as cloth has.
+    const fn napped(mut self, sheen: f32) -> Self {
+        self.sheen = sheen;
+        self
+    }
+
+    /// Shining, so many nits.
+    const fn shining(mut self, nits: f32) -> Self {
+        self.glow = nits;
         self
     }
 }
@@ -184,6 +249,8 @@ struct Builder {
     /// The node and the socket every texture reads its point from; the
     /// point's place in its object, which needs no node, while there is none.
     point: Option<(usize, usize)>,
+    /// Whether that is a UV, which has no way up.
+    flat: bool,
 }
 
 /// What a surface laid in courses is made of, as nodes with their number out
@@ -291,7 +358,7 @@ impl Builder {
             let n = self.add("Point", NodeKind::TexCoord);
             (n, 0)
         });
-        let up = up && self.point.is_none();
+        let up = up && !self.flat;
         let xyz = self.add("Along and across", NodeKind::SeparateXyz);
         self.wire(point, out, xyz, 0);
         let axis = |g: &mut Self, name: &str, socket: usize| {
@@ -446,6 +513,64 @@ impl Builder {
         mix
     }
 
+    /// Cells round scattered points: the pattern, its distance out of socket
+    /// 0, and a number each cell has its own of.
+    fn cells(&mut self, name: &str, scale: f32) -> (usize, usize) {
+        let cells = self.add(
+            name,
+            NodeKind::Voronoi {
+                scale,
+                randomness: 1.0,
+            },
+        );
+        self.read(cells, 2, None);
+        let own = self.add("Which", NodeKind::SeparateRgb);
+        self.wire(cells, 1, own, 0);
+        (cells, own)
+    }
+
+    /// Cloth of threads in two tones, `thread` metres each, `depth` high.
+    fn woven(&mut self, kind: WaveKind, thread: f32, tones: [SceneRgb; 2], depth: f32) {
+        let weave = self.add(
+            "Threads",
+            NodeKind::Wave {
+                kind,
+                scale: 1.0 / thread,
+                distortion: 0.0,
+                detail: 0.0,
+                detail_scale: 1.0,
+            },
+        );
+        self.read(weave, 4, None);
+        let [over, under] = tones;
+        let both = SceneRgb::new(
+            (over.r + under.r) * 0.5,
+            (over.g + under.g) * 0.5,
+            (over.b + under.b) * 0.5,
+        );
+        let cloth = self.ramp(
+            "Cloth",
+            weave,
+            1,
+            RampMode::Linear,
+            &[(0.2, under), (0.5, both), (0.8, over)],
+        );
+        self.wire(cloth, 0, 0, BASE);
+        let way = self.add(
+            "Which way",
+            NodeKind::MapRange {
+                value: 0.5,
+                from_min: 0.0,
+                from_max: 1.0,
+                to_min: -1.0,
+                to_max: 1.0,
+            },
+        );
+        self.wire(weave, 1, way, 0);
+        let height = self.math("Height", MathOp::Absolute, way, Err(0.0));
+        self.bump(height, 0, 0.7, depth);
+    }
+
     /// The point stretched: `scale` per axis, so a texture read at it runs
     /// long along the axis scaled least.
     fn stretched(&mut self, name: &str, scale: [f32; 3], location: [f32; 3]) -> usize {
@@ -555,9 +680,23 @@ fn finish_graph(material: &Material, finish: Finish, read: Read) -> Option<Shade
     let mut g = Builder {
         graph: ShaderGraph::for_material(material),
         point: None,
+        flat: read == Read::Uv,
     };
     if read == Read::Uv {
         g.point = Some((g.add("UV", NodeKind::TexCoord), 1));
+    }
+    let grain = material.grain.held();
+    if !grain.is_plain() {
+        let lies = g.add(
+            "Grain",
+            NodeKind::Mapping {
+                location: [0.0; 3],
+                rotation: grain.turn,
+                scale: [1.0 / grain.scale; 3],
+            },
+        );
+        g.read(lies, 0, None);
+        g.point = Some((lies, 0));
     }
     match finish {
         Finish::Plain => {}
@@ -719,6 +858,107 @@ fn finish_graph(material: &Material, finish: Finish, read: Read) -> Option<Shade
             let frost = g.noise("Frost", 1500.0, 2.0, None);
             g.bump(frost, 0, 0.8, 0.00005);
         }
+        Finish::PaleVeins => {
+            let veins = g.add(
+                "Veins",
+                NodeKind::Wave {
+                    kind: WaveKind::Bands,
+                    scale: 5.0,
+                    distortion: 18.0,
+                    detail: 6.0,
+                    detail_scale: 1.8,
+                },
+            );
+            g.read(veins, 4, None);
+            let pale = |k: f32| SceneRgb::new(k, k * 0.96, k * 0.88);
+            let stone = g.ramp(
+                "Marble",
+                veins,
+                1,
+                RampMode::Linear,
+                &[
+                    (0.0, pale(0.55)),
+                    (0.012, pale(0.2)),
+                    (0.05, shade(c, 1.6)),
+                    (1.0, c),
+                ],
+            );
+            g.wire(stone, 0, 0, BASE);
+            let wander = g.noise("Polish", 20.0, 2.0, None);
+            g.roughness_by(wander, 0, (0.3, 0.7), r * 0.8, r * 1.3);
+        }
+        Finish::Terrazzo => {
+            let (chips, own) = g.cells("Chips", 75.0);
+            let stones = g.ramp(
+                "Stones",
+                own,
+                0,
+                RampMode::Constant,
+                &[
+                    (0.0, SceneRgb::new(0.09, 0.09, 0.1)),
+                    (0.18, SceneRgb::new(0.42, 0.24, 0.13)),
+                    (0.36, shade(c, 1.25)),
+                    (0.62, SceneRgb::new(0.3, 0.3, 0.29)),
+                    (0.8, shade(c, 0.6)),
+                ],
+            );
+            let chip = g.range("Its edge", chips, (0.4, 0.44), (1.0, 0.0));
+            let floor = g.jointed(chip, c, stones);
+            g.wire(floor, 0, 0, BASE);
+            let wander = g.noise("Polish", 20.0, 2.0, None);
+            g.roughness_by(wander, 0, (0.3, 0.7), r * 0.85, r * 1.2);
+        }
+        Finish::Tiles | Finish::FloorTiles => {
+            let (size, joint) = match finish {
+                Finish::Tiles => (0.15, 0.003),
+                _ => (0.6, 0.004),
+            };
+            let laid = g.courses(size, size, 0.0, joint, finish == Finish::Tiles);
+            let tone = g.range("Its tone", laid.piece, (0.25, 0.75), (0.93, 1.03));
+            let glaze = g.add("Glaze", NodeKind::Color(c));
+            let tile = g.tinted("Tiles", glaze, tone);
+            let wall = g.jointed(laid.face, SceneRgb::new(0.5, 0.49, 0.47), tile);
+            g.wire(wall, 0, 0, BASE);
+            g.bump(laid.face, 0, 0.7, 0.001);
+            g.roughness_by(laid.face, 0, (0.0, 1.0), 0.9, r);
+        }
+        Finish::Spangle => {
+            let (_, own) = g.cells("Flowers", 110.0);
+            let tones = [(0.0, shade(c, 0.78)), (1.0, shade(c, 1.14))];
+            let zinc = g.ramp("Zinc", own, 0, RampMode::Linear, &tones);
+            g.wire(zinc, 0, 0, BASE);
+            g.roughness_by(own, 0, (0.0, 1.0), r * 0.75, r * 1.25);
+        }
+        Finish::Cloth => {
+            let tones = [shade(c, 1.1), shade(c, 0.85)];
+            g.woven(WaveKind::Weave, 0.001, tones, 0.0002);
+        }
+        Finish::Denim => {
+            let white = SceneRgb::new(0.55, 0.57, 0.6);
+            g.woven(WaveKind::Twill, 0.0008, [c, white], 0.0002);
+        }
+        Finish::Carbon => {
+            // The two ways of the cloth catch the light by turns.
+            let tones = [shade(c, 1.9), shade(c, 0.6)];
+            g.woven(WaveKind::Twill, 0.002, tones, 0.0001);
+        }
+        Finish::Felt => {
+            let colour = g.blotched(180.0, shade(c, 0.8), shade(c, 1.15));
+            g.wire(colour, 0, 0, BASE);
+            let fibres = g.noise("Fibres", 1400.0, 3.0, None);
+            g.bump(fibres, 0, 0.8, 0.0003);
+        }
+        Finish::Cork => {
+            let (granules, own) = g.cells("Granules", 300.0);
+            let tones = [
+                (0.0, shade(c, 0.45)),
+                (0.15, shade(c, 0.85)),
+                (1.0, shade(c, 1.2)),
+            ];
+            let cork = g.ramp("Cork", own, 0, RampMode::Linear, &tones);
+            g.wire(cork, 0, 0, BASE);
+            g.bump(granules, 0, 0.4, 0.0003);
+        }
     }
     g.graph.drop_idle();
     g.graph.arrange();
@@ -757,7 +997,8 @@ pub fn is_as_made(material: &Material) -> bool {
         (
             (m.base_color, m.metallic, m.roughness, m.alpha),
             (m.transmission, m.ior, m.thin, m.alpha_clip),
-            (m.emission_strength, m.layers, m.density),
+            (m.emission, m.emission_strength, m.layers),
+            (m.density, m.engineering, m.grain),
             MaterialMap::ALL.map(|map| m.map(map)),
         )
     };
@@ -766,6 +1007,28 @@ pub fn is_as_made(material: &Material) -> bool {
         (nodes, made) => nodes.is_none() && made.is_none(),
     };
     drawn && told(material) == told(&made)
+}
+
+/// Whether a material has a pattern of the library's to turn and to scale.
+pub fn has_grain(material: &Material) -> bool {
+    own_finish(material).is_some()
+}
+
+/// What an engineer asks of a material: its own figures, and where it has
+/// none, those of the stuff it was made as.
+pub fn engineering_of(material: &Material) -> Engineering {
+    let stuff = material.physical.as_deref().map(typical);
+    material.engineering.over(stuff.unwrap_or_default())
+}
+
+/// Lays a material's pattern so. `false` for one that has none of the
+/// library's, which is as it was.
+pub fn lay_grain(material: &mut Material, grain: Grain) -> bool {
+    if !has_grain(material) {
+        return false;
+    }
+    change(material, |m| m.grain = grain.held());
+    true
 }
 
 /// The colour, the metal and the roughness a material has where nobody chose
@@ -814,6 +1077,8 @@ const fn solid(
         density,
         finish: Finish::Satin,
         coat: 0.0,
+        sheen: 0.0,
+        glow: 0.0,
     }
 }
 
@@ -837,6 +1102,8 @@ const fn clear(
         density,
         finish: Finish::Plain,
         coat: 0.0,
+        sheen: 0.0,
+        glow: 0.0,
     }
 }
 
@@ -930,6 +1197,170 @@ pub const LIBRARY: &[PhysicalMaterial] = &[
     solid("rubber_black", Rubber, 0x18191A, 0.0, 0.85, 1100.0).with(Finish::Molded),
     solid("silicone", Rubber, 0xDCDCD8, 0.0, 0.6, 1100.0).with(Finish::Molded),
     solid("leather_brown", Rubber, 0x6B4630, 0.0, 0.7, 860.0).with(Finish::Leather),
+    // More metals.
+    solid("stainless_steel_316", Metal, 0xBEC0C1, 1.0, 0.28, 8000.0),
+    solid("steel_4140", Metal, 0x8C8F93, 1.0, 0.38, 7850.0),
+    solid("steel_black", Metal, 0x2E2F32, 1.0, 0.42, 7850.0),
+    solid("steel_galvanized", Metal, 0xB4B8BB, 1.0, 0.45, 7850.0).with(Finish::Spangle),
+    solid("steel_weathering", Metal, 0x7A4326, 0.0, 0.9, 7850.0).with(Finish::Cast),
+    solid("aluminum_brushed", Metal, 0xCFD1D3, 1.0, 0.4, 2700.0).with(Finish::Brushed),
+    solid("aluminum_7075", Metal, 0xCBCDD0, 1.0, 0.32, 2810.0),
+    solid("titanium_6al4v", Metal, 0x9C9891, 1.0, 0.4, 4430.0),
+    solid("magnesium", Metal, 0xC4C2BC, 1.0, 0.45, 1810.0),
+    solid("nickel", Metal, 0xC9BFAE, 1.0, 0.2, 8890.0),
+    solid("silver", Metal, 0xF5F2EC, 1.0, 0.15, 10490.0).with(Finish::Plain),
+    solid("lead", Metal, 0x6C6F75, 1.0, 0.6, 11340.0).with(Finish::Cast),
+    // More plastics, and the colours products come in.
+    solid("petg", Plastic, 0xDDE3E4, 0.0, 0.25, 1270.0).with(Finish::Molded),
+    solid("hdpe", Plastic, 0xECEBE7, 0.0, 0.5, 955.0).with(Finish::Molded),
+    solid("pvc", Plastic, 0xB9BDBF, 0.0, 0.4, 1400.0).with(Finish::Molded),
+    solid("pom_white", Plastic, 0xEFEEEA, 0.0, 0.35, 1410.0),
+    solid("pom_black", Plastic, 0x1A1B1C, 0.0, 0.35, 1410.0),
+    solid("ptfe", Plastic, 0xF2F2F0, 0.0, 0.45, 2200.0),
+    solid("peek", Plastic, 0xB49A73, 0.0, 0.5, 1310.0).with(Finish::Molded),
+    solid("resin_gray", Plastic, 0x8A8D90, 0.0, 0.45, 1180.0).with(Finish::Molded),
+    solid("abs_gray", Plastic, 0x8B8E91, 0.0, 0.45, 1050.0).with(Finish::Molded),
+    solid("plastic_glossy_blue", Plastic, 0x1E4FA3, 0.0, 0.12, 1050.0).with(Finish::Plain),
+    solid("plastic_glossy_green", Plastic, 0x2C8A4B, 0.0, 0.12, 1050.0).with(Finish::Plain),
+    solid(
+        "plastic_glossy_yellow",
+        Plastic,
+        0xF0C020,
+        0.0,
+        0.12,
+        1050.0,
+    )
+    .with(Finish::Plain),
+    solid(
+        "plastic_glossy_orange",
+        Plastic,
+        0xE5671C,
+        0.0,
+        0.12,
+        1050.0,
+    )
+    .with(Finish::Plain),
+    solid("plastic_matte_green", Plastic, 0x4F7F56, 0.0, 0.6, 1050.0).with(Finish::Molded),
+    solid("plastic_matte_yellow", Plastic, 0xDDB23A, 0.0, 0.6, 1050.0).with(Finish::Molded),
+    solid("plastic_matte_red", Plastic, 0xA9342F, 0.0, 0.6, 1050.0).with(Finish::Molded),
+    clear("acrylic_red", Plastic, 0xD83A34, 0.02, 0.9, 1.49, 1180.0),
+    clear("acrylic_blue", Plastic, 0x3F7FD0, 0.02, 0.9, 1.49, 1180.0),
+    clear(
+        "acrylic_frosted",
+        Plastic,
+        0xF3F5F6,
+        0.4,
+        0.85,
+        1.49,
+        1180.0,
+    )
+    .with(Finish::Frosted),
+    clear(
+        "polycarbonate_smoke",
+        Plastic,
+        0x6B6E72,
+        0.03,
+        0.9,
+        1.58,
+        1200.0,
+    ),
+    // Fibres in resin.
+    solid("carbon_fiber", Composite, 0x26272A, 0.0, 0.35, 1550.0)
+        .with(Finish::Carbon)
+        .coated(),
+    solid("carbon_fiber_matte", Composite, 0x26272A, 0.0, 0.5, 1550.0).with(Finish::Carbon),
+    solid("fiberglass", Composite, 0xB9BE8C, 0.0, 0.4, 1850.0).with(Finish::Cloth),
+    solid("aramid", Composite, 0xC9A636, 0.0, 0.5, 1380.0).with(Finish::Carbon),
+    // More paint.
+    solid("car_paint_green", Paint, 0x0F4A2E, 0.0, 0.5, 7850.0)
+        .with(Finish::Plain)
+        .coated(),
+    solid("car_paint_orange", Paint, 0xD9541A, 0.0, 0.5, 7850.0)
+        .with(Finish::Plain)
+        .coated(),
+    solid("car_paint_yellow", Paint, 0xE9B411, 0.0, 0.5, 7850.0)
+        .with(Finish::Plain)
+        .coated(),
+    solid("car_paint_gray", Paint, 0x5A5E63, 0.7, 0.45, 7850.0)
+        .with(Finish::Plain)
+        .coated(),
+    solid("powder_coat_gray", Paint, 0x7D8184, 0.0, 0.55, 7850.0).with(Finish::Molded),
+    solid("powder_coat_red", Paint, 0xA32A26, 0.0, 0.5, 7850.0).with(Finish::Molded),
+    solid("powder_coat_blue", Paint, 0x2B558F, 0.0, 0.5, 7850.0).with(Finish::Molded),
+    solid("powder_coat_yellow", Paint, 0xE2B22C, 0.0, 0.5, 7850.0).with(Finish::Molded),
+    // More woods.
+    solid("ash", Wood, 0xCDB28A, 0.0, 0.55, 680.0).with(Finish::Wood),
+    solid("beech", Wood, 0xC99E72, 0.0, 0.55, 720.0).with(Finish::Wood),
+    solid("birch", Wood, 0xDCC49B, 0.0, 0.55, 650.0).with(Finish::Wood),
+    solid("teak", Wood, 0x8C6035, 0.0, 0.55, 650.0).with(Finish::Wood),
+    solid("mahogany", Wood, 0x703A28, 0.0, 0.5, 590.0).with(Finish::Wood),
+    solid("ebony", Wood, 0x2A211C, 0.0, 0.4, 1100.0).with(Finish::Wood),
+    solid("bamboo", Wood, 0xCBAE73, 0.0, 0.5, 700.0).with(Finish::Wood),
+    solid("cork", Wood, 0xB18A5F, 0.0, 0.85, 200.0).with(Finish::Cork),
+    // More glass.
+    clear("glass_green", Glass, 0x5FA06A, 0.0, 0.95, 1.52, 2500.0),
+    clear("glass_blue", Glass, 0x4F86C6, 0.0, 0.95, 1.52, 2500.0),
+    clear("glass_amber", Glass, 0xC98A35, 0.0, 0.95, 1.52, 2500.0),
+    clear("glass_smoked", Glass, 0x55585C, 0.0, 0.95, 1.52, 2500.0),
+    solid("mirror", Glass, 0xF2F4F4, 1.0, 0.0, 2500.0).with(Finish::Plain),
+    // More stone and ceramic.
+    solid("marble_black", Stone, 0x1B1B1D, 0.0, 0.15, 2700.0).with(Finish::PaleVeins),
+    solid("marble_green", Stone, 0x1F3B2F, 0.0, 0.18, 2700.0).with(Finish::PaleVeins),
+    solid("travertine", Stone, 0xD3C1A3, 0.0, 0.5, 2500.0).with(Finish::Concrete),
+    solid("sandstone", Stone, 0xC9A97C, 0.0, 0.85, 2300.0).with(Finish::Cast),
+    solid("terrazzo", Stone, 0xD6D2C8, 0.0, 0.25, 2400.0).with(Finish::Terrazzo),
+    solid("asphalt", Stone, 0x3A3B3D, 0.0, 0.95, 2300.0).with(Finish::Concrete),
+    solid("ceramic_black", Stone, 0x141416, 0.0, 0.1, 2400.0).with(Finish::Plain),
+    solid("tiles_white", Stone, 0xEDECE7, 0.0, 0.12, 2300.0).with(Finish::Tiles),
+    solid("tiles_gray", Stone, 0x8D8E8D, 0.0, 0.35, 2300.0).with(Finish::FloorTiles),
+    solid("brick_white", Stone, 0xD9D4CA, 0.0, 0.85, 1900.0).with(Finish::Bricks),
+    // Cloth: what it weighs is as a bolt of it lies, air and all.
+    solid("fabric_linen", Fabric, 0xCDBFA3, 0.0, 0.9, 450.0)
+        .with(Finish::Cloth)
+        .napped(0.2),
+    solid("fabric_white", Fabric, 0xE9E7E1, 0.0, 0.9, 450.0)
+        .with(Finish::Cloth)
+        .napped(0.2),
+    solid("fabric_gray", Fabric, 0x74777B, 0.0, 0.9, 450.0)
+        .with(Finish::Cloth)
+        .napped(0.2),
+    solid("fabric_navy", Fabric, 0x22304F, 0.0, 0.9, 450.0)
+        .with(Finish::Cloth)
+        .napped(0.2),
+    solid("fabric_red", Fabric, 0x9A2B2E, 0.0, 0.9, 450.0)
+        .with(Finish::Cloth)
+        .napped(0.2),
+    solid("denim", Fabric, 0x2C4468, 0.0, 0.9, 500.0).with(Finish::Denim),
+    solid("fabric_velvet", Fabric, 0x5A1330, 0.0, 0.85, 450.0)
+        .with(Finish::Felt)
+        .napped(1.0),
+    solid("felt", Fabric, 0x7C7F83, 0.0, 0.95, 300.0).with(Finish::Felt),
+    // More rubber and soft.
+    solid("rubber_red", Rubber, 0x9E2B27, 0.0, 0.8, 1100.0).with(Finish::Molded),
+    solid("tpu", Rubber, 0xD9DBDC, 0.0, 0.5, 1210.0).with(Finish::Molded),
+    solid("foam_gray", Rubber, 0x5B5D60, 0.0, 0.95, 35.0).with(Finish::Felt),
+    solid("leather_black", Rubber, 0x1C1A19, 0.0, 0.55, 860.0).with(Finish::Leather),
+    solid("leather_tan", Rubber, 0xB07A4A, 0.0, 0.65, 860.0).with(Finish::Leather),
+    solid("leather_white", Rubber, 0xE4DFD6, 0.0, 0.6, 860.0).with(Finish::Leather),
+    // What shines by itself, behind its lens.
+    solid("led_white", Light, 0xFFFFFF, 0.0, 0.5, 1200.0)
+        .with(Finish::Plain)
+        .shining(8000.0),
+    solid("led_warm", Light, 0xFFD6A0, 0.0, 0.5, 1200.0)
+        .with(Finish::Plain)
+        .shining(8000.0),
+    solid("led_red", Light, 0xFF2A1E, 0.0, 0.5, 1200.0)
+        .with(Finish::Plain)
+        .shining(5000.0),
+    solid("led_green", Light, 0x2EFF5A, 0.0, 0.5, 1200.0)
+        .with(Finish::Plain)
+        .shining(5000.0),
+    solid("led_blue", Light, 0x2E6BFF, 0.0, 0.5, 1200.0)
+        .with(Finish::Plain)
+        .shining(5000.0),
+    solid("screen_white", Light, 0xF4F8FF, 0.0, 0.3, 1200.0)
+        .with(Finish::Plain)
+        .shining(300.0),
 ];
 
 /// The entry with this id.
@@ -1002,6 +1433,45 @@ mod tests {
             assert!(has_own_finish(&material) && !is_as_made(&material));
             assert_eq!(reads(&material), was, "{}", m.id);
         }
+    }
+
+    /// Turned and scaled, oak is oak still: its grain is made again in another
+    /// colour, turned as it was, and it is not taken for the library's own.
+    #[test]
+    fn a_grain_is_turned_and_scaled_and_kept() {
+        let upright = Grain {
+            scale: 2.0,
+            ..Grain::along(2)
+        };
+        for m in LIBRARY {
+            let mut material = m.material(m.id);
+            let plain = material.clone();
+            assert_eq!(lay_grain(&mut material, upright), m.finish != Finish::Plain);
+            if m.finish == Finish::Plain {
+                assert!(is_as_made(&material));
+                continue;
+            }
+            assert!(
+                has_own_finish(&material) && !is_as_made(&material),
+                "{}",
+                m.id
+            );
+            change(&mut material, |m| m.roughness = 0.4);
+            let turned = |m: &Material| {
+                let nodes = &m.graph.as_ref().unwrap().nodes;
+                let mut found = nodes.iter().filter(|n| n.name == "Grain");
+                found.any(|n| {
+                    matches!(n.kind, NodeKind::Mapping { rotation, scale, .. }
+                        if rotation == upright.turn && scale == [0.5; 3])
+                })
+            };
+            assert!(turned(&material), "{}", m.id);
+            // And back again it is as it was.
+            lay_grain(&mut material, Grain::default());
+            change(&mut material, |m| m.roughness = plain.roughness);
+            assert!(is_as_made(&material), "{}", m.id);
+        }
+        assert_eq!(upright.axis(), Some(2));
     }
 
     #[test]

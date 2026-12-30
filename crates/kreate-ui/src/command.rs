@@ -203,6 +203,11 @@ pub enum Command {
         object: u32,
         visible: bool,
     },
+    /// A material let go over an object's row in the outliner: which one, the
+    /// Materials window it was dragged out of knows.
+    MaterialOnto {
+        object: u32,
+    },
     /// Select an object and focus its Data tab in Properties (outliner data sub-row click).
     InspectData {
         object: u32,

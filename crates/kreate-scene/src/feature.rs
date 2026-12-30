@@ -1353,6 +1353,14 @@ pub fn body(doc: &Document, features: &[Feature], body_world: DAffine3) -> MeshD
 /// Where the kernel is not there, or gives up on it, a part of a CAD file goes
 /// on from the triangles the object holds of it.
 pub fn body_of(doc: &Document, id: crate::document::ObjectId) -> Option<MeshData> {
+    let mut body = unpainted_body_of(doc, id)?;
+    crate::looks::lay(&mut body, &doc.object(id)?.looks.faces);
+    Some(body)
+}
+
+/// The same with every face in the slot its features give it, and none in one
+/// of its own ([`crate::looks::Looks::faces`]).
+pub fn unpainted_body_of(doc: &Document, id: crate::document::ObjectId) -> Option<MeshData> {
     let object = doc.object(id).filter(|o| !o.features.is_empty())?;
     let held = object.mesh().and_then(|m| doc.mesh(m));
     let place = doc.world_transform(id);

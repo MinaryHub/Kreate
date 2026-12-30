@@ -30,6 +30,7 @@ use kreate_ui::outliner::{OutlinerRow, RowKind};
 use kreate_ui::{Command, CommandQueue};
 
 mod keys;
+pub mod materials;
 mod references;
 mod rig;
 mod sounds;
@@ -309,6 +310,8 @@ pub struct ShellState {
     /// rectangle would take four corners of the viewport with it, and a drag
     /// starting in one of those corners should turn the scene.
     pub viewport_blockers: Vec<egui::Rect>,
+    /// The Materials window.
+    pub materials: materials::MaterialsWindow,
     /// Which viewport areas have their sidebar open.
     ///
     /// Per area, like the UV editor's view: the layout permits two viewports,
@@ -1259,6 +1262,7 @@ impl Default for ShellState {
             gizmo_circle: None,
             nav_companion_rect: None,
             viewport_blockers: Vec::new(),
+            materials: Default::default(),
             sidebars: std::collections::BTreeSet::new(),
             outliner: OutlinerOrder::default(),
             outliner_search: String::new(),
@@ -3237,6 +3241,7 @@ pub fn draw(
         draw_export_dialog(ui.ctx(), state, doc);
         draw_object_pick(ui.ctx(), state, doc, &l);
         draw_make_motion(ui.ctx(), state, doc);
+        materials::draw(ui.ctx(), state, doc, registry, rect);
         draw_welcome(
             ui,
             state,
@@ -3837,6 +3842,7 @@ pub fn draw(
     draw_export_dialog(ui.ctx(), state, doc);
     draw_object_pick(ui.ctx(), state, doc, &l);
     draw_make_motion(ui.ctx(), state, doc);
+    materials::draw(ui.ctx(), state, doc, registry, viewport_rect);
     draw_rename(ui, state);
     draw_welcome(
         ui,
@@ -7123,6 +7129,8 @@ const MECH_MENU: &[(&str, &[MechEntry])] = &[
             ("mech-mirror", "feature.mirror", MechArg::None),
             ("mech-split", "app.split_body", MechArg::Tool(0)),
             ("mech-split-face", "app.split_face", MechArg::Tool(0)),
+            ("op-app-materials", "app.materials", MechArg::Tool(0)),
+            ("op-app-appearance", "app.appearance", MechArg::Tool(0)),
         ],
     ),
     (
@@ -7412,6 +7420,17 @@ fn mechanical_nodes(l: &Labels) -> Vec<MenuNode> {
     out
 }
 
+/// Fusion's Physical Material and Appearance: the two tabs of the Materials
+/// window.
+fn material_nodes(l: &Labels) -> Vec<MenuNode> {
+    ["app.materials", "app.appearance"]
+        .map(|id| {
+            let name = l.m(&format!("op-{}", id.replace('.', "-")));
+            entry(id, &name, dispatch(id))
+        })
+        .into()
+}
+
 fn object_nodes(l: &Labels) -> Vec<MenuNode> {
     use kreate_reflect::PropertyValue as V;
     vec![
@@ -7598,6 +7617,9 @@ fn object_nodes(l: &Labels) -> Vec<MenuNode> {
             &l.align_faces,
             dispatch("object.align_faces"),
         ),
+        MenuNode::Separator,
+        material_nodes(l).remove(0),
+        material_nodes(l).remove(1),
         MenuNode::Separator,
         MenuNode::Sub(
             l.menu_show_hide.clone(),
@@ -13743,7 +13765,10 @@ fn graph_view(
                 NodeKind::Wave { kind, .. } => vec![FieldView::Choice {
                     field: 4,
                     value: kind.index(),
-                    options: vec![t("node-wave-bands"), t("node-wave-rings")],
+                    options: kreate_scene::shader::WaveKind::ALL
+                        .iter()
+                        .map(|k| t(&format!("node-wave-{}", k.tag())))
+                        .collect(),
                 }],
                 NodeKind::Gradient { kind } => vec![FieldView::Choice {
                     field: 0,
@@ -17872,76 +17897,16 @@ fn draw_object_pick(ctx: &egui::Context, state: &mut ShellState, doc: &Document,
     }
 }
 
-/// Fusion's physical materials: a menu of what a part can be made of, shelf
-/// by shelf, each with its colour and weight. Choosing one makes the selected
-/// parts of it, in `slot`.
-fn draw_physical_library(ui: &mut Ui, state: &mut ShellState, doc: &Document, slot: u32) {
-    use kreate_scene::material_library::{Category, LIBRARY};
-    let current = doc
-        .selection
-        .active
-        .and_then(|a| doc.object(a)?.mesh())
-        .and_then(|m| doc.mesh_slots(m).get(slot as usize).copied().flatten())
-        .and_then(|id| doc.material(id))
-        .and_then(|m| m.physical.clone());
-    let title = state.catalog.get("physical-library");
-    let shown = current
-        .as_deref()
-        .and_then(kreate_scene::material_library::find)
-        .map(|m| state.catalog.get(&m.name_key()));
-    let mut chosen = None;
+/// Where a slot's material comes from: the Materials window, or one of a few
+/// plain looks for a scene that is still being built.
+fn draw_material_source(ui: &mut Ui, state: &mut ShellState, doc: &Document, slot: u32) {
     ui.horizontal_wrapped(|ui| {
-        ui.menu_button(format!("{title} \u{25BC}"), |ui| {
-            kreate_ui::context_menu::style_menu_popup(ui, state.touch);
-            for category in Category::ALL {
-                ui.menu_button(state.catalog.get(category.name_key()), |ui| {
-                    kreate_ui::context_menu::style_menu_popup(ui, state.touch);
-                    for entry in LIBRARY.iter().filter(|m| m.category == category) {
-                        let name = state.catalog.get(&entry.name_key());
-                        let response = ui
-                            .horizontal(|ui| {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(16.0, 16.0),
-                                    egui::Sense::hover(),
-                                );
-                                let [r, g, b] = [
-                                    (entry.color >> 16) as u8,
-                                    (entry.color >> 8) as u8,
-                                    entry.color as u8,
-                                ];
-                                ui.painter().rect(
-                                    rect,
-                                    3.0,
-                                    egui::Color32::from_rgb(r, g, b),
-                                    egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
-                                    egui::StrokeKind::Inside,
-                                );
-                                let on = current.as_deref() == Some(entry.id);
-                                // i18n-exempt: a density, in its unit
-                                let label = format!("{name}   {:.0} kg/m³", entry.density);
-                                ui.selectable_label(on, label)
-                            })
-                            .inner;
-                        // Pointed at, the ball wears it: what it would look
-                        // like, before it is chosen.
-                        if response.hovered() {
-                            state.material_preview_wanted =
-                                Some(crate::material_preview::PreviewOf::Physical(entry.id));
-                        }
-                        let picture = state.material_preview;
-                        let response = response.on_hover_ui(|ui| {
-                            draw_material_ball(ui, picture, 160.0);
-                        });
-                        if response.clicked() {
-                            chosen = Some((entry.id, name));
-                            ui.close();
-                        }
-                    }
-                });
-            }
-        })
-        .response
-        .on_hover_text(state.catalog.get("physical-library-hint"));
+        let open = ui
+            .button(state.catalog.get("materials-open"))
+            .on_hover_text(state.catalog.get("materials-open-hint"));
+        if open.clicked() {
+            state.materials.open_on(doc, slot);
+        }
         ui.menu_button(
             format!("{} \u{25BC}", state.catalog.get("material-quick-preset")),
             |ui| {
@@ -17980,49 +17945,63 @@ fn draw_physical_library(ui: &mut Ui, state: &mut ShellState, doc: &Document, sl
             },
         );
     });
-    if let Some(shown) = &shown {
-        let theme = kreate_ui::theme::from_ui(ui);
-        // i18n-exempt: the library entry's translated name
-        ui.label(egui::RichText::new(shown).small().color(theme.text_dim));
-    }
-    if let Some((id, name)) = chosen {
-        let mut p = PropertyMap::new();
-        p.set(
-            "preset",
-            kreate_reflect::PropertyValue::Text(id.to_string()),
-        );
-        // The one there is, if it still is what the library shows.
-        use kreate_scene::material_library::is_as_made;
-        let mut there = doc.materials();
-        if !there.any(|(_, m)| m.physical.as_deref() == Some(id) && is_as_made(m)) {
-            let name = kreate_ops::ops::object::free_material_name(doc, &name, None);
-            p.set("name", kreate_reflect::PropertyValue::Text(name));
-        }
-        p.set("slot", kreate_reflect::PropertyValue::Int(slot as i64));
-        state.queue.run("material.apply_physical", p);
-    }
 }
-/// The material preview's picture, `side` points square and centred; an
-/// empty square of the same size until the first one is drawn, so the panel
-/// does not jump when it arrives.
-fn draw_material_ball(ui: &mut Ui, picture: Option<egui::TextureId>, side: f32) {
-    ui.vertical_centered(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-        match picture {
-            Some(texture) => {
-                ui.painter().image(
-                    texture,
-                    rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    egui::Color32::WHITE,
-                );
-            }
-            None => {
-                ui.painter()
-                    .rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
-            }
-        }
-    });
+
+/// What the slot is made of and what it looks like, where the two are not one.
+fn draw_made_and_looks(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    doc: &Document,
+    object: ObjectId,
+    slot: u32,
+) {
+    let named = |id: Option<kreate_scene::MaterialId>| {
+        let found = id.and_then(|id| doc.material(id));
+        found.map_or_else(
+            || state.catalog.get("material-empty-slot"),
+            |m| m.name.clone(),
+        )
+    };
+    let Some(looks) = doc.object(object).map(|o| &o.looks) else {
+        return;
+    };
+    let look = looks.of(slot as usize);
+    if look.is_none() && looks.faces.is_empty() {
+        return;
+    }
+    let theme = kreate_ui::theme::from_ui(ui);
+    let dim = |key: &str| egui::RichText::new(state.catalog.get(key)).color(theme.text_dim);
+    egui::Grid::new("material-made-and-looks")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label(dim("material-made-of"));
+            // i18n-exempt: the user's own name for it
+            ui.label(named(doc.made_of(object, slot as usize)));
+            ui.end_row();
+            ui.label(dim("material-looks-like"));
+            match look {
+                // i18n-exempt: the user's own name for it
+                Some(look) => ui.label(named(Some(look))),
+                None => ui.label(dim("material-look-of-itself")),
+            };
+            ui.end_row();
+        });
+    let count = looks.faces.len().to_string();
+    if count != "0" {
+        let args = [("count", count.as_str())];
+        ui.weak(state.catalog.get_args("material-painted-faces", &args));
+    }
+    let clear = ui
+        .button(state.catalog.get("materials-clear"))
+        .on_hover_text(state.catalog.get("op-material-clear-appearance-desc"));
+    if clear.clicked() {
+        // All of it: a painted face is over whatever slot it is in.
+        let one = doc.shown_slots(object).len() > 1 && look.is_some();
+        let mut p = PropertyMap::new();
+        let slot = if one { i64::from(slot) } else { -1 };
+        p.set("slot", kreate_reflect::PropertyValue::Int(slot));
+        state.queue.run("material.clear_appearance", p);
+    }
 }
 
 fn default_studio_pins() -> Vec<kreate_render::studio::StudioPin> {
@@ -18228,20 +18207,14 @@ fn draw_material_tab(
 
     // **The slot list.** A face names a slot and a slot names a material, so
     // this is where a model says how many parts it has.
-    let slots = doc
-        .object(object)
-        .and_then(|o| match &o.data {
-            kreate_scene::document::ObjectData::Mesh(mesh) => Some(doc.mesh_slots(*mesh)),
-            _ => None,
-        })
-        .unwrap_or(&[]);
+    let slots = doc.shown_slots(object);
     let slot = state
         .material_slot
         .min(slots.len().saturating_sub(1) as u32);
     state.material_slot = slot;
 
     ui.horizontal_top(|ui| {
-        let buttons = 34.0;
+        let buttons = 44.0;
         let width = (ui.available_width() - buttons).max(80.0);
         egui::Frame::group(ui.style())
             .inner_margin(egui::Margin::symmetric(2, 2))
@@ -18249,10 +18222,16 @@ fn draw_material_tab(
                 ui.set_width(width);
                 ui.vertical(|ui| {
                     for (at, held) in slots.iter().enumerate() {
-                        let name = match held.and_then(|id| doc.material(id)) {
+                        let named = |id: Option<kreate_scene::MaterialId>| {
+                            let there = id.and_then(|id| doc.material(id));
                             // i18n-exempt: a material's name is the user's own text
-                            Some(material) => material.name.clone(),
-                            None => l.material_empty_slot.clone(),
+                            there.map_or(l.material_empty_slot.as_str(), |m| m.name.as_str())
+                        };
+                        let made = doc.made_of(object, at);
+                        let name = match made == *held {
+                            true => named(*held).to_string(),
+                            // i18n-exempt: what it looks like, and is
+                            false => format!("{} ({})", named(*held), named(made)),
                         };
                         let row = egui::Button::selectable(at as u32 == slot, "").left_text(name);
                         let height = ui.spacing().interact_size.y;
@@ -18286,7 +18265,8 @@ fn draw_material_tab(
         });
     });
 
-    draw_physical_library(ui, state, doc, slot);
+    draw_material_source(ui, state, doc, slot);
+    draw_made_and_looks(ui, state, doc, object, slot);
 
     let slot_param = |extra: Option<(&'static str, kreate_reflect::PropertyValue)>| {
         let mut p = PropertyMap::new();
@@ -18297,10 +18277,8 @@ fn draw_material_tab(
         p
     };
     if !slots.is_empty() && doc.materials().next().is_some() {
-        let current = slots
-            .get(slot as usize)
-            .copied()
-            .flatten()
+        let current = doc
+            .made_of(object, slot as usize)
             .and_then(|id| doc.material(id))
             .map(|m| m.name.clone())
             .unwrap_or_else(|| l.material_empty_slot.clone());
@@ -18359,10 +18337,6 @@ fn draw_material_tab(
         }
         return;
     };
-    let Some(info) = registry.get("material.set_properties") else {
-        return;
-    };
-
     if let Some(id) = doc.material_id_at(object, slot as usize) {
         state
             .material_preview_wanted
@@ -18373,6 +18347,35 @@ fn draw_material_tab(
         draw_material_preview_interactive(ui, state, 140.0);
     });
 
+    draw_material_look(ui, state, doc, registry, l, (material, slot));
+
+    if kreate_scene::material_library::has_grain(material) {
+        let title = state.catalog.get("materials-section-grain");
+        kreate_ui::panel::section(ui, &title, false, |ui| {
+            materials::draw_grain_fields(ui, state, registry, material);
+        });
+    }
+    let made = doc.made_of(object, slot as usize);
+    if let Some(made) = made.and_then(|id| doc.material(id)) {
+        let title = state.catalog.get("materials-section-physical");
+        kreate_ui::panel::section(ui, &title, false, |ui| {
+            materials::draw_physical_fields(ui, state, registry, made);
+        });
+    }
+}
+
+/// How the material in a slot looks: its nodes, or its numbers and pictures.
+fn draw_material_look(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    doc: &Document,
+    registry: &OperatorRegistry,
+    l: &Labels,
+    (material, slot): (&kreate_scene::Material, u32),
+) {
+    let Some(info) = registry.get("material.set_properties") else {
+        return;
+    };
     // Blender's "Use Nodes". On, the graph is the material and the Shader
     // Editor is where it is edited.
     let uses_nodes = material.graph.is_some();
@@ -21980,7 +21983,7 @@ fn draw_ribbon(
 }
 
 /// Names a trade's tools have on their row, where the menu's is a sentence.
-const TRADE_KEYS: [&str; 10] = [
+const TRADE_KEYS: [&str; 12] = [
     "mode-sketch",
     "sketch-extrude",
     "sketch-revolve",
@@ -21991,6 +21994,8 @@ const TRADE_KEYS: [&str; 10] = [
     "trade-drawings",
     "trade-storeys",
     "trade-storey-copy",
+    "trade-material",
+    "trade-appearance",
 ];
 
 /// What a trade works with all day, as buttons in groups: the CAD workspace
@@ -22046,12 +22051,19 @@ fn trade_tools(l: &Labels, workspace: &str) -> Vec<Vec<MenuEntry>> {
                         ("mech-bearing", "trade-bearing"),
                         ("mech-joint-pick-rigid", "trade-joint"),
                     ],
+                    &[
+                        ("op-app-materials", "trade-material"),
+                        ("op-app-appearance", "trade-appearance"),
+                    ],
                     &[("arch-drawings", "trade-drawings")],
                 ],
             )
         }
         kreate_ui::workspace::ARCHITECTURE => (
-            architecture_nodes(l),
+            architecture_nodes(l)
+                .into_iter()
+                .chain(material_nodes(l))
+                .collect(),
             &[
                 &[("arch-draw-walls", ""), ("menu-add-room", "")],
                 &[("menu-add-door", ""), ("menu-add-window", "")],
@@ -22066,6 +22078,10 @@ fn trade_tools(l: &Labels, workspace: &str) -> Vec<Vec<MenuEntry>> {
                 &[
                     ("arch-building", "trade-storeys"),
                     ("arch-storey-copy", "trade-storey-copy"),
+                ],
+                &[
+                    ("op-app-materials", "trade-material"),
+                    ("op-app-appearance", "trade-appearance"),
                 ],
                 &[("arch-drawings", "trade-drawings")],
             ],
@@ -27891,8 +27907,8 @@ mod ribbon {
             let groups = trade_tools(&l, &space.name);
             let all: Vec<&MenuEntry> = groups.iter().flatten().collect();
             let wanted = match space.name.as_str() {
-                kreate_ui::workspace::CAD => 15,
-                kreate_ui::workspace::ARCHITECTURE => 13,
+                kreate_ui::workspace::CAD => 17,
+                kreate_ui::workspace::ARCHITECTURE => 15,
                 _ => 0,
             };
             assert_eq!(all.len(), wanted, "{}: {all:?}", space.name);
@@ -27914,7 +27930,7 @@ mod ribbon {
                 assert!(ids.iter().any(said), "{} says nothing", e.id);
             }
         }
-        assert_eq!(seen, 28);
+        assert_eq!(seen, 32);
     }
 
     /// Every group of the ribbon, in every mode, shows at least one button:

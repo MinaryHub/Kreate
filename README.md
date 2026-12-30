@@ -33,10 +33,11 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
   to sculpt, to pose on a 51-bone skeleton and to animate with the 52
   expressions of face tracking. They move from motion capture files or from
   words, and speak a recording with an optional download.
-- **Shade & Path-Traced Render** — procedural shader node graphs, a physical
-  material library with real densities and surface finishes, real-time studio
-  HDRI reflections, and a GPU compute path tracer with denoising that runs the
-  exact same node graphs as the viewport.
+- **Shade & Path-Traced Render** — a library of 146 materials with their
+  pictures, weights and strengths, dragged onto parts or painted on single
+  faces, where the look is kept apart from what a part is made of; procedural
+  shader node graphs, real-time studio HDRI reflections, and a GPU compute path
+  tracer with denoising that runs the exact same node graphs as the viewport.
 - **Rig & Animate** — armatures, IK, bone constraints, bone shapes and groups, a
   pose library, onion skin, breakdowns, Dope Sheet and Graph Editor with
   easings, sound on the timeline and in the video, reference films to work

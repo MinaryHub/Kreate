@@ -10,6 +10,17 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+- **A Materials window** (Object ▸ Material, or Materials in the CAD and Architecture tools) with a picture of every material: what is in the design, a library to browse by kind or search, favourites, and materials of your own that are there in every file.
+- **Drag a material** from it onto a part in the view or a row in the outliner. The part shows it before you let go. **Paint** puts the chosen one on part after part; a right click takes up the one under the pointer.
+- **What a part is made of and what it looks like are kept apart.** An appearance goes on over the material, so a walnut cabinet painted red still weighs what walnut does. Clear Appearance shows the material again.
+- **Paint a single face**: choose Faces and click it. The whole flat or round side takes the appearance, on solid parts too, and keeps it when the part changes.
+- **Over 80 new materials**, 146 in all: engineering plastics and alloys, carbon fibre and aramid, woods, stones, tiles, fabrics, leathers, coloured glass, and lights.
+- **Physical properties**: density, stiffness, yield and tensile strength, heat conduction, specific heat and expansion for the library's materials, as typical handbook values, to be set for your own.
+- **Grain direction and size** for wood, brushed metal and the other patterns, part by part.
+- Replace a material everywhere, duplicate or delete it, select all that has it, and remove the unused ones.
+
 ### Fixed
 
 - A drawing sheet's views stay large when a section, a detail or schedules are on it too: they go wherever the paper has room, and a section beside the view it is cut from. A house with its schedules on one sheet came out at 1:1000 and partly off the paper; it comes out at 1:100 or 1:200.

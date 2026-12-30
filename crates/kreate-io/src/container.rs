@@ -87,7 +87,12 @@ pub const VERSION_MAJOR: u32 = 1;
 /// `sounds/`, `references/`), drawing sheets, storeys and configurations. An
 /// older reader keeps the records in its `extra` maps and the files as unknown
 /// entries, and a reference is an empty to it.
-pub const VERSION_MINOR: u32 = 6;
+///
+/// 7: looks (`ObjectRecord::looks`): how a part looks where that is not what
+/// it is made of; and what an engineer asks of a material, and how its grain
+/// lies (`MaterialRecord::engineering`, `MaterialRecord::grain`). An older
+/// reader keeps them in its `extra` maps and shows the stuff itself.
+pub const VERSION_MINOR: u32 = 7;
 
 const MANIFEST: &str = "manifest.json";
 const SCENE: &str = "scene.json";
@@ -447,6 +452,9 @@ pub struct ObjectRecord {
     /// zero and that entry must not erase it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub material_overrides: Vec<Option<usize>>,
+    /// How it looks where that is not what it is made of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looks: Option<LooksRecord>,
     /// Index into [`SceneFile::actions`]: the action this object plays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<usize>,
@@ -1601,8 +1609,40 @@ pub struct MaterialRecord {
     /// The physical-material library entry it was made from, by id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical: Option<String>,
+    /// Its own engineering figures, by name, each in the unit
+    /// `kreate_scene::engineering::Property::unit` tells it in.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub engineering: BTreeMap<String, f64>,
+    /// How its pattern lies, written only where that is not as the library
+    /// has it: its scale, then its turn about X, Y and Z in degrees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grain: Option<[f32; 4]>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// How an object looks where that is not what it is made of. See
+/// `kreate_scene::document::Looks`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LooksRecord {
+    /// What each slot shows, as indices into [`SceneFile::materials`]; `null`
+    /// is what it is made of.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<Option<usize>>,
+    /// Faces of a body in a slot of their own: a point on each, the way it
+    /// looks there, its area and its slot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faces: Vec<FaceSlotRecord>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FaceSlotRecord {
+    pub at: [f64; 3],
+    pub normal: [f64; 3],
+    pub area: f64,
+    pub slot: u32,
 }
 
 /// A material's shading graph, as the file writes it.
@@ -2809,6 +2849,15 @@ pub fn write_to<W: Write + Seek>(
                     action: m.action.and_then(|a| action_index.get(&a).copied()),
                     density: m.density,
                     physical: m.physical.clone(),
+                    engineering: m
+                        .engineering
+                        .iter()
+                        .map(|(p, v)| (p.tag().to_string(), v))
+                        .collect(),
+                    grain: (!m.grain.is_plain()).then(|| {
+                        let [x, y, z] = m.grain.turn;
+                        [m.grain.scale, x, y, z]
+                    }),
                     extra: BTreeMap::new(),
                 }
             })
@@ -3045,6 +3094,20 @@ pub fn write_to<W: Write + Seek>(
                     .iter()
                     .map(|s| s.and_then(|m| material_index.get(&m).copied()))
                     .collect(),
+                looks: (!object.looks.is_empty()).then(|| LooksRecord {
+                    slots: (object.looks.slots.iter())
+                        .map(|s| s.and_then(|m| material_index.get(&m).copied()))
+                        .collect(),
+                    faces: (object.looks.faces.iter())
+                        .map(|f| FaceSlotRecord {
+                            at: f.at,
+                            normal: f.normal,
+                            area: f.area,
+                            slot: f.slot,
+                        })
+                        .collect(),
+                    extra: BTreeMap::new(),
+                }),
                 action: object.action.and_then(|a| action_index.get(&a).copied()),
                 nla: object
                     .nla
@@ -3608,6 +3671,25 @@ fn read_as_written_inner<R: Read + Seek>(
             // A density that weighs nothing, or less, is no density.
             density: record.density.filter(|d| d.is_finite() && *d > 0.0),
             physical: record.physical.clone(),
+            engineering: {
+                use kreate_scene::engineering::{Engineering, Property};
+                let mut own = Engineering::default();
+                for (tag, value) in &record.engineering {
+                    if let Some(property) = Property::of(tag) {
+                        own.set(property, Some(*value));
+                    }
+                }
+                own
+            },
+            grain: record
+                .grain
+                .map_or_else(Default::default, |[scale, x, y, z]| {
+                    kreate_scene::document::Grain {
+                        scale,
+                        turn: [x, y, z],
+                    }
+                    .held()
+                }),
             linkage: Linkage::Local,
             uid: kreate_scene::Uid::NONE,
         };
@@ -4074,6 +4156,27 @@ fn read_as_written_inner<R: Read + Seek>(
             .iter()
             .map(|s| s.and_then(|i| material_ids.get(i).copied()))
             .collect();
+        if let Some(looks) = &record.looks {
+            object.looks.slots = looks
+                .slots
+                .iter()
+                .map(|s| s.and_then(|i| material_ids.get(i).copied()))
+                .collect();
+            object.looks.faces = looks
+                .faces
+                .iter()
+                .filter(|f| {
+                    let mut told = f.at.iter().chain(&f.normal).chain([&f.area]);
+                    told.all(|x| x.is_finite())
+                })
+                .map(|f| kreate_scene::looks::FaceSlot {
+                    at: f.at,
+                    normal: f.normal,
+                    area: f.area,
+                    slot: f.slot,
+                })
+                .collect();
+        }
         object.modifiers = record.modifiers.iter().filter_map(modifier_from).collect();
         object.geometry_nodes = record.geometry_nodes.as_ref().and_then(geo_from_record);
         // Lines naming points the mesh does not have are dropped: a line

@@ -4079,14 +4079,15 @@ impl Operator for Separate {
             .and_then(|o| o.mesh())
             .map(|m| d.mesh_slots(m).to_vec())
             .unwrap_or_default();
-        let overrides = d
+        let (overrides, looks) = d
             .object(source)
-            .map(|o| o.material_overrides.clone())
+            .map(|o| (o.material_overrides.clone(), o.looks.clone()))
             .unwrap_or_default();
         let mesh = d.add_mesh(taken);
         d.set_mesh_slots(mesh, slots);
         let mut object = Object::new(name, ObjectData::Mesh(mesh));
         object.material_overrides = overrides;
+        object.looks = looks;
         // The source's placement, so the geometry stays where it was: the
         // vertices were copied in the source's local space, and reading them
         // in any other space would move them.

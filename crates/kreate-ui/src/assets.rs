@@ -14,6 +14,11 @@ use crate::{Command, CommandQueue};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DraggedAsset(pub usize);
 
+/// Drag-and-drop payload carried when dragging a material out of the Materials
+/// window: which one, the window knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraggedMaterial;
+
 /// One tile.
 #[derive(Clone, Debug)]
 pub struct AssetTile {

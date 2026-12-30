@@ -1068,6 +1068,16 @@ struct BodyEntry {
     status: Vec<crate::feature::FeatureStatus>,
 }
 
+/// A body with its painted faces in their slots: see [`crate::looks`].
+#[derive(Clone, Debug)]
+struct LookEntry {
+    /// Held for its address: see [`Entry::_input`].
+    _input: Arc<MeshData>,
+    faces: Vec<crate::document::FaceSlot>,
+    output: Arc<MeshData>,
+    used: u64,
+}
+
 /// A mesh with its simulation laid on: what it was made from and of.
 #[derive(Clone, Debug)]
 struct SimEntry {
@@ -1253,6 +1263,8 @@ pub struct ModifierCache {
     /// Bodies as they were when a drawing was made on them: see
     /// [`ModifierCache::seat_drawings`].
     earlier: Kept<BodyEntry>,
+    /// Bodies with their painted faces in their slots.
+    looks: Kept<LookEntry>,
     seats: Kept<SeatEntry>,
     /// Objects whose stack holds a boolean that gave up, as of their last
     /// evaluation: their picture is the input unchanged, and whoever asks
@@ -1570,6 +1582,42 @@ impl ModifierCache {
 
     /// A body with only these of its features, built or found again.
     fn body_of(&mut self, doc: &Document, id: ObjectId, features: &[Feature]) -> Arc<MeshData> {
+        let built = self.bare_body_of(doc, id, features);
+        self.looked(doc, id, built)
+    }
+
+    /// A body with its painted faces in their slots. Beside the body and not
+    /// in it: a face painted has nothing built again.
+    fn looked(&mut self, doc: &Document, id: ObjectId, built: Arc<MeshData>) -> Arc<MeshData> {
+        let faces = doc.object(id).map_or(&[][..], |o| &o.looks.faces);
+        if faces.is_empty() {
+            return built;
+        }
+        let used = self.generation;
+        let kept = self.looks.of_mut(at(&built)).iter_mut();
+        if let Some(e) = kept.into_iter().find(|e| e.faces == faces) {
+            e.used = used;
+            return e.output.clone();
+        }
+        let mut output = MeshData::clone(&built);
+        crate::looks::lay(&mut output, faces);
+        let output = Arc::new(output);
+        let entry = LookEntry {
+            _input: built.clone(),
+            faces: faces.to_vec(),
+            output: output.clone(),
+            used,
+        };
+        self.looks.push(at(&built), entry);
+        output
+    }
+
+    fn bare_body_of(
+        &mut self,
+        doc: &Document,
+        id: ObjectId,
+        features: &[Feature],
+    ) -> Arc<MeshData> {
         let object = doc.object(id).expect("asked for by id");
         let world = doc.world_transform(id);
         let key = crate::feature::key(doc, features, world);
@@ -2176,6 +2224,11 @@ impl ModifierCache {
 
     /// A body's shape, built from its features or found again.
     fn body(&mut self, doc: &Document, id: ObjectId) -> Arc<MeshData> {
+        let built = self.bare_body(doc, id);
+        self.looked(doc, id, built)
+    }
+
+    fn bare_body(&mut self, doc: &Document, id: ObjectId) -> Arc<MeshData> {
         let object = doc.object(id).expect("asked for by id");
         let world = doc.world_transform(id);
         let key = crate::feature::key(doc, &object.features, world);
@@ -2270,6 +2323,7 @@ impl ModifierCache {
         self.bodies.retain(|e| e.used == generation);
         self.earlier.retain(|e| e.used == generation);
         self.seats.retain(|e| e.used == generation);
+        self.looks.retain(|e| e.used == generation);
         self.generation += 1;
     }
 

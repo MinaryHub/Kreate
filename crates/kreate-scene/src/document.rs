@@ -220,6 +220,9 @@ pub struct Object {
     ///
     /// See [`MaterialOverrides`] and [`Document::material_at`].
     pub material_overrides: MaterialOverrides,
+    /// How it looks where that is not what it is made of: Fusion's
+    /// appearances over its physical materials. See [`Looks`].
+    pub looks: Looks,
     /// This object's identity, for as long as the document exists and across
     /// saves.
     ///
@@ -336,6 +339,7 @@ impl Object {
             linkage: Linkage::Local,
             // Empty: the mesh's slots answer unless something overrides one.
             material_overrides: MaterialOverrides::new(),
+            looks: Looks::default(),
             uid: Uid::NONE,
             modifiers: Vec::new(),
             geometry_nodes: None,
@@ -486,6 +490,68 @@ impl Object {
 /// linked copies of a chair, one of them upholstered differently.
 pub type MaterialOverrides = Vec<Option<MaterialId>>;
 
+/// How an object looks where that is not what it is made of: a steel part
+/// painted red is red to the eye and steel to the scales.
+///
+/// The mesh's slots, and the object's overrides of them, say what the parts
+/// *are*: their density, their name in the parts list. What is here lies over
+/// that and is only seen, on this one object — a linked copy keeps its own
+/// looks. Taken off again, the stuff itself shows.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Looks {
+    /// What each slot shows; `None`, or past the end, is what it is made of.
+    pub slots: MaterialOverrides,
+    /// Faces of a body that have a slot of their own, to look otherwise than
+    /// the rest of it. A mesh's faces say theirs themselves
+    /// (`material_index`); a body's are made again with each change to its
+    /// features, so these are found on it by where they are.
+    pub faces: Vec<FaceSlot>,
+}
+
+impl Looks {
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none) && self.faces.is_empty()
+    }
+
+    /// What a slot shows instead of what it is made of.
+    pub fn of(&self, slot: usize) -> Option<MaterialId> {
+        self.slots.get(slot).copied().flatten()
+    }
+
+    /// Has `slot` show `material`, or with `None` what it is made of.
+    pub fn set(&mut self, slot: usize, material: Option<MaterialId>) {
+        if self.slots.len() <= slot && material.is_some() {
+            self.slots.resize(slot + 1, None);
+        }
+        if let Some(at) = self.slots.get_mut(slot) {
+            *at = material;
+        }
+        while self.slots.last() == Some(&None) {
+            self.slots.pop();
+        }
+    }
+
+    /// The same with every material named by `other`'s: for a copy into
+    /// another document. One it has no name for shows what is under it.
+    pub fn named(&self, mut other: impl FnMut(MaterialId) -> Option<MaterialId>) -> Self {
+        Self {
+            slots: self.slots.iter().map(|s| other((*s)?)).collect(),
+            faces: self.faces.clone(),
+        }
+    }
+}
+
+/// A face of a body in a slot of its own: see [`Looks::faces`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceSlot {
+    /// A point on the face, and the way it looked there, in the body's space.
+    pub at: [f64; 3],
+    pub normal: [f64; 3],
+    /// How big all of the face was, in square metres.
+    pub area: f64,
+    pub slot: u32,
+}
+
 /// What [`Document::purge_unused`] removed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Purged {
@@ -499,7 +565,7 @@ pub struct Purged {
 /// Its parameters map near-1:1 onto both glTF metal-rough and
 /// `UsdPreviewSurface`, which were designed to match each other. Arbitrary
 /// shader graphs are a separate problem and are never imported.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Material {
     pub name: String,
     /// The base colour: a reflectance, bounded by one.
@@ -606,6 +672,13 @@ pub struct Material {
     /// The library entry it was made from, by id
     /// ([`crate::material_library`]), so choosing the same one again reuses it.
     pub physical: Option<String>,
+    /// What an engineer asks of the stuff — how stiff it is, what it bears —
+    /// where that is not the library's figure for it, or it is no stuff of the
+    /// library's. [`crate::material_library::engineering_of`] gives both.
+    pub engineering: crate::engineering::Engineering,
+    /// How the pattern of the library's stuff lies in the part: the way wood's
+    /// grain runs, and how large it is. See [`Grain`].
+    pub grain: Grain,
     pub linkage: Linkage,
     /// Assigned by the document. See [`Uid`].
     pub uid: Uid,
@@ -638,9 +711,67 @@ impl Default for Material {
             action: None,
             density: None,
             physical: None,
+            engineering: Default::default(),
+            grain: Grain::default(),
             linkage: Linkage::Local,
             uid: Uid::NONE,
         }
+    }
+}
+
+/// How the pattern of a material of the library's lies: Fusion's texture
+/// scale and rotation, for the stuff whose pattern is worked out and not a
+/// picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grain {
+    /// How many times as large as the library has it.
+    pub scale: f32,
+    /// Turned about X, then Y, then Z, in degrees, from the way the library
+    /// has it: wood's grain, and brushed metal's, along X.
+    pub turn: [f32; 3],
+}
+
+impl Default for Grain {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            turn: [0.0; 3],
+        }
+    }
+}
+
+impl Grain {
+    /// Along one of the object's axes, 0 to 2.
+    pub fn along(axis: usize) -> Self {
+        // What takes that axis of the point to X, where the grain is read.
+        let turn = match axis {
+            1 => [0.0, 0.0, -90.0],
+            2 => [0.0, 90.0, 0.0],
+            _ => [0.0; 3],
+        };
+        Self {
+            turn,
+            ..Self::default()
+        }
+    }
+
+    /// The axis it runs along, when it is one.
+    pub fn axis(&self) -> Option<usize> {
+        (0..3).find(|a| Self::along(*a).turn == self.turn)
+    }
+
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Held to what can be drawn.
+    pub fn held(self) -> Self {
+        let turn = self.turn.map(|a| if a.is_finite() { a } else { 0.0 });
+        let scale = match self.scale.is_finite() && self.scale > 0.0 {
+            true => self.scale.clamp(0.01, 100.0),
+            false => 1.0,
+        };
+        Self { scale, turn }
     }
 }
 
@@ -826,6 +957,8 @@ impl Material {
             action: self.action,
             density: self.density,
             physical: self.physical.clone(),
+            engineering: self.engineering,
+            grain: self.grain,
             linkage: self.linkage.clone(),
             uid: self.uid,
         };
@@ -1544,8 +1677,56 @@ impl Document {
     pub fn materials_in_use(&self) -> std::collections::HashSet<MaterialId> {
         let slots = self.meshes.values().flat_map(|entry| entry.slots.iter());
         let own = self.objects.values();
-        let own = own.flat_map(|o| o.material_overrides.iter());
+        let own = own.flat_map(|o| o.material_overrides.iter().chain(&o.looks.slots));
         slots.chain(own).flatten().copied().collect()
+    }
+
+    /// Puts `with` wherever `material` is — what a mesh or an object is made
+    /// of, and how one looks — or, with `None`, leaves nothing there. Returns
+    /// how many places that was.
+    pub fn replace_material(&mut self, material: MaterialId, with: Option<MaterialId>) -> usize {
+        let mut places = 0;
+        let mut put = |slots: &mut Vec<Option<MaterialId>>| {
+            for slot in slots.iter_mut().filter(|s| **s == Some(material)) {
+                *slot = with;
+                places += 1;
+            }
+        };
+        let meshes: Vec<MeshId> = self.meshes.ids().collect();
+        for mesh in meshes {
+            let holds = |e: &MeshEntry| e.slots.contains(&Some(material));
+            if self.meshes.get(mesh).is_some_and(holds) {
+                put(&mut self.meshes.get_mut(mesh).expect("there").slots);
+            }
+        }
+        let holds = |o: &Object| {
+            o.material_overrides.contains(&Some(material))
+                || o.looks.slots.contains(&Some(material))
+        };
+        let objects: Vec<ObjectId> = self
+            .objects()
+            .filter(|(_, o)| holds(o))
+            .map(|(id, _)| id)
+            .collect();
+        for id in objects {
+            if let Some(o) = self.object_mut(id) {
+                put(&mut o.material_overrides);
+                put(&mut o.looks.slots);
+            }
+        }
+        self.touch();
+        places
+    }
+
+    /// Takes a material out of the document, and out of every slot that has
+    /// it. Returns whether it was there.
+    pub fn remove_material(&mut self, material: MaterialId) -> bool {
+        self.replace_material(material, None);
+        let gone = self.materials.remove(material).is_some();
+        if gone {
+            self.touch();
+        }
+        gone
     }
 
     /// The images that a material or a world shows.
@@ -1586,38 +1767,32 @@ impl Document {
             purged.materials += 1;
         }
 
-        let reached = self.images_in_use();
-        let images: Vec<ImageId> = self.images.ids().filter(|i| !reached.contains(i)).collect();
-        for image in images {
-            self.images.remove(image);
-            purged.images += 1;
-        }
+        purged.images = self.purge_images();
         if purged != Purged::default() {
             self.touch();
         }
         purged
     }
 
-    /// Removes an object and reparents its children to its own parent.
-    ///
-    /// Silently orphaning children would leave the hierarchy referring to a dead
-    /// id; deleting them recursively is a different operation and should be the
-    /// caller's explicit choice.
+    /// Removes the images no material or world reaches, and returns how many.
+    pub fn purge_images(&mut self) -> usize {
+        let reached = self.images_in_use();
+        let images: Vec<ImageId> = self.images.ids().filter(|i| !reached.contains(i)).collect();
+        for image in &images {
+            self.images.remove(*image);
+        }
+        if !images.is_empty() {
+            self.touch();
+        }
+        images.len()
+    }
+
     /// What an object is made of, kilograms per cubic metre: its first
     /// material that says, or the scene's density.
     pub fn density_of(&self, id: ObjectId) -> f64 {
-        self.object(id)
-            .and_then(|o| match &o.data {
-                ObjectData::Mesh(mesh) => Some(*mesh),
-                _ => None,
-            })
-            .and_then(|mesh| {
-                self.mesh_slots(mesh)
-                    .iter()
-                    .flatten()
-                    .filter_map(|m| self.material(*m))
-                    .find_map(|m| m.density)
-            })
+        (0..self.own_slot_span(id))
+            .filter_map(|slot| self.material(self.made_of(id, slot)?)?.density)
+            .next()
             .filter(|d| d.is_finite() && *d > 0.0)
             .unwrap_or(self.design.density)
     }
@@ -1757,6 +1932,11 @@ impl Document {
         self.touch();
     }
 
+    /// Removes an object and reparents its children to its own parent.
+    ///
+    /// Silently orphaning children would leave the hierarchy referring to a dead
+    /// id; deleting them recursively is a different operation and should be the
+    /// caller's explicit choice.
     pub fn remove_object(&mut self, id: ObjectId) -> Option<Object> {
         self.objects.get(id)?;
         // What each child hangs from now — the parent's world frame, its
@@ -3293,9 +3473,26 @@ impl Document {
     /// [`Document::particle_slot_bases`] — so a particle drawn as another
     /// object wears that object's materials.
     pub fn material_id_at(&self, object: ObjectId, slot: usize) -> Option<MaterialId> {
-        let own = self.own_slot_span(object);
-        if slot < own {
-            return self.own_material_id_at(object, slot);
+        self.resolved(object, slot, Self::own_material_id_at)
+    }
+
+    /// What a slot is made of, whatever it looks like: the object's override
+    /// of the mesh's slot, or that. What it weighs and what the parts list
+    /// calls it go by this; what is drawn, by [`Document::material_id_at`].
+    pub fn made_of(&self, object: ObjectId, slot: usize) -> Option<MaterialId> {
+        self.resolved(object, slot, Self::own_made_of)
+    }
+
+    /// `own` of the object's slot, or of the particle instance's that it is.
+    fn resolved(
+        &self,
+        object: ObjectId,
+        slot: usize,
+        own: impl Fn(&Self, ObjectId, usize) -> Option<MaterialId>,
+    ) -> Option<MaterialId> {
+        let span = self.own_slot_span(object);
+        if slot < span {
+            return own(self, object, slot);
         }
         let bases = self.particle_slot_bases(object);
         bases
@@ -3306,18 +3503,52 @@ impl Document {
                 let instance = self.object_by_uid(uid)?;
                 let local = slot.checked_sub(*base)?;
                 (local < self.own_slot_span(instance))
-                    .then(|| self.own_material_id_at(instance, local))
+                    .then(|| own(self, instance, local))
                     .flatten()
             })
     }
 
     fn own_material_id_at(&self, object: ObjectId, slot: usize) -> Option<MaterialId> {
+        let look = self.objects.get(object)?.looks.of(slot);
+        look.or_else(|| self.own_made_of(object, slot))
+    }
+
+    fn own_made_of(&self, object: ObjectId, slot: usize) -> Option<MaterialId> {
         let object = self.objects.get(object)?;
         if let Some(Some(overridden)) = object.material_overrides.get(slot) {
             return Some(*overridden);
         }
         let mesh = object.mesh()?;
         *self.meshes.get(mesh)?.slots.get(slot)?
+    }
+
+    /// Has a slot be made of `material`: in the object's override where it
+    /// has one, else in its mesh, for all that show that.
+    pub fn set_made_of(&mut self, object: ObjectId, slot: usize, material: Option<MaterialId>) {
+        let over = |o: &Object| matches!(o.material_overrides.get(slot), Some(Some(_)));
+        if self.objects.get(object).is_some_and(|o| over(o)) {
+            if let Some(o) = self.object_mut(object) {
+                o.material_overrides[slot] = material;
+            }
+        } else if let Some(mesh) = self.objects.get(object).and_then(|o| o.mesh()) {
+            self.set_mesh_slot(mesh, slot, material);
+        }
+    }
+
+    /// What each of an object's own slots shows, as many as its faces may
+    /// name: for whoever takes the object apart, or writes it to a file that
+    /// has one material to a slot.
+    pub fn shown_slots(&self, object: ObjectId) -> Vec<Option<MaterialId>> {
+        let Some(o) = self.objects.get(object) else {
+            return Vec::new();
+        };
+        let mesh = o.mesh().map_or(0, |m| self.mesh_slots(m).len());
+        let span = mesh
+            .max(o.material_overrides.len())
+            .max(o.looks.slots.len());
+        (0..span)
+            .map(|slot| self.own_material_id_at(object, slot))
+            .collect()
     }
 
     /// How many slot numbers an object's own faces use: its mesh's slots or
@@ -3330,7 +3561,9 @@ impl Document {
             .mesh()
             .and_then(|m| self.meshes.get(m))
             .map_or(0, |e| e.slots.len());
-        mesh.max(o.material_overrides.len()).max(1)
+        mesh.max(o.material_overrides.len())
+            .max(o.looks.slots.len())
+            .max(1)
     }
 
     /// Where each of an object's particle systems' instance slots begin in

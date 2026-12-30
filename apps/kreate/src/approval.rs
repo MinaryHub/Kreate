@@ -532,7 +532,8 @@ impl App {
                 ObjectData::Armature(bones) => differs(K::Armature, doc.armature_uid(bones)),
             };
             let slots = o.mesh().map_or(&[][..], |mesh| doc.mesh_slots(mesh));
-            let mut paint = slots.iter().chain(&o.material_overrides).flatten();
+            let own = o.material_overrides.iter().chain(&o.looks.slots);
+            let mut paint = slots.iter().chain(own).flatten();
             let mut keys = o.action.into_iter().chain(o.nla.iter().map(|s| s.action));
             data || differs(K::Object, doc.object_uid(id))
                 || paint.any(|material| painted.contains(material))

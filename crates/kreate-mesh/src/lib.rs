@@ -24,6 +24,7 @@ pub mod measure;
 pub mod mech;
 pub mod mesh_data;
 pub mod modifiers;
+pub mod patches;
 pub mod primitives;
 pub mod profile;
 pub mod quadremesh;

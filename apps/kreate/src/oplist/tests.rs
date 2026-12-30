@@ -58,7 +58,10 @@ fn a_few_are_told_in_full_and_many_by_name() {
     // What the line of one that keeps what it is not told leaves out.
     let one = listing(&registry, "kreate.ops.material.set_properties");
     let call = one["operators"][0]["call"].as_str().unwrap();
-    assert!(call.contains("(slot=0, color, metallic, "), "{call}");
+    assert!(
+        call.contains("(slot=0, material, color, metallic, "),
+        "{call}"
+    );
 
     let family = listing(&registry, "mesh.");
     let lines = family["operators"].as_array().unwrap();

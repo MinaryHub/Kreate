@@ -64,6 +64,7 @@ pub mod rigcheck;
 pub mod scenelights;
 pub mod sculptview;
 pub mod sheets;
+pub mod shelf;
 pub mod shell;
 pub mod silhouette;
 pub mod sketchfab;

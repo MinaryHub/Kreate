@@ -275,3 +275,35 @@ fn a_folder_of_textures_is_opened_as_a_material() {
     assert_eq!(oak["maps"], maps, "{oak}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A painted part is told with what it is made of, and a material with what it
+/// weighs and bears.
+#[test]
+fn a_part_is_told_by_what_it_is_made_of_and_looks_like() {
+    let mut here = Here(app());
+    let answer = run(
+        &mut here,
+        "kreate.ops.object.add_primitive(name=\"Cover\", dimensions=(1, 1, 1), location=(0, 0, 0), material=\"steel\")\n\
+         kreate.ops.material.apply_appearance(object=\"Cover\", material=\"car_paint_red\")\n\
+         kreate.ops.material.apply_appearance(object=\"Cover\", material=\"brass\", faces=[0, 0, 0.5])",
+    );
+    assert_eq!(answer["ok"], true, "{answer}");
+    let scene = told(&mut here, "get_scene", json!({ "compact": false }));
+    let cover = named(&scene, "Cover");
+    let slots = cover["materials"].as_array().expect("materials");
+    let looks: Vec<_> = slots.iter().map(|m| &m["name"]).collect();
+    assert_eq!(looks, ["Car Paint Red", "Brass"], "{cover}");
+    assert_eq!(cover["made_of"], json!(["Steel", "Steel"]), "{cover}");
+    let materials = scene["materials"].as_array().expect("materials");
+    let steel = materials.iter().find(|m| m["name"] == "Steel");
+    let steel = steel.expect("what it is made of is told");
+    assert_eq!(steel["library"], "steel");
+    assert!(steel["density_kg_m3"].as_f64() > Some(7000.0), "{steel}");
+    assert!(steel["youngs_modulus"].as_f64() > Some(150.0), "{steel}");
+    let weighed = told(&mut here, "measure", json!({ "objects": ["Cover"] }));
+    let mass = weighed["objects"][0]["mass_kg"].as_f64().expect("a mass");
+    assert!(
+        mass > 7000.0,
+        "a painted steel part weighs what steel does: {mass}"
+    );
+}

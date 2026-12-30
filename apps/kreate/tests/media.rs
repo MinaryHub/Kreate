@@ -66,6 +66,7 @@ struct MediaRig {
     vp_id: egui::TextureId,
     viewport: Viewport,
     material_preview: MaterialPreview,
+    shooter: Option<kreate::material_preview::Shooter>,
     readback: wgpu::Buffer,
     registry: OperatorRegistry,
     keymap: kreate_input::Keymap,
@@ -148,6 +149,7 @@ impl MediaRig {
             vp_id,
             viewport,
             material_preview,
+            shooter: None,
             readback,
             registry,
             keymap,
@@ -382,6 +384,17 @@ impl MediaRig {
                     }
                     state.material_preview = Some(self.material_preview.id);
                 }
+            }
+
+            // And what the Materials window wants of this document's own.
+            while !state.materials.wanted.is_empty() {
+                kreate::material_preview::shoot(
+                    &mut self.shooter,
+                    &self.gpu,
+                    &mut self.egui_renderer,
+                    &mut state.materials,
+                    spec.doc,
+                );
             }
 
             last_output = Some(output);
@@ -2817,6 +2830,32 @@ fn generate_designs() {
     };
     let path = shots_dir().join("18-standard-parts.png");
     hd.render_to_png(&parts, &path, |_| {});
+}
+
+/// 19-materials.png: a table radio, and what it is made of in the Materials
+/// window.
+#[test]
+#[ignore]
+fn generate_materials() {
+    let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
+    let mut w = Written::new();
+    w.run(Mode::Object, include_str!("media/radio.py"));
+    w.choose(w.called("Tuning knob"));
+    let opened = History::new();
+    let radio = ShotSpec {
+        history: &opened,
+        centre: DVec3::new(0.02, 0.0, 0.07),
+        radius: 0.17,
+        rotation: DQuat::from_rotation_z(0.35) * DQuat::from_rotation_x(1.25),
+        ..shot(&w, "table_radio.kreate")
+    };
+    let path = shots_dir().join("19-materials.png");
+    hd.render_to_png(&radio, &path, |state| {
+        show_tab(state, kreate::shell::PropertiesTab::Material);
+        state
+            .materials
+            .show(kreate::shell::materials::Tab::Physical);
+    });
 }
 
 /// The house as far as the line that makes the object called `last`.

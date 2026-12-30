@@ -52,6 +52,7 @@ mod approval;
 mod cloth_card;
 mod collab;
 mod connector;
+mod dressing;
 mod headless;
 mod moving;
 mod panels;
@@ -759,7 +760,10 @@ struct Gfx {
     extra: std::collections::BTreeMap<kreate_ui::AreaId, ExtraView>,
     /// The material tab's ball, made the first time the tab is shown.
     material_preview: Option<kreate::material_preview::MaterialPreview>,
-    /// Whether the ball was drawn this frame and still has frames to add.
+    /// What draws the Materials window's pictures.
+    shooter: Option<kreate::material_preview::Shooter>,
+    /// Whether the ball or one of those was drawn this frame and still has
+    /// frames to add.
     material_preview_busy: bool,
     /// The light the first viewport is exposed for.
     adapting: scenelights::Adapting,
@@ -1336,6 +1340,8 @@ struct App {
     /// Faces or edges being clicked for a feature: where an extrude ends, the
     /// faces a shell takes off.
     feature_pick: Option<kreate::featurepick::Tool>,
+    /// What the Materials window lights in the view.
+    dressing: dressing::Dressing,
     /// A construction plane being made from faces: an offset plane (0) or
     /// a midplane (1), and the faces picked so far, each its middle and
     /// normal.
@@ -1662,6 +1668,7 @@ impl App {
             datum_faces: None,
             fillet_tool: None,
             feature_pick: None,
+            dressing: Default::default(),
             joint_tool: None,
             joint_anim: None,
             mass_cache: None,
@@ -5511,13 +5518,14 @@ impl App {
         // What it weighs, by what it is made of: all of one thing, or piece
         // by piece, which is only gone through when something of it changes.
         let of: Vec<Option<f64>> = {
-            let slots = self
-                .doc
-                .object(id)
-                .and_then(|o| o.mesh())
-                .map_or(0, |m| self.doc.mesh_slots(m).len());
-            (0..slots.max(1))
-                .map(|slot| self.doc.known_density(self.doc.material_at(id, slot)))
+            // As many as its faces may name: a face painted on a body is in a
+            // slot past its mesh's.
+            (0..self.doc.shown_slots(id).len().max(1))
+                .map(|slot| {
+                    let of = self.doc.made_of(id, slot);
+                    self.doc
+                        .known_density(of.and_then(|m| self.doc.material(m)))
+                })
                 .collect()
         };
         self.ui.weight = if of.iter().all(|d| *d == of[0]) {
@@ -10816,6 +10824,11 @@ impl App {
                             .set(RedrawReason::UI | RedrawReason::SCENE_CHANGED);
                     }
                 }
+                Command::MaterialOnto { object } => {
+                    if let Some(id) = shell::object_from_key(&self.doc, object) {
+                        self.material_onto(id);
+                    }
+                }
                 Command::InspectMaterial { object, slot } => {
                     if let Some(id) = shell::object_from_key(&self.doc, object) {
                         self.doc.selection.clear();
@@ -11974,21 +11987,10 @@ impl App {
             if !keep.contains(&id) || eval_mesh.is_empty() {
                 continue;
             }
-            let Some(old_obj) = doc.object(id).cloned() else {
+            if doc.object(id).is_none() {
                 continue;
-            };
-            let mut slots: Vec<Option<kreate_scene::document::MaterialId>> = match old_obj.mesh() {
-                Some(mid) => doc.mesh_slots(mid).to_vec(),
-                None => Vec::new(),
-            };
-            for (slot_idx, mat_opt) in old_obj.material_overrides.iter().enumerate() {
-                if let Some(mat) = *mat_opt {
-                    if slot_idx >= slots.len() {
-                        slots.resize(slot_idx + 1, None);
-                    }
-                    slots[slot_idx] = Some(mat);
-                }
             }
+            let slots = doc.shown_slots(id);
             let new_mid = doc.add_mesh((*eval_mesh).clone());
             for (slot_idx, mat) in slots.into_iter().enumerate() {
                 doc.set_mesh_slot(new_mid, slot_idx, mat);
@@ -11998,6 +12000,7 @@ impl App {
                 obj.modifiers.clear();
                 obj.features.clear();
                 obj.material_overrides.clear();
+                obj.looks = Default::default();
             }
         }
         doc
@@ -13168,6 +13171,9 @@ impl App {
         self.sketching = Default::default();
         // Edges picked for a round were the old one's.
         self.feature_pick = None;
+        // So were the materials the Materials window has pictures of.
+        self.ui.materials.forget_document();
+        self.dressing = Default::default();
         // So was a bake, whose result landed on the new one as a step. A
         // render is of a copy, and goes on.
         if let Some(job) = self.bake_job.take() {
@@ -15079,6 +15085,7 @@ impl App {
             .mesh_slots(mesh_id)
             .iter()
             .chain(o.material_overrides.iter())
+            .chain(o.looks.slots.iter())
             .flatten()
             .filter_map(|m| self.doc.material(*m))
             .any(|m| !m.images().is_empty());
@@ -16989,6 +16996,7 @@ impl App {
         self.apply_keymap_edits();
         self.save_workspaces();
         self.drain_ui_commands();
+        self.follow_materials();
         self.watch_chat_box();
         // The asset browser's requests go out from here too, not only when a
         // job wakes the loop: the first list and the first pictures are
@@ -18063,6 +18071,14 @@ impl App {
             gfx.material_preview_busy = drew && preview.accumulating();
             self.ui.material_preview = Some(preview.id);
         }
+        // And the Materials window's, the one after the other.
+        gfx.material_preview_busy |= kreate::material_preview::shoot(
+            &mut gfx.shooter,
+            &gfx.gpu,
+            &mut gfx.egui_renderer,
+            &mut self.ui.materials,
+            &self.doc,
+        );
 
         self.stages.mark("drawing");
         // ...then the interface over the surface, with the target as an image.
@@ -18461,6 +18477,10 @@ impl App {
             && (!typing || code == KeyCode::Escape)
             && self.feature_pick_key(code)
         {
+            return;
+        }
+        if self.ui.materials.painting && code == KeyCode::Escape && !typing {
+            self.stop_painting_materials();
             return;
         }
         if self.walls.is_some() && !typing && self.walls_key(code) {
@@ -18998,6 +19018,13 @@ impl App {
             }
             "app.preferences" => {
                 self.ui.preferences_open = !self.ui.preferences_open;
+                self.redraw.set(RedrawReason::UI);
+            }
+            "app.materials" | "app.appearance" => {
+                self.ui.materials.show(match action.op_id.as_str() {
+                    "app.materials" => shell::materials::Tab::Physical,
+                    _ => shell::materials::Tab::Appearance,
+                });
                 self.redraw.set(RedrawReason::UI);
             }
             "file.export_selected" => {
@@ -19807,6 +19834,8 @@ fn is_non_repeating_action(op_id: &str) -> bool {
             | "view.toggle_wireframe"
             | "view.toggle_auto_depth"
             | "app.preferences"
+            | "app.materials"
+            | "app.appearance"
     )
 }
 
@@ -20005,6 +20034,9 @@ impl App {
             if self.feature_pick.is_some() {
                 self.update_feature_pick();
             }
+            if self.dressing_follows() {
+                self.update_dressing();
+            }
             if self.ui.brush_adjust.is_some() {
                 self.update_brush_adjust();
             }
@@ -20054,6 +20086,7 @@ impl ApplicationHandler for App {
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.surface = None;
             gfx.material_preview = None;
+            gfx.shooter = None;
             gfx.material_preview_busy = false;
         }
         self.pick = kreate::pick::PickCache::new();
@@ -20065,6 +20098,7 @@ impl ApplicationHandler for App {
     fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(gfx) = self.gfx.as_mut() {
             gfx.material_preview = None;
+            gfx.shooter = None;
             gfx.material_preview_busy = false;
         }
         self.pick = kreate::pick::PickCache::new();
@@ -20308,6 +20342,7 @@ impl ApplicationHandler for App {
             target,
             extra: std::collections::BTreeMap::new(),
             material_preview: None,
+            shooter: None,
             material_preview_busy: false,
             adapting: Default::default(),
         });
@@ -20531,6 +20566,21 @@ impl ApplicationHandler for App {
                         }
                         MouseButton::Right => {
                             self.end_feature_pick();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                // A material out of the Materials window: left puts it on,
+                // right is done with it.
+                if self.ui.materials.painting && pressed && self.press_belongs_to_viewport() {
+                    match button {
+                        MouseButton::Left => {
+                            self.paint_material_click();
+                            return;
+                        }
+                        MouseButton::Right => {
+                            self.stop_painting_materials();
                             return;
                         }
                         _ => {}
@@ -20803,6 +20853,7 @@ impl ApplicationHandler for App {
                     || self.walls.is_some()
                     || self.fillet_tool.is_some()
                     || self.feature_pick.is_some()
+                    || self.dressing_follows()
                     || self.ui.brush_adjust.is_some()
                 {
                     self.hover_tool_moved = true;

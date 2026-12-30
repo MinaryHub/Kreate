@@ -66,23 +66,13 @@ pub fn evaluated_document(
         let Some(evaluated) = evaluated.filter(|m| !m.is_empty()) else {
             continue;
         };
-        if Arc::ptr_eq(&evaluated, stored) && object.material_overrides.is_empty() {
+        let as_its_mesh = object.material_overrides.is_empty() && object.looks.is_empty();
+        if Arc::ptr_eq(&evaluated, stored) && as_its_mesh {
             continue;
         }
-        // The slots its faces name, with this object's own over them: an
-        // exporter reads the mesh's.
-        let mut slots = object
-            .mesh()
-            .map(|m| doc.mesh_slots(m).to_vec())
-            .unwrap_or_default();
-        for (at, over) in object.material_overrides.iter().enumerate() {
-            if over.is_some() {
-                if at >= slots.len() {
-                    slots.resize(at + 1, None);
-                }
-                slots[at] = *over;
-            }
-        }
+        // The slots its faces name, with this object's own over them, and how
+        // it looks over those: an exporter reads the mesh's.
+        let slots = doc.shown_slots(id);
         let mesh = out.add_mesh(MeshData::clone(&evaluated));
         out.set_mesh_slots(mesh, slots);
         if let Some(object) = out.object_mut(id) {
@@ -92,6 +82,7 @@ pub fn evaluated_document(
             object.features.clear();
             object.geometry_nodes = None;
             object.material_overrides.clear();
+            object.looks = Default::default();
         }
     }
     out

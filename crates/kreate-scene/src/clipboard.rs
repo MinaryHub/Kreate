@@ -99,6 +99,9 @@ impl Document {
                     })
                 })
                 .collect();
+            copy.looks = object.looks.named(|m| {
+                Some(self.copy_material(m, &mut out, &mut materials, &mut images, &mut actions))
+            });
             // The action comes along, once however many copies play it, so
             // two pasted objects sharing a walk cycle still share one.
             copy.action = object
@@ -227,6 +230,9 @@ impl Document {
                     })
                 })
                 .collect();
+            copy.looks = object.looks.named(|m| {
+                Some(other.copy_material(m, self, &mut materials, &mut images, &mut actions))
+            });
             copy.action = object
                 .action
                 .and_then(|a| other.copy_action(a, self, &mut actions));
@@ -337,6 +343,45 @@ impl Document {
                 }
             }
         }
+    }
+
+    /// A material of `other`'s, here with the images it reaches: the one that
+    /// was brought before, if nobody has changed it, or a copy.
+    pub fn bring_material(&mut self, other: &Document, id: MaterialId) -> Option<MaterialId> {
+        // An image has another number in another document: told by its name.
+        let told = |doc: &Document, m: &crate::Material| {
+            let mut m = m.clone();
+            m.uid = crate::Uid::NONE;
+            m.linkage = crate::Linkage::Local;
+            let mut images: Vec<Option<ImageId>> = crate::MaterialMap::ALL
+                .map(|map| std::mem::take(m.map_mut(map)))
+                .to_vec();
+            if let Some(nodes) = &mut m.graph {
+                images.extend(nodes.images().into_iter().map(Some));
+                nodes.remap_images(&mut |_| None);
+            }
+            let named = |id: Option<ImageId>| doc.image(id?).map(|i| i.name.clone());
+            (m, images.into_iter().map(named).collect::<Vec<_>>())
+        };
+        let wanted = told(other, other.material(id)?);
+        let there = self
+            .materials()
+            .find(|(_, m)| told(self, m) == wanted)
+            .map(|(id, _)| id);
+        if there.is_some() {
+            return there;
+        }
+        let made = other.copy_material(
+            id,
+            self,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        );
+        if let Some(m) = self.material_mut(made) {
+            m.linkage = crate::Linkage::Local;
+        }
+        Some(made)
     }
 
     /// Copies one of this document's materials into `into`, once.
@@ -727,5 +772,27 @@ mod tests {
         let (_, copy) = alone.objects().next().unwrap();
         assert_eq!(copy.skin, None);
         assert_eq!(copy.drivers[0].variables[0].target, crate::Uid::NONE);
+    }
+
+    #[test]
+    fn a_material_is_brought_once_and_again_when_it_was_changed() {
+        let mut from = Document::new();
+        let image = from.add_image(Image::new("Planks", 4, 4, PixelFormat::Rgba8));
+        let id = from.add_material(Material {
+            name: "Floor".into(),
+            base_color_image: Some(image),
+            ..Default::default()
+        });
+        let mut to = Document::new();
+        // Another image first, so that the numbers differ.
+        to.add_image(Image::new("Stranger", 4, 4, PixelFormat::Rgba8));
+        let first = to.bring_material(&from, id).unwrap();
+        let held = to.material(first).unwrap().base_color_image.unwrap();
+        assert_eq!(to.image(held).unwrap().name, "Planks");
+        assert_eq!(to.bring_material(&from, id), Some(first));
+        to.material_mut(first).unwrap().roughness = 0.1;
+        let second = to.bring_material(&from, id).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(to.materials().count(), 2);
     }
 }

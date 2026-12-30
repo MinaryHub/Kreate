@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 use kreate_scene::document::{
     ImageId, Linkage, MaterialId, MaterialMap, MeshId, Object, ObjectData,
 };
+use kreate_scene::looks::Looks;
 use kreate_scene::Document;
 
 #[derive(Debug, thiserror::Error)]
@@ -211,6 +212,7 @@ pub fn link_object(
     object.transform = source.transform;
     object.material_overrides =
         copies.slots(&loaded.document, &source.material_overrides, document);
+    object.looks = copies.looks(&loaded.document, &source.looks, document);
     object.linkage = Linkage::Linked {
         library: reference.library.clone(),
         name: reference.name.clone(),
@@ -268,7 +270,9 @@ impl Spare {
         // is made of.
         let held: HashSet<MaterialId> = document
             .objects()
-            .flat_map(|(_, o)| o.material_overrides.iter().flatten().copied())
+            .flat_map(|(_, o)| o.material_overrides.iter().chain(&o.looks.slots))
+            .flatten()
+            .copied()
             .chain(
                 document
                     .meshes()
@@ -355,6 +359,11 @@ impl MaterialCopies {
             .iter()
             .map(|slot| slot.map(|m| self.material(src, m, dst)))
             .collect()
+    }
+
+    /// How an object of the library's looks, in materials of the document's.
+    fn looks(&mut self, src: &Document, looks: &Looks, dst: &mut Document) -> Looks {
+        looks.named(|m| Some(self.material(src, m, dst)))
     }
 
     fn image(&mut self, src: &Document, id: ImageId, dst: &mut Document) -> Option<ImageId> {
@@ -450,6 +459,7 @@ pub fn link_all(
         object.transform = source.transform;
         object.material_overrides =
             copies.slots(&loaded.document, &source.material_overrides, document);
+        object.looks = copies.looks(&loaded.document, &source.looks, document);
         object.linkage = Linkage::Linked {
             library: library.to_string(),
             name: source.name.clone(),

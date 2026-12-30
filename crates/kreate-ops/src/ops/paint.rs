@@ -462,7 +462,8 @@ impl Operator for NewTexture {
         }
         let image = d.add_image(image);
         let slot = params.slot as usize;
-        let material = match d.mesh_slots(mesh).get(slot).copied().flatten() {
+        // The one that is seen there is the one that is painted on.
+        let material = match d.material_id_at(object, slot) {
             Some(m) => m,
             None => {
                 let m = d.add_material(kreate_scene::Material {
