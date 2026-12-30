@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-30
+
 ### Added
 
 **Drawings and parts**
@@ -2346,7 +2348,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.35.1...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.36.0...HEAD
+[0.36.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.36.0
 [0.35.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.35.1
 [0.35.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.35.0
 [0.34.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.34.0
