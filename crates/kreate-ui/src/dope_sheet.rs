@@ -16,6 +16,7 @@
 
 use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
+use crate::keying::{KeyText, Way};
 use crate::timeline::{frame_to_x, tick_step, visible, x_to_frame};
 
 /// One key in a row.
@@ -43,6 +44,11 @@ pub struct SheetView {
     pub frame: f64,
     pub start: i32,
     pub end: i32,
+    /// While bones are posed, whether only the selected ones' keys are shown;
+    /// `None` when there are no bones to choose between.
+    pub only_selected: Option<bool>,
+    /// How the first of the selected keys travels.
+    pub way: Option<Way>,
 }
 
 /// What the pointer and the keys asked for.
@@ -63,8 +69,18 @@ pub enum SheetEdit {
     /// Duplicate selected keys (`Shift+D` or context menu).
     Duplicate,
     Delete,
-    /// `anim.keys_interpolation`'s order: constant, linear, Bézier.
-    Interpolation(u32),
+    Interpolation(Way),
+    /// Stretched in time about the clock's frame.
+    Scale {
+        time: f64,
+    },
+    Copy,
+    /// What the system's clipboard held, when that is where it comes from.
+    Paste {
+        text: Option<String>,
+        mirrored: bool,
+    },
+    OnlySelected(bool),
     SetFrame(f64),
 }
 
@@ -72,12 +88,7 @@ pub enum SheetEdit {
 #[derive(Default)]
 pub struct SheetText {
     pub empty: String,
-    pub interpolation: String,
-    pub constant: String,
-    pub linear: String,
-    pub bezier: String,
-    pub duplicate: String,
-    pub delete: String,
+    pub keys: KeyText,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -91,6 +102,10 @@ enum Drag {
     /// Moving the selection with `G`: follows the pointer until a click.
     Grab {
         from: f64,
+    },
+    /// Stretching the selection with `S`, from this place on the screen.
+    Scale {
+        from: f32,
     },
     /// A box from this corner.
     Box {
@@ -321,6 +336,15 @@ pub fn dope_sheet(
         (Drag::Move { from } | Drag::Grab { from }, Some(p)) => (layout.frame(p.x) - from).round(),
         _ => 0.0,
     };
+    // A stretch in progress, about the clock.
+    let time = match (&state.drag, pointer) {
+        (Drag::Scale { from }, Some(p)) => crate::keying::stretch(layout.x(view.frame), *from, p.x),
+        _ => 1.0,
+    };
+    let moved = |frame: f64| match time == 1.0 {
+        true => frame + offset,
+        false => (view.frame + (frame - view.frame) * time).round(),
+    };
 
     // --- rows ----------------------------------------------------------------------
     painter.rect_filled(names, 0.0, theme.base);
@@ -382,7 +406,7 @@ pub fn dope_sheet(
         );
         for key in &row.keys {
             let frame = if key.selected {
-                key.frame + offset
+                moved(key.frame)
             } else {
                 key.frame
             };
@@ -444,12 +468,33 @@ pub fn dope_sheet(
         );
     }
 
+    if let (Drag::Scale { .. }, Some(p)) = (&state.drag, pointer) {
+        painter.text(
+            p + Vec2::new(14.0, -14.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("\u{d7}{time:.2}"),
+            egui::FontId::proportional(12.0),
+            theme.text,
+        );
+    }
+
+    // Whose keys these are, over the names.
+    let corner = Rect::from_min_max(
+        rect.min + Vec2::new(4.0, 1.0),
+        Pos2::new(names.max.x - 4.0, layout.keys.min.y - 1.0),
+    );
+    if let Some(on) = view.only_selected {
+        if crate::keying::only_selected_switch(ui, corner, &text.keys, on) {
+            out.push(SheetEdit::OnlySelected(!on));
+        }
+    }
+
     // --- the pointer ---------------------------------------------------------------
     let shift = ui.input(|i| i.modifiers.shift);
     let press = ui.input(|i| i.pointer.primary_pressed()) && response.hovered();
     let release = ui.input(|i| i.pointer.primary_released());
 
-    if let Drag::Grab { .. } = state.drag {
+    if let Drag::Grab { .. } | Drag::Scale { .. } = state.drag {
         // `G`: the keys follow the pointer; a click puts them down, Escape or
         // a right-click puts them back.
         let cancel = ui.input(|i| i.key_pressed(Key::Escape) || i.pointer.secondary_pressed());
@@ -459,6 +504,9 @@ pub fn dope_sheet(
         } else if confirm {
             if offset != 0.0 {
                 out.push(SheetEdit::Move { offset });
+            }
+            if time != 1.0 {
+                out.push(SheetEdit::Scale { time });
             }
             state.drag = Drag::None;
         }
@@ -535,6 +583,7 @@ pub fn dope_sheet(
                 }
             }
             Drag::Grab { from } => state.drag = Drag::Grab { from },
+            Drag::Scale { from } => state.drag = Drag::Scale { from },
             _ => {}
         }
     }
@@ -567,6 +616,21 @@ pub fn dope_sheet(
                 };
             }
         }
+        if pressed(Key::S) && !ctrl {
+            if let Some(p) = pointer.or_else(|| ui.input(|i| i.pointer.hover_pos())) {
+                state.drag = Drag::Scale { from: p.x };
+            }
+        }
+        let (copy, paste) = crate::keying::copied_or_pasted(ui);
+        if copy {
+            out.push(SheetEdit::Copy);
+        }
+        if let Some((what, mirrored)) = paste {
+            out.push(SheetEdit::Paste {
+                text: Some(what),
+                mirrored,
+            });
+        }
         if pressed(Key::T) {
             state.menu = pointer.or_else(|| ui.input(|i| i.pointer.hover_pos()));
         }
@@ -589,38 +653,33 @@ pub fn dope_sheet(
                     .inner_margin(egui::Margin::symmetric(6, 6))
                     .show(ui, |ui| {
                         crate::context_menu::style_menu_popup(ui, false);
-                        if !text.duplicate.is_empty()
-                            && crate::context_menu::menu_row(
-                                ui,
-                                &text.duplicate,
-                                "Shift+D",
-                                true,
-                                true,
-                            )
-                            .clicked()
-                        {
-                            out.push(SheetEdit::Duplicate);
-                            close = true;
-                        }
-                        if !text.delete.is_empty()
-                            && crate::context_menu::menu_row(ui, &text.delete, "X", true, true)
-                                .clicked()
-                        {
-                            out.push(SheetEdit::Delete);
-                            close = true;
-                        }
-                        if !text.duplicate.is_empty() || !text.delete.is_empty() {
-                            crate::context_menu::menu_separator(ui);
-                        }
-                        crate::context_menu::menu_section_header(ui, &text.interpolation);
-                        for (i, label) in [&text.constant, &text.linear, &text.bezier]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            if crate::context_menu::menu_row(ui, label, "", true, true).clicked() {
-                                out.push(SheetEdit::Interpolation(i as u32));
+                        let paste = |mirrored| SheetEdit::Paste {
+                            text: None,
+                            mirrored,
+                        };
+                        let words = &text.keys;
+                        for (label, key, edit) in [
+                            (&words.duplicate, "Shift+D", SheetEdit::Duplicate),
+                            (&words.copy, "Ctrl+C", SheetEdit::Copy),
+                            (&words.paste, "Ctrl+V", paste(false)),
+                            (&words.paste_mirrored, "Ctrl+Shift+V", paste(true)),
+                            (&words.delete, "X", SheetEdit::Delete),
+                        ] {
+                            if crate::context_menu::menu_row(ui, label, key, true, true).clicked() {
+                                out.push(edit);
                                 close = true;
                             }
+                        }
+                        if crate::context_menu::menu_row(ui, &words.scale, "S", true, true)
+                            .clicked()
+                        {
+                            state.drag = Drag::Scale { from: at.x };
+                            close = true;
+                        }
+                        crate::context_menu::menu_separator(ui);
+                        if let Some(way) = crate::keying::way_rows(ui, words, view.way) {
+                            out.push(SheetEdit::Interpolation(way));
+                            close = true;
                         }
                     });
             });
@@ -671,6 +730,8 @@ mod tests {
             frame: 1.0,
             start: 1,
             end: 60,
+            only_selected: None,
+            way: None,
         }
     }
 
@@ -702,15 +763,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let text = SheetText {
-                empty: String::new(),
-                interpolation: String::new(),
-                constant: "C".into(),
-                linear: "L".into(),
-                bezier: "B".into(),
-                duplicate: "Dup".into(),
-                delete: "Del".into(),
-            };
+            let text = SheetText::default();
             let mut out = Vec::new();
             let (state, view) = (&mut self.state, &self.view);
             let _ = self
@@ -843,6 +896,53 @@ mod tests {
         };
         let edits = rig.frame(vec![egui::Event::PointerMoved(p), key(Key::X, true)]);
         assert_eq!(edits, vec![SheetEdit::Delete]);
+    }
+
+    #[test]
+    fn s_stretches_the_selection_about_the_clock_until_a_click() {
+        let mut rig = Rig::new(view());
+        rig.view.frame = 20.0;
+        let key = |k| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let (from, to) = (rig.at(1, 40.0), rig.at(1, 60.0));
+        rig.frame(vec![egui::Event::PointerMoved(from)]);
+        assert!(rig.frame(vec![key(Key::S)]).is_empty());
+        let edits = rig.drag(to, to, false);
+        assert_eq!(edits, vec![SheetEdit::Scale { time: 2.0 }]);
+        // And put back, nothing is stretched.
+        rig.frame(vec![key(Key::S)]);
+        assert!(rig.frame(vec![key(Key::Escape)]).is_empty());
+        assert_eq!(rig.state.drag, Drag::None);
+    }
+
+    #[test]
+    fn copy_and_paste_are_asked_for_over_the_sheet() {
+        let mut rig = Rig::new(view());
+        let p = rig.at(1, 30.0);
+        rig.frame(vec![egui::Event::PointerMoved(p)]);
+        assert_eq!(rig.frame(vec![egui::Event::Copy]), vec![SheetEdit::Copy]);
+        assert_eq!(
+            rig.frame(vec![egui::Event::Paste("keys".into())]),
+            vec![SheetEdit::Paste {
+                text: Some("keys".into()),
+                mirrored: false
+            }]
+        );
+    }
+
+    #[test]
+    fn the_corner_turns_the_other_bones_keys_on_and_off() {
+        let mut rig = Rig::new(view());
+        rig.view.only_selected = Some(true);
+        rig.frame(vec![]);
+        let p = rig.state.rect.unwrap().min + Vec2::new(12.0, RULER / 2.0);
+        let edits = rig.drag(p, p, false);
+        assert_eq!(edits, vec![SheetEdit::OnlySelected(false)]);
     }
 
     #[test]

@@ -68,7 +68,7 @@ fn read(text: &str) -> Option<Vec<(String, DTransform)>> {
 /// middle: the turn and the shift taken to the armature's axes, mirrored in
 /// X, and brought back into `to`'s own — so it does not matter how either
 /// bone is rolled.
-fn mirrored(armature: &Armature, from: usize, to: usize, t: DTransform) -> DTransform {
+pub(super) fn mirrored(armature: &Armature, from: usize, to: usize, t: DTransform) -> DTransform {
     let axes = |i: usize| armature.bones[i].rest().to_scale_rotation_translation().1;
     let (from, back) = (axes(from), axes(to).inverse());
     let mirror = DMat3::from_diagonal(DVec3::new(-1.0, 1.0, 1.0));

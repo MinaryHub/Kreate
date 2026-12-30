@@ -10,6 +10,7 @@
 use kreate_math::DVec3;
 use kreate_ops_derive::OpParams;
 use kreate_scene::animation::{self, Action, Interpolation};
+use kreate_scene::armature::{Pose, RigPart};
 use kreate_scene::{DocMut, Document};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
@@ -20,6 +21,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<SelectKeysBox>();
     registry.register::<SelectAllKeys>();
     registry.register::<MoveKeys>();
+    registry.register::<ScaleKeys>();
     registry.register::<DuplicateKeys>();
     registry.register::<DeleteKeys>();
     registry.register::<SetKeyInterpolation>();
@@ -193,6 +195,28 @@ pub(super) fn bones_named(
     Ok(all.map(|(bone, _)| bone.name.clone()).collect())
 }
 
+/// What to say to somebody who asked for bones and has none.
+pub(super) fn no_bones() -> OpError {
+    OpError::Failed("no bone is selected: name them, bones=\"Arm*\" or \"*\" for all".into())
+}
+
+/// The bones that `named` names, or with none named those selected: one at
+/// least.
+pub(super) fn bones_meant(
+    doc: &Document,
+    object: kreate_scene::ObjectId,
+    named: &str,
+) -> Result<Vec<String>, OpError> {
+    let bones = match named.trim() {
+        "" => selected_bones(doc, object),
+        named => bones_named(doc, object, named)?,
+    };
+    match bones.is_empty() {
+        true => Err(no_bones()),
+        false => Ok(bones),
+    }
+}
+
 /// The action `object` plays, made and named after it if it has none.
 pub(super) fn object_action(
     d: &mut Document,
@@ -214,7 +238,9 @@ pub(super) fn object_action(
 /// A quaternion is keyed on the side of the sphere nearest the curve's value
 /// there: `q` and `-q` are one rotation, and the curves draw a straight line
 /// between their numbers — so keying the far one turns the bone the long way
-/// round between two keys that look a degree apart.
+/// round between two keys that look a degree apart. A bone that is keyed as
+/// angles has those instead, for either name of a turn, and they go on from
+/// the curves' the same way.
 pub fn key_bones(
     d: &mut Document,
     object: kreate_scene::ObjectId,
@@ -236,12 +262,18 @@ pub fn key_bones(
     for bone in bones {
         let transform = pose.transform(bone);
         for property in properties {
+            let turn = property.starts_with("rotation_");
+            let property = match (turn, pose.is_euler(bone)) {
+                (true, true) => "rotation_euler",
+                (true, false) => "rotation_quaternion",
+                _ => *property,
+            };
             let Some(mut values) = animation::read_bone(&transform, property) else {
                 continue;
             };
             let path = animation::bone_path(bone, property);
-            if *property == "rotation_quaternion" {
-                let there: Vec<Option<f64>> = (0..4u8)
+            if turn {
+                let there: Vec<Option<f64>> = (0..values.len() as u8)
                     .map(|i| {
                         action
                             .curves
@@ -250,7 +282,22 @@ pub fn key_bones(
                             .and_then(|c| c.evaluate(frame))
                     })
                     .collect();
-                if there.iter().all(Option::is_some) {
+                if property == "rotation_euler" {
+                    // The bone's own angles, where they are more than a turn
+                    // away from the curves' on purpose, are what was asked.
+                    let own = pose.get(bone).map(|b| b.angles());
+                    let own = own.unwrap_or_default();
+                    let near = match pose.get(bone).and_then(|b| b.euler) {
+                        Some(said) if said == own => own,
+                        _ => DVec3::new(
+                            there[0].unwrap_or(own.x),
+                            there[1].unwrap_or(own.y),
+                            there[2].unwrap_or(own.z),
+                        ),
+                    };
+                    let angles = animation::nearest_euler(transform.rotation, near);
+                    values = angles.to_array().to_vec();
+                } else if there.iter().all(Option::is_some) {
                     let dot: f64 = there
                         .iter()
                         .zip(&values)
@@ -269,6 +316,108 @@ pub fn key_bones(
         }
     }
     true
+}
+
+/// Keys how much `bone` takes of what holds it there, or whether it is on, at
+/// `frame`: `None` with no such part. A switch is held until the next key; it
+/// is on or off and nothing between.
+pub fn key_rig(
+    d: &mut Document,
+    object: kreate_scene::ObjectId,
+    bone: &str,
+    part: RigPart,
+    property: &str,
+    frame: f64,
+) -> Option<()> {
+    let value = d.object(object)?.pose.rig_value(bone, part, property)?;
+    let action = object_action(d, object)?;
+    let how = match property {
+        "enabled" => Interpolation::Constant,
+        _ => Interpolation::default(),
+    };
+    let path = animation::rig_path(bone, part, property);
+    let curve = d.action_mut(action)?.curve_mut(&path, 0);
+    curve.insert(frame, value, how);
+    Some(())
+}
+
+/// Keys how far `object`'s shape key `name` is turned up, at `frame`; `None`
+/// with no such key.
+pub fn key_shape(
+    d: &mut Document,
+    object: kreate_scene::ObjectId,
+    name: &str,
+    frame: f64,
+) -> Option<()> {
+    let keys = &d.object(object)?.shape_keys;
+    let value = keys.iter().find(|k| k.name == name)?.value;
+    let action = object_action(d, object)?;
+    let path = animation::shape_path(name);
+    let curve = d.action_mut(action)?.curve_mut(&path, 0);
+    curve.insert(frame, f64::from(value), Interpolation::default());
+    Some(())
+}
+
+/// Takes away the curves of what held `bone` there, off everything `object`
+/// plays: its action, and those of its strips.
+pub(super) fn forget_rig(
+    d: &mut Document,
+    object: kreate_scene::ObjectId,
+    bone: &str,
+    part: RigPart,
+) {
+    let Some(o) = d.object(object) else { return };
+    let mut actions: Vec<_> = o.action.into_iter().collect();
+    for strip in &o.nla {
+        if !actions.contains(&strip.action) {
+            actions.push(strip.action);
+        }
+    }
+    for id in actions {
+        let Some(mut action) = d.action(id).cloned() else {
+            continue;
+        };
+        if action.forget_rig(bone, part) {
+            if let Some(a) = d.action_mut(id) {
+                *a = action;
+            }
+        }
+    }
+}
+
+/// Puts `object` where the curves with these paths have it at the frame the
+/// timeline is on, and leaves everything else about it as it stands: what was
+/// moved and not keyed yet is not lost with an edit of other curves.
+pub(super) fn show(d: &mut Document, object: kreate_scene::ObjectId, paths: &[String]) {
+    let frame = d.playback.frame;
+    let Some(action) = d.object(object).and_then(|o| d.action(o.action?)) else {
+        return;
+    };
+    let of = |c: &&animation::FCurve| paths.iter().any(|p| **p == *c.path.property);
+    let part = Action {
+        curves: action.curves.iter().filter(of).cloned().collect(),
+        ..Action::default()
+    };
+    if let Some(o) = d.object_mut(object) {
+        let mut angles = o.angles();
+        animation::apply_to_object(&part, frame, &mut o.transform, &mut angles);
+        o.euler = angles;
+        animation::apply_to_pose(&part, frame, &mut o.pose);
+        animation::apply_to_shapes(&part, frame, &mut o.shape_keys);
+    }
+}
+
+/// What of a pose a property's curves hold, as it stands: `None` where there
+/// is no such bone property or part.
+pub(super) fn read_pose(pose: &Pose, bone: &str, property: &str) -> Option<Vec<f64>> {
+    match (animation::parse_rig(property), property) {
+        (Some((part, what)), _) => Some(vec![pose.rig_value(bone, part, what)?]),
+        (None, "rotation_euler") => {
+            let angles = pose.get(bone).map(|b| b.angles()).unwrap_or_default();
+            Some(angles.to_array().to_vec())
+        }
+        (None, _) => animation::read_bone(&pose.transform(bone), property),
+    }
 }
 
 /// Keys `properties` of each of `objects` at `frame`, as they stand.
@@ -424,7 +573,8 @@ impl Operator for DeleteKeyframe {
 // same keys whenever the same objects are selected.
 
 /// The actions the dope sheet shows, once each, in the selection's order:
-/// each selected object's own, then its materials' and its light's.
+/// each selected object's own, then its materials' and its light's or
+/// camera's.
 pub fn shown_actions(doc: &Document) -> Vec<kreate_scene::ActionId> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -446,12 +596,94 @@ pub fn shown_actions(doc: &Document) -> Vec<kreate_scene::ActionId> {
         if let kreate_scene::document::ObjectData::Light(light) = object.data {
             push(doc.light(light).and_then(|l| l.action));
         }
+        if let kreate_scene::document::ObjectData::Camera(camera) = object.data {
+            push(doc.camera(camera).and_then(|c| c.action));
+        }
     }
     out
 }
 
 fn any_shown(doc: &Document) -> bool {
     !shown_actions(doc).is_empty()
+}
+
+/// The bones whose keys are the ones to show while bones are posed: the
+/// selected ones, by the action they are keyed in. An action that is not
+/// there shows all of its own, as does one of a skeleton with no bone
+/// selected.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BonesOnShow(Vec<(kreate_scene::ActionId, Vec<String>)>);
+
+impl BonesOnShow {
+    pub fn of(doc: &Document) -> Self {
+        let mut out: Vec<(kreate_scene::ActionId, Vec<String>)> = Vec::new();
+        for id in &doc.selection.objects {
+            let bones = selected_bones(doc, *id);
+            let action = doc.object(*id).and_then(|o| o.action);
+            let Some(action) = action.filter(|_| !bones.is_empty()) else {
+                continue;
+            };
+            match out.iter_mut().find(|(a, _)| *a == action) {
+                Some((_, there)) => there.extend(bones),
+                None => out.push((action, bones)),
+            }
+        }
+        Self(out)
+    }
+
+    /// Whether the curves of `property` are among them.
+    pub fn has(&self, action: kreate_scene::ActionId, property: &str) -> bool {
+        let Some((_, bones)) = self.0.iter().find(|(a, _)| *a == action) else {
+            return true;
+        };
+        animation::parse_bone_path(property).is_none_or(|(bone, _)| bones.iter().any(|b| b == bone))
+    }
+}
+
+/// Edits each of the actions on show, whole or — `only` — the curves of the
+/// selected bones in them. An action that `edit` says it left as it was is not
+/// touched.
+fn edit_shown(
+    doc: &mut DocMut<'_>,
+    only: bool,
+    mut edit: impl FnMut(&mut Action) -> bool,
+) -> OpResult {
+    let on_show = match only {
+        true => BonesOnShow::of(doc.document()),
+        false => BonesOnShow::default(),
+    };
+    let mut changed = false;
+    for id in shown_actions(doc.document()) {
+        let Some(mut action) = doc.document().action(id).cloned() else {
+            continue;
+        };
+        // The rest put aside, each with the one it came after.
+        let mut aside = Vec::new();
+        let mut at = 0;
+        action.curves.retain(|c| {
+            let shown = on_show.has(id, &c.path.property);
+            if !shown {
+                aside.push((at, c.clone()));
+            }
+            at += 1;
+            shown
+        });
+        if !edit(&mut action) {
+            continue;
+        }
+        for (at, curve) in aside {
+            let at = at.min(action.curves.len());
+            action.curves.insert(at, curve);
+        }
+        if let Some(a) = doc.document_mut().action_mut(id) {
+            *a = action;
+            changed = true;
+        }
+    }
+    match changed {
+        true => OpResult::Finished,
+        false => OpResult::Cancelled,
+    }
 }
 
 /// One dope-sheet row, as text: an action's identity, a slash, and the
@@ -566,6 +798,10 @@ impl Operator for SelectKeysBox {
 pub struct SelectAllKeysParams {
     #[param(variants("select", "deselect", "invert"))]
     pub action: u32,
+    /// Leave the keys of bones that are not selected alone, as the dope sheet
+    /// does while it shows those of the selected ones.
+    #[param(hidden)]
+    pub only_selected: bool,
 }
 
 /// Selects, deselects or inverts every key the dope sheet shows.
@@ -587,23 +823,13 @@ impl Operator for SelectAllKeys {
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let shown = shown_actions(doc.document());
-        let d = doc.document_mut();
-        let mut changed = false;
-        for id in shown {
-            if let Some(a) = d.action_mut(id) {
-                changed |= match params.action {
-                    0 => a.select_all_with(|_| true),
-                    1 => a.select_all_with(|_| false),
-                    _ => a.select_all_with(|s| !s),
-                };
-            }
-        }
-        Ok(if changed {
-            OpResult::Finished
-        } else {
-            OpResult::Cancelled
-        })
+        // None selected is none anywhere, on show or not.
+        let only = params.only_selected && params.action != 1;
+        Ok(edit_shown(doc, only, |a| match params.action {
+            0 => a.select_all_with(|_| true),
+            1 => a.select_all_with(|_| false),
+            _ => a.select_all_with(|s| !s),
+        }))
     }
 }
 
@@ -614,6 +840,10 @@ pub struct MoveKeysParams {
     pub offset: f64,
     /// How much to add to their values: the graph editor's vertical drag.
     pub value: f64,
+    /// Leave the keys of bones that are not selected alone, as the dope sheet
+    /// does while it shows those of the selected ones.
+    #[param(hidden)]
+    pub only_selected: bool,
 }
 
 /// Moves the selected keys along time.
@@ -641,31 +871,91 @@ impl Operator for MoveKeys {
         {
             return Ok(OpResult::Cancelled);
         }
-        let shown = shown_actions(doc.document());
-        if !shown
-            .iter()
-            .any(|a| doc.document().action(*a).is_some_and(|a| a.any_selected()))
-        {
+        Ok(edit_shown(doc, params.only_selected, |a| {
+            let mut moved = false;
+            if params.offset != 0.0 {
+                moved |= a.move_selected(params.offset);
+            }
+            if params.value != 0.0 {
+                moved |= a.offset_selected_values(params.value);
+            }
+            moved
+        }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, OpParams)]
+pub struct ScaleKeysParams {
+    /// The frame they are stretched about, which stays where it is. The
+    /// application fills in the one the timeline is on.
+    pub frame: f64,
+    /// How much longer it takes: 2 is half as fast, 0.5 twice as fast.
+    #[param(min = 0.01, max = 100.0, soft_min = 0.1, soft_max = 4.0)]
+    pub time: f64,
+    /// How much further it goes: 0.5 is half the movement, 0 none of it, and
+    /// -1 as far the other way.
+    #[param(min = -100.0, max = 100.0, soft_min = -2.0, soft_max = 2.0)]
+    pub size: f64,
+    /// The value that stays what it is as the others go further from it.
+    pub about: f64,
+    /// Each key on a whole frame again.
+    pub whole: bool,
+    /// Leave the keys of bones that are not selected alone, as the dope sheet
+    /// does while it shows those of the selected ones.
+    #[param(hidden)]
+    pub only_selected: bool,
+}
+
+impl Default for ScaleKeysParams {
+    fn default() -> Self {
+        Self {
+            frame: 1.0,
+            time: 1.0,
+            size: 1.0,
+            about: 0.0,
+            whole: true,
+            only_selected: false,
+        }
+    }
+}
+
+/// Stretches the selected keys in time, in size or both: Blender's `S` over
+/// the dope sheet and the graph editor.
+pub struct ScaleKeys;
+
+impl Operator for ScaleKeys {
+    type Params = ScaleKeysParams;
+    fn id() -> &'static str {
+        "anim.keys_scale"
+    }
+    fn label() -> &'static str {
+        "Scale Keys"
+    }
+    fn poll(_ctx: &Context, doc: &Document) -> bool {
+        any_shown(doc)
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let about = (params.frame, params.about);
+        if !about.0.is_finite() || !about.1.is_finite() {
             return Ok(OpResult::Cancelled);
         }
-        let d = doc.document_mut();
-        for id in shown {
-            if let Some(a) = d.action_mut(id) {
-                if params.offset != 0.0 {
-                    a.move_selected(params.offset);
-                }
-                if params.value != 0.0 {
-                    a.offset_selected_values(params.value);
-                }
-            }
-        }
-        Ok(OpResult::Finished)
+        Ok(edit_shown(doc, params.only_selected, |a| {
+            a.scale_selected(about, params.time, params.size, params.whole)
+        }))
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct DuplicateKeysParams {
     pub offset: f64,
+    /// Leave the keys of bones that are not selected alone, as the dope sheet
+    /// does while it shows those of the selected ones.
+    #[param(hidden)]
+    pub only_selected: bool,
 }
 
 /// Duplicates the selected keys (`Shift+D`), leaving the copies selected.
@@ -690,30 +980,19 @@ impl Operator for DuplicateKeys {
         if !params.offset.is_finite() {
             return Ok(OpResult::Cancelled);
         }
-        let shown = shown_actions(doc.document());
-        if !shown
-            .iter()
-            .any(|a| doc.document().action(*a).is_some_and(|a| a.any_selected()))
-        {
-            return Ok(OpResult::Cancelled);
-        }
-        let d = doc.document_mut();
-        let mut duplicated = false;
-        for id in shown {
-            if let Some(a) = d.action_mut(id) {
-                duplicated |= a.duplicate_selected(params.offset);
-            }
-        }
-        Ok(if duplicated {
-            OpResult::Finished
-        } else {
-            OpResult::Cancelled
-        })
+        Ok(edit_shown(doc, params.only_selected, |a| {
+            a.duplicate_selected(params.offset)
+        }))
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
-pub struct DeleteKeysParams {}
+pub struct DeleteKeysParams {
+    /// Leave the keys of bones that are not selected alone, as the dope sheet
+    /// does while it shows those of the selected ones.
+    #[param(hidden)]
+    pub only_selected: bool,
+}
 
 /// Deletes the selected keys.
 pub struct DeleteKeys;
@@ -730,31 +1009,37 @@ impl Operator for DeleteKeys {
         any_shown(doc)
     }
     fn execute(
-        _params: &Self::Params,
+        params: &Self::Params,
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let shown = shown_actions(doc.document());
-        if !shown
-            .iter()
-            .any(|a| doc.document().action(*a).is_some_and(|a| a.any_selected()))
-        {
-            return Ok(OpResult::Cancelled);
-        }
-        let d = doc.document_mut();
-        for id in shown {
-            if let Some(a) = d.action_mut(id) {
-                a.delete_selected();
-            }
-        }
-        Ok(OpResult::Finished)
+        Ok(edit_shown(
+            doc,
+            params.only_selected,
+            Action::delete_selected,
+        ))
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct SetKeyInterpolationParams {
-    #[param(variants("constant", "linear", "bezier"))]
+    /// Held, straight, by its handles, or along an easing: from "sine", the
+    /// gentlest, to "expo", with "back" that goes too far and comes back,
+    /// "bounce" and "elastic".
+    #[param(variants(
+        "constant", "linear", "bezier", "sine", "quad", "cubic", "quart", "quint", "expo", "circ",
+        "back", "bounce", "elastic"
+    ))]
     pub interpolation: u32,
+    /// Which end an easing is at: slow out of the key, slow into the next, or
+    /// both. "auto" is into the next for back, bounce and elastic, and out of
+    /// the key for the others.
+    #[param(variants("auto", "in", "out", "in_out"))]
+    pub easing: u32,
+    /// Leave the keys of bones that are not selected alone, as the dope sheet
+    /// does while it shows those of the selected ones.
+    #[param(hidden)]
+    pub only_selected: bool,
 }
 
 /// Sets how the selected keys travel to the next: Blender's `T`.
@@ -782,24 +1067,11 @@ impl Operator for SetKeyInterpolation {
         else {
             return Ok(OpResult::Cancelled);
         };
-        let shown = shown_actions(doc.document());
-        let any = shown.iter().any(|a| {
-            doc.document().action(*a).is_some_and(|a| {
-                a.curves
-                    .iter()
-                    .any(|c| c.keys.iter().any(|k| k.selected && k.interpolation != kind))
-            })
-        });
-        if !any {
-            return Ok(OpResult::Cancelled);
-        }
-        let d = doc.document_mut();
-        for id in shown {
-            if let Some(a) = d.action_mut(id) {
-                a.set_selected_interpolation(kind);
-            }
-        }
-        Ok(OpResult::Finished)
+        let easing = animation::Easing::ALL.get(params.easing as usize);
+        let easing = easing.copied().unwrap_or_default();
+        Ok(edit_shown(doc, params.only_selected, |a| {
+            a.set_selected_interpolation(kind, easing)
+        }))
     }
 }
 
@@ -807,6 +1079,10 @@ impl Operator for SetKeyInterpolation {
 pub struct SetExtrapolationParams {
     #[param(variants("constant", "linear", "cyclic"))]
     pub extrapolation: u32,
+    /// Leave the keys of bones that are not selected alone, as the dope sheet
+    /// does while it shows those of the selected ones.
+    #[param(hidden)]
+    pub only_selected: bool,
 }
 
 /// Sets how the curves with a selected key carry on past their ends:
@@ -835,29 +1111,19 @@ impl Operator for SetExtrapolation {
         else {
             return Ok(OpResult::Cancelled);
         };
-        let shown = shown_actions(doc.document());
-        let any = shown.iter().any(|a| {
-            doc.document().action(*a).is_some_and(|a| {
-                a.curves
-                    .iter()
-                    .any(|c| c.extrapolation != mode && c.keys.iter().any(|k| k.selected))
-            })
-        });
-        if !any {
-            return Ok(OpResult::Cancelled);
-        }
-        let d = doc.document_mut();
-        for id in shown {
-            if let Some(a) = d.action_mut(id) {
-                a.set_selected_extrapolation(mode);
-            }
-        }
-        Ok(OpResult::Finished)
+        Ok(edit_shown(doc, params.only_selected, |a| {
+            a.set_selected_extrapolation(mode)
+        }))
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
-pub struct CurveToolParams {}
+pub struct CurveToolParams {
+    /// Leave the keys of bones that are not selected alone, as the dope sheet
+    /// does while it shows those of the selected ones.
+    #[param(hidden)]
+    pub only_selected: bool,
+}
 
 /// Smooths the selected keys: Blender's Smooth Keys (Alt+O).
 pub struct SmoothKeys;
@@ -874,23 +1140,15 @@ impl Operator for SmoothKeys {
         any_shown(doc)
     }
     fn execute(
-        _params: &Self::Params,
+        params: &Self::Params,
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let shown = shown_actions(doc.document());
-        let d = doc.document_mut();
-        let mut changed = false;
-        for id in shown {
-            if let Some(a) = d.action_mut(id) {
-                changed |= a.smooth_selected();
-            }
-        }
-        Ok(if changed {
-            OpResult::Finished
-        } else {
-            OpResult::Cancelled
-        })
+        Ok(edit_shown(
+            doc,
+            params.only_selected,
+            Action::smooth_selected,
+        ))
     }
 }
 
@@ -910,23 +1168,11 @@ impl Operator for BakeKeys {
         any_shown(doc)
     }
     fn execute(
-        _params: &Self::Params,
+        params: &Self::Params,
         doc: &mut DocMut<'_>,
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
-        let shown = shown_actions(doc.document());
-        let d = doc.document_mut();
-        let mut changed = false;
-        for id in shown {
-            if let Some(a) = d.action_mut(id) {
-                changed |= a.bake_selected();
-            }
-        }
-        Ok(if changed {
-            OpResult::Finished
-        } else {
-            OpResult::Cancelled
-        })
+        Ok(edit_shown(doc, params.only_selected, Action::bake_selected))
     }
 }
 
@@ -1154,6 +1400,7 @@ fn datablock_of(which: u32) -> kreate_scene::DatablockKind {
     match which {
         0 => kreate_scene::DatablockKind::Material,
         2 => kreate_scene::DatablockKind::Object,
+        3 => kreate_scene::DatablockKind::Camera,
         _ => kreate_scene::DatablockKind::Light,
     }
 }
@@ -1161,8 +1408,8 @@ fn datablock_of(which: u32) -> kreate_scene::DatablockKind {
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct KeyPropertyParams {
     pub frame: f64,
-    /// A material of the active object, or its light.
-    #[param(variants("material", "light", "object"))]
+    /// A material of the active object, its light, its camera, or itself.
+    #[param(variants("material", "light", "object", "camera"))]
     pub datablock: u32,
     /// Which of the active object's material slots, for a material.
     #[param(min = 0.0)]
@@ -1182,9 +1429,9 @@ impl Default for KeyPropertyParams {
     }
 }
 
-/// Keys one property of the active object's material or light, as it stands —
-/// the diamond beside a value in the properties editor, Blender's `I` over a
-/// field.
+/// Keys one property of the active object's material, light or camera, as it
+/// stands — the diamond beside a value in the properties editor, Blender's `I`
+/// over a field.
 pub struct KeyProperty;
 
 /// Reads the value and makes sure an action is there to take it: the
@@ -1218,6 +1465,13 @@ fn property_action(
             };
             Some((action, value))
         }
+        kreate_scene::DatablockKind::Camera => {
+            let kreate_scene::document::ObjectData::Camera(id) = d.object(object)?.data else {
+                return None;
+            };
+            let value = animation::read_camera(d.camera(id)?, property)?;
+            Some((camera_action(d, id)?, value))
+        }
         _ => {
             let kreate_scene::document::ObjectData::Light(id) = d.object(object)?.data else {
                 return None;
@@ -1235,6 +1489,24 @@ fn property_action(
             Some((action, value))
         }
     }
+}
+
+/// The action a camera plays, made and named after it if it has none.
+pub(super) fn camera_action(
+    d: &mut Document,
+    id: kreate_scene::document::CameraId,
+) -> Option<kreate_scene::ActionId> {
+    let c = d.camera(id)?;
+    if let Some(there) = c.action.filter(|a| d.action(*a).is_some()) {
+        return Some(there);
+    }
+    let made = Action::for_kind(
+        format!("{}Action", c.name),
+        kreate_scene::DatablockKind::Camera,
+    );
+    let made = d.add_action(made);
+    d.camera_mut(id)?.action = Some(made);
+    Some(made)
 }
 
 impl Operator for KeyProperty {
@@ -1269,6 +1541,15 @@ impl Operator for KeyProperty {
                 }) else {
                     return Ok(OpResult::Cancelled);
                 };
+                if let Some((part, what)) = animation::parse_rig(property) {
+                    let (bone, what) = (bone.to_string(), what.to_string());
+                    let d = doc.document_mut();
+                    let keyed = key_rig(d, object, &bone, part, &what, params.frame);
+                    return Ok(match keyed {
+                        Some(()) => OpResult::Finished,
+                        None => OpResult::Cancelled,
+                    });
+                }
                 if !animation::BONE_ANIMATABLE
                     .iter()
                     .any(|b| b.name == property)
@@ -1294,26 +1575,12 @@ impl Operator for KeyProperty {
         if kind == kreate_scene::DatablockKind::Object {
             if let Some(name) = animation::parse_shape_path(&params.property) {
                 let d = doc.document_mut();
-                let Some(object) = d.selection.active else {
-                    return Ok(OpResult::Cancelled);
-                };
-                let Some(value) = d
-                    .object(object)
-                    .and_then(|o| o.shape_keys.iter().find(|k| k.name == name))
-                    .map(|k| k.value)
-                else {
-                    return Ok(OpResult::Cancelled);
-                };
-                let action = object_action(d, object);
-                let Some(action) = action.and_then(|a| d.action_mut(a)) else {
-                    return Ok(OpResult::Cancelled);
-                };
-                action.curve_mut(&params.property, 0).insert(
-                    params.frame,
-                    value as f64,
-                    Interpolation::default(),
-                );
-                return Ok(OpResult::Finished);
+                let active = d.selection.active;
+                let keyed = active.and_then(|id| key_shape(d, id, name, params.frame));
+                return Ok(match keyed {
+                    Some(()) => OpResult::Finished,
+                    None => OpResult::Cancelled,
+                });
             }
         }
         // Checked against what the kind declares before anything is made: a
@@ -1347,7 +1614,7 @@ impl Operator for KeyProperty {
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct UnkeyPropertyParams {
     pub frame: f64,
-    #[param(variants("material", "light", "object"))]
+    #[param(variants("material", "light", "object", "camera"))]
     pub datablock: u32,
     #[param(min = 0.0)]
     pub slot: u32,
@@ -1397,6 +1664,9 @@ impl Operator for UnkeyProperty {
             _ => match d.object(object).map(|o| &o.data) {
                 Some(kreate_scene::document::ObjectData::Light(l)) => {
                     d.light(*l).and_then(|l| l.action)
+                }
+                Some(kreate_scene::document::ObjectData::Camera(c)) => {
+                    d.camera(*c).and_then(|c| c.action)
                 }
                 _ => None,
             },
@@ -1536,6 +1806,10 @@ pub struct SetHandleTypeParams {
     /// Auto-clamped, or flat — Blender's `V` menu, the two a person reaches for.
     #[param(variants("auto", "flat"))]
     pub kind: u32,
+    /// Leave the keys of bones that are not selected alone, as the dope sheet
+    /// does while it shows those of the selected ones.
+    #[param(hidden)]
+    pub only_selected: bool,
 }
 
 /// Sets how the selected keys' handles are made.
@@ -1558,24 +1832,9 @@ impl Operator for SetHandleType {
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
         let slope = if params.kind == 1 { Some(0.0) } else { None };
-        let shown = shown_actions(doc.document());
-        let any = shown.iter().any(|a| {
-            doc.document().action(*a).is_some_and(|a| {
-                a.curves
-                    .iter()
-                    .any(|c| c.keys.iter().any(|k| k.selected && k.slope != slope))
-            })
-        });
-        if !any {
-            return Ok(OpResult::Cancelled);
-        }
-        let d = doc.document_mut();
-        for id in shown {
-            if let Some(a) = d.action_mut(id) {
-                a.set_selected_slope(slope);
-            }
-        }
-        Ok(OpResult::Finished)
+        Ok(edit_shown(doc, params.only_selected, |a| {
+            a.set_selected_slope(slope)
+        }))
     }
 }
 
@@ -1590,6 +1849,11 @@ pub struct SetKeySlopeParams {
     /// Which handle side to set: both (aligned), out (right), or in (left / broken).
     #[param(variants("both", "out", "in"))]
     pub side: u32,
+    /// How far the handle goes, as a share of the way to the key beside it: a
+    /// longer one holds on to its slope for longer. 0 leaves that as it is;
+    /// by itself it is a third.
+    #[param(min = 0.0, max = 1.0)]
+    pub reach: f64,
 }
 
 /// Sets one key's slope: what dragging its handle in the graph editor means.
@@ -1614,7 +1878,7 @@ impl Operator for SetKeySlope {
         let Some((uid, property, index)) = parse_curve(&params.target) else {
             return Ok(OpResult::Cancelled);
         };
-        if !params.slope.is_finite() {
+        if !params.slope.is_finite() || !params.reach.is_finite() {
             return Ok(OpResult::Cancelled);
         }
         let shown = shown_actions(doc.document());
@@ -1637,30 +1901,30 @@ impl Operator for SetKeySlope {
         else {
             return Ok(OpResult::Cancelled);
         };
+        let before = *key;
+        let reach = (params.reach > 0.0).then(|| params.reach.min(1.0));
         match params.side {
             1 => {
-                if key.slope == Some(params.slope) {
-                    return Ok(OpResult::Cancelled);
-                }
-                if key.slope_in.is_none() {
+                if key.slope_in.is_none() && key.slope != Some(params.slope) {
                     key.slope_in = key.slope;
                 }
                 key.slope = Some(params.slope);
+                key.reach = reach.or(key.reach);
             }
             2 => {
-                if key.slope_in == Some(params.slope) {
-                    return Ok(OpResult::Cancelled);
-                }
                 key.slope_in = Some(params.slope);
+                key.reach_in = reach.or(key.reach_in);
             }
             _ => {
-                if key.slope == Some(params.slope) && key.slope_in.is_none() {
-                    return Ok(OpResult::Cancelled);
-                }
                 key.slope = Some(params.slope);
                 key.slope_in = None;
+                key.reach = reach.or(key.reach);
+                key.reach_in = reach.or(key.reach_in);
             }
         }
-        Ok(OpResult::Finished)
+        Ok(match *key == before {
+            true => OpResult::Cancelled,
+            false => OpResult::Finished,
+        })
     }
 }

@@ -10,6 +10,75 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Added
+
+**Drawings and parts**
+
+- **Drawing sheets are kept in the scene** and drawn up on screen (Mechanical ▸ Drawing Sheets). Lay out views, sections and round details, drag them over the paper, and click on the parts to write sizes, tolerances, datums, surface finishes and notes. There is a title block and a parts list. A sheet follows its parts when they change, and goes out as PDF or DXF, where its sizes are real dimensions.
+- **Extrude up to** a face, a plane or a distance from one.
+- **Fillets whose radius changes** from one end of the edge to the other.
+- **Shell by clicking** the faces to take off.
+- **Split a body** in two, along a plane or one of its faces.
+- **Flanges for sheet metal**, one edge at a time, each with its own height and angle.
+- **Patterns repeat the features you choose**, so a second pattern repeats a whole row of holes.
+- **Configurations**: one part in several sizes, in a table under the parameters. A size can leave a feature out.
+- **More standard parts**: countersunk, button-head and set screws, dowels and parallel pins, retaining rings, O-rings, and slotted aluminium profiles.
+- **Standard parts, sheet metal and drilled parts keep their exact round surfaces in STEP.** Springs, and helical, bevel and worm gears, still go out as flat faces.
+- **CAD and Architecture workspaces**, each with its tools in a row of their own.
+
+**Buildings**
+
+- **Draw walls by clicking their corners** (Architecture ▸ Draw Walls). They catch on other walls, on the grid and on right angles, and become a room when they close.
+- **Join Walls** makes one wall of those that nearly meet. Walls can be curved, and **floors open for the stairs** that go through them.
+- **Storeys and grid lines**, in the Scene tab. A storey can be copied upwards with everything on it, and what stands on a storey moves with it.
+- **Floor plans, elevations and sections on paper**: cut walls hatched, door swings, stair arrows, rows of sizes, grid lines, levels, and rooms with their names and areas.
+- **Schedules of doors, windows and rooms, and tables of quantities**, as views on a sheet. Doors and windows are numbered to match.
+- **Walls in layers** (structure, insulation, finish), and **curtain walls**.
+- **IFC export**, for other building programs: storeys, walls, doors, windows, rooms and their quantities.
+- **Parameters drive a building too**: tie a room's, a wall's or a window's size to a design parameter.
+
+**Animation**
+
+- **Sound on the timeline.** Add ▸ Sound lays a recording there, drawn as a wave. It is heard as the scene plays and as you drag through it, and goes into the MP4. A voice made into a face with Make Motion is put there as well.
+- **Reference pictures and films.** Add ▸ Reference Picture or Film stands a picture or an H.264 MP4 or MOV in the scene to work from, or fills the camera's picture with it. A film runs with the timeline. References are never rendered.
+- **Drop a picture, a film or a sound on the window** to add it.
+- **Onion skin**: the frames before and after, faint, round the current pose.
+- **A pose library**: keep a pose under a name and put it back, wholly or in part, on either side.
+- **A breakdown slider** that keys a frame between two poses, nearer the one or the other.
+- **Copy, paste and stretch keys** in the Dope Sheet and the Graph Editor: Ctrl+C, Ctrl+V, Ctrl+Shift+V for the other side, and S.
+- **Easings** (sine to expo, back, bounce, elastic), and curve handles that can be longer or turned one at a time with Alt.
+- **Bones that swing after what they hang from**, for tails, ears and coats, written as keys.
+- **Shapes and colored groups for bones**, so a rig is easier to pick and to read. Groups can be hidden.
+- **Bone rotation as X, Y and Z angles**, or as a quaternion, whichever is easier for the shot.
+- **Keys for a camera's** focal length, focus distance and aperture, **and for how strongly** IK and bone constraints act, so a hand can take hold of a thing and let go.
+- **Only Selected Bones** shows just the chosen bones' keys, and a **preview range** plays a part of the scene over and over.
+
+**For AI assistants**
+
+- `get_sheet` shows a drawing sheet as it comes out on paper, and there are guides to drawings, standard parts, buildings and an animator's tools.
+
+### Changed
+
+- **Auto Key keys face expressions** too.
+- **Drawing scales** now include 1:30, 1:60, 1:300 and 1:600.
+- **The overlays menu stays open** while you switch several of them.
+- **What an export could not hold is said in words**, in place of a number of notes.
+- **On Linux, Kreate now needs the ALSA library** (`libasound2`), which every desktop has.
+- **The `.kreate` format is now 1.6**, for sounds, reference films and what else is new here. Older versions of Kreate open these files, and keep what they do not know.
+
+### Fixed
+
+- **An exact part could turn into flat triangles without a word**, after a Shell over rounded edges or a Fillet that was too large. The step that cannot be made says so, and the part stays exact.
+- **Hole sizes were missing from a drawing** when the part's edges were rounded.
+- **A door between two rooms** opened only one of the two walls.
+- **The parts list** gave the same screw a line for each copy, and weighed parts without a material as water.
+- **The Graph Editor changed the wrong curve of a bone's rotation**: choosing X changed W.
+- **The Bone tab crashed** on a bone with a Copy Transforms or a Child Of constraint.
+- **A wall with a door or a window in it** had an orange line round one of its faces, as if it were selected. So had parts joined or cut, and a mesh left with something selected in Edit mode.
+- **A section through a hollow part** could be filled where it should be open.
+- **A copy of a parametric part** stayed tied to the original's sketches. It now has its own.
+- **Moving a feature in the list** lost the parameters it was tied to.
+
 ## [0.35.1] - 2026-12-29
 
 ### Fixed

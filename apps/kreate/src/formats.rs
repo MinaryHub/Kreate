@@ -105,11 +105,19 @@ pub const EXPORT: &[Format] = &[
         extensions: &["step", "stp"],
     },
     Format {
+        name: "IFC (building information)",
+        extensions: &["ifc"],
+    },
+    Format {
         name: "Parts list (CSV)",
         extensions: &["csv"],
     },
     Format {
-        name: "DXF (selected 2D drawing)",
+        name: "PDF (drawing sheets)",
+        extensions: &["pdf"],
+    },
+    Format {
+        name: "DXF (selected 2D drawing, or drawing sheet)",
         extensions: &["dxf"],
     },
     Format {

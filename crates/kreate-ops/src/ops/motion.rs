@@ -83,12 +83,8 @@ fn write(curve: &mut FCurve, start: f64, values: &[f64]) {
             && values.get(i + 1).is_some_and(|next| same(*next, value));
         if !alike {
             curve.keys.push(Keyframe {
-                frame: start + i as f64,
-                value,
-                interpolation: Interpolation::Linear,
                 selected: true,
-                slope: None,
-                slope_in: None,
+                ..Keyframe::new(start + i as f64, value, Interpolation::Linear)
             });
         }
     }
@@ -233,11 +229,24 @@ impl Operator for ApplyMotion {
             .ok_or_else(|| failed("it cannot be animated"))?;
         for track in &tracks {
             let bone = &armature.bones[track.bone].name;
-            let path = animation::bone_path(bone, "rotation_quaternion");
-            for i in 0..4u8 {
-                let part = |q: &kreate_math::DQuat| [q.w, q.x, q.y, q.z][usize::from(i)];
-                let values: Vec<f64> = track.turns.iter().map(part).collect();
-                write(action.curve_mut(&path, i), start, &values);
+            // In the kind the bone is keyed in.
+            let euler = pose.is_euler(bone);
+            let path = animation::bone_path(bone, super::bone_turns::turn_property(euler));
+            let mut angles = pose.get(bone).map(|b| b.angles()).unwrap_or_default();
+            let rows: Vec<Vec<f64>> = track
+                .turns
+                .iter()
+                .map(|q| {
+                    if !euler {
+                        return vec![q.w, q.x, q.y, q.z];
+                    }
+                    angles = animation::nearest_euler(*q, angles);
+                    angles.to_array().to_vec()
+                })
+                .collect();
+            for i in 0..rows[0].len() {
+                let values: Vec<f64> = rows.iter().map(|row| row[i]).collect();
+                write(action.curve_mut(&path, i as u8), start, &values);
             }
             if track.places.is_empty() {
                 continue;

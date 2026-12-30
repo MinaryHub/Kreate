@@ -197,6 +197,10 @@ pub struct SetKeyParams {
     pub value: f64,
     /// A new name; empty to keep it.
     pub new_name: String,
+    #[param(hidden)]
+    pub autokey: bool,
+    #[param(hidden)]
+    pub key_frame: f64,
 }
 
 /// Turns a key up or down, or renames it.
@@ -221,7 +225,7 @@ impl Operator for SetKey {
         Some(SetKeyParams {
             name: key.name.clone(),
             value: key.value as f64,
-            new_name: String::new(),
+            ..Default::default()
         })
     }
     fn execute(
@@ -253,6 +257,10 @@ impl Operator for SetKey {
             return Err(OpError::Failed(format!(
                 "a shape key called {new:?} is already there"
             )));
+        }
+        if params.autokey && params.key_frame.is_finite() && key.value != value {
+            let name = if rename { new } else { &params.name };
+            super::anim::key_shape(d, id, name, params.key_frame);
         }
         Ok(OpResult::Finished)
     }

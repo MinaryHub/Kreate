@@ -18,6 +18,7 @@ use kreate_reflect::Uid;
 use crate::Document;
 
 pub mod exact;
+mod made;
 pub mod shapes;
 
 /// What a feature does to the body so far.
@@ -66,10 +67,36 @@ pub struct ExtrudeMore {
     /// Through all of the body in its way, however thick that is or
     /// becomes: the distance says only which way.
     pub through: bool,
+    /// Up to here, wherever that is by now: the distance is worked out, and
+    /// what is written says only which way.
+    pub to: Option<Goal>,
     /// It leans as it did up to 0.29, for a body in a document from then:
     /// where the CAD kernel makes it, a positive taper narrows it along the
     /// sketch's normal, from the end that is lowest along that.
     pub old_lean: bool,
+}
+
+/// What a feature goes up to, or is cut along.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Goal {
+    /// A flat face of the body, as it is when the feature's turn comes.
+    Face(crate::topo::FaceRef),
+    /// The plane an object lies in, square to its Z: a construction plane, or
+    /// a sketch.
+    Plane(Uid),
+    /// Square to an axis of the body (0 X, 1 Y, 2 Z), this far along it.
+    Across { axis: u32, at: f64 },
+}
+
+/// A flange that is not as the rest of its plate's are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OwnFlange {
+    /// A point by its edge, in the sketch's plane.
+    pub at: [f64; 2],
+    /// Its straight length past the bend; nought for no flange there.
+    pub height: f64,
+    /// Its bend, from flat; below nought, down.
+    pub angle: f64,
 }
 
 impl ExtrudeMore {
@@ -95,6 +122,15 @@ impl ExtrudeMore {
         let way = if distance < 0.0 { -1.0 } else { 1.0 };
         let far = reach * 1.001 + 1e-4;
         way * if symmetric { far * 2.0 } else { far }
+    }
+
+    /// Where an extrude that goes up to a plane starts and ends, and how much
+    /// it has grown there.
+    pub fn span_to(&self, reach: Reach) -> (f64, f64, f64) {
+        let (Reach::Level(end) | Reach::Slanted(end)) = reach;
+        let way = if end < 0.0 { -1.0 } else { 1.0 };
+        let start = way * (self.offset - self.second.abs());
+        (start, end, self.taper.tan() * (end - start).abs())
     }
 }
 
@@ -126,6 +162,10 @@ pub enum Shape {
         edges: Vec<[f64; 3]>,
         /// Persistent topological edge references surviving upstream rebuilds.
         edge_refs: Vec<crate::topo::EdgeRef>,
+        /// The radius a fillet has grown or shrunk to at the edge's other
+        /// end; nought for the same all along. It starts at the end that is
+        /// lower along X, or along Y, or along Z.
+        radius2: f64,
     },
     /// The body hollowed to a wall `thickness` thick; `open` is the side
     /// taken off — 0 none, then +X, −X, +Y, −Y, +Z, −Z — or explicit
@@ -165,6 +205,8 @@ pub enum Shape {
         step: [f64; 3],
         count2: u32,
         step2: [f64; 3],
+        /// What it repeats instead: the features of these orders.
+        of: Vec<u64>,
     },
     /// The feature before it repeated `count` times round an axis: the
     /// body's (0 X, 1 Y, 2 Z) through its origin, or the construction axis
@@ -175,10 +217,19 @@ pub enum Shape {
         axis: u32,
         angle: f64,
         around: Option<Uid>,
+        /// What it repeats instead, as [`Shape::Pattern`]'s.
+        of: Vec<u64>,
     },
     /// The feature before it reflected across the body's plane through its
     /// origin square to the axis given, joined or cut as it was.
-    Mirror { axis: u32 },
+    Mirror {
+        axis: u32,
+        /// What it reflects instead, as [`Shape::Pattern`]'s.
+        of: Vec<u64>,
+    },
+    /// The body cut along a plane, and what is on one side of it left out:
+    /// the side the plane faces, or the other one.
+    Split { by: Goal, other: bool },
     /// The sketch's picked regions carried along another object's lines —
     /// a sketch's or a mesh's edges, by its identity — their size going
     /// from one to `scale_end`, the ends closed when `caps`. Fusion's Sweep.
@@ -203,6 +254,8 @@ pub enum Shape {
         height: f64,
         edges: Vec<[f64; 2]>,
         flat: bool,
+        /// The flanges with a height and an angle of their own.
+        own: Vec<OwnFlange>,
     },
     /// A hole at every point of the sketch — every circle's centre, where
     /// it has no points — drilled down its Z from its plane: plain,
@@ -224,7 +277,8 @@ pub enum Shape {
 /// numbers them after none.
 pub const SHELL_SIDES: [&str; 7] = ["none", "+x", "-x", "+y", "-y", "+z", "-z"];
 
-fn side_direction(open: u32) -> Option<kreate_math::DVec3> {
+/// Where the side a shell leaves open faces, by its number.
+pub fn side_direction(open: u32) -> Option<kreate_math::DVec3> {
     use kreate_math::DVec3;
     Some(match open {
         1 => DVec3::X,
@@ -270,6 +324,7 @@ impl Feature {
             Shape::Pattern { .. } => "pattern",
             Shape::Circular { .. } => "circular",
             Shape::Mirror { .. } => "mirror",
+            Shape::Split { .. } => "split",
             Shape::Sweep { .. } => "sweep",
             Shape::Loft { .. } => "loft",
             Shape::SheetMetal { .. } => "sheet_metal",
@@ -287,9 +342,63 @@ impl Feature {
                 around: Some(axis), ..
             } => out.push(*axis),
             Shape::Loft { sections } => out.extend(sections.iter().copied()),
+            Shape::Split {
+                by: Goal::Plane(plane),
+                ..
+            } => out.push(*plane),
+            Shape::Extrude { more, .. } => {
+                if let Some(Goal::Plane(plane)) = more.to {
+                    out.push(plane);
+                }
+            }
             _ => {}
         }
         out
+    }
+
+    /// Names other objects where it named these: `to` says which, and `None`
+    /// that there is none any more.
+    pub fn repoint(&mut self, to: impl Fn(Uid) -> Option<Uid>) {
+        let re = |u: Uid| to(u).unwrap_or(Uid::NONE);
+        self.sketch = re(self.sketch);
+        match &mut self.shape {
+            Shape::Sweep { path, .. } => *path = re(*path),
+            Shape::Loft { sections } => sections.iter_mut().for_each(|s| *s = re(*s)),
+            // Round nothing it knows, a ring turns about the body's own axis,
+            // as one that was never given an object does.
+            Shape::Circular { around, .. } => *around = around.and_then(to),
+            Shape::Split {
+                by: Goal::Plane(plane),
+                ..
+            } => *plane = re(*plane),
+            Shape::Extrude { more, .. } => {
+                if let Some(Goal::Plane(plane)) = &mut more.to {
+                    *plane = re(*plane);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The features a pattern, a ring or a mirror repeats, by their orders;
+    /// none for the one before it.
+    pub fn repeats(&self) -> Option<&[u64]> {
+        match &self.shape {
+            Shape::Pattern { of, .. } | Shape::Circular { of, .. } | Shape::Mirror { of, .. } => {
+                Some(of)
+            }
+            _ => None,
+        }
+    }
+
+    /// The same, to change.
+    pub fn repeats_mut(&mut self) -> Option<&mut Vec<u64>> {
+        match &mut self.shape {
+            Shape::Pattern { of, .. } | Shape::Circular { of, .. } | Shape::Mirror { of, .. } => {
+                Some(of)
+            }
+            _ => None,
+        }
     }
 
     /// Whether it works on the body so far rather than on a sketch.
@@ -579,6 +688,90 @@ pub fn solid(doc: &Document, feature: &Feature) -> MeshData {
 /// lies from the feature's sketch plane at its furthest, which is how far a
 /// through-all extrude goes.
 pub fn solid_reaching(doc: &Document, feature: &Feature, reach: Option<f64>) -> MeshData {
+    solid_up_to(doc, feature, reach, None)
+}
+
+/// A plane as a point of it and the way it faces, in whichever space.
+pub type Flat = [kreate_math::DVec3; 2];
+
+/// A plane where `m` puts it.
+pub fn flat_at([at, way]: Flat, m: DAffine3) -> Flat {
+    let square = m.matrix3.inverse().transpose();
+    [m.transform_point3(at), (square * way).normalize_or_zero()]
+}
+
+/// Which plane a goal is, in the body's space: `faces` are the body's as it is
+/// by then.
+pub fn goal_plane(
+    doc: &Document,
+    goal: &Goal,
+    to_body: DAffine3,
+    faces: impl FnOnce() -> Vec<kreate_occt::FaceSignature>,
+) -> Option<Flat> {
+    use kreate_math::DVec3;
+    match goal {
+        Goal::Face(face) => {
+            let found = face.resolve(&faces())?;
+            // Flat, or a facet of a mesh.
+            matches!(found.surface_kind, 0 | 255)
+                .then(|| [DVec3::from(found.center), DVec3::from(found.normal)])
+        }
+        Goal::Plane(uid) => {
+            let place = to_body * doc.world_transform(doc.object_by_uid(*uid)?);
+            Some(flat_at([DVec3::ZERO, DVec3::Z], place)).filter(|[_, way]| *way != DVec3::ZERO)
+        }
+        Goal::Across { axis, at } => {
+            let way = DVec3::AXES[(*axis as usize).min(2)];
+            Some([way * *at, way])
+        }
+    }
+}
+
+/// How far an extrude goes to end at a plane: `plane` and the outline in the
+/// sketch's space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reach {
+    /// The plane is level with the sketch's, and this far along its normal.
+    Level(f64),
+    /// It is not: this far, past all of it, and then cut along it.
+    Slanted(f64),
+}
+
+/// [`Reach`] for the points of an outline. `None` where the plane stands
+/// square to the sketch's, is the sketch's own, or crosses it within the
+/// outline.
+pub fn reach_to(plane: Flat, outline: impl Iterator<Item = DVec2>) -> Option<Reach> {
+    let [at, way] = plane;
+    if way.z.abs() < 0.02 {
+        return None;
+    }
+    let up = |p: DVec2| at.z - ((p.x - at.x) * way.x + (p.y - at.y) * way.y) / way.z;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for z in outline.map(up) {
+        (lo, hi) = (lo.min(z), hi.max(z));
+    }
+    if !(lo.is_finite() && hi.is_finite()) {
+        return None;
+    }
+    if way.z.abs() > 1.0 - 1e-9 {
+        return (at.z.abs() > 1e-9).then_some(Reach::Level(at.z));
+    }
+    let past = (hi - lo).max(1e-3);
+    match (lo > -1e-9, hi < 1e-9) {
+        (true, false) => Some(Reach::Slanted(hi + past)),
+        (false, true) => Some(Reach::Slanted(lo - past)),
+        _ => None,
+    }
+}
+
+/// [`solid_reaching`], an extrude that goes `to` a plane ended there: the
+/// plane in the sketch's own space.
+pub fn solid_up_to(
+    doc: &Document,
+    feature: &Feature,
+    reach: Option<f64>,
+    to: Option<Flat>,
+) -> MeshData {
     let Some(sketch) = doc.object_by_uid(feature.sketch) else {
         return MeshData::empty();
     };
@@ -640,13 +833,33 @@ pub fn solid_reaching(doc: &Document, feature: &Feature, reach: Option<f64>) -> 
                 symmetric,
                 more,
             } => {
-                let distance = match (more.through, reach) {
-                    (true, Some(reach)) => more.through_distance(distance, symmetric, reach),
-                    _ => distance,
-                };
-                let (z0, z1) = more.span(distance, symmetric);
-                let grow = more.taper.tan() * (z1 - z0).abs();
-                regions::extrude_region_tapered(&all[i], z0 as f32, z1 as f32, grow as f32)
+                if more.to.is_some() {
+                    let outline = all[i].outline.iter().map(|p| p.as_dvec2());
+                    let Some((plane, way)) = to.and_then(|p| Some((p, reach_to(p, outline)?)))
+                    else {
+                        return MeshData::empty();
+                    };
+                    let (z0, z1, grow) = more.span_to(way);
+                    let piece =
+                        regions::extrude_region_tapered(&all[i], z0 as f32, z1 as f32, grow as f32);
+                    match way {
+                        Reach::Level(_) => piece,
+                        Reach::Slanted(_) => {
+                            // Off with what is past the plane.
+                            let [at, n] = plane;
+                            let n = if (n.z > 0.0) == (z1 > z0) { n } else { -n };
+                            kreate_mesh::section::section(&piece, at.as_vec3(), n.as_vec3(), true)
+                        }
+                    }
+                } else {
+                    let distance = match (more.through, reach) {
+                        (true, Some(reach)) => more.through_distance(distance, symmetric, reach),
+                        _ => distance,
+                    };
+                    let (z0, z1) = more.span(distance, symmetric);
+                    let grow = more.taper.tan() * (z1 - z0).abs();
+                    regions::extrude_region_tapered(&all[i], z0 as f32, z1 as f32, grow as f32)
+                }
             }
             Shape::Revolve { axis, angle } => {
                 let Some((origin, dir)) = revolve_axis(doc, sketch, axis) else {
@@ -662,6 +875,7 @@ pub fn solid_reaching(doc: &Document, feature: &Feature, reach: Option<f64>) -> 
             | Shape::Pattern { .. }
             | Shape::Circular { .. }
             | Shape::Mirror { .. }
+            | Shape::Split { .. }
             | Shape::Sweep { .. }
             | Shape::Loft { .. }
             | Shape::SheetMetal { .. }
@@ -804,61 +1018,81 @@ pub fn sheet_plate(doc: &Document, feature: &Feature) -> Option<kreate_mesh::mec
         height,
         edges,
         flat,
+        own,
     } = &feature.shape
     else {
         return None;
     };
-    let sketch = doc.object_by_uid(feature.sketch)?;
-    let (outline, holes) = shapes::picked_regions(doc, sketch, &feature.seeds)
-        .into_iter()
-        .next()
-        .or_else(|| shapes::largest_region(doc, sketch))?;
+    let (outline, holes) = sheet_region(doc, feature)?;
     let outline = kreate_mesh::mech::plate_outline(&outline);
     let t = *thickness as f32;
+    let nearest = |e: &[f64; 2]| edge_at(&outline, *e);
     let chosen: Vec<usize> = if edges.is_empty() {
         // Every edge long enough to bend: four times the bend's reach.
         kreate_mesh::mech::flangeable_edges(&outline, 4.0 * (*radius as f32 + t))
     } else {
-        let n = outline.len();
-        let mut out: Vec<usize> = edges
-            .iter()
-            .filter_map(|e| {
-                let q = kreate_math::Vec2::new(e[0] as f32, e[1] as f32);
-                (0..n).min_by(|&i, &j| {
-                    let d = |k: usize| {
-                        let (a, b) = (outline[k], outline[(k + 1) % n]);
-                        let ab = b - a;
-                        let s = ((q - a).dot(ab) / ab.length_squared().max(1e-20)).clamp(0.0, 1.0);
-                        (a + ab * s).distance(q)
-                    };
-                    d(i).total_cmp(&d(j))
-                })
-            })
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
+        edges.iter().filter_map(nearest).collect()
     };
+    // Each edge's own flange, over what the rest are.
+    let mut flanges: std::collections::BTreeMap<usize, (f64, f64)> =
+        chosen.into_iter().map(|e| (e, (*height, *angle))).collect();
+    for f in own {
+        let Some(edge) = nearest(&f.at) else { continue };
+        if f.height > 0.0 {
+            flanges.insert(edge, (f.height, f.angle));
+        } else {
+            flanges.remove(&edge);
+        }
+    }
     Some(kreate_mesh::mech::Plate {
         outline,
         holes,
         thickness: t,
         radius: *radius as f32,
         k_factor: *k_factor as f32,
-        flanges: chosen
+        flanges: flanges
             .into_iter()
-            .map(|edge| kreate_mesh::mech::Flange {
+            .map(|(edge, (height, angle))| kreate_mesh::mech::Flange {
                 edge,
-                angle: *angle as f32,
-                height: *height as f32,
+                angle: angle as f32,
+                height: height as f32,
             })
             .collect(),
         flat: *flat,
     })
 }
 
+/// The edge of a plate nearest to a point of its sketch's plane, as its flanges
+/// name one.
+pub fn plate_edge_at(plate: &kreate_mesh::mech::Plate, at: [f64; 2]) -> Option<usize> {
+    edge_at(&plate.outline, at)
+}
+
+fn edge_at(outline: &[Vec2], at: [f64; 2]) -> Option<usize> {
+    let n = outline.len();
+    let q = Vec2::new(at[0] as f32, at[1] as f32);
+    let far = |k: usize| {
+        let (a, b) = (outline[k], outline[(k + 1) % n]);
+        let ab = b - a;
+        let s = ((q - a).dot(ab) / ab.length_squared().max(1e-20)).clamp(0.0, 1.0);
+        (a + ab * s).distance(q)
+    };
+    (0..n).min_by(|&i, &j| far(i).total_cmp(&far(j)))
+}
+
+/// The region a sheet metal feature cuts its plate to: the picked one, or the
+/// sketch's largest.
+fn sheet_region(doc: &Document, feature: &Feature) -> Option<shapes::Region2> {
+    let sketch = doc.object_by_uid(feature.sketch)?;
+    shapes::picked_regions(doc, sketch, &feature.seeds)
+        .into_iter()
+        .next()
+        .or_else(|| shapes::largest_region(doc, sketch))
+}
+
 /// Where a pattern puts its copies, in the body's space: each copy's move
-/// from the original, the original's own left out.
+/// from the original, the original's own left out. A mirror's one turns what it
+/// moves inside out.
 pub fn pattern_moves(doc: &Document, shape: &Shape, to_body: DAffine3) -> Vec<DAffine3> {
     use kreate_math::{DQuat, DVec3};
     match shape {
@@ -867,6 +1101,7 @@ pub fn pattern_moves(doc: &Document, shape: &Shape, to_body: DAffine3) -> Vec<DA
             step,
             count2,
             step2,
+            ..
         } => {
             let (a, b) = (DVec3::from_array(*step), DVec3::from_array(*step2));
             let mut out = Vec::new();
@@ -885,6 +1120,7 @@ pub fn pattern_moves(doc: &Document, shape: &Shape, to_body: DAffine3) -> Vec<DA
             axis,
             angle,
             around,
+            ..
         } => {
             // The axis: a construction axis's Z through its middle, in the
             // body's space; else the body's own.
@@ -924,6 +1160,11 @@ pub fn pattern_moves(doc: &Document, shape: &Shape, to_body: DAffine3) -> Vec<DA
                         * DAffine3::from_translation(-origin)
                 })
                 .collect()
+        }
+        Shape::Mirror { axis, .. } => {
+            let mut scale = DVec3::ONE;
+            scale[(*axis as usize).min(2)] = -1.0;
+            vec![DAffine3::from_scale(scale)]
         }
         _ => Vec::new(),
     }
@@ -1018,10 +1259,10 @@ fn holes(
 
 /// `piece` joined to or cut from `out`, as `op` says; the first piece
 /// starts the body.
-fn combine(out: MeshData, piece: MeshData, op: Operation) -> MeshData {
+fn combine(out: MeshData, piece: &MeshData, op: Operation) -> MeshData {
     if out.num_faces() == 0 {
         return match op {
-            Operation::Join => piece,
+            Operation::Join => piece.clone(),
             // Nothing to take from, nothing to share with.
             Operation::Cut | Operation::Intersect => out,
         };
@@ -1031,7 +1272,7 @@ fn combine(out: MeshData, piece: MeshData, op: Operation) -> MeshData {
         Operation::Cut => BooleanOp::Difference,
         Operation::Intersect => BooleanOp::Intersect,
     };
-    boolean(&out, &piece, op)
+    boolean(&out, piece, op)
 }
 
 /// `piece` with every position put through `f`, its faces turned round
@@ -1134,16 +1375,25 @@ fn active_places(doc: &Document, features: &[Feature]) -> Vec<usize> {
     // A pattern, a ring or a mirror repeats the feature before it: with that
     // one left out there is nothing of its own to repeat, and it goes too —
     // taken as it stood, it repeated whatever came before that instead, and a
-    // suppressed hole's pattern made five plates.
+    // suppressed hole's pattern made five plates. One that names what it
+    // repeats goes when all of that is left out.
     let mut source_gone = false;
+    let mut gone: Vec<u64> = Vec::new();
     (0..features.len())
         .filter(|i| {
             let f = &features[*i];
             let left_out = f.suppressed || doc.design.rollback.is_some_and(|r| f.order > r);
-            let repeats = matches!(
-                f.shape,
-                Shape::Pattern { .. } | Shape::Circular { .. } | Shape::Mirror { .. }
-            );
+            let nothing_left = match f.repeats() {
+                None => false,
+                Some([]) => source_gone,
+                // Those that are not there at all are not left out: it fails,
+                // and says why.
+                Some(of) => {
+                    let there = |o: &&u64| features.iter().any(|g| g.order == **o);
+                    let mut there = of.iter().filter(there).peekable();
+                    there.peek().is_some() && there.all(|o| gone.contains(o))
+                }
+            };
             let from_sketch = matches!(
                 f.shape,
                 Shape::Extrude { .. }
@@ -1157,16 +1407,23 @@ fn active_places(doc: &Document, features: &[Feature]) -> Vec<usize> {
             if from_sketch {
                 source_gone = left_out;
             }
-            !left_out && !(repeats && source_gone)
+            if left_out || nothing_left {
+                gone.push(f.order);
+            }
+            !left_out && !nothing_left
         })
         .collect()
 }
 
 /// Why a feature made nothing of the body, as a catalogue key: its sketch
 /// gone, its regions closed up or changed, its edges gone, nothing before
-/// it to repeat. One for each of `features`; `None` for one that built, or
-/// is left out.
+/// it to repeat. Or [`NOT_EXACT`]. One for each of `features`; `None` for one
+/// that built, or is left out.
 pub type FeatureStatus = Option<&'static str>;
+
+/// What the exact kernel could not make, and so the whole body is of flat
+/// faces: nothing to see on the screen, and all the difference in a STEP file.
+pub const NOT_EXACT: &str = "feature-not-exact";
 
 /// [`body`], with what became of each feature.
 pub fn body_with_status(
@@ -1199,15 +1456,16 @@ pub fn body_with_status_base(
     // Exactly, by the kernel, where it is there and can; otherwise as
     // meshes, as below. The kernel builds a body whole or not at all, so
     // what it builds failed nowhere.
-    if let Some(exact) = exact::body_mesh(doc, features, body_world) {
-        return (exact, status);
-    }
+    let gave_up = match exact::body_mesh(doc, features, body_world) {
+        Ok(exact) => return (exact, status),
+        Err(at) => at,
+    };
     let place = |i: usize| places.get(i).copied();
     let to_body = body_world.inverse();
     let mut out = MeshData::empty();
-    // The last solid a feature made, in the body's space, with what it did:
+    // The solids the features made, in the body's space, with what they did:
     // what a pattern or a mirror repeats.
-    let mut last: Option<(MeshData, Operation)> = None;
+    let mut made: made::Made<std::sync::Arc<MeshData>> = Default::default();
     for (i, f) in features.iter().enumerate() {
         let mut fail = |why: &'static str| {
             if let Some(at) = place(i) {
@@ -1215,13 +1473,6 @@ pub fn body_with_status_base(
             }
         };
         // These work on what the body is so far, not on a sketch.
-        if matches!(
-            f.shape,
-            Shape::Pattern { .. } | Shape::Circular { .. } | Shape::Mirror { .. }
-        ) && last.is_none()
-        {
-            fail("feature-failed-source");
-        }
         match f.shape {
             Shape::Round {
                 radius,
@@ -1229,6 +1480,7 @@ pub fn body_with_status_base(
                 distance2,
                 ref edges,
                 ref edge_refs,
+                radius2,
             } => {
                 if out.num_faces() > 0 && radius > 0.0 {
                     let resolved = if edge_refs.is_empty() {
@@ -1250,8 +1502,11 @@ pub fn body_with_status_base(
                         fail("feature-failed-edges");
                         continue;
                     }
-                    let eff_radius = if chamfer && distance2 > 1e-9 {
-                        ((radius + distance2) * 0.5) as f32
+                    // As it is on the whole, where the two ends of an edge or
+                    // the two faces beside it differ.
+                    let other = if chamfer { distance2 } else { radius2 };
+                    let eff_radius = if other > 1e-9 {
+                        ((radius + other) * 0.5) as f32
                     } else {
                         radius as f32
                     };
@@ -1271,7 +1526,7 @@ pub fn body_with_status_base(
                         let sigs = crate::topo::face_signatures_from_mesh(&out);
                         let resolved = crate::topo::resolve_face_indices(open_faces, &sigs);
                         if !resolved.is_empty() {
-                            resolved
+                            crate::topo::level_with(&out, &resolved)
                         } else {
                             side_direction(open)
                                 .map(|dir| faces_facing(&out, dir))
@@ -1370,38 +1625,54 @@ pub fn body_with_status_base(
                 if piece.num_faces() > 0 {
                     let to_body_from_sketch = to_body * sketch_world;
                     let placed = mapped(&piece, false, |p| to_body_from_sketch.transform_point3(p));
-                    last = Some((placed.clone(), f.operation));
-                    out = combine(out, placed, f.operation);
+                    let placed = std::sync::Arc::new(placed);
+                    out = combine(out, &placed, f.operation);
+                    made.put(f, placed);
                 }
                 continue;
             }
             Shape::ImportedBrep { .. } => {
                 if let Some(m) = base_mesh {
                     if m.num_faces() > 0 {
-                        last = Some((m.clone(), f.operation));
-                        out = combine(out, m.clone(), f.operation);
+                        out = combine(out, m, f.operation);
+                        made.put(f, std::sync::Arc::new(m.clone()));
                     }
                 }
                 continue;
             }
-            Shape::Pattern { .. } | Shape::Circular { .. } => {
-                if let Some((piece, op)) = &last {
-                    for m in pattern_moves(doc, &f.shape, to_body) {
-                        let copy = mapped(piece, false, |p| m.transform_point3(p));
-                        out = combine(out, copy, *op);
+            Shape::Pattern { .. } | Shape::Circular { .. } | Shape::Mirror { .. } => {
+                let of = made.repeated_by(f);
+                if of.is_empty() {
+                    fail("feature-failed-source");
+                }
+                let mut copies = Vec::new();
+                for m in pattern_moves(doc, &f.shape, to_body) {
+                    let turned = m.matrix3.determinant() < 0.0;
+                    for (piece, op) in &of {
+                        let copy = mapped(piece, turned, |p| m.transform_point3(p));
+                        out = combine(out, &copy, *op);
+                        copies.push((std::sync::Arc::new(copy), *op));
                     }
                 }
+                made.copies(f, copies);
                 continue;
             }
-            Shape::Mirror { axis } => {
-                if let Some((piece, op)) = &last {
-                    let a = (axis as usize).min(2);
-                    let copy = mapped(piece, true, |mut p| {
-                        p[a] = -p[a];
-                        p
-                    });
-                    out = combine(out, copy, *op);
+            Shape::Split { by, other } => {
+                let plane = goal_plane(doc, &by, to_body, || {
+                    crate::topo::face_signatures_from_mesh(&out)
+                });
+                let Some([at, way]) = plane else {
+                    fail("feature-failed-goal");
+                    continue;
+                };
+                let way = if other { -way } else { way };
+                let left = kreate_mesh::section::section(&out, at.as_vec3(), way.as_vec3(), true);
+                if left.num_faces() == 0 {
+                    // Nothing would be left: the plane passes it by.
+                    fail("feature-failed-split");
+                    continue;
                 }
+                out = left;
                 continue;
             }
             Shape::Extrude { .. }
@@ -1438,24 +1709,43 @@ pub fn body_with_status_base(
             }
             _ => None,
         };
-        let mut piece = solid_reaching(doc, f, reach);
+        let into = to_body * sketch_world;
+        let goal = match f.shape {
+            Shape::Extrude { more, .. } => more.to,
+            _ => None,
+        };
+        let to = goal
+            .and_then(|goal| {
+                goal_plane(doc, &goal, to_body, || {
+                    crate::topo::face_signatures_from_mesh(&out)
+                })
+            })
+            .map(|plane| flat_at(plane, into.inverse()));
+        let mut piece = solid_up_to(doc, f, reach, to);
         if piece.num_faces() == 0 {
-            fail(if doc.object_by_uid(f.sketch).is_none() {
-                "feature-failed-sketch"
-            } else {
-                "feature-failed-region"
+            let picks = doc
+                .object_by_uid(f.sketch)
+                .map(|s| picked(&shape_regions(doc, s, &f.shape), &f.seeds).len());
+            fail(match picks {
+                None => "feature-failed-sketch",
+                Some(1..) if goal.is_some() => "feature-failed-goal",
+                Some(_) => "feature-failed-region",
             });
             // Nothing made — its sketch gone, its region closed up: what
             // follows has nothing of this one to repeat.
-            last = None;
+            made.nothing();
             continue;
         }
-        let into = to_body * sketch_world;
         for p in piece.positions_mut() {
             *p = into.transform_point3(p.as_dvec3()).as_vec3();
         }
-        last = Some((piece.clone(), f.operation));
-        out = combine(out, piece, f.operation);
+        out = combine(out, &piece, f.operation);
+        made.put(f, std::sync::Arc::new(piece));
+    }
+    // The one the kernel could not make, if the meshes had nothing against
+    // it: the body is there, and is flat faces from end to end.
+    if let Some(at) = gave_up.and_then(place) {
+        status[at].get_or_insert(NOT_EXACT);
     }
     (out, status)
 }
@@ -1471,8 +1761,15 @@ pub fn take_order(doc: &mut Document) -> u64 {
     let ids: Vec<crate::document::ObjectId> = doc.objects().map(|(id, _)| id).collect();
     for id in ids {
         if let Some(o) = doc.object_mut(id) {
-            for f in o.features.iter_mut().filter(|f| f.order > r) {
-                f.order += 1;
+            for f in &mut o.features {
+                if f.order > r {
+                    f.order += 1;
+                }
+                for of in f.repeats_mut().into_iter().flatten() {
+                    if *of > r {
+                        *of += 1;
+                    }
+                }
             }
             // Drawn on a body as it was at a later place than the marker.
             if let Some(face) = o.host_face.as_mut().filter(|f| f.feature_order > r) {
@@ -1482,6 +1779,13 @@ pub fn take_order(doc: &mut Document) -> u64 {
     }
     for b in &mut doc.design.bindings {
         if let crate::design::Bound::FeatureAmount { order, .. } = &mut b.target {
+            if *order > r {
+                *order += 1;
+            }
+        }
+    }
+    for c in &mut doc.design.configurations {
+        for (_, order) in &mut c.left_out {
             if *order > r {
                 *order += 1;
             }
@@ -1806,6 +2110,7 @@ mod tests {
         };
         let pattern = Feature {
             shape: Shape::Pattern {
+                of: Vec::new(),
                 count: 3,
                 step: [0.1, 0.0, 0.0],
                 count2: 1,
@@ -1848,6 +2153,7 @@ mod tests {
         };
         let pattern = Feature {
             shape: Shape::Pattern {
+                of: Vec::new(),
                 count: 3,
                 step: [0.1, 0.0, 0.0],
                 count2: 1,
@@ -1899,6 +2205,7 @@ mod tests {
         };
         let round = |edges: Vec<[f64; 3]>| Feature {
             shape: Shape::Round {
+                radius2: 0.0,
                 radius: 0.003,
                 chamfer: false,
                 distance2: 0.0,
@@ -1968,6 +2275,7 @@ mod tests {
         };
         let pattern = Feature {
             shape: Shape::Pattern {
+                of: Vec::new(),
                 count: 2,
                 step: [0.1, 0.0, 0.0],
                 count2: 1,
@@ -2018,6 +2326,7 @@ mod tests {
     fn patterns_go_in_grids_and_partial_rings() {
         let mut doc = Document::new();
         let grid = Shape::Pattern {
+            of: Vec::new(),
             count: 3,
             step: [0.1, 0.0, 0.0],
             count2: 2,
@@ -2029,6 +2338,7 @@ mod tests {
             .iter()
             .any(|m| (m.translation - kreate_math::DVec3::new(0.2, 0.1, 0.0)).length() < 1e-12));
         let ring = Shape::Circular {
+            of: Vec::new(),
             count: 4,
             axis: 2,
             angle: std::f64::consts::FRAC_PI_2,
@@ -2047,6 +2357,7 @@ mod tests {
         let id = doc.add_object(axis);
         let uid = doc.object_uid(id).unwrap();
         let ring = Shape::Circular {
+            of: Vec::new(),
             count: 2,
             axis: 2,
             angle: std::f64::consts::TAU,

@@ -337,7 +337,12 @@ fn all_grey(pixels: &[u8]) -> bool {
 /// The colour a picture is on the whole, to the eye: linear, as a material
 /// has its own.
 pub(crate) fn mean_colour(image: &ImportImage) -> glam::Vec3 {
-    let texels = image.pixels.as_chunks::<4>().0;
+    mean_of(&image.pixels)
+}
+
+/// The same of pixels as they lie, four sRGB bytes each.
+pub(crate) fn mean_of(pixels: &[u8]) -> glam::Vec3 {
+    let texels = pixels.as_chunks::<4>().0;
     if texels.is_empty() {
         return glam::Vec3::ONE;
     }

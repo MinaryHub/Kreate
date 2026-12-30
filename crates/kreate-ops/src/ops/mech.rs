@@ -5,11 +5,13 @@
 
 use kreate_math::{DQuat, DVec3};
 use kreate_mesh::mech::{self, HoleKind, METRIC};
+use kreate_mesh::recipe::{Recipe, Section, Step};
 use kreate_scene::document::{Object, ObjectData, ObjectId};
 use kreate_scene::modifier::{BooleanModifier, ModifierInstance, ModifierKind};
 use kreate_scene::{DocMut, Document};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
+use crate::partsolid::known;
 use crate::OpParams;
 
 pub fn register(registry: &mut crate::operator::OperatorRegistry) {
@@ -34,7 +36,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
 /// which is on by default for the menus: a script that said where a hole
 /// goes and left the flag alone had the hole made at the cursor, off the
 /// part, with nothing cut.
-fn placement(
+pub(super) fn placement(
     doc: &Document,
     at_cursor: bool,
     location: [f64; 3],
@@ -203,13 +205,9 @@ impl Operator for Hole {
         } else {
             params.depth
         };
-        let cutter = mech::hole_cutter(
-            kind,
-            &size,
-            (params.diameter > 0.0).then_some(params.diameter),
-            depth,
-            params.through,
-        );
+        let diameter = (params.diameter > 0.0).then_some(params.diameter);
+        let cutter = mech::hole_recipe(kind, &size, diameter, depth, params.through);
+        let cutter = known(cutter.mesh(48), &[cutter]);
         // A cutter that does not reach the part cuts nothing; said, rather
         // than left as an object in empty space.
         let part = {
@@ -255,6 +253,15 @@ impl Operator for Hole {
                 p.y = -p.y;
                 p.z = -p.z;
             }
+            // To a CAD file a tapped hole is its drill's: what this cuts
+            // there is out already.
+            let drilled = mech::round(size.tap_drill() * 0.49 * 0.001, 48);
+            let drilled = Recipe::of(vec![Step::Prism {
+                of: Section::whole(drilled),
+                from: -depth,
+                to: 0.0,
+            }]);
+            let thread = known(thread, &[drilled]);
             // i18n-exempt: a feature's designation
             cutters.push(cut_with(
                 doc,
@@ -273,7 +280,7 @@ impl Operator for Hole {
 }
 
 /// Adds a finished part at the cursor, selected and active.
-fn add_part(
+pub(super) fn add_part(
     doc: &mut DocMut<'_>,
     name: String,
     mesh: kreate_mesh::MeshData,
@@ -291,18 +298,53 @@ fn add_part(
     id
 }
 
+/// What a part that is bought is made of: it looks it, and it weighs in the
+/// parts list what it does in the hand. The document's own material of that
+/// name where it has one, for all of them to share.
+pub(super) fn of_stuff(doc: &mut DocMut<'_>, part: ObjectId, name: &str, entry: &str) {
+    let d = doc.document_mut();
+    let Some(mesh) = d.object(part).and_then(|o| o.mesh()) else {
+        return;
+    };
+    let held = d
+        .materials()
+        .find(|(_, m)| m.name == name)
+        .map(|(id, _)| id);
+    let Some(material) = held.or_else(|| {
+        let entry = kreate_scene::material_library::find(entry)?;
+        Some(d.add_material(entry.material(name)))
+    }) else {
+        return;
+    };
+    d.set_mesh_slots(mesh, vec![Some(material)]);
+}
+
 #[derive(Clone, Debug, PartialEq, OpParams)]
 pub struct AddFastenerParams {
     /// A socket head cap screw (ISO 4762), a hex bolt (ISO 4017), a nut
-    /// (ISO 4032) or a washer (ISO 7089).
-    #[param(variants("cap_screw", "hex_bolt", "nut", "washer"))]
+    /// (ISO 4032), a washer (ISO 7089), a countersunk (ISO 10642) or a button
+    /// head screw (ISO 7380-1); or a set screw, its point flat (ISO 4026), a
+    /// cone (4027), a dog (4028) or a cup (4029).
+    #[param(variants(
+        "cap_screw",
+        "hex_bolt",
+        "nut",
+        "washer",
+        "countersunk_screw",
+        "button_screw",
+        "set_screw_flat",
+        "set_screw_cone",
+        "set_screw_dog",
+        "set_screw_cup"
+    ))]
     pub kind: u32,
     /// Its ISO metric size.
     #[param(variants(
         "M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12", "M14", "M16", "M20", "M24"
     ))]
     pub size: u32,
-    /// A screw's length under its head.
+    /// A screw's length under its head; all of a countersunk one's, and of a
+    /// set screw's.
     #[param(min = 0.001, soft_max = 0.2, unit = "length")]
     pub length: f64,
     /// The thread modelled to ISO 68-1 — a screw's on its shank, a nut's cut
@@ -350,7 +392,17 @@ impl Operator for AddFastener {
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
         use kreate_mesh::mech::FastenerKind as K;
+        use kreate_mesh::stdparts::{screw, Screw};
         let size = (params.size as usize).min(METRIC.len() - 1);
+        let other = match params.kind {
+            4 => Some(Screw::Countersunk),
+            5 => Some(Screw::Button),
+            6 => Some(Screw::SetFlat),
+            7 => Some(Screw::SetCone),
+            8 => Some(Screw::SetDog),
+            9 => Some(Screw::SetCup),
+            _ => None,
+        };
         let kind = match params.kind {
             1 => K::HexBolt,
             2 => K::Nut,
@@ -361,19 +413,33 @@ impl Operator for AddFastener {
         let l = (params.length * 1000.0 * 10.0).round() / 10.0;
         // i18n-exempt: designations, as parts are ordered by
         let label = match kind {
+            _ if other.is_some() => {
+                let standard = other.map_or("", Screw::standard);
+                format!("{standard} {name}x{l}")
+            }
             K::CapScrew => format!("ISO 4762 {name}x{l}"),
             K::HexBolt => format!("ISO 4017 {name}x{l}"),
             K::Nut => format!("ISO 4032 {name}"),
             K::Washer => format!("ISO 7089 {name}"),
         };
-        let mesh = mech::fastener(kind, size, params.length, params.thread);
+        let mesh = match other {
+            Some(other) => {
+                let made = screw(other, size, params.length).map_err(OpError::Failed)?;
+                known(made.mesh(params.thread), &[made.plain()])
+            }
+            None => known(
+                mech::fastener(kind, size, params.length, params.thread),
+                &[mech::fastener_recipe(kind, size, params.length)],
+            ),
+        };
         let (at, turn) = placement(
             doc.document(),
             params.at_cursor,
             params.location,
             params.rotation,
         );
-        add_part(doc, label, mesh, at, turn);
+        let id = add_part(doc, label, mesh, at, turn);
+        of_stuff(doc, id, "Steel", "steel");
         Ok(OpResult::Finished)
     }
 }
@@ -601,13 +667,12 @@ impl Operator for AddBearing {
             "Bearing {}{suffix} ({}x{}x{})",
             b.name, b.bore, b.outside, b.width
         );
-        add_part(
-            doc,
-            name,
+        let mesh = known(
             mech::bearing_shielded(&b, params.shields),
-            at,
-            turn,
+            &mech::bearing_recipes(&b, params.shields),
         );
+        let id = add_part(doc, name, mesh, at, turn);
+        of_stuff(doc, id, "Steel", "steel");
         Ok(OpResult::Finished)
     }
 }
@@ -696,12 +761,19 @@ impl Operator for AddShaft {
         let id = add_part(
             doc,
             name.clone(),
-            mech::shaft(d, l, params.groove_at),
+            known(
+                mech::shaft(d, l, params.groove_at),
+                &[mech::shaft_recipe(d, l, params.groove_at)],
+            ),
             at,
             turn,
         );
+        of_stuff(doc, id, "Steel", "steel");
         if let (true, Some(k)) = (params.keyway, key) {
-            let cutter = mech::keyway_cutter(d, &k, params.key_length, l * 0.5);
+            let cutter = known(
+                mech::keyway_cutter(d, &k, params.key_length, l * 0.5),
+                &[mech::keyway_recipe(d, &k, params.key_length, l * 0.5)],
+            );
             // i18n-exempt: a feature's size
             cut_with(
                 doc,
@@ -712,7 +784,10 @@ impl Operator for AddShaft {
                 turn,
             );
             if params.with_key {
-                let part = mech::key(d, &k, params.key_length, l * 0.5);
+                let part = known(
+                    mech::key(d, &k, params.key_length, l * 0.5),
+                    &[mech::key_recipe(d, &k, params.key_length, l * 0.5)],
+                );
                 // i18n-exempt: a designation
                 let key_name = format!(
                     "Key DIN 6885 A {}x{}x{}",
@@ -725,6 +800,7 @@ impl Operator for AddShaft {
                 let o = d.object_mut(kid).expect("just added");
                 o.transform.translation = at;
                 o.transform.rotation = turn;
+                of_stuff(doc, kid, "Steel", "steel");
             }
             let d = doc.document_mut();
             d.selection.clear();
@@ -806,13 +882,10 @@ impl Operator for AddPulley {
         );
         // i18n-exempt: a designation
         let name = format!("Pulley {} {}T", belt.name, teeth);
-        add_part(
-            doc,
-            name,
-            mech::pulley(&belt, teeth, params.width, params.bore, params.flanges),
-            at,
-            turn,
-        );
+        let recipe = mech::pulley_recipe(&belt, teeth, params.width, params.bore, params.flanges);
+        let mesh = known(recipe.mesh(48), &[recipe]);
+        let id = add_part(doc, name, mesh, at, turn);
+        of_stuff(doc, id, "Aluminum", "aluminum");
         Ok(OpResult::Finished)
     }
 }
@@ -880,13 +953,10 @@ impl Operator for AddSprocket {
         );
         // i18n-exempt: a designation
         let name = format!("Sprocket {} {}T", chain.name, teeth);
-        add_part(
-            doc,
-            name,
-            mech::sprocket(&chain, teeth, params.bore),
-            at,
-            turn,
-        );
+        let recipe = mech::sprocket_recipe(&chain, teeth, params.bore);
+        let mesh = known(recipe.mesh(48), &[recipe]);
+        let id = add_part(doc, name, mesh, at, turn);
+        of_stuff(doc, id, "Steel", "steel");
         Ok(OpResult::Finished)
     }
 }
@@ -982,7 +1052,8 @@ impl Operator for AddSpring {
             params.coils,
             params.length,
         );
-        add_part(doc, name, mesh, at, turn);
+        let id = add_part(doc, name, mesh, at, turn);
+        of_stuff(doc, id, "Steel", "steel");
         Ok(OpResult::Finished)
     }
 }

@@ -358,6 +358,7 @@ fn a_fillets_edges_are_saved() {
             distance2: 0.0,
             edges: vec![[0.1, 0.22, 0.3]; 3],
             edge_refs: refs.to_vec(),
+            radius2: 0.0,
         },
         sketch: kreate_scene::Uid::NONE,
         seeds: Vec::new(),

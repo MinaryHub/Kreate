@@ -34,7 +34,7 @@ const CONTEXT: usize = 32_768;
 /// about the scene uses. Every tool, with every description, is thousands
 /// of words a small model reads before each answer — on a laptop, most of
 /// the wait.
-const LOCAL_TOOLS: [&str; 16] = [
+const LOCAL_TOOLS: [&str; 17] = [
     "get_scene",
     "get_context",
     "list_operators",
@@ -42,6 +42,7 @@ const LOCAL_TOOLS: [&str; 16] = [
     "run_script",
     "get_mesh",
     "get_drawing",
+    "get_sheet",
     "measure",
     "analyze_mesh",
     "check_overlaps",

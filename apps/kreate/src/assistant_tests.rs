@@ -60,12 +60,12 @@ fn every_script_of_the_guide_runs() {
     let topics = &kreate_mcp::guide::TOPICS;
     for topic in topics {
         let mut here = Here(app());
-        // Animation goes on with the figure that rigging stood up.
+        // Two go on with the figure that rigging stood up.
         let rigging = topics.iter().find(|t| t.name == "rigging");
         let before = rigging.expect("rigging").scripts();
         let before = before.into_iter().find(|s| s.contains("name=\"Rig\""));
         let before = before.into_iter();
-        let before = before.filter(|_| topic.name == "animation");
+        let before = before.filter(|_| ["animation", "posing"].contains(&topic.name));
         for script in before.chain(topic.scripts()) {
             let (text, failed) = asked(&mut here, "run_script", json!({ "script": script }));
             assert!(!failed, "{}: {text}", topic.name);
@@ -183,6 +183,62 @@ kreate.ops.object.add_curve(name="Path", points=[(0, 0, 0), (1, 0, 0), (1, 1, 0)
         missing.starts_with("Lampe") && missing.contains("Lamp"),
         "{missing}"
     );
+}
+
+/// A drawing sheet is made, looked at, told of and written.
+#[test]
+fn a_drawing_sheet_is_seen_and_written() {
+    let dir = std::env::temp_dir().join(format!("kreate-sheets-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a folder");
+    let mut here = Here(app());
+    let none = asked(&mut here, "get_sheet", json!({}));
+    assert!(none.1 && none.0.contains("sheet.new"), "{}", none.0);
+    run(
+        &mut here,
+        r#"
+kreate.ops.scene.units_set(length="mm")
+kreate.ops.object.add_primitive(name="Plate", dimensions=(80mm, 50mm, 10mm), location=(0, 0, 5mm))
+kreate.ops.sheet.new(name="Plate", views="front, top", scale="1:1", title="Plate", number="P-1")
+kreate.ops.sheet.add_size(view=1, kind="horizontal", points=[-40mm, -25mm, 10mm, 40mm, -25mm, 10mm], y=12, tolerance="±0.1")
+kreate.ops.sheet.new(name="Second", views="front")
+"#,
+    );
+    let scene = told(&mut here, "get_scene", json!({}));
+    assert_eq!(scene["drawing_sheets"], json!(["Plate", "Second"]));
+    let sheet = told(&mut here, "get_sheet", json!({ "sheet": "P-1" }));
+    assert_eq!(sheet["views"].as_array().map(Vec::len), Some(2));
+    assert_eq!(sheet["views"][1]["shows"], "top");
+    assert_eq!(sheet["title_block"]["title"], "Plate");
+    let size = &sheet["written"][0];
+    assert_eq!((&size["id"], &size["view"]), (&json!(3), &json!(1)));
+    assert_eq!(size["says"], "80 ±0.1");
+    assert!(size.get("lost").is_none() && sheet.get("png_base64").is_none());
+    assert_eq!(sheet["width"], 1600);
+    let words = json!({ "sheet": "Plate", "picture": false });
+    assert!(told(&mut here, "get_sheet", words).get("width").is_none());
+    // All of them in one PDF; one of them as a PDF, or as a DXF with its
+    // sizes as dimensions.
+    let mut write = |name: &str, sheet: Option<&str>| {
+        let path = dir.join(name);
+        let mut args = json!({ "path": path });
+        if let Some(sheet) = sheet {
+            args["sheet"] = json!(sheet);
+        }
+        let (said, failed) = asked(&mut here, "export_file", args);
+        assert!(!failed, "{said}");
+        std::fs::read(&path).expect("written")
+    };
+    let pages = |pdf: &[u8]| {
+        let text = String::from_utf8_lossy(pdf);
+        text.matches("/Type /Page").count() - text.matches("/Type /Pages").count()
+    };
+    assert_eq!(pages(&write("all.pdf", None)), 2);
+    assert_eq!(pages(&write("one.pdf", Some("P-1"))), 1);
+    let dxf = String::from_utf8(write("one.dxf", Some("Plate"))).expect("ASCII");
+    assert!(dxf.matches("\nDIMENSION\n").count() >= 3);
+    let to = json!({ "path": dir.join("one.glb"), "sheet": "Plate" });
+    assert!(asked(&mut here, "export_file", to).1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A folder of a material's pictures is opened as a material and put on what

@@ -15,7 +15,7 @@ use kreate_mesh::along::{self, Along};
 use kreate_mesh::MeshData;
 use kreate_occt::{Boolean, Loop, Piece, Shape as Solid};
 
-use super::{Feature, Operation, Shape};
+use super::{Feature, Flat, Operation, Reach, Shape};
 use crate::document::ObjectId;
 use crate::Document;
 
@@ -284,8 +284,177 @@ fn exact_hole_cutter(
     revolved.transformed(rows(DAffine3::from_rotation_x(std::f64::consts::FRAC_PI_2)))
 }
 
-/// The solid an extrude or a revolve makes, in its sketch's space.
-fn solid(doc: &Document, f: &Feature, reach: Option<f64>) -> Option<Solid> {
+/// A flat face from the way it is drawn to where `m` puts it.
+fn face_at(outer: &Loop, m: DAffine3) -> Option<Solid> {
+    Solid::face(outer, &[])?.transformed(rows(m))
+}
+
+/// `solid` without what is past a plane, on the side it faces.
+fn cut_along(solid: &Solid, [at, way]: Flat) -> Option<Solid> {
+    let (lo, hi) = solid.bbox()?;
+    let corners = (0..8).map(|i| {
+        let pick = |k: usize| if i >> k & 1 == 0 { lo[k] } else { hi[k] };
+        DVec3::new(pick(0), pick(1), pick(2))
+    });
+    let far = corners.map(|c| c.distance(at)).fold(0.0f64, f64::max) * 1.1 + 1e-3;
+    let way = way.try_normalize()?;
+    let along = way.any_orthonormal_vector();
+    let place = DAffine3::from_cols(along, way.cross(along), way, at);
+    let square: [[f64; 2]; 4] = [[-far, -far], [far, -far], [far, far], [-far, far]];
+    let sides = (0..4).map(|i| Piece::Line {
+        a: square[i],
+        b: square[(i + 1) % 4],
+    });
+    let past = face_at(&sides.collect(), place)?.extrude((way * far).to_array())?;
+    solid.boolean(&past, Boolean::Cut)
+}
+
+/// A face pushed until it meets a plane, both in the space it was drawn in.
+fn extruded_to(face: &Solid, more: &super::ExtrudeMore, plane: Flat) -> Option<Solid> {
+    let outline = face.mesh(1e-4, 0.3)?.positions;
+    let outline = outline.iter().map(|p| DVec2::new(p[0], p[1]));
+    let reach = super::reach_to(plane, outline)?;
+    let (z0, z1, _) = more.span_to(reach);
+    let pushed = leaning(face, z0, z1, more)?;
+    match reach {
+        Reach::Level(_) => Some(pushed),
+        Reach::Slanted(_) => {
+            let [at, way] = plane;
+            let on = (way.z > 0.0) == (z1 > z0);
+            cut_along(&pushed, [at, if on { way } else { -way }])
+        }
+    }
+}
+
+/// A face pushed from `z0` to `z1` along the normal of its sketch, leaning as
+/// `more` has it.
+fn leaning(face: &Solid, z0: f64, z1: f64, more: &super::ExtrudeMore) -> Option<Solid> {
+    let (lo, hi) = (z0.min(z1), z0.max(z1));
+    let prism = if lo != 0.0 {
+        let up = DAffine3::from_translation(DVec3::new(0.0, 0.0, lo));
+        face.transformed(rows(up))?.extrude([0.0, 0.0, hi - lo])?
+    } else {
+        face.extrude([0.0, 0.0, hi - lo])?
+    };
+    if more.taper.abs() <= 1e-9 {
+        Some(prism)
+    } else if more.old_lean {
+        prism.draft(more.taper, [0.0, 0.0, 1.0], [0.0, 0.0, lo])
+    } else {
+        // As drawn where it starts, and wider as it goes for a positive
+        // taper: a draft, which leans the sides in the way it is pulled, the
+        // other way about.
+        let way = if z1 < z0 { -1.0 } else { 1.0 };
+        prism.draft(-more.taper, [0.0, 0.0, way], [0.0, 0.0, z0])
+    }
+}
+
+/// A sheet metal feature's plate with its flanges, in its sketch's space: what
+/// `kreate_mesh::mech::plate` makes, its bends round and its holes as drawn.
+fn sheet(doc: &Document, f: &Feature) -> Option<Solid> {
+    let plate = super::sheet_plate(doc, f)?;
+    let t = f64::from(plate.thickness);
+    if t <= 0.0 {
+        return None;
+    }
+    // The region as it was drawn, by a point of the one the plate is cut to.
+    let (outline, holes) = super::sheet_region(doc, f)?;
+    let region = [kreate_mesh::regions::Region { outline, holes }];
+    let picked = Feature {
+        seeds: vec![super::inside_point(&region, 0)?],
+        ..f.clone()
+    };
+    let blank = faces(doc, &picked)?.pop()?;
+    let mut made = blank.extrude([0.0, 0.0, t])?;
+    // The corners as they were drawn, to all their digits: the plate's own are
+    // half as fine, and a flange so little off its edge is not on it.
+    let corners: Vec<DVec2> = doc
+        .object_by_uid(f.sketch)
+        .and_then(|s| doc.object(s))
+        .and_then(|o| o.drawing.as_deref())
+        .map(|d| d.profile_curves())
+        .into_iter()
+        .flatten()
+        .flat_map(|(_, c)| [c.start(), c.end()])
+        .collect();
+    let drawn = |p: Vec2| {
+        let p = DVec2::new(f64::from(p.x), f64::from(p.y));
+        let near = corners
+            .iter()
+            .min_by(|a, b| a.distance(p).total_cmp(&b.distance(p)));
+        near.copied().filter(|q| q.distance(p) < 1e-6).unwrap_or(p)
+    };
+    let r = f64::from(plate.bend_radius());
+    let n = plate.outline.len();
+    for flange in plate.flanged(&plate.outline).into_iter().flatten() {
+        let a = drawn(plate.outline[flange.edge]);
+        let b = drawn(plate.outline[(flange.edge + 1) % n]);
+        let along = (b - a).try_normalize()?;
+        let out = DVec3::new(along.y, -along.x, 0.0);
+        let bend = f64::from(kreate_mesh::mech::bend_angle(flange.angle));
+        let (angle, height) = (bend.abs(), f64::from(flange.height));
+        // Its cut: along the way out and up.
+        let mut section: Loop = Vec::new();
+        if plate.flat || angle < 1e-6 {
+            let long = match plate.flat {
+                true => f64::from(plate.bend_allowance(flange.angle)) + height,
+                false => height,
+            };
+            if long < 1e-9 {
+                continue;
+            }
+            let square = [[0.0, 0.0], [long, 0.0], [long, t], [0.0, t]];
+            section.extend((0..4).map(|i| Piece::Line {
+                a: square[i],
+                b: square[(i + 1) % 4],
+            }));
+        } else {
+            // Bent up about a point over the edge; or down, and it is under
+            // it: the same the other side up.
+            let over = |p: [f64; 2]| if bend < 0.0 { [p[0], t - p[1]] } else { p };
+            let turn = if bend < 0.0 { -1.0 } else { 1.0 };
+            let centre = [0.0, t + r];
+            let at = |radius: f64, phi: f64| [radius * phi.sin(), centre[1] - radius * phi.cos()];
+            let on = [angle.cos() * height, angle.sin() * height];
+            let past = |p: [f64; 2]| [p[0] + on[0], p[1] + on[1]];
+            let arc = |radius: f64, from: f64, sweep: f64| Piece::Arc {
+                centre: over(centre),
+                radius,
+                start: turn * (from - std::f64::consts::FRAC_PI_2),
+                sweep: turn * sweep,
+            };
+            let line = |a: [f64; 2], b: [f64; 2]| Piece::Line {
+                a: over(a),
+                b: over(b),
+            };
+            let (inner, outer) = (at(r, angle), at(r + t, angle));
+            section.push(arc(r + t, 0.0, angle));
+            if height > 1e-9 {
+                section.push(line(outer, past(outer)));
+                section.push(line(past(outer), past(inner)));
+                section.push(line(past(inner), inner));
+            } else {
+                section.push(line(outer, inner));
+            }
+            section.push(arc(r, angle, -angle));
+            section.push(line([0.0, t], [0.0, 0.0]));
+        }
+        let place = DAffine3::from_cols(
+            out,
+            DVec3::Z,
+            DVec3::new(-along.x, -along.y, 0.0),
+            DVec3::new(b.x, b.y, 0.0),
+        );
+        let way = (a - b).extend(0.0);
+        let piece = face_at(&section, place)?.extrude([way.x, way.y, 0.0])?;
+        made = made.boolean(&piece, Boolean::Join)?;
+    }
+    Some(made)
+}
+
+/// The solid an extrude or a revolve makes, in its sketch's space: one that
+/// goes `to` a plane ends there.
+fn solid(doc: &Document, f: &Feature, reach: Option<f64>, to: Option<Flat>) -> Option<Solid> {
     let sketch = doc.object_by_uid(f.sketch)?;
     let mut made: Option<Solid> = None;
     for face in faces(doc, f)? {
@@ -294,7 +463,7 @@ fn solid(doc: &Document, f: &Feature, reach: Option<f64>) -> Option<Solid> {
                 distance,
                 symmetric,
                 more,
-            } => {
+            } if more.to.is_none() => {
                 let effective_distance = if more.through {
                     let r = reach?;
                     more.through_distance(distance, symmetric, r)
@@ -302,25 +471,9 @@ fn solid(doc: &Document, f: &Feature, reach: Option<f64>) -> Option<Solid> {
                     distance
                 };
                 let (z0, z1) = more.span(effective_distance, symmetric);
-                let (lo, hi) = (z0.min(z1), z0.max(z1));
-                let face = if lo != 0.0 {
-                    face.transformed(rows(DAffine3::from_translation(DVec3::new(0.0, 0.0, lo))))?
-                } else {
-                    face
-                };
-                let prism = face.extrude([0.0, 0.0, hi - lo])?;
-                if more.taper.abs() <= 1e-9 {
-                    prism
-                } else if more.old_lean {
-                    prism.draft(more.taper, [0.0, 0.0, 1.0], [0.0, 0.0, lo])?
-                } else {
-                    // As drawn where it starts, and wider as it goes for a
-                    // positive taper: a draft, which leans the sides in the
-                    // way it is pulled, the other way about.
-                    let way = if z1 < z0 { -1.0 } else { 1.0 };
-                    prism.draft(-more.taper, [0.0, 0.0, way], [0.0, 0.0, z0])?
-                }
+                leaning(&face, z0, z1, &more)?
             }
+            Shape::Extrude { more, .. } => extruded_to(&face, &more, to?)?,
             Shape::Revolve { axis, angle } => {
                 let (origin, dir) = super::revolve_axis(doc, sketch, axis)?;
                 let full = angle.abs() >= std::f64::consts::TAU - 1e-4;
@@ -492,11 +645,11 @@ fn lofted(doc: &Document, sketches: &[ObjectId]) -> Option<Solid> {
 ///
 /// Editing the final feature of a 25-feature body skips rebuilding stages 0..24
 /// and replays only stage 25; STEP / HLR export hits the final stage in O(1).
-type LastPiece = (std::sync::Arc<Solid>, Operation);
+type Made = super::made::Made<std::sync::Arc<Solid>>;
 
 struct StageEntry {
     solid: std::sync::Arc<Solid>,
-    last: Option<LastPiece>,
+    made: Made,
     tick: u64,
 }
 
@@ -508,22 +661,22 @@ struct StageCache {
 impl StageCache {
     const MAX_ENTRIES: usize = 128;
 
-    fn get(&mut self, key: u64) -> Option<(std::sync::Arc<Solid>, Option<LastPiece>)> {
+    fn get(&mut self, key: u64) -> Option<(std::sync::Arc<Solid>, Made)> {
         self.tick += 1;
         let t = self.tick;
         let e = self.entries.get_mut(&key)?;
         e.tick = t;
-        Some((std::sync::Arc::clone(&e.solid), e.last.clone()))
+        Some((std::sync::Arc::clone(&e.solid), e.made.clone()))
     }
 
-    fn insert(&mut self, key: u64, solid: std::sync::Arc<Solid>, last: Option<LastPiece>) {
+    fn insert(&mut self, key: u64, solid: std::sync::Arc<Solid>, made: Made) {
         self.tick += 1;
         let t = self.tick;
         self.entries.insert(
             key,
             StageEntry {
                 solid,
-                last,
+                made,
                 tick: t,
             },
         );
@@ -560,8 +713,19 @@ pub fn body_solid_cached(
     features: &[Feature],
     body_world: DAffine3,
 ) -> Option<std::sync::Arc<Solid>> {
+    solid_or_where(doc, features, body_world).ok()
+}
+
+/// [`body_solid_cached`], or the place among `features` of the one the kernel
+/// could not build: `None` where it is not that, but that there is no body, or
+/// no kernel.
+fn solid_or_where(
+    doc: &Document,
+    features: &[Feature],
+    body_world: DAffine3,
+) -> Result<std::sync::Arc<Solid>, Option<usize>> {
     if !enabled() || features.is_empty() {
-        return None;
+        return Err(None);
     }
     let prefix_keys: Vec<u64> = (0..features.len())
         .map(|i| super::key(doc, &features[..=i], body_world))
@@ -569,234 +733,310 @@ pub fn body_solid_cached(
 
     let mut start_idx = 0usize;
     let mut out: Option<std::sync::Arc<Solid>> = None;
-    let mut last: Option<(std::sync::Arc<Solid>, Operation)> = None;
+    let mut made = Made::default();
 
     if let Ok(mut cache) = stage_cache().lock() {
         for i in (0..features.len()).rev() {
-            if let Some((hit_solid, hit_last)) = cache.get(prefix_keys[i]) {
+            if let Some((hit_solid, hit_made)) = cache.get(prefix_keys[i]) {
                 STAGE_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if i + 1 == features.len() {
-                    return Some(hit_solid);
+                    return Ok(hit_solid);
                 }
                 out = Some(hit_solid);
-                last = hit_last;
+                made = hit_made;
                 start_idx = i + 1;
                 break;
             }
         }
     }
 
-    let to_body = body_world.inverse();
-    for (idx, f) in features.iter().enumerate().skip(start_idx) {
-        match &f.shape {
-            Shape::Extrude { .. } | Shape::Revolve { .. } => {
-                let sketch_world = doc
-                    .object_by_uid(f.sketch)
-                    .map(|id| doc.world_transform(id))
-                    .unwrap_or(DAffine3::IDENTITY);
-                let reach = sketch_reach(out.as_deref(), to_body, sketch_world);
-                let piece = solid(doc, f, reach)?;
-                let piece = std::sync::Arc::new(piece.transformed(rows(to_body * sketch_world))?);
-                let combined = combine_arc(out, &piece, f.operation)?;
-                out = combined;
-                last = Some((piece, f.operation));
-            }
-            Shape::Hole {
-                kind,
-                size,
-                diameter,
-                depth,
-                through,
-            } => {
-                let sketch_id = doc.object_by_uid(f.sketch)?;
-                let sketch_world = doc.world_transform(sketch_id);
-                let points = super::hole_points(doc, sketch_id);
-                if points.is_empty() {
-                    continue;
-                }
-                let eff_depth = if *through {
-                    let reach = sketch_reach(out.as_deref(), to_body, sketch_world)?;
-                    reach * 1.01 + 1e-3
-                } else {
-                    *depth
-                };
-                let base_cutter = exact_hole_cutter(*kind, *size, *diameter, eff_depth, *through)?;
-                let mut combined_cutter: Option<Solid> = None;
-                for pt in &points {
-                    let shifted = base_cutter.transformed(rows(
-                        to_body
-                            * sketch_world
-                            * DAffine3::from_translation(DVec3::new(pt.x, pt.y, 0.0)),
-                    ))?;
-                    combined_cutter = Some(match combined_cutter {
-                        None => shifted,
-                        Some(acc) => acc.boolean(&shifted, Boolean::Join)?,
-                    });
-                }
-                let piece = std::sync::Arc::new(combined_cutter?);
-                out = combine_arc(out, &piece, f.operation)?;
-                last = Some((piece, f.operation));
-            }
-            Shape::Round {
-                radius,
-                chamfer,
-                distance2,
-                edges,
-                edge_refs,
-            } => {
-                let current = out.as_deref()?;
-                let resolved_edges = if edge_refs.is_empty() {
-                    edges.clone()
-                } else {
-                    let now = crate::topo::Edges::of_solid(current);
-                    let found: Vec<_> = edge_refs.iter().filter_map(|r| now.find(r)).collect();
-                    // Gone, all of them: none named is every edge.
-                    if found.is_empty() {
-                        return None;
-                    }
-                    found
-                };
-                let rounded = if *chamfer {
-                    if *distance2 > 1e-9 && (*distance2 - *radius).abs() > 1e-9 {
-                        current.chamfer_two(*radius, *distance2, &resolved_edges)?
-                    } else {
-                        current.chamfer(*radius, &resolved_edges)?
-                    }
-                } else {
-                    current.fillet(*radius, &resolved_edges)?
-                };
-                out = Some(std::sync::Arc::new(rounded));
-            }
-            Shape::Shell {
-                thickness,
-                open,
-                open_faces,
-            } => {
-                let current = out.as_deref()?;
-                let open_pts = if !open_faces.is_empty() {
-                    let sigs = current.face_signatures();
-                    crate::topo::resolve_face_centers(open_faces, &sigs)
-                } else {
-                    Vec::new()
-                };
-                let dir = if open_pts.is_empty() {
-                    super::side_direction(*open).map(|d| [d.x, d.y, d.z])
-                } else {
-                    None
-                };
-                let hollowed = current.shell(*thickness, &open_pts, dir)?;
-                out = Some(std::sync::Arc::new(hollowed));
-            }
-            Shape::Draft {
-                angle,
-                pull,
-                neutral,
-            } => {
-                let current = out.as_deref()?;
-                if angle.abs() > 1e-9 {
-                    let drafted = current.draft(*angle, *pull, *neutral)?;
-                    out = Some(std::sync::Arc::new(drafted));
-                }
-            }
-            Shape::Rib {
-                thickness,
-                depth,
-                flip,
-            } => {
-                let sketch_world = doc
-                    .object_by_uid(f.sketch)
-                    .map(|id| doc.world_transform(id))
-                    .unwrap_or(DAffine3::IDENTITY);
-                let loops = super::rib_loops(doc, f, *thickness);
-                if loops.is_empty() {
-                    return None;
-                }
-                let eff_depth = if *depth > 1e-6 {
-                    *depth
-                } else {
-                    sketch_reach(out.as_deref(), to_body, sketch_world)
-                        .unwrap_or((*thickness * 4.0).max(0.01))
-                };
-                let dz = if *flip { eff_depth } else { -eff_depth };
-                let mut rib_solid: Option<Solid> = None;
-                for poly in &loops {
-                    let outer: Loop = (0..poly.len())
-                        .map(|i| Piece::Line {
-                            a: poly[i],
-                            b: poly[(i + 1) % poly.len()],
-                        })
-                        .collect();
-                    let face = Solid::face(&outer, &[])?;
-                    let extruded = face.extrude([0.0, 0.0, dz])?;
-                    rib_solid = Some(match rib_solid {
-                        None => extruded,
-                        Some(acc) => acc.boolean(&extruded, Boolean::Join)?,
-                    });
-                }
-                let piece =
-                    std::sync::Arc::new(rib_solid?.transformed(rows(to_body * sketch_world))?);
-                out = combine_arc(out, &piece, f.operation)?;
-                last = Some((piece, f.operation));
-            }
-            Shape::ImportedBrep { brep } => {
-                let solid = std::sync::Arc::new(Solid::from_brep_bytes(brep)?);
-                out = combine_arc(out, &solid, f.operation)?;
-                last = Some((solid, f.operation));
-            }
-            Shape::Sweep {
-                path,
-                scale_end,
-                caps,
-            } => {
-                // Variable-scale or uncapped surface sweeps stay on the mesh path.
-                if (*scale_end - 1.0).abs() > 1e-6 || !*caps {
-                    return None;
-                }
-                let path_id = doc.object_by_uid(*path)?;
-                let (path, closed) = super::shapes::object_path(doc, path_id)?;
-                let piece = swept(doc, f, path, closed)?.transformed(rows(to_body))?;
-                let piece = std::sync::Arc::new(piece);
-                out = combine_arc(out, &piece, f.operation)?;
-                last = Some((piece, f.operation));
-            }
-            Shape::Loft { sections } => {
-                let sketches: Vec<ObjectId> = std::iter::once(&f.sketch)
-                    .chain(sections)
-                    .filter_map(|uid| doc.object_by_uid(*uid))
-                    .collect();
-                let piece = lofted(doc, &sketches)?.transformed(rows(to_body))?;
-                let piece = std::sync::Arc::new(piece);
-                out = combine_arc(out, &piece, f.operation)?;
-                last = Some((piece, f.operation));
-            }
-            Shape::Pattern { .. } | Shape::Circular { .. } => {
-                if let Some((piece, op)) = &last {
-                    for m in super::pattern_moves(doc, &f.shape, to_body) {
-                        let copy = piece.transformed(rows(m))?;
-                        out = combine_arc(out, &copy, *op)?;
-                    }
-                }
-            }
-            Shape::Mirror { axis } => {
-                if let Some((piece, op)) = &last {
-                    let mut scale = DVec3::ONE;
-                    scale[(*axis as usize).min(2)] = -1.0;
-                    let copy = piece.transformed(rows(DAffine3::from_scale(scale)))?;
-                    out = combine_arc(out, &copy, *op)?;
-                }
-            }
-            // SheetMetal still falls back to the mesh kernel.
-            Shape::SheetMetal { .. } => return None,
-        }
+    // Where the body first came out as no proper solid, if it still is none.
+    let mut broken: Option<usize> = None;
+    for (idx, key) in prefix_keys.iter().enumerate().skip(start_idx) {
+        out = step(doc, features, idx, body_world, out, &mut made).ok_or(Some(idx))?;
         if let Some(ref cur) = out {
             if cur.is_valid() {
                 if let Ok(mut cache) = stage_cache().lock() {
-                    cache.insert(prefix_keys[idx], std::sync::Arc::clone(cur), last.clone());
+                    cache.insert(*key, std::sync::Arc::clone(cur), made.clone());
                 }
+                broken = None;
+            } else {
+                broken = broken.or(Some(idx));
             }
         }
     }
-    out.filter(|s| s.is_valid())
+    match (out, broken) {
+        (_, Some(at)) => Err(Some(at)),
+        (out, None) => out.ok_or(None),
+    }
+}
+
+/// What feature `idx` makes of the body `out` that those before it made, the
+/// solid it did it with put to theirs in `made`, for a pattern to repeat.
+/// `None` where the kernel cannot.
+fn step(
+    doc: &Document,
+    features: &[Feature],
+    idx: usize,
+    body_world: DAffine3,
+    mut out: Option<std::sync::Arc<Solid>>,
+    made: &mut Made,
+) -> Option<Option<std::sync::Arc<Solid>>> {
+    let to_body = body_world.inverse();
+    let f = &features[idx];
+    match &f.shape {
+        Shape::Extrude { .. } | Shape::Revolve { .. } => {
+            let sketch_world = doc
+                .object_by_uid(f.sketch)
+                .map(|id| doc.world_transform(id))
+                .unwrap_or(DAffine3::IDENTITY);
+            let reach = sketch_reach(out.as_deref(), to_body, sketch_world);
+            let to = match f.shape {
+                Shape::Extrude { more, .. } => more.to,
+                _ => None,
+            };
+            let to = match to {
+                None => None,
+                Some(goal) => {
+                    let plane = super::goal_plane(doc, &goal, to_body, || {
+                        out.as_deref()
+                            .map(Solid::face_signatures)
+                            .unwrap_or_default()
+                    })?;
+                    Some(super::flat_at(plane, (to_body * sketch_world).inverse()))
+                }
+            };
+            let piece = solid(doc, f, reach, to)?;
+            let piece = std::sync::Arc::new(piece.transformed(rows(to_body * sketch_world))?);
+            let combined = combine_arc(out, &piece, f.operation)?;
+            out = combined;
+            made.put(f, piece);
+        }
+        Shape::Hole {
+            kind,
+            size,
+            diameter,
+            depth,
+            through,
+        } => {
+            let sketch_id = doc.object_by_uid(f.sketch)?;
+            let sketch_world = doc.world_transform(sketch_id);
+            let points = super::hole_points(doc, sketch_id);
+            if points.is_empty() {
+                return Some(out);
+            }
+            let eff_depth = if *through {
+                let reach = sketch_reach(out.as_deref(), to_body, sketch_world)?;
+                reach * 1.01 + 1e-3
+            } else {
+                *depth
+            };
+            let base_cutter = exact_hole_cutter(*kind, *size, *diameter, eff_depth, *through)?;
+            let mut combined_cutter: Option<Solid> = None;
+            for pt in &points {
+                let shifted = base_cutter.transformed(rows(
+                    to_body
+                        * sketch_world
+                        * DAffine3::from_translation(DVec3::new(pt.x, pt.y, 0.0)),
+                ))?;
+                combined_cutter = Some(match combined_cutter {
+                    None => shifted,
+                    Some(acc) => acc.boolean(&shifted, Boolean::Join)?,
+                });
+            }
+            let piece = std::sync::Arc::new(combined_cutter?);
+            out = combine_arc(out, &piece, f.operation)?;
+            made.put(f, piece);
+        }
+        Shape::Round {
+            radius,
+            chamfer,
+            distance2,
+            edges,
+            edge_refs,
+            radius2,
+        } => {
+            let current = out.as_deref()?;
+            let resolved_edges = if edge_refs.is_empty() {
+                edges.clone()
+            } else {
+                let now = crate::topo::Edges::of_solid(current);
+                let found: Vec<_> = edge_refs.iter().filter_map(|r| now.find(r)).collect();
+                // Gone, all of them: none named is every edge.
+                if found.is_empty() {
+                    return None;
+                }
+                found
+            };
+            let rounded = if *chamfer {
+                if *distance2 > 1e-9 && (*distance2 - *radius).abs() > 1e-9 {
+                    current.chamfer_two(*radius, *distance2, &resolved_edges)?
+                } else {
+                    current.chamfer(*radius, &resolved_edges)?
+                }
+            } else if *radius2 > 1e-9 && (*radius2 - *radius).abs() > 1e-9 {
+                current.fillet_between(*radius, *radius2, &resolved_edges)?
+            } else {
+                current.fillet(*radius, &resolved_edges)?
+            };
+            out = Some(std::sync::Arc::new(rounded));
+        }
+        Shape::Shell {
+            thickness,
+            open,
+            open_faces,
+        } => {
+            let current = out.as_deref()?;
+            let taken_off = if !open_faces.is_empty() {
+                let sigs = current.face_signatures();
+                crate::topo::resolve_face_indices(open_faces, &sigs)
+            } else {
+                Vec::new()
+            };
+            let dir = if taken_off.is_empty() {
+                super::side_direction(*open).map(|d| [d.x, d.y, d.z])
+            } else {
+                None
+            };
+            let hollowed = current
+                .shell(*thickness, &taken_off, dir)
+                .filter(Solid::is_valid)
+                .or_else(|| {
+                    // An edge rounded by less than a wall is sharp again
+                    // inside: the room of the body as it was before.
+                    before_small_rounds(&features[..idx], *thickness).find_map(|n| {
+                        let core = body_solid_cached(doc, &features[..n], body_world)?;
+                        current.shell_of(&core, *thickness, &taken_off, dir)
+                    })
+                })?;
+            out = Some(std::sync::Arc::new(hollowed));
+        }
+        Shape::Draft {
+            angle,
+            pull,
+            neutral,
+        } => {
+            let current = out.as_deref()?;
+            if angle.abs() > 1e-9 {
+                let drafted = current.draft(*angle, *pull, *neutral)?;
+                out = Some(std::sync::Arc::new(drafted));
+            }
+        }
+        Shape::Rib {
+            thickness,
+            depth,
+            flip,
+        } => {
+            let sketch_world = doc
+                .object_by_uid(f.sketch)
+                .map(|id| doc.world_transform(id))
+                .unwrap_or(DAffine3::IDENTITY);
+            let loops = super::rib_loops(doc, f, *thickness);
+            if loops.is_empty() {
+                return None;
+            }
+            let eff_depth = if *depth > 1e-6 {
+                *depth
+            } else {
+                sketch_reach(out.as_deref(), to_body, sketch_world)
+                    .unwrap_or((*thickness * 4.0).max(0.01))
+            };
+            let dz = if *flip { eff_depth } else { -eff_depth };
+            let mut rib_solid: Option<Solid> = None;
+            for poly in &loops {
+                let outer: Loop = (0..poly.len())
+                    .map(|i| Piece::Line {
+                        a: poly[i],
+                        b: poly[(i + 1) % poly.len()],
+                    })
+                    .collect();
+                let face = Solid::face(&outer, &[])?;
+                let extruded = face.extrude([0.0, 0.0, dz])?;
+                rib_solid = Some(match rib_solid {
+                    None => extruded,
+                    Some(acc) => acc.boolean(&extruded, Boolean::Join)?,
+                });
+            }
+            let piece = std::sync::Arc::new(rib_solid?.transformed(rows(to_body * sketch_world))?);
+            out = combine_arc(out, &piece, f.operation)?;
+            made.put(f, piece);
+        }
+        Shape::ImportedBrep { brep } => {
+            let solid = std::sync::Arc::new(Solid::from_brep_bytes(brep)?);
+            out = combine_arc(out, &solid, f.operation)?;
+            made.put(f, solid);
+        }
+        Shape::Sweep {
+            path,
+            scale_end,
+            caps,
+        } => {
+            // Variable-scale or uncapped surface sweeps stay on the mesh path.
+            if (*scale_end - 1.0).abs() > 1e-6 || !*caps {
+                return None;
+            }
+            let path_id = doc.object_by_uid(*path)?;
+            let (path, closed) = super::shapes::object_path(doc, path_id)?;
+            let piece = swept(doc, f, path, closed)?.transformed(rows(to_body))?;
+            let piece = std::sync::Arc::new(piece);
+            out = combine_arc(out, &piece, f.operation)?;
+            made.put(f, piece);
+        }
+        Shape::Loft { sections } => {
+            let sketches: Vec<ObjectId> = std::iter::once(&f.sketch)
+                .chain(sections)
+                .filter_map(|uid| doc.object_by_uid(*uid))
+                .collect();
+            let piece = lofted(doc, &sketches)?.transformed(rows(to_body))?;
+            let piece = std::sync::Arc::new(piece);
+            out = combine_arc(out, &piece, f.operation)?;
+            made.put(f, piece);
+        }
+        Shape::Pattern { .. } | Shape::Circular { .. } | Shape::Mirror { .. } => {
+            let of = made.repeated_by(f);
+            // The features it names are gone: the mesh path says so.
+            if of.is_empty() && f.repeats().is_some_and(|of| !of.is_empty()) {
+                return None;
+            }
+            let mut copies = Vec::new();
+            for m in super::pattern_moves(doc, &f.shape, to_body) {
+                for (piece, op) in &of {
+                    let copy = std::sync::Arc::new(piece.transformed(rows(m))?);
+                    out = combine_arc(out, &copy, *op)?;
+                    copies.push((copy, *op));
+                }
+            }
+            made.copies(f, copies);
+        }
+        Shape::Split { by, other } => {
+            let current = out.as_deref()?;
+            let [at, way] = super::goal_plane(doc, by, to_body, || current.face_signatures())?;
+            let left = cut_along(current, [at, if *other { -way } else { way }])?;
+            // The plane passes it by, and there is nothing on this side.
+            if left.volume().is_nan() || left.volume() <= 0.0 {
+                return None;
+            }
+            out = Some(std::sync::Arc::new(left));
+        }
+        Shape::SheetMetal { .. } => {
+            let sketch_world = doc.world_transform(doc.object_by_uid(f.sketch)?);
+            let piece = sheet(doc, f)?.transformed(rows(to_body * sketch_world))?;
+            let piece = std::sync::Arc::new(piece);
+            out = combine_arc(out, &piece, f.operation)?;
+            made.put(f, piece);
+        }
+    }
+    Some(out)
+}
+
+/// How many of `features`, less and less, are left without the edges rounded
+/// last, as long as none was rounded by more than a wall of `thickness`: a
+/// room with sharp corners would leave less than that of it.
+fn before_small_rounds(features: &[Feature], thickness: f64) -> impl Iterator<Item = usize> + '_ {
+    let small = move |f: &Feature| matches!(f.shape, Shape::Round { radius, chamfer: false, .. } if radius <= thickness);
+    (1..features.len())
+        .rev()
+        .take_while(move |n| small(&features[*n]))
 }
 
 fn combine_arc(
@@ -818,8 +1058,9 @@ fn combine_arc(
 }
 
 /// A body as an exact solid, in its own space: its extrudes (including
-/// through-all), revolves, ISO metric holes, fillets, chamfers, shells,
-/// drafts, sweeps, lofts, patterns, and mirrors. `None` for a body with a
+/// through-all and up to a face), revolves, ISO metric holes, fillets,
+/// chamfers, shells, drafts, sweeps, lofts, sheet metal, splits, patterns, and
+/// mirrors. `None` for a body with a
 /// feature this does not build yet, or one the kernel gives up on.
 pub fn body_solid(doc: &Document, features: &[Feature], body_world: DAffine3) -> Option<Solid> {
     let cached = body_solid_cached(doc, features, body_world)?;
@@ -845,26 +1086,39 @@ pub fn placed_solid(
         return None;
     }
     let o = doc.object(id)?;
-    if o.features.is_empty() || o.modifiers.iter().any(|m| m.enabled) {
+    if o.modifiers.iter().any(|m| m.enabled) {
         return None;
     }
-    let active = super::active_features(doc, &o.features);
-    if active.is_empty() {
-        return None;
-    }
-    let local = body_solid_cached(doc, &active, doc.world_transform(id))?;
-    local.transformed(rows(place))
+    own_solid(doc, id)?.transformed(rows(place))
 }
 
-/// A body built exactly and meshed for the screen, its faces' shared
-/// corners welded so the surface is closed where the solid is. `None` when
-/// it cannot be (see [`body_solid`]).
-pub fn body_mesh(doc: &Document, features: &[Feature], body_world: DAffine3) -> Option<MeshData> {
+/// What a body's features make, in its own space, before its modifiers.
+pub fn own_solid(doc: &Document, id: crate::document::ObjectId) -> Option<std::sync::Arc<Solid>> {
     if !enabled() {
         return None;
     }
-    let solid = body_solid_cached(doc, features, body_world)?;
-    let mesh = solid.mesh(deflection(features, &solid), ANGLE)?;
+    let active = super::active_features(doc, &doc.object(id)?.features);
+    if active.is_empty() {
+        return None;
+    }
+    body_solid_cached(doc, &active, doc.world_transform(id))
+}
+
+/// A body built exactly and meshed for the screen, its faces' shared
+/// corners welded so the surface is closed where the solid is. Where it
+/// cannot be (see [`body_solid`]), the place among `features` of the one the
+/// kernel gave up on, if that is why.
+pub fn body_mesh(
+    doc: &Document,
+    features: &[Feature],
+    body_world: DAffine3,
+) -> Result<MeshData, Option<usize>> {
+    let solid = solid_or_where(doc, features, body_world)?;
+    screen_mesh(features, &solid).ok_or(None)
+}
+
+fn screen_mesh(features: &[Feature], solid: &Solid) -> Option<MeshData> {
+    let mesh = solid.mesh(deflection(features, solid), ANGLE)?;
     if mesh.triangles.is_empty() {
         return None;
     }
@@ -1006,6 +1260,7 @@ mod tests {
             },
             Feature {
                 shape: Shape::Pattern {
+                    of: Vec::new(),
                     count: 2,
                     step: [0.0, 0.0, 0.01],
                     count2: 1,
@@ -1075,6 +1330,7 @@ mod tests {
             },
             Feature {
                 shape: Shape::Round {
+                    radius2: 0.0,
                     radius: 0.006,
                     chamfer: false,
                     distance2: 0.0,
@@ -1222,17 +1478,13 @@ mod tests {
 
     /// What the kernel does not build yet makes the body come from meshes.
     #[test]
-    fn a_body_with_sheet_metal_falls_back_to_meshes() {
+    fn a_body_with_an_open_sweep_falls_back_to_meshes() {
         let doc = Document::new();
         let features = vec![Feature {
-            shape: Shape::SheetMetal {
-                thickness: 0.002,
-                radius: 0.002,
-                k_factor: 0.44,
-                angle: std::f64::consts::FRAC_PI_2,
-                height: 0.02,
-                edges: Vec::new(),
-                flat: false,
+            shape: Shape::Sweep {
+                path: kreate_reflect::Uid::from_raw(2),
+                scale_end: 0.5,
+                caps: false,
             },
             sketch: kreate_reflect::Uid::from_raw(1),
             seeds: Vec::new(),
@@ -1378,6 +1630,7 @@ mod tests {
             },
             Feature {
                 shape: Shape::Round {
+                    radius2: 0.0,
                     radius: 0.004,
                     chamfer: true,
                     distance2: 0.008,

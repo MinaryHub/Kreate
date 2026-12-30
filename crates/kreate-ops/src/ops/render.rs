@@ -11,6 +11,7 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<SetRenderSettings>();
     registry.register::<SetRenderQuality>();
     registry.register::<SetFrameRange>();
+    registry.register::<SetPreviewRange>();
 }
 
 #[derive(Clone, Debug, PartialEq, OpParams)]
@@ -83,6 +84,70 @@ impl Operator for SetFrameRange {
         playback.end = end;
         playback.fps = fps;
         playback.frame = playback.frame.clamp(start as f64, end as f64);
+        Ok(OpResult::Finished)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, OpParams)]
+pub struct PreviewRangeParams {
+    /// Whether only a stretch of the scene plays, over and over.
+    pub on: bool,
+    /// Its first frame.
+    pub start: i64,
+    /// Its last.
+    pub end: i64,
+}
+
+impl Default for PreviewRangeParams {
+    fn default() -> Self {
+        let p = kreate_scene::animation::Playback::default();
+        Self {
+            on: true,
+            start: p.start as i64,
+            end: p.end as i64,
+        }
+    }
+}
+
+/// Plays a stretch of the scene over and over, to work on it. What is
+/// rendered is the scene's own range still.
+pub struct SetPreviewRange;
+
+impl Operator for SetPreviewRange {
+    type Params = PreviewRangeParams;
+
+    fn id() -> &'static str {
+        "scene.set_preview_range"
+    }
+    fn label() -> &'static str {
+        "Preview Range"
+    }
+
+    const KEEPS: bool = true;
+    fn current(
+        _ctx: &Context,
+        doc: &Document,
+        _given: &crate::property::PropertyMap,
+    ) -> Option<Self::Params> {
+        let (start, end) = doc.playback.range();
+        Some(PreviewRangeParams {
+            on: true,
+            start: start as i64,
+            end: end as i64,
+        })
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let whole = |v: i64| v.clamp(i32::MIN as i64 / 2, i32::MAX as i64 / 2) as i32;
+        let (start, end) = (whole(params.start), whole(params.end));
+        let range = params.on.then(|| (start.min(end), start.max(end)));
+        if doc.document().playback.preview == range {
+            return Ok(OpResult::Cancelled);
+        }
+        doc.document_mut().playback.preview = range;
         Ok(OpResult::Finished)
     }
 }

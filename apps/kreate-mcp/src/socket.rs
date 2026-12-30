@@ -221,6 +221,7 @@ fn reads_only(method: &str) -> bool {
             | "assets"
             | "sketch"
             | "drawing"
+            | "sheet"
             | "measure"
             | "history"
             | "proportions"

@@ -284,8 +284,9 @@ impl Document {
 
     /// What it keeps beside its datablocks and the settings that [`Changes`]
     /// tells of, each as text to compare: the 3D cursor, the camera the scene
-    /// is seen through, the markers, the collections, and what is selected.
-    fn rest(&self) -> [String; 5] {
+    /// is seen through, the markers, the collections, what is selected, and the
+    /// sounds.
+    fn rest(&self) -> [String; 6] {
         let uid = |id: &ObjectId| self.object_uid(*id);
         let uids = |ids: &[ObjectId]| ids.iter().map(uid).collect::<Vec<_>>();
         let markers = self.markers.iter();
@@ -299,6 +300,7 @@ impl Document {
             format!("{:?}", markers.collect::<Vec<_>>()),
             format!("{:?}", collections.collect::<Vec<_>>()),
             format!("{:?} {active:?}", uids(&self.selection.objects)),
+            format!("{:?}", self.sounds),
         ]
     }
 
@@ -437,7 +439,15 @@ impl Document {
                 remap_material(m, |i| images.get(&i).copied(), |a| actions.get(&a).copied())
             },
         );
-        let cameras = merge_arc(&mut self.cameras, &patch.cameras, K::Camera, &fresh, |_| {});
+        let cameras = merge_arc(
+            &mut self.cameras,
+            &patch.cameras,
+            K::Camera,
+            &fresh,
+            |c: &mut crate::camera::Camera| {
+                c.action = c.action.and_then(|a| actions.get(&a).copied())
+            },
+        );
         let lights = merge_arc(
             &mut self.lights,
             &patch.lights,
@@ -826,7 +836,8 @@ impl Carry<'_> {
         if let Some(done) = self.cameras.get(&id) {
             return Some(*done);
         }
-        let copy = (**self.src.cameras.get(id)?).clone();
+        let mut copy = (**self.src.cameras.get(id)?).clone();
+        copy.action = copy.action.and_then(|a| self.action(a));
         let uid = copy.uid;
         let made = self.out.restore_camera(copy, uid);
         self.cameras.insert(id, made);
@@ -1095,6 +1106,7 @@ mod tests {
                     camera: None,
                 });
             }),
+            ("a sound", |d| d.sounds.push(Default::default())),
             ("a collection", |d| {
                 d.add_collection(Default::default());
             }),

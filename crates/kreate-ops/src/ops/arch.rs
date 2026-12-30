@@ -12,13 +12,14 @@
 //! document and made only the first time, so a house of twenty windows has
 //! one glass, which is how it is edited.
 
-use kreate_math::{DQuat, DVec3, SceneRgb};
+use kreate_math::{DQuat, DVec2, DVec3, SceneRgb};
 use kreate_mesh::attribute::names;
 use kreate_mesh::{arch, MeshData};
-use kreate_reflect::{OpParams as _, PropertyMap};
+use kreate_reflect::{OpParams as _, PropertyMap, PropertyValue};
 use kreate_scene::document::{Material, MaterialId};
 use kreate_scene::{material_library, DocMut, Document, ObjectId};
 
+use crate::layers;
 use crate::operator::{Context, OpError, OpResult, Operator};
 use crate::OpParams;
 
@@ -32,12 +33,13 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<AddRailing>();
     registry.register::<AddSlab>();
     registry.register::<AddRoof>();
+    registry.register::<AddCurtainWall>();
     registry.register::<ArchSet>();
 }
 
 /// The operators that make an architectural element, which `object.arch_set`
 /// can make again.
-pub const ELEMENTS: [&str; 9] = [
+pub const ELEMENTS: [&str; 10] = [
     "object.add_wall",
     "object.add_room",
     "object.add_door",
@@ -47,6 +49,7 @@ pub const ELEMENTS: [&str; 9] = [
     "object.add_railing",
     "object.add_slab",
     "object.add_roof",
+    "object.add_curtain_wall",
 ];
 
 /// Whether `line`, an object's [`generator`](kreate_scene::Object::generator),
@@ -70,9 +73,9 @@ pub(super) struct Slot {
 }
 
 /// What an element's parameters make: its name, its mesh, its slots.
-pub(super) struct Built {
+pub(crate) struct Built {
     pub(super) name: &'static str,
-    pub(super) mesh: MeshData,
+    pub(crate) mesh: MeshData,
     pub(super) slots: Vec<Slot>,
 }
 
@@ -104,7 +107,7 @@ fn grained(m: &mut Material, id: &str) {
 }
 
 /// A wall's paint.
-pub(super) fn painted(m: &mut Material) {
+pub(crate) fn painted(m: &mut Material) {
     m.base_color = SceneRgb::new(0.8, 0.79, 0.76);
     m.roughness = 0.6;
 }
@@ -112,10 +115,15 @@ pub(super) fn painted(m: &mut Material) {
 pub(super) fn satin(m: &mut Material) {
     m.base_color = SceneRgb::new(0.83, 0.82, 0.8);
     m.roughness = 0.32;
+    // Under the paint, wood.
+    m.density = Some(600.0);
 }
 /// Outside walls.
-pub(super) fn render(m: &mut Material) {
+pub(crate) fn render(m: &mut Material) {
     made_of(m, "plaster_white");
+}
+pub(crate) fn brick(m: &mut Material) {
+    made_of(m, "brick_red");
 }
 pub(super) fn floorboards(m: &mut Material) {
     grained(m, "oak_floor");
@@ -123,7 +131,7 @@ pub(super) fn floorboards(m: &mut Material) {
 fn oak(m: &mut Material) {
     grained(m, "oak");
 }
-fn pine(m: &mut Material) {
+pub(crate) fn pine(m: &mut Material) {
     grained(m, "pine");
 }
 fn stainless(m: &mut Material) {
@@ -135,33 +143,48 @@ fn black_steel(m: &mut Material) {
 fn painted_steel(m: &mut Material) {
     m.base_color = SceneRgb::new(0.13, 0.15, 0.17);
     m.roughness = 0.42;
+    m.density = Some(7850.0);
 }
-fn glass(m: &mut Material) {
+pub(crate) fn glass(m: &mut Material) {
     m.base_color = SceneRgb::new(0.9, 0.95, 1.0);
     m.roughness = 0.02;
     m.transmission = 1.0;
     m.ior = 1.5;
+    m.density = Some(2500.0);
     // A pane: what is behind it is seen where it is.
     m.thin = true;
 }
-fn concrete(m: &mut Material) {
+pub(crate) fn concrete(m: &mut Material) {
     made_of(m, "concrete");
 }
-fn stone(m: &mut Material) {
+pub(crate) fn stone(m: &mut Material) {
     made_of(m, "limestone");
 }
-fn terracotta(m: &mut Material) {
+pub(crate) fn terracotta(m: &mut Material) {
     made_of(m, "terracotta");
 }
 fn slate(m: &mut Material) {
     made_of(m, "slate");
 }
-fn zinc(m: &mut Material) {
+pub(crate) fn zinc(m: &mut Material) {
     made_of(m, "zinc");
+}
+/// The panels of a curtain wall that are not glass, or not to be seen
+/// through: enamelled behind.
+fn enamelled(m: &mut Material) {
+    m.base_color = SceneRgb::new(0.16, 0.19, 0.22);
+    m.roughness = 0.12;
+    m.density = Some(2500.0);
+}
+fn anodised(m: &mut Material) {
+    made_of(m, "aluminum");
+    m.base_color = SceneRgb::new(0.2, 0.21, 0.22);
+    m.roughness = 0.38;
 }
 fn membrane(m: &mut Material) {
     m.base_color = SceneRgb::new(0.09, 0.09, 0.095);
     m.roughness = 0.8;
+    m.density = Some(1200.0);
 }
 
 /// The line that makes the element again: its parameters, less where it
@@ -173,7 +196,34 @@ pub(super) fn generator_line(op_id: &str, map: &PropertyMap) -> String {
             kept.set(name, value.clone());
         }
     }
+    as_thick_as_layers(&mut kept);
     kept.to_script_call(op_id)
+}
+
+/// A wall that is told by its layers is as thick as they are.
+fn as_thick_as_layers(params: &mut PropertyMap) {
+    let Some(PropertyValue::Text(layers)) = params.get("layers") else {
+        return;
+    };
+    if let Some(thick) = layers::thickness(layers) {
+        params.set("thickness", PropertyValue::Float(thick));
+    }
+}
+
+/// What a wall's front and its back are of.
+type Faces = [(&'static str, Look); 2];
+
+/// How thick a wall is, and what its front and its back are of, where its
+/// layers say so.
+pub(super) fn layered(text: &str, thickness: f64) -> Result<(f64, Option<Faces>), OpError> {
+    let layers = layers::read(text).map_err(OpError::Failed)?;
+    Ok(match (layers.first(), layers.last()) {
+        (Some(front), Some(back)) => (
+            layers.iter().map(|l| l.thick).sum(),
+            Some([front.face(), back.face()]),
+        ),
+        _ => (thickness, None),
+    })
 }
 
 /// Puts `built` in as a new object at `location`, turned by `rotation`,
@@ -355,6 +405,11 @@ pub struct AddWallParams {
     pub height: f64,
     #[param(min = 0.01, soft_max = 1.0, unit = "length")]
     pub thickness: f64,
+    /// What it is built of, from its front to its back, each with its
+    /// thickness in millimetres: `Brick 102, Cavity 50, Insulation 100, Block
+    /// 100, Plaster 13`. It is then as thick as they are; empty for a plain
+    /// wall.
+    pub layers: String,
     /// A skirting board's height, along the foot of both its faces; zero for
     /// none.
     #[param(min = 0.0, soft_max = 0.3, unit = "length")]
@@ -362,6 +417,17 @@ pub struct AddWallParams {
     /// A cornice's height, along its head; zero for none.
     #[param(min = 0.0, soft_max = 0.3, unit = "length")]
     pub cornice: f64,
+    /// How far the middle of a bent wall stands out in front of the straight
+    /// line between its ends, or behind it, below zero.
+    #[param(soft_min = -5.0, soft_max = 5.0, unit = "length")]
+    pub bow: f64,
+    /// The corners of its middle as x, y, x, y… for one that goes round
+    /// corners; its length and bow are then not read.
+    #[param(hidden, unit = "length")]
+    pub path: Vec<f64>,
+    /// From the last corner back to the first.
+    #[param(hidden)]
+    pub closed: bool,
     /// Where it stands: the middle of its foot.
     #[param(unit = "length")]
     pub location: [f64; 3],
@@ -371,14 +437,44 @@ pub struct AddWallParams {
     pub rotation: [f64; 3],
 }
 
+impl AddWallParams {
+    /// Its middle, corner to corner.
+    pub(crate) fn stretches(&self) -> Vec<arch::Stretch> {
+        let Some(mut path) = super::walls::path_of(&self.path) else {
+            let half = DVec2::new(self.length * 0.5, 0.0);
+            return vec![arch::Stretch {
+                from: -half,
+                to: half,
+                bow: self.bow,
+            }];
+        };
+        path.dedup_by(|a, b| a.distance(*b) < 1e-4);
+        if self.closed && path.len() > 2 {
+            path.push(path[0]);
+        }
+        path.windows(2)
+            .map(|w| arch::Stretch::straight(w[0], w[1]))
+            .collect()
+    }
+
+    /// Whether it comes back to where it starts.
+    pub(crate) fn goes_round(&self) -> bool {
+        self.closed && self.path.len() > 4
+    }
+}
+
 impl Default for AddWallParams {
     fn default() -> Self {
         Self {
             length: 4.0,
             height: 2.7,
             thickness: 0.2,
+            layers: String::new(),
             skirting: 0.0,
             cornice: 0.0,
+            bow: 0.0,
+            path: Vec::new(),
+            closed: false,
             location: [0.0; 3],
             rotation: [0.0; 3],
         }
@@ -386,7 +482,8 @@ impl Default for AddWallParams {
 }
 
 element!(
-    /// A wall: a straight run, standing on the floor.
+    /// A wall standing on the floor: a straight run, one bent to a bow, or
+    /// walls joined at their corners along a path.
     AddWall,
     AddWallParams,
     "object.add_wall",
@@ -401,12 +498,30 @@ element!(
             skirting: p.skirting as f32,
             cornice: p.cornice as f32,
         };
-        let m = arch::wall(p.length as f32, p.height as f32, p.thickness as f32, trim);
-        made(
-            "Wall",
-            m,
-            &[(arch::WALL_SLOTS[0], painted), (arch::WALL_SLOTS[1], satin)],
-        )
+        let whole = p.path.is_empty() || super::walls::path_of(&p.path).is_some();
+        let stretches = p.stretches();
+        if !whole || stretches.is_empty() {
+            return Err(OpError::Failed(
+                "a path is two points or more, each an x and a y".into(),
+            ));
+        }
+        if p.bow.abs() > p.length * 1.5 {
+            return Err(OpError::Failed("the bow is too deep for the length".into()));
+        }
+        let mut path: Vec<kreate_math::Vec2> = vec![stretches[0].from.as_vec2()];
+        for s in &stretches {
+            path.extend(s.points().into_iter().skip(1).map(|q| q.as_vec2()));
+        }
+        let (thickness, faces) = layered(&p.layers, p.thickness)?;
+        let (height, thickness) = (p.height as f32, thickness as f32);
+        let plain = (arch::WALL_SLOTS[0], painted as Look);
+        let [front, back] = faces.unwrap_or([plain; 2]);
+        let slot = if front.0 == back.0 { 0 } else { 2 };
+        let round = p.goes_round();
+        let m = arch::wall_along(&path, round, height, thickness, trim, slot).ok_or_else(|| {
+            OpError::Failed("that path folds back on itself, or has no length".into())
+        })?;
+        made("Wall", m, &[back, (arch::WALL_SLOTS[1], satin), front])
     }
 );
 
@@ -1209,8 +1324,100 @@ element!(
     }
 );
 
+#[derive(Clone, Debug, PartialEq, OpParams)]
+pub struct AddCurtainWallParams {
+    #[param(min = 0.2, soft_max = 50.0, unit = "length")]
+    pub length: f64,
+    #[param(min = 0.2, soft_max = 30.0, unit = "length")]
+    pub height: f64,
+    /// How wide a pane is at the most: the uprights stand no further apart.
+    #[param(min = 0.1, soft_max = 4.0, unit = "length")]
+    pub pane_width: f64,
+    /// How high a pane is at the most: the bars across lie no further apart.
+    #[param(min = 0.1, soft_max = 6.0, unit = "length")]
+    pub pane_height: f64,
+    /// The bars' width, seen from the front.
+    #[param(min = 0.01, soft_max = 0.2, unit = "length")]
+    pub mullion: f64,
+    /// The bars from front to back.
+    #[param(min = 0.02, soft_max = 0.4, unit = "length")]
+    pub depth: f64,
+    #[param(min = 0.004, soft_max = 0.06, unit = "length")]
+    pub glass_thickness: f64,
+    /// How high the solid panels along its foot are; zero for glass down to
+    /// the floor.
+    #[param(min = 0.0, soft_max = 1.5, unit = "length")]
+    pub foot_panel: f64,
+    /// How high those along its head are, before the floor above; zero for
+    /// glass up to the top.
+    #[param(min = 0.0, soft_max = 1.5, unit = "length")]
+    pub head_panel: f64,
+    /// Where it stands: the middle of its foot.
+    #[param(unit = "length")]
+    pub location: [f64; 3],
+    /// How it is turned, as Euler XYZ; unturned it runs along X and
+    /// faces −Y.
+    #[param(unit = "angle")]
+    pub rotation: [f64; 3],
+}
+
+impl Default for AddCurtainWallParams {
+    fn default() -> Self {
+        Self {
+            length: 6.0,
+            height: 3.0,
+            pane_width: 1.2,
+            pane_height: 2.4,
+            mullion: 0.05,
+            depth: 0.15,
+            glass_thickness: 0.028,
+            foot_panel: 0.0,
+            head_panel: 0.0,
+            location: [0.0; 3],
+            rotation: [0.0; 3],
+        }
+    }
+}
+
+element!(
+    /// A curtain wall along X: glass in a grid of metal bars, before the
+    /// floors or between them.
+    AddCurtainWall,
+    AddCurtainWallParams,
+    "object.add_curtain_wall",
+    "Add Curtain Wall",
+    |p| {
+        sizes(&[
+            ("length", p.length),
+            ("height", p.height),
+            ("width of a pane", p.pane_width),
+            ("height of a pane", p.pane_height),
+        ])?;
+        let m = arch::curtain_wall(&arch::CurtainWall {
+            length: p.length as f32,
+            height: p.height as f32,
+            pane_width: p.pane_width as f32,
+            pane_height: p.pane_height as f32,
+            bar: p.mullion as f32,
+            depth: p.depth as f32,
+            glass: p.glass_thickness as f32,
+            foot: p.foot_panel as f32,
+            head: p.head_panel as f32,
+        });
+        made(
+            "Curtain Wall",
+            m,
+            &[
+                (arch::CURTAIN_SLOTS[0], anodised),
+                (arch::CURTAIN_SLOTS[1], glass),
+                (arch::CURTAIN_SLOTS[2], enamelled),
+            ],
+        )
+    }
+);
+
 /// What `op_id`'s parameters make, for `object.arch_set`.
-pub(super) fn build_line(op_id: &str, map: &PropertyMap) -> Result<Built, OpError> {
+pub(crate) fn build_line(op_id: &str, map: &PropertyMap) -> Result<Built, OpError> {
     match op_id {
         "object.add_wall" => AddWall::build(&AddWallParams::from_map(map)),
         "object.add_room" => super::walls::AddRoomParams::from_map(map).build(),
@@ -1221,6 +1428,7 @@ pub(super) fn build_line(op_id: &str, map: &PropertyMap) -> Result<Built, OpErro
         "object.add_railing" => AddRailing::build(&AddRailingParams::from_map(map)),
         "object.add_slab" => AddSlab::build(&AddSlabParams::from_map(map)),
         "object.add_roof" => AddRoof::build(&AddRoofParams::from_map(map)),
+        "object.add_curtain_wall" => AddCurtainWall::build(&AddCurtainWallParams::from_map(map)),
         other => Err(OpError::Failed(format!(
             "`{other}` is not an architectural element"
         ))),
@@ -1231,6 +1439,26 @@ pub(super) fn build_line(op_id: &str, map: &PropertyMap) -> Result<Built, OpErro
 /// leave it out: a flush door has no panels to count.
 pub fn answers(op_id: &str, params: &PropertyMap, name: &str) -> bool {
     match op_id {
+        "object.add_wall" => {
+            let p = AddWallParams::from_map(params);
+            match name {
+                "length" | "bow" => p.path.is_empty(),
+                "thickness" => p.layers.trim().is_empty(),
+                _ => true,
+            }
+        }
+        "object.add_room" => {
+            let p = super::walls::AddRoomParams::from_map(params);
+            match name {
+                "width" | "length" => p.outline.is_empty(),
+                "thickness" => p.layers.trim().is_empty(),
+                _ => true,
+            }
+        }
+        "object.add_slab" => {
+            let p = AddSlabParams::from_map(params);
+            p.outline.is_empty() || !matches!(name, "width" | "length")
+        }
         "object.add_door" => {
             let p = AddDoorParams::from_map(params);
             let flush = p.style == 1 || (p.style == 0 && p.panels == 0);
@@ -1295,6 +1523,123 @@ pub fn answers(op_id: &str, params: &PropertyMap, name: &str) -> bool {
     }
 }
 
+/// The parameter of this name of an element, where the design's parameters
+/// can hold it: a number, and one that does something for it as it is.
+pub fn drivable(
+    op_id: &str,
+    params: &PropertyMap,
+    name: &str,
+) -> Option<&'static kreate_reflect::PropertyDesc> {
+    use kreate_reflect::PropertyKind;
+    let mut registry = crate::operator::OperatorRegistry::new();
+    register(&mut registry);
+    let desc = registry
+        .get(op_id)?
+        .schema
+        .iter()
+        .find(|p| p.name == name)?;
+    let number = matches!(desc.kind, PropertyKind::Float | PropertyKind::Int);
+    (number && !desc.hidden && answers(op_id, params, name)).then_some(desc)
+}
+
+/// Makes every element that the design's parameters hold as they now have it:
+/// a room as wide as `span` says, with its doors, its floor and its ceiling.
+/// One held to what it cannot be is refused, and says so. How many changed.
+pub(super) fn follow_parameters(d: &mut Document) -> Result<usize, OpError> {
+    use kreate_reflect::{PropertyKind, Unit};
+    use kreate_scene::design::Bound;
+    let metres = d.design.parameters_in().metres();
+    // By the object, so that one held in three places is made once.
+    let mut held: Vec<(ObjectId, Vec<(String, f64)>)> = Vec::new();
+    for b in &d.design.bindings {
+        let Bound::Element { object, name } = &b.target else {
+            continue;
+        };
+        let (Some(id), Ok(v)) = (d.object_by_uid(*object), d.design.evaluate(&b.expression)) else {
+            continue;
+        };
+        match held.iter_mut().find(|(of, _)| *of == id) {
+            Some((_, all)) => all.push((name.clone(), v)),
+            None => held.push((id, vec![(name.clone(), v)])),
+        }
+    }
+    if held.is_empty() {
+        return Ok(0);
+    }
+    let mut registry = crate::operator::OperatorRegistry::new();
+    register(&mut registry);
+    let mut changed = 0;
+    for (id, values) in held {
+        let Some(o) = d.object(id) else { continue };
+        let Some(mut call) = o.generator.as_deref().and_then(|l| read_line(l).ok()) else {
+            continue;
+        };
+        let called = o.name.clone();
+        // What the line leaves out is its default.
+        let mut all = registry
+            .get(call.op_id)
+            .map_or_else(PropertyMap::new, |i| i.defaults());
+        for (name, value) in call.params.iter() {
+            all.set(name, value.clone());
+        }
+        let mut differs = false;
+        for (name, v) in values {
+            // Held once, and since then something else decides it: a wall
+            // drawn round a corner has no one length.
+            let Some(desc) = drivable(call.op_id, &call.params, &name) else {
+                continue;
+            };
+            let v = match desc.unit {
+                Unit::Length => v * metres,
+                Unit::Angle => v.to_radians(),
+                _ => v,
+            };
+            let want = match desc.kind {
+                PropertyKind::Int => PropertyValue::Int(v.round() as i64),
+                _ => PropertyValue::Float(v),
+            };
+            let number = |v: &PropertyValue| v.as_float().unwrap_or(f64::NAN);
+            let allowed = number(&desc.clamp(want.clone()));
+            if (allowed - number(&want)).abs() > 1e-9 || !v.is_finite() {
+                let (unit, one) = match desc.unit {
+                    Unit::Length => (format!(" {}", d.design.parameters_in().symbol()), metres),
+                    Unit::Angle => (" degrees".to_string(), 1f64.to_radians()),
+                    _ => (String::new(), 1.0),
+                };
+                let told = |v: f64| (v / one * 1e4).round() / 1e4;
+                return Err(OpError::Failed(format!(
+                    "{called}'s {name} cannot be {}{unit}: {} is as far as it goes",
+                    told(number(&want)),
+                    told(allowed),
+                )));
+            }
+            let has = all.get(desc.name).map(number);
+            if has.is_none_or(|has| (has - number(&want)).abs() > 1e-9) {
+                call.params.set(desc.name, want);
+                differs = true;
+            }
+        }
+        if differs {
+            make_again(d, id, &call).map_err(|e| {
+                OpError::Failed(format!("{called}, as the parameters have it: {e}"))
+            })?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Makes an element again from its line, changed, with what is in it and what
+/// goes with it: its openings, its floor and its ceiling.
+fn make_again(d: &mut Document, id: ObjectId, call: &crate::script::Call) -> Result<(), OpError> {
+    let kept = super::walls::keep_openings(d, id);
+    rebuild(d, id, call)?;
+    match kept {
+        Some(kept) => super::walls::follow_wall(d, id, kept),
+        None => Ok(()),
+    }
+}
+
 /// What a stair is to climb: what a building's rules and a joiner ask.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StairFigures {
@@ -1348,6 +1693,7 @@ pub fn read_line(line: &str) -> Result<crate::script::Call, OpError> {
             }
         }
     }
+    as_thick_as_layers(&mut call.params);
     Ok(call)
 }
 
@@ -1389,11 +1735,9 @@ impl Operator for ArchSet {
             .ok_or_else(|| OpError::Failed("select an architectural element".into()))?;
         let call = read_line(&params.call)?;
         let d = doc.document_mut();
-        let kept = super::walls::keep_openings(d, id);
-        rebuild(d, id, &call)?;
-        if let Some(kept) = kept {
-            super::walls::follow_wall(d, id, kept)?;
-        }
+        make_again(d, id, &call)?;
+        // What the design's parameters hold of it stays where they have it.
+        follow_parameters(d)?;
         Ok(OpResult::Finished)
     }
 }
@@ -1493,7 +1837,7 @@ mod tests {
             assert!(line.contains(id) && !line.contains("location"), "{line}");
         }
         // Each once and a second window, and the room's floor.
-        assert_eq!(doc.object_count(), 11);
+        assert_eq!(doc.object_count(), 12);
         let glass: Vec<_> = doc.materials().filter(|(_, m)| m.name == "Glass").collect();
         assert_eq!(glass.len(), 1, "one glass for both windows");
         assert!(glass[0].1.thin, "a pane: seen through, not bent");
@@ -1686,6 +2030,8 @@ mod tests {
             ["rise", "fascia", "gutters", "downpipes", "end_walls"]
         );
         assert!(left_out("object.add_wall", &[]).is_empty());
+        let layers = [("layers", PropertyValue::Text("Brick 100".into()))];
+        assert_eq!(left_out("object.add_wall", &layers), ["thickness"]);
     }
 
     /// A roof changed from tiles to slates is made of slate; one somebody

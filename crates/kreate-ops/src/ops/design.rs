@@ -28,6 +28,14 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
 
 // --- parameters --------------------------------------------------------------
 
+/// Has everything the parameters hold be as they now have it: dimensions,
+/// features, and the elements of a building.
+pub(super) fn parameters_changed(d: &mut Document) -> Result<(), OpError> {
+    d.apply_parameters();
+    super::arch::follow_parameters(d)?;
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct ParameterSetParams {
     /// The parameter's name: letters, digits and underscores, starting
@@ -85,7 +93,7 @@ impl Operator for ParameterSet {
             return Err(OpError::Failed(format!("{name} = {expression}: {why}")));
         }
         d.design = trial;
-        d.apply_parameters();
+        parameters_changed(d)?;
         Ok(OpResult::Finished)
     }
 }
@@ -218,7 +226,7 @@ impl Operator for ParametersImport {
             }
         }
         d.design = trial;
-        d.apply_parameters();
+        parameters_changed(d)?;
         Ok(OpResult::Finished)
     }
 }
@@ -267,6 +275,16 @@ impl Operator for ParameterRemove {
                 readers.join(", ")
             )));
         }
+        for c in &mut without.configurations {
+            c.values.retain(|(n, _)| n != name);
+        }
+        let readers = super::configure::readers_of(&without);
+        if !readers.is_empty() {
+            return Err(OpError::Failed(format!(
+                "{name} is read in the configuration {}: change it there first",
+                readers.join(", ")
+            )));
+        }
         // A binding that only this parameter could read is let go: the
         // dimension stays as it is, free again.
         let kept: Vec<bool> = without
@@ -279,20 +297,24 @@ impl Operator for ParameterRemove {
         without.settle_parameter_unit();
         let d = doc.document_mut();
         d.design = without;
-        d.apply_parameters();
+        parameters_changed(d)?;
         Ok(OpResult::Finished)
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct BindParams {
-    /// A sketch's constraint or a body's feature.
-    #[param(variants("sketch", "feature", "drawing"))]
+    /// What is held: a sketch's constraint, a body's feature, a drawing's
+    /// dimension, or a number of a wall, a room, a door or another element
+    /// of a building.
+    #[param(variants("sketch", "feature", "drawing", "element"))]
     pub kind: u32,
-    /// The sketch or body, by name; empty for the active object.
+    /// The sketch, body or element, by name; empty for the active object.
     pub object: String,
     /// The constraint's place in the sketch's list, or the feature's order.
     pub index: u32,
+    /// Of an element, which of its numbers: `width`, `height`, `steps`.
+    pub parameter: String,
     /// What holds it: an expression of the parameters, or a number.
     pub expression: String,
 }
@@ -362,6 +384,7 @@ impl Operator for Bind {
                     dim: params.index,
                 }
             }
+            3 => element_number(o, uid, &params.parameter)?,
             _ => {
                 let order = u64::from(params.index);
                 let Some(f) = o.features.iter().find(|f| f.order == order) else {
@@ -395,17 +418,54 @@ impl Operator for Bind {
         d.design
             .bindings
             .push(kreate_scene::design::Binding { target, expression });
-        d.apply_parameters();
+        parameters_changed(d)?;
         Ok(OpResult::Finished)
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, OpParams)]
 pub struct UnbindParams {
-    #[param(variants("sketch", "feature", "drawing"))]
+    /// What is let go, as in `design.bind`.
+    #[param(variants("sketch", "feature", "drawing", "element"))]
     pub kind: u32,
+    /// The sketch, body or element, by name; empty for the active object.
     pub object: String,
+    /// The constraint's place in the sketch's list, or the feature's order.
     pub index: u32,
+    /// Of an element, which of its numbers: `width`, `height`, `steps`.
+    pub parameter: String,
+}
+
+/// A number of an element, as what the parameters can hold.
+fn element_number(
+    o: &kreate_scene::Object,
+    uid: kreate_scene::Uid,
+    name: &str,
+) -> Result<kreate_scene::design::Bound, OpError> {
+    let name = name.trim();
+    let line = o.generator.as_deref().unwrap_or_default();
+    let Ok(call) = super::arch::read_line(line) else {
+        return Err(OpError::Failed(format!(
+            "{} is not a wall, a room, a door or another element of a building",
+            o.name
+        )));
+    };
+    let mut registry = crate::operator::OperatorRegistry::new();
+    super::arch::register(&mut registry);
+    let schema = registry.get(call.op_id).map_or(&[][..], |i| i.schema);
+    let held = |name: &str| super::arch::drivable(call.op_id, &call.params, name).is_some();
+    if !held(name) {
+        let numbers: Vec<&str> = schema.iter().map(|p| p.name).filter(|n| held(n)).collect();
+        return Err(OpError::Failed(format!(
+            "{} has no number {name:?} to hold: parameter= is one of {}",
+            o.name,
+            numbers.join(", ")
+        )));
+    }
+    Ok(kreate_scene::design::Bound::Element {
+        object: uid,
+        name: name.to_string(),
+    })
 }
 
 /// Lets a dimension go: it keeps its value and can be changed again.
@@ -441,6 +501,10 @@ impl Operator for Unbind {
             2 => kreate_scene::design::Bound::DrawingDimension {
                 drawing: uid,
                 dim: params.index,
+            },
+            3 => kreate_scene::design::Bound::Element {
+                object: uid,
+                name: params.parameter.trim().to_string(),
             },
             _ => kreate_scene::design::Bound::FeatureAmount {
                 body: uid,

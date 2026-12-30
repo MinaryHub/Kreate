@@ -205,6 +205,20 @@ pub fn tools() -> Value {
             "annotations": { "readOnlyHint": true }
         },
         {
+            "name": "get_sheet",
+            "description": "A drawing sheet as it comes out on paper: a picture of it, and what is on it - its views and what is written there - by the numbers sheet.set, sheet.move and sheet.remove take, with where each is in millimetres from the paper's lower left corner. sheet.new makes one, sheet.add_view and sheet.add_size put things on it: guide(\"drawings\"). Look at it after changing it: words must not lie over lines or over one another.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sheet": { "type": "string", "description": "Its name or its drawing number. Left out: the last one made." },
+                    "view": { "type": "integer", "minimum": 0, "description": "A picture of this view alone, by its number, larger." },
+                    "size": { "type": "integer", "minimum": 256, "maximum": 4096, "default": 1600, "description": "The picture's longer side, in pixels." },
+                    "picture": { "type": "boolean", "default": true, "description": "false leaves the picture out." }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
             "name": "get_sketch",
             "description": "A sketch of an older file (new ones are drawings: get_drawing): its plane, points, lines, constraints and closed regions, by the indices sketch.move, sketch.delete, sketch.constrain and sketch.constraint_remove take.",
             "inputSchema": {
@@ -217,7 +231,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "timeline",
-            "description": "The clock, and what moves: the frame, the range, frames a second, and each animated object with the first and the last of its keys and its NLA strips. frame= goes to a frame, play= starts or stops; object=, strip= and mute= switch one of its takes off or on. To see an animation, capture_viewport(frames=[...]).",
+            "description": "The clock, and what moves: the frame, the range, frames a second, and each animated object with the first and the last of its keys and its NLA strips, and the sounds on it. frame= goes to a frame, play= starts or stops; object=, strip= and mute= switch one of its takes off or on. To see an animation, capture_viewport(frames=[...]).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -341,7 +355,7 @@ pub fn tools() -> Value {
                     "prompt": { "type": "string", "description": "In English, a sentence for each thing done, six at most: \"A person walks forward. They stop and wave.\"" },
                     "seconds": { "type": "number", "minimum": 1, "maximum": 10, "description": "How long each sentence takes. Left out: 5." },
                     "seed": { "type": "integer", "description": "Another number, another movement for the same words." },
-                    "voice": { "type": "string", "description": "Or a recording of speech: an absolute path (.wav, .mp3, .flac, .ogg)." },
+                    "voice": { "type": "string", "description": "Or a recording of speech: an absolute path (.wav, .mp3, .flac, .ogg, .m4a, .mp4)." },
                     "speaker": { "type": "string", "enum": ["Claire", "James", "Mark"], "description": "Whose way of speaking." },
                     "mood": { "type": "string", "enum": ["amazement", "anger", "cheekiness", "disgust", "fear", "grief", "joy", "outofbreath", "pain", "sadness"], "description": "Left out: what is in the voice." }
                 }
@@ -394,10 +408,13 @@ pub fn tools() -> Value {
         },
         {
             "name": "export_file",
-            "description": "Writes the scene in the format the ending names: .glb or .gltf (materials, lights, cameras, animation), .usdz, .usda or .usdc, .fbx, .step (bodies and parts of STEP files exactly, other meshes as flat faces), .3mf, .obj, .stl (the shape only), .urdf (a robot), .dxf (the selected drawing), .csv (a list of the parts). The document keeps its own file.",
+            "description": "Writes the scene in the format the ending names: .glb or .gltf (materials, lights, cameras, animation), .usdz, .usda or .usdc, .fbx, .step (bodies and parts of STEP files exactly, other meshes as flat faces), .ifc (a building as its elements, for BIM programs), .3mf, .obj, .stl (the shape only), .urdf (a robot), .pdf (the drawing sheets, a page each), .dxf (the selected 2D drawing, or else the last drawing sheet), .csv (a list of the parts). The document keeps its own file.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "path": { "type": "string", "description": "An absolute path." } },
+                "properties": {
+                    "path": { "type": "string", "description": "An absolute path." },
+                    "sheet": { "type": "string", "description": "For .pdf and .dxf: this drawing sheet alone, by its name or its number." }
+                },
                 "required": ["path"]
             }
         },
@@ -475,6 +492,7 @@ pub fn method_of(tool: &str) -> Option<&'static str> {
         "export_file" => "export",
         "get_sketch" => "sketch",
         "get_drawing" => "drawing",
+        "get_sheet" => "sheet",
         "measure" => "measure",
         "get_history" => "history",
         "environment" => "environment",

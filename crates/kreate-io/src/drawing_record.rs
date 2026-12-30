@@ -297,7 +297,7 @@ fn dim_kind_from(s: &str) -> Option<DimKind> {
     })
 }
 
-fn tolerance_value(t: &Tolerance) -> Value {
+pub(crate) fn tolerance_value(t: &Tolerance) -> Value {
     use serde_json::json;
     match t {
         Tolerance::Symmetric(v) => json!({"type": "symmetric", "value": v}),
@@ -311,7 +311,7 @@ fn tolerance_value(t: &Tolerance) -> Value {
     }
 }
 
-fn tolerance_from(v: &Value) -> Option<Tolerance> {
+pub(crate) fn tolerance_from(v: &Value) -> Option<Tolerance> {
     let f = |k: &str| v.get(k).and_then(Value::as_f64);
     Some(match v.get("type")?.as_str()? {
         "symmetric" => Tolerance::Symmetric(f("value")?),

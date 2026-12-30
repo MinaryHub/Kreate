@@ -8,8 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-# Sound files: WAV, MP3, FLAC and Ogg, in Rust.
-symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "flac", "ogg", "vorbis", "id3v2"] }
+# Sound files: WAV, MP3, FLAC, Ogg and the AAC of phones and videos, in Rust.
+symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "adpcm", "mp3", "flac", "ogg", "vorbis", "id3v2", "aac", "isomp4"] }
 serde_json.workspace = true
 # The model's tables come as a zip of arrays.
 zip.workspace = true

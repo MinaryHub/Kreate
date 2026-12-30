@@ -7,7 +7,7 @@
 //! list, and the body is built again from its features as they then are.
 
 use kreate_scene::document::{Object, ObjectData, ObjectId};
-use kreate_scene::feature::{self, Feature, Operation, Shape};
+use kreate_scene::feature::{self, Feature, Goal, Operation, OwnFlange, Shape};
 use kreate_scene::{DocMut, Document};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
@@ -39,6 +39,8 @@ pub fn register(registry: &mut crate::operator::OperatorRegistry) {
     registry.register::<LoftFeature>();
     registry.register::<SheetMetalFeature>();
     registry.register::<MirrorFeature>();
+    registry.register::<SplitFeature>();
+    registry.register::<FlangeFeature>();
 }
 
 /// Whether features go on an object: it is a body, or a part of a CAD file
@@ -66,7 +68,8 @@ fn take_up(doc: &mut Document, id: ObjectId) -> Result<(), OpError> {
     let solid = mesh.and_then(kreate_io::step_scene::solid_of);
     let (Some(mesh), Some(brep)) = (mesh, solid) else {
         return Err(OpError::Failed(format!(
-            "`{}` is not the solid its CAD file had any more: work on its mesh in edit mode",
+            "`{}` does not have the shape of its CAD solid any more, or has a thread that is not \
+             in it: work on its mesh in edit mode",
             object.name
         )));
     };
@@ -160,6 +163,10 @@ pub struct ShellParams {
     /// The side taken off, so the body is a tray rather than hollow.
     #[param(variants("none", "+x", "-x", "+y", "-y", "+z", "-z"))]
     pub open: u32,
+    /// The faces taken off instead, each by a point on it in the world, as x,
+    /// y, z triples: any of them, leaning ones and round ones too.
+    #[param(unit = "length")]
+    pub faces: Vec<f64>,
 }
 
 impl Default for ShellParams {
@@ -168,6 +175,7 @@ impl Default for ShellParams {
             body: String::new(),
             thickness: 0.002,
             open: 5,
+            faces: Vec::new(),
         }
     }
 }
@@ -193,13 +201,19 @@ impl Operator for ShellFeature {
         if !(params.thickness > 0.0 && params.thickness.is_finite()) {
             return Ok(OpResult::Cancelled);
         }
+        take_up(doc.document_mut(), body)?;
+        let open_faces = faces_at(doc.document(), body, &points_of(&params.faces), u64::MAX);
+        let open = match open_faces.is_empty() {
+            true => params.open.min(6),
+            false => 0,
+        };
         add_on_body(
             doc,
             body,
             Shape::Shell {
                 thickness: params.thickness,
-                open: params.open.min(6),
-                open_faces: Vec::new(),
+                open,
+                open_faces,
             },
         )
     }
@@ -360,23 +374,21 @@ impl Operator for RibFeature {
         };
         take_up(doc.document_mut(), body)?;
         let order = feature::take_order(doc.document_mut());
-        doc.document_mut()
-            .object_mut(body)
-            .expect("a body")
-            .features
-            .push(Feature {
-                shape: Shape::Rib {
-                    thickness: params.thickness,
-                    depth,
-                    flip: params.flip,
-                },
-                sketch: sketch_uid,
-                seeds: Vec::new(),
-                operation: Operation::Join,
-                order,
-                suppressed: false,
-                name: String::new(),
-            });
+        let f = Feature {
+            shape: Shape::Rib {
+                thickness: params.thickness,
+                depth,
+                flip: params.flip,
+            },
+            sketch: sketch_uid,
+            seeds: Vec::new(),
+            operation: Operation::Join,
+            order,
+            suppressed: false,
+            name: String::new(),
+        };
+        let body = doc.document_mut().object_mut(body).expect("a body");
+        feature::put_in(&mut body.features, f);
         Ok(OpResult::Finished)
     }
 }
@@ -396,6 +408,11 @@ pub struct PatternParams {
     pub count2: u32,
     #[param(unit = "length")]
     pub step2: [f64; 3],
+    /// Which of the body's features it repeats, by their places in its list,
+    /// from nought. None for the last one made from a sketch, with the
+    /// patterns made of it since: a second pattern repeats the first one's
+    /// copies too.
+    pub features: Vec<u32>,
 }
 
 impl Default for PatternParams {
@@ -406,12 +423,13 @@ impl Default for PatternParams {
             step: [0.02, 0.0, 0.0],
             count2: 1,
             step2: [0.0, 0.02, 0.0],
+            features: Vec::new(),
         }
     }
 }
 
-/// Repeats the body's last feature along a line: Fusion's Rectangular
-/// Pattern, along one direction.
+/// Repeats the body's last feature, or those chosen, along a line or in a
+/// grid: Fusion's Rectangular Pattern.
 pub struct PatternFeature;
 
 impl Operator for PatternFeature {
@@ -437,6 +455,8 @@ impl Operator for PatternFeature {
         {
             return Ok(OpResult::Cancelled);
         }
+        take_up(doc.document_mut(), body)?;
+        let of = repeated(doc.document(), body, &params.features)?;
         add_on_body(
             doc,
             body,
@@ -445,6 +465,7 @@ impl Operator for PatternFeature {
                 step: params.step,
                 count2: params.count2.max(1),
                 step2: params.step2,
+                of,
             },
         )
     }
@@ -463,6 +484,8 @@ pub struct CircularParams {
     pub angle: f64,
     /// A construction axis to go round instead (`datum.axis`), by name.
     pub around: String,
+    /// Which of the body's features it repeats, as `feature.pattern`'s.
+    pub features: Vec<u32>,
 }
 
 impl Default for CircularParams {
@@ -473,12 +496,13 @@ impl Default for CircularParams {
             axis: 2,
             angle: std::f64::consts::TAU,
             around: String::new(),
+            features: Vec::new(),
         }
     }
 }
 
-/// Repeats the body's last feature round an axis: Fusion's Circular
-/// Pattern.
+/// Repeats the body's last feature, or those chosen, round an axis: Fusion's
+/// Circular Pattern.
 pub struct CircularFeature;
 
 impl Operator for CircularFeature {
@@ -509,6 +533,8 @@ impl Operator for CircularFeature {
                 .ok_or_else(|| OpError::Failed(format!("no axis called `{}`", params.around)))?;
             d.object_uid(id)
         };
+        take_up(doc.document_mut(), body)?;
+        let of = repeated(doc.document(), body, &params.features)?;
         add_on_body(
             doc,
             body,
@@ -517,6 +543,7 @@ impl Operator for CircularFeature {
                 axis: params.axis.min(2),
                 angle: params.angle,
                 around,
+                of,
             },
         )
     }
@@ -528,9 +555,12 @@ pub struct MirrorParams {
     /// Square to this axis of the body, through its origin.
     #[param(variants("x", "y", "z"))]
     pub axis: u32,
+    /// Which of the body's features it reflects, as `feature.pattern`'s.
+    pub features: Vec<u32>,
 }
 
-/// Reflects the body's last feature across a plane: Fusion's Mirror.
+/// Reflects the body's last feature, or those chosen, across a plane: Fusion's
+/// Mirror.
 pub struct MirrorFeature;
 
 impl Operator for MirrorFeature {
@@ -547,14 +577,512 @@ impl Operator for MirrorFeature {
         _ctx: &Context,
     ) -> Result<OpResult, OpError> {
         let body = body_for(doc.document(), &params.body)?;
+        take_up(doc.document_mut(), body)?;
+        let of = repeated(doc.document(), body, &params.features)?;
         add_on_body(
             doc,
             body,
             Shape::Mirror {
                 axis: params.axis.min(2),
+                of,
             },
         )
     }
+}
+
+/// The orders of what a pattern repeats: of the features at these places in the
+/// body's list, or with none of the last one made from a sketch that is not
+/// left out, and of the patterns since then.
+fn repeated(doc: &Document, body: ObjectId, places: &[u32]) -> Result<Vec<u64>, OpError> {
+    let features = &doc.object(body).expect("a body").features;
+    let after = doc.design.rollback.unwrap_or(u64::MAX);
+    if !places.is_empty() {
+        let mut out = Vec::new();
+        for place in places {
+            let f = features.get(*place as usize).ok_or_else(|| {
+                OpError::Failed(format!(
+                    "the body has no feature {place}: they are counted from 0"
+                ))
+            })?;
+            if !makes(f) && f.repeats().is_none() {
+                return Err(OpError::Failed(format!(
+                    "feature {place} works on the body as a whole and makes nothing to repeat: \
+                     choose the extrudes, holes and other solids"
+                )));
+            }
+            out.push(f.order);
+        }
+        out.sort_unstable();
+        out.dedup();
+        return Ok(out);
+    }
+    let there = |f: &&Feature| !f.suppressed && f.order <= after;
+    let mut out: Vec<u64> = Vec::new();
+    for f in features.iter().filter(there) {
+        if makes(f) {
+            out = vec![f.order];
+        } else if f.repeats().is_some() && !out.is_empty() {
+            out.push(f.order);
+        }
+    }
+    if out.is_empty() {
+        return Err(OpError::Failed(
+            "the body has nothing made from a sketch to repeat".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Whether a feature makes a solid of its own, that can be repeated.
+fn makes(f: &Feature) -> bool {
+    !f.on_body() || matches!(f.shape, Shape::ImportedBrep { .. })
+}
+
+/// Numbers by threes, as points.
+fn points_of(v: &[f64]) -> Vec<kreate_math::DVec3> {
+    let points = v.as_chunks::<3>().0.iter();
+    points
+        .map(|p| kreate_math::DVec3::from_array(*p))
+        .filter(|p| p.is_finite())
+        .collect()
+}
+
+/// The faces of a body at points in the world, as references that last: of the
+/// body as its features up to `until` make it.
+fn faces_at(
+    doc: &Document,
+    body: ObjectId,
+    points: &[kreate_math::DVec3],
+    until: u64,
+) -> Vec<kreate_scene::topo::FaceRef> {
+    use kreate_scene::topo::{face_of, FaceRef};
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let to_body = doc.world_transform(body).inverse();
+    of_body_as_of(doc, body, until, |made, last| {
+        let mut out: Vec<FaceRef> = Vec::new();
+        for p in points {
+            if let Some(found) = face_of(made, to_body.transform_point3(*p)) {
+                let face = FaceRef::from_signature(last, found);
+                if !out.contains(&face) {
+                    out.push(face);
+                }
+            }
+        }
+        out
+    })
+}
+
+/// The flat faces that make a side of a body, as `faces_at` has them: what a
+/// shell open on that side takes off.
+fn side_faces(
+    doc: &Document,
+    body: ObjectId,
+    side: u32,
+    until: u64,
+) -> Vec<kreate_scene::topo::FaceRef> {
+    use kreate_math::DVec3;
+    use kreate_scene::topo::{face_signatures_from_mesh, Body, FaceRef};
+    let Some(facing) = feature::side_direction(side) else {
+        return Vec::new();
+    };
+    of_body_as_of(doc, body, until, |made, last| {
+        let mut faces = match made {
+            Body::Solid(solid) => solid.face_signatures(),
+            Body::Mesh(mesh) => face_signatures_from_mesh(mesh),
+        };
+        faces.retain(|f| DVec3::from_array(f.normal).dot(facing) > 0.999);
+        let level = |f: &kreate_occt::FaceSignature| DVec3::from_array(f.center).dot(facing);
+        let top = faces.iter().map(level).fold(f64::NEG_INFINITY, f64::max);
+        faces.retain(|f| level(f) > top - 1e-6);
+        let of = |f| FaceRef::from_signature(last, f);
+        faces.into_iter().map(of).collect()
+    })
+}
+
+/// What `say` makes of a body as it is with its features up to `until`, and of
+/// the number of the last of those.
+fn of_body_as_of<T>(
+    doc: &Document,
+    body: ObjectId,
+    until: u64,
+    say: impl FnOnce(&kreate_scene::topo::Body<'_>, u64) -> T,
+) -> T {
+    use kreate_scene::topo::Body;
+    let object = doc.object(body).expect("a body");
+    let place = doc.world_transform(body);
+    let shown: Vec<Feature> = feature::active_features(doc, &object.features)
+        .into_iter()
+        .filter(|f| f.order <= until)
+        .collect();
+    let solid = feature::exact::body_solid_cached(doc, &shown, place);
+    let mesh;
+    let made = match &solid {
+        Some(solid) => Body::Solid(solid),
+        None => {
+            let held = object.mesh().and_then(|m| doc.mesh(m));
+            mesh = feature::body_with_status_base(doc, &shown, place, held).0;
+            Body::Mesh(&mesh)
+        }
+    };
+    say(&made, shown.last().map_or(0, |f| f.order))
+}
+
+/// The flat face of a body at a point in the world, as what a feature goes up
+/// to. One that is round is refused: it has no one place to stop at.
+fn flat_face_at(
+    doc: &Document,
+    body: ObjectId,
+    at: kreate_math::DVec3,
+    until: u64,
+) -> Result<Goal, OpError> {
+    let face = faces_at(doc, body, &[at], until).into_iter().next();
+    let face = face.ok_or_else(|| OpError::Failed("there is no face at that point".into()))?;
+    if !matches!(face.surface_kind, 0 | 255) {
+        return Err(OpError::Failed(
+            "that face is round: pick a flat one, or put a construction plane there".into(),
+        ));
+    }
+    Ok(Goal::Face(face))
+}
+
+/// The plane of an object called `name`, as what a feature goes up to.
+fn plane_called(doc: &Document, name: &str) -> Result<Goal, OpError> {
+    let name = name.trim();
+    let mut all = doc.objects();
+    let (id, o) = all
+        .find(|(_, o)| o.name == name)
+        .ok_or_else(|| OpError::Failed(format!("no construction plane called `{name}`")))?;
+    if !o.features.is_empty() {
+        return Err(OpError::Failed(format!(
+            "`{name}` is a body: name a construction plane, or give a point on one of its faces"
+        )));
+    }
+    Ok(Goal::Plane(doc.object_uid(id).expect("an object")))
+}
+
+/// Gives a body that is a copy sketches of its own: those its features name,
+/// `made` where they were copied with it, and copied now where not. A body is
+/// placed by its sketches, and one that shares them stays where they are,
+/// wherever it is moved. What the parameters hold of the ones they hold of the
+/// others.
+///
+/// What they hold of the body itself is [`same_bindings`]'.
+pub(crate) fn own_sketches(
+    d: &mut Document,
+    copy: ObjectId,
+    made: &std::collections::HashMap<ObjectId, ObjectId>,
+) {
+    use kreate_scene::Uid;
+    let Some(o) = d.object(copy).filter(|o| !o.features.is_empty()) else {
+        return;
+    };
+    let mut named: Vec<Uid> = Vec::new();
+    for uid in o.features.iter().flat_map(Feature::references) {
+        if !named.contains(&uid) {
+            named.push(uid);
+        }
+    }
+    let mut new: std::collections::HashMap<Uid, Uid> = Default::default();
+    for uid in named {
+        let Some(id) = d.object_by_uid(uid) else {
+            continue;
+        };
+        let own = match made.get(&id) {
+            Some(own) => Some(*own),
+            None => {
+                let place = d.world_transform(id);
+                let own = d.duplicate_full(id);
+                if let Some(own) = own {
+                    let _ = d.set_parent(own, Some(copy));
+                    let to_copy = d.world_transform(copy).inverse();
+                    if let Some(o) = d.object_mut(own) {
+                        o.transform = kreate_math::DTransform::from_affine(to_copy * place);
+                    }
+                }
+                own
+            }
+        };
+        if let Some(to) = own.and_then(|own| d.object_uid(own)) {
+            new.insert(uid, to);
+        }
+    }
+    let o = d.object_mut(copy).expect("the copy");
+    for f in &mut o.features {
+        f.repoint(|u| Some(new.get(&u).copied().unwrap_or(u)));
+    }
+    use kreate_scene::design::Bound;
+    for mut b in d.design.bindings.clone() {
+        let of = match &mut b.target {
+            Bound::SketchDimension { sketch, .. } => sketch,
+            Bound::DrawingDimension { drawing, .. } => drawing,
+            Bound::FeatureAmount { .. } | Bound::Element { .. } => continue,
+        };
+        if let Some(to) = new.get(of) {
+            *of = *to;
+            if d.design.binding(&b.target).is_none() {
+                d.design.bindings.push(b);
+            }
+        }
+    }
+}
+
+/// What the parameters hold of an object they hold of its copy: a feature's
+/// amount, a wall's length.
+pub(crate) fn same_bindings(d: &mut Document, original: ObjectId, copy: ObjectId) {
+    use kreate_scene::design::Bound;
+    let (Some(from), Some(to)) = (d.object_uid(original), d.object_uid(copy)) else {
+        return;
+    };
+    let mut more = Vec::new();
+    for b in &d.design.bindings {
+        let mut b = b.clone();
+        match &mut b.target {
+            Bound::FeatureAmount { body, .. } if *body == from => *body = to,
+            Bound::Element { object, .. } if *object == from => *object = to,
+            _ => continue,
+        }
+        more.push(b);
+    }
+    d.design.bindings.extend(more);
+}
+
+#[derive(Clone, Debug, PartialEq, OpParams)]
+pub struct SplitParams {
+    /// The body by name; empty for the active one.
+    pub body: String,
+    /// A construction plane to cut along, by name (`datum.plane`), or a
+    /// sketch.
+    pub plane: String,
+    /// Or a flat face of the body, by a point on it in the world.
+    #[param(unit = "length")]
+    pub face: Vec<f64>,
+    /// Or square to this axis of the body, `offset` along it.
+    #[param(variants("x", "y", "z"))]
+    pub axis: u32,
+    #[param(unit = "length", soft_min = -0.5, soft_max = 0.5)]
+    pub offset: f64,
+    /// What is left: both sides, as two bodies; the one the plane faces; or
+    /// the one behind it.
+    #[param(variants("both", "front", "back"))]
+    pub keep: u32,
+}
+
+impl Default for SplitParams {
+    fn default() -> Self {
+        Self {
+            body: String::new(),
+            plane: String::new(),
+            face: Vec::new(),
+            axis: 2,
+            offset: 0.0,
+            keep: 0,
+        }
+    }
+}
+
+/// Cuts a body along a plane, into two bodies or to one side of it: Fusion's
+/// Split Body.
+pub struct SplitFeature;
+
+impl Operator for SplitFeature {
+    type Params = SplitParams;
+    fn id() -> &'static str {
+        "feature.split"
+    }
+    fn label() -> &'static str {
+        "Split Body"
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let body = body_for(doc.document(), &params.body)?;
+        take_up(doc.document_mut(), body)?;
+        let d = doc.document();
+        let by = if !params.plane.trim().is_empty() {
+            plane_called(d, &params.plane)?
+        } else if let Some(at) = points_of(&params.face).first() {
+            flat_face_at(d, body, *at, u64::MAX)?
+        } else if params.offset.is_finite() {
+            Goal::Across {
+                axis: params.axis.min(2),
+                at: params.offset,
+            }
+        } else {
+            return Ok(OpResult::Cancelled);
+        };
+        // Refused where it cuts nothing, and there would be one side only.
+        let whole = feature::body_of(d, body).expect("a body");
+        let to_body = d.world_transform(body).inverse();
+        let plane = match by {
+            Goal::Face(face) => {
+                Some([face.center, face.normal].map(kreate_math::DVec3::from_array))
+            }
+            _ => feature::goal_plane(d, &by, to_body, Vec::new),
+        };
+        let [at, way] = plane.ok_or_else(|| OpError::Failed("that is no plane".into()))?;
+        let far = whole
+            .positions()
+            .iter()
+            .map(|p| (p.as_dvec3() - at).dot(way));
+        let (lo, hi) = far.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), d| {
+            (lo.min(d), hi.max(d))
+        });
+        if lo > -1e-7 || hi < 1e-7 {
+            return Err(OpError::Failed(
+                "the plane does not go through the body: move it, or choose another".into(),
+            ));
+        }
+        // What the plane faces is left out, but where that is what is kept.
+        let other = params.keep == 1;
+        add_on_body(doc, body, Shape::Split { by, other })?;
+        if params.keep == 0 {
+            // The other side is a body of its own, with the same steps.
+            let d = doc.document_mut();
+            let copy = d
+                .duplicate_full(body)
+                .ok_or_else(|| OpError::Failed("the body could not be copied".into()))?;
+            own_sketches(d, copy, &Default::default());
+            same_bindings(d, body, copy);
+            let order = {
+                let features = &d.object(body).expect("a body").features;
+                let split = |f: &&Feature| matches!(f.shape, Shape::Split { .. });
+                features.iter().filter(split).map(|f| f.order).max()
+            };
+            let o = d.object_mut(copy).expect("the copy");
+            for f in o.features.iter_mut().filter(|f| Some(f.order) == order) {
+                if let Shape::Split { other, .. } = &mut f.shape {
+                    *other = true;
+                }
+            }
+            let name = o.name.clone();
+            crate::report::say(format!("the other side is a body of its own, `{name}`"));
+        }
+        Ok(OpResult::Finished)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, OpParams)]
+pub struct FlangeParams {
+    /// The sheet metal body by name; empty for the active one.
+    pub body: String,
+    /// The edges, each by a point by it in the world, as x, y, z triples.
+    #[param(unit = "length")]
+    pub edges: Vec<f64>,
+    /// The flange's straight length past the bend; nought for none there.
+    #[param(min = 0.0, soft_max = 0.2, unit = "length")]
+    pub height: f64,
+    /// Its bend, from flat: below nought, down.
+    #[param(min = -3.1, max = 3.1, unit = "angle")]
+    pub angle: f64,
+}
+
+impl Default for FlangeParams {
+    fn default() -> Self {
+        Self {
+            body: String::new(),
+            edges: Vec::new(),
+            height: 0.02,
+            angle: std::f64::consts::FRAC_PI_2,
+        }
+    }
+}
+
+/// Gives an edge of a sheet metal body a flange with a height and an angle of
+/// its own, or takes its flange away.
+pub struct FlangeFeature;
+
+impl Operator for FlangeFeature {
+    type Params = FlangeParams;
+    fn id() -> &'static str {
+        "feature.flange"
+    }
+    fn label() -> &'static str {
+        "Edge Flange"
+    }
+    fn execute(
+        params: &Self::Params,
+        doc: &mut DocMut<'_>,
+        _ctx: &Context,
+    ) -> Result<OpResult, OpError> {
+        let body = body_for(doc.document(), &params.body)?;
+        let d = doc.document();
+        let points = points_of(&params.edges);
+        if points.is_empty() {
+            return Err(OpError::Failed(
+                "say which edge: a point by it in the world".into(),
+            ));
+        }
+        if params.height.is_nan() || params.height < 0.0 || !params.angle.is_finite() {
+            return Ok(OpResult::Cancelled);
+        }
+        let features = &d.object(body).expect("a body").features;
+        let plate = |f: &Feature| matches!(f.shape, Shape::SheetMetal { .. });
+        let place = features
+            .iter()
+            .position(plate)
+            .ok_or_else(|| OpError::Failed("this body is not sheet metal".into()))?;
+        let sketch = d
+            .object_by_uid(features[place].sketch)
+            .ok_or_else(|| OpError::Failed("the plate's sketch is gone".into()))?;
+        let to_sketch = d.world_transform(sketch).inverse();
+        let mut trial = features[place].clone();
+        for p in points {
+            let at = to_sketch.transform_point3(p).truncate().to_array();
+            set_flange(d, &mut trial, at, params.height, params.angle)?;
+        }
+        if trial == features[place] {
+            return Ok(OpResult::Cancelled);
+        }
+        let o = doc.document_mut().object_mut(body).expect("a body");
+        o.features[place] = trial;
+        Ok(OpResult::Finished)
+    }
+}
+
+/// Gives the edge of a plate nearest a point of its sketch's plane a flange of
+/// its own.
+fn set_flange(
+    d: &Document,
+    f: &mut Feature,
+    at: [f64; 2],
+    height: f64,
+    angle: f64,
+) -> Result<(), OpError> {
+    let plate = feature::sheet_plate(d, f)
+        .ok_or_else(|| OpError::Failed("the plate has no outline".into()))?;
+    let edge = feature::plate_edge_at(&plate, at)
+        .ok_or_else(|| OpError::Failed("the plate has no edge there".into()))?;
+    let n = plate.outline.len();
+    let middle = (plate.outline[edge] + plate.outline[(edge + 1) % n]) * 0.5;
+    if height > 0.0 {
+        let mut with = plate.clone();
+        with.flanges = vec![kreate_mesh::mech::Flange {
+            edge,
+            angle: angle as f32,
+            height: height as f32,
+        }];
+        if with.flanged(&with.outline)[edge].is_none() {
+            return Err(OpError::Failed(
+                "that edge meets another at an inside corner, where its flange would run into \
+                 the plate"
+                    .into(),
+            ));
+        }
+    }
+    let Shape::SheetMetal { own, .. } = &mut f.shape else {
+        return Ok(());
+    };
+    own.retain(|o| feature::plate_edge_at(&plate, o.at) != Some(edge));
+    own.push(OwnFlange {
+        at: [f64::from(middle.x), f64::from(middle.y)],
+        height,
+        angle,
+    });
+    Ok(())
 }
 
 /// A body, by name; the most recently made when the name is empty.
@@ -950,8 +1478,8 @@ pub struct SheetMetalParams {
     /// Where the neutral line lies through the thickness, from the inside.
     #[param(min = 0.0, max = 1.0)]
     pub k_factor: f64,
-    /// The flanges' bend, from flat.
-    #[param(min = 0.0, max = 3.0, unit = "angle")]
+    /// The flanges' bend, from flat: below nought, down.
+    #[param(min = -3.1, max = 3.1, unit = "angle")]
     pub angle: f64,
     /// The flanges' straight length past the bend.
     #[param(min = 0.0, soft_max = 0.2, unit = "length")]
@@ -1035,6 +1563,7 @@ impl Operator for SheetMetalFeature {
             height: params.flange.max(0.0),
             edges: seeds_of(&params.edges),
             flat: params.flat,
+            own: Vec::new(),
         };
         let f = Feature {
             shape,
@@ -1089,6 +1618,12 @@ pub struct ExtrudeParams {
     pub taper: f64,
     /// Through all of the body in its way; `distance` says which way.
     pub through: bool,
+    /// Up to a flat face of the body it joins or cuts, by a point on it in the
+    /// world, wherever that face is by then; `distance` is what comes of it.
+    #[param(unit = "length")]
+    pub to_face: Vec<f64>,
+    /// Up to a construction plane, by its name.
+    pub to_plane: String,
 }
 
 impl Default for ExtrudeParams {
@@ -1103,6 +1638,8 @@ impl Default for ExtrudeParams {
             offset: 0.0,
             taper: 0.0,
             through: false,
+            to_face: Vec::new(),
+            to_plane: String::new(),
         }
     }
 }
@@ -1130,16 +1667,20 @@ impl Operator for Extrude {
             return Err(OpError::Failed("an extrude needs a distance".into()));
         }
         let finite = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let (to, distance) = up_to(doc, params)?;
+        // One that ends at a plane goes there, and nowhere else.
+        let ends = distance.is_some();
         add(
             doc,
             Shape::Extrude {
-                distance: params.distance,
-                symmetric: params.symmetric,
+                distance: distance.unwrap_or(params.distance),
+                symmetric: params.symmetric && !ends,
                 more: kreate_scene::feature::ExtrudeMore {
                     second: finite(params.second).abs(),
                     offset: finite(params.offset),
                     taper: finite(params.taper).clamp(-1.4, 1.4),
-                    through: params.through,
+                    through: params.through && !ends,
+                    to,
                     ..Default::default()
                 },
             },
@@ -1148,6 +1689,104 @@ impl Operator for Extrude {
             &params.target,
         )
     }
+}
+
+/// What an extrude goes up to, and how far from its sketch that is now, at the
+/// middle of what it takes. Neither for one that goes a distance.
+///
+/// A new body has no face yet: up to one of another body it goes as far as that
+/// is now, and stays so.
+fn up_to(
+    doc: &mut DocMut<'_>,
+    params: &ExtrudeParams,
+) -> Result<(Option<Goal>, Option<f64>), OpError> {
+    use kreate_math::{DVec2, DVec3};
+    let named = !params.to_plane.trim().is_empty();
+    let at = points_of(&params.to_face).first().copied();
+    if at.is_none() && !named {
+        return Ok((None, None));
+    }
+    let d = doc.document();
+    let sketch = active_sketch(d).ok_or_else(|| OpError::Failed("no sketch is active".into()))?;
+    let body = match params.operation {
+        0 => None,
+        _ => target_of(d, &params.target).filter(|id| takes_features(d, *id)),
+    };
+    if let Some(body) = body {
+        take_up(doc.document_mut(), body)?;
+    }
+    let d = doc.document();
+    let to_sketch = d.world_transform(sketch).inverse();
+    let flat = |face: &kreate_scene::topo::FaceRef, of: ObjectId| {
+        let plane = [face.center, face.normal].map(DVec3::from_array);
+        feature::flat_at(plane, to_sketch * d.world_transform(of))
+    };
+    let (goal, plane) = match (at, body) {
+        _ if named => {
+            let goal = plane_called(d, &params.to_plane)?;
+            (
+                Some(goal),
+                feature::goal_plane(d, &goal, to_sketch, Vec::new),
+            )
+        }
+        (Some(at), Some(body)) => {
+            let goal = flat_face_at(d, body, at, u64::MAX)?;
+            let plane = match &goal {
+                Goal::Face(face) => Some(flat(face, body)),
+                _ => None,
+            };
+            (Some(goal), plane)
+        }
+        (Some(at), None) => {
+            // Whose face it is is not said: the one that is nearest.
+            let on = |id: ObjectId| {
+                use kreate_scene::topo::{face_of, Body, FaceRef};
+                let mesh = kreate_scene::modifier::shown_base(d, id)?;
+                let near = d.world_transform(id).inverse().transform_point3(at);
+                let face = FaceRef::from_signature(0, face_of(&Body::Mesh(&mesh), near)?);
+                let off = near - DVec3::from(face.center);
+                Some((off.dot(face.normal.into()).abs(), flat(&face, id)))
+            };
+            let others = d.objects().filter(|(id, _)| *id != sketch);
+            let found = others.filter_map(|(id, _)| on(id));
+            let nearest = found.min_by(|a, b| a.0.total_cmp(&b.0));
+            (None, nearest.map(|(_, plane)| plane))
+        }
+        (None, _) => (None, None),
+    };
+    let plane = plane.ok_or_else(|| OpError::Failed("there is no plane to go up to".into()))?;
+    let seeds = match params.seeds.is_empty() {
+        true => feature::profile_seeds(d, sketch),
+        false => seeds_of(&params.seeds),
+    };
+    let points: Vec<DVec2> = seeds.iter().map(|s| DVec2::from_array(*s)).collect();
+    let far =
+        match feature::reach_to(plane, points.iter().copied()) {
+            Some(feature::Reach::Level(far)) => far,
+            Some(feature::Reach::Slanted(_)) if goal.is_some() => {
+                let [on, way] = plane;
+                let p = points.first().copied().unwrap_or_default();
+                on.z - ((p.x - on.x) * way.x + (p.y - on.y) * way.y) / way.z
+            }
+            Some(feature::Reach::Slanted(_)) => return Err(OpError::Failed(
+                "that face is not level with the sketch: join or cut the body it is on, or put \
+                 a construction plane there"
+                    .into(),
+            )),
+            None => return Err(OpError::Failed(
+                "the extrude does not meet that plane: it is the sketch's own, goes through its \
+                 outline, or stands square to it"
+                    .into(),
+            )),
+        };
+    if goal.is_none() {
+        crate::report::say(
+            "it goes as far as that face is now, and stays so: it follows only a face of the \
+             body it joins or cuts"
+                .to_string(),
+        );
+    }
+    Ok((goal, Some(far)))
 }
 
 #[derive(Clone, Debug, PartialEq, OpParams)]
@@ -1262,12 +1901,30 @@ pub struct SetParams {
     #[param(unit = "angle")]
     pub taper: f64,
     pub through: bool,
+    /// An extrude's new end, or what a split cuts along: a flat face of the
+    /// body, by a point on it in the world; a construction plane by its name;
+    /// or an extrude's distance again.
+    #[param(unit = "length")]
+    pub to_face: Vec<f64>,
+    pub to_plane: String,
+    pub to_distance: bool,
+    /// What a pattern, a ring or a mirror repeats from now on, by the places
+    /// of the features in the body's list; empty keeps them.
+    pub features: Vec<u32>,
+    /// The faces a shell takes off from now on, as `feature.shell`'s.
+    #[param(unit = "length")]
+    pub faces: Vec<f64>,
+    /// The faces it takes off already stay off, beside those of `faces`.
+    pub more_faces: bool,
     /// New regions, as x, y pairs; empty keeps them.
     #[param(hidden, unit = "length")]
     pub seeds: Vec<f64>,
     /// Shape-specific auxiliary fields used by the expanded Feature Edit dialog:
-    /// - Round: `aux_u32` = chamfer (0/1)
-    /// - Shell: `aux_u32` = open side (0..=6)
+    /// - Round: `aux_u32` = chamfer (0/1), `aux_f64` = a chamfer's second
+    ///   distance, or a fillet's radius at the other end
+    /// - Shell: `aux_u32` = open side (0..=6), or 7 for the faces it has
+    /// - Split: `symmetric` = the other side; `aux_f64` = how far along its
+    ///   axis, for one that is square to an axis
     /// - Pattern: `aux_u32` = count2, `aux_vec` = step, `aux_vec2` = step2
     /// - Circular: `aux_u32` = axis (0..=2), `aux_f64` = spread angle (rad)
     /// - Mirror: `aux_u32` = axis (0..=2)
@@ -1346,16 +2003,19 @@ impl Operator for Set {
                 radius,
                 chamfer,
                 distance2,
+                radius2,
                 ..
             } => {
                 aux_u32 = u32::from(*chamfer);
-                aux_f64 = *distance2;
+                aux_f64 = if *chamfer { *distance2 } else { *radius2 };
                 (*radius, false)
             }
             Shape::Shell {
-                thickness, open, ..
+                thickness,
+                open,
+                open_faces,
             } => {
-                aux_u32 = *open;
+                aux_u32 = if open_faces.is_empty() { *open } else { 7 };
                 (*thickness, false)
             }
             Shape::Draft { angle, pull, .. } => {
@@ -1376,6 +2036,7 @@ impl Operator for Set {
                 step,
                 count2,
                 step2,
+                ..
             } => {
                 aux_u32 = *count2;
                 aux_vec = *step;
@@ -1389,9 +2050,15 @@ impl Operator for Set {
                 aux_f64 = *angle;
                 (f64::from(*count), false)
             }
-            Shape::Mirror { axis } => {
+            Shape::Mirror { axis, .. } => {
                 aux_u32 = *axis;
                 (0.0, false)
+            }
+            Shape::Split { by, other } => {
+                if let Goal::Across { at, .. } = by {
+                    aux_f64 = *at;
+                }
+                (0.0, *other)
             }
             Shape::Sweep {
                 scale_end, caps, ..
@@ -1437,6 +2104,12 @@ impl Operator for Set {
             offset: more.offset,
             taper: more.taper,
             through: more.through,
+            to_face: Vec::new(),
+            to_plane: String::new(),
+            to_distance: false,
+            features: Vec::new(),
+            faces: Vec::new(),
+            more_faces: false,
             seeds: Vec::new(),
             aux_flags: 0,
             aux_u32,
@@ -1454,11 +2127,53 @@ impl Operator for Set {
         let body = body_named(doc.document(), &params.body)
             .filter(|_| !params.body.trim().is_empty())
             .ok_or_else(|| OpError::Failed("no such body".into()))?;
-        let o = doc.document_mut().object_mut(body).expect("a body");
-        let Some(f) = o.features.get_mut(params.index as usize) else {
+        let d = doc.document();
+        let features = &d.object(body).expect("a body").features;
+        let Some(before) = features.get(params.index as usize).cloned() else {
             return Ok(OpResult::Cancelled);
         };
-        let before = f.clone();
+        // What it names of the body, as that is when its turn comes.
+        let until = before.order.saturating_sub(1);
+        let goal = match points_of(&params.to_face).first() {
+            _ if !params.to_plane.trim().is_empty() => Some(plane_called(d, &params.to_plane)?),
+            Some(at) => Some(flat_face_at(d, body, *at, until)?),
+            None => None,
+        };
+        let mut faces = faces_at(d, body, &points_of(&params.faces), until);
+        if let (
+            Shape::Shell {
+                open, open_faces, ..
+            },
+            true,
+        ) = (&before.shape, params.more_faces)
+        {
+            let mut there = open_faces.clone();
+            if there.is_empty() && !faces.is_empty() {
+                there = side_faces(d, body, *open, until);
+            }
+            faces.retain(|f| !there.contains(f));
+            if !faces.is_empty() {
+                faces.splice(0..0, there);
+            }
+        }
+        let of = match params.features.is_empty() {
+            true => None,
+            false => {
+                let of = repeated(d, body, &params.features)?;
+                if of.iter().any(|order| *order >= before.order) {
+                    return Err(OpError::Failed(
+                        "it repeats what was made before it: choose features above it in the list"
+                            .into(),
+                    ));
+                }
+                Some(of)
+            }
+        };
+        let o = doc.document_mut().object_mut(body).expect("a body");
+        let f = &mut o.features[params.index as usize];
+        if let (Some(of), Some(now)) = (of, f.repeats_mut()) {
+            *now = of;
+        }
         let has_amount = params.amount.is_finite() && params.amount != 0.0;
         let finite_vec = |v: [f64; 3]| v.iter().all(|x| x.is_finite());
         let has_u32 = params.aux_flags & 1 != 0;
@@ -1482,8 +2197,18 @@ impl Operator for Set {
                         offset: finite(params.offset),
                         taper,
                         through: params.through,
+                        to: more.to,
                         old_lean: more.old_lean && taper != 0.0,
                     };
+                }
+                if goal.is_some() {
+                    more.to = goal;
+                } else if params.to_distance || more.through {
+                    more.to = None;
+                }
+                if more.to.is_some() {
+                    more.through = false;
+                    *symmetric = false;
                 }
             }
             Shape::Revolve { angle, .. } => {
@@ -1495,6 +2220,7 @@ impl Operator for Set {
                 radius,
                 chamfer,
                 distance2,
+                radius2,
                 ..
             } => {
                 if has_amount {
@@ -1504,17 +2230,24 @@ impl Operator for Set {
                     *chamfer = params.aux_u32 != 0;
                 }
                 if has_f64 && params.aux_f64.is_finite() && params.aux_f64 >= 0.0 {
-                    *distance2 = params.aux_f64;
+                    let other = if *chamfer { distance2 } else { radius2 };
+                    *other = params.aux_f64;
                 }
             }
             Shape::Shell {
-                thickness, open, ..
+                thickness,
+                open,
+                open_faces,
             } => {
                 if has_amount {
                     *thickness = params.amount.abs();
                 }
-                if has_u32 {
-                    *open = params.aux_u32.min(6);
+                if !faces.is_empty() {
+                    *open = 0;
+                    *open_faces = faces;
+                } else if has_u32 && params.aux_u32 <= 6 {
+                    *open = params.aux_u32;
+                    open_faces.clear();
                 }
             }
             Shape::Draft { angle, pull, .. } => {
@@ -1547,6 +2280,7 @@ impl Operator for Set {
                 step,
                 count2,
                 step2,
+                ..
             } => {
                 if has_amount {
                     *count = (params.amount.round() as i64).clamp(1, 1000) as u32;
@@ -1574,9 +2308,19 @@ impl Operator for Set {
                     *angle = params.aux_f64;
                 }
             }
-            Shape::Mirror { axis } => {
+            Shape::Mirror { axis, .. } => {
                 if has_u32 {
                     *axis = params.aux_u32.min(2);
+                }
+            }
+            Shape::Split { by, other } => {
+                *other = params.symmetric;
+                if let Some(goal) = goal {
+                    *by = goal;
+                } else if let Goal::Across { at, .. } = by {
+                    if has_f64 && params.aux_f64.is_finite() {
+                        *at = params.aux_f64;
+                    }
                 }
             }
             Shape::Sweep {
@@ -1790,6 +2534,34 @@ impl Operator for Move {
         for (f, order) in o.features.iter_mut().zip(&orders) {
             f.order = *order;
         }
+        // Whoever names one of them by its place goes with it: what repeats
+        // it, what holds its size to a parameter, what leaves it out.
+        let now = |old: u64| {
+            was.iter()
+                .position(|w| *w == old)
+                .map_or(old, |i| orders[i])
+        };
+        for of in o.features.iter_mut().filter_map(Feature::repeats_mut) {
+            for order in of.iter_mut() {
+                *order = now(*order);
+            }
+            of.sort_unstable();
+        }
+        let uid = o.uid;
+        for b in &mut d.design.bindings {
+            if let kreate_scene::design::Bound::FeatureAmount { body, order } = &mut b.target {
+                if *body == uid {
+                    *order = now(*order);
+                }
+            }
+        }
+        for c in &mut d.design.configurations {
+            for (body, order) in &mut c.left_out {
+                if *body == uid {
+                    *order = now(*order);
+                }
+            }
+        }
         // A drawing on a face of it is on what had been made by then, wherever
         // that is now, and never on what is made from the drawing.
         let o = d.object(body).expect("a body");
@@ -1828,6 +2600,11 @@ pub struct RoundParams {
     /// (`0.0` = symmetric chamfer using `radius`).
     #[param(unit = "length")]
     pub distance2: f64,
+    /// A fillet's radius at the edges' other end, `radius` growing or
+    /// shrinking to it on the way: `radius` is at the end that is lower along
+    /// X, or else along Y, or along Z. Nought for the same all along.
+    #[param(min = 0.0, soft_max = 0.02, unit = "length")]
+    pub radius2: f64,
     /// When true, automatically expands each picked edge to its full G1-smooth
     /// tangent edge chain on the exact B-rep solid.
     pub tangent_chain: bool,
@@ -1841,6 +2618,7 @@ impl Default for RoundParams {
             chamfer: false,
             edges: Vec::new(),
             distance2: 0.0,
+            radius2: 0.0,
             tangent_chain: false,
         }
     }
@@ -1942,6 +2720,10 @@ impl Operator for Round {
                 distance2,
                 edges,
                 edge_refs,
+                radius2: match params.radius2.is_finite() && !params.chamfer {
+                    true => params.radius2.max(0.0),
+                    false => 0.0,
+                },
             },
             sketch: kreate_scene::Uid::NONE,
             seeds: Vec::new(),
@@ -3355,6 +4137,8 @@ mod tests {
                 step: [0.06, 0.0, 0.0],
                 count2: 2,
                 step2: [0.0, 0.03, 0.0],
+                // The hole before it.
+                of: vec![1],
             }
         );
 

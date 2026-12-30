@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 
 use kreate_math::{Bvh, DAffine3, DVec3, Ray, Vec3};
 use kreate_mesh::MeshData;
+use kreate_scene::sheet::Side;
 
 /// Which way the drawing looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,28 +34,12 @@ pub enum View {
 impl View {
     pub const ALL: [View; 3] = [View::Top, View::Front, View::Right];
 
-    /// Toward the viewer, in the world.
-    fn toward(self) -> DVec3 {
+    fn side(self) -> Side {
         match self {
-            View::Top => DVec3::Z,
-            View::Front => -DVec3::Y,
-            View::Right => DVec3::X,
-            View::Iso => DVec3::new(1.0, -1.0, 1.0).normalize(),
-        }
-    }
-
-    /// A world point on the page.
-    pub(crate) fn project(self, p: DVec3) -> [f64; 2] {
-        match self {
-            View::Top => [p.x, p.y],
-            View::Front => [p.x, p.z],
-            View::Right => [p.y, p.z],
-            View::Iso => {
-                let t = self.toward();
-                let right = DVec3::Z.cross(t).normalize();
-                let up = t.cross(right);
-                [p.dot(right), p.dot(up)]
-            }
+            View::Top => Side::Top,
+            View::Front => Side::Front,
+            View::Right => Side::Right,
+            View::Iso => Side::Iso,
         }
     }
 }
@@ -171,21 +156,40 @@ impl PreparedDrawing {
         })
     }
 
-    pub fn project(&self, view: View, crease: f64) -> Vec<Line2> {
+    /// The lines of the parts from a side. With a `cut`, of what is left of
+    /// them when everything nearer to the viewer than that — along the way
+    /// to them, in the world — is taken away.
+    pub fn project(&self, view: Side, cut: Option<f64>, crease: f64) -> Vec<Line2> {
         use rayon::prelude::*;
 
-        let toward = view.toward();
+        let (toward, _) = view.basis();
         let lift = self.size * 1e-5;
         let hidden_at = |p: DVec3| -> bool {
+            // What the cut takes away hides nothing.
+            let reach = cut.map_or(f64::MAX, |c| c - p.dot(toward) - lift);
+            if reach <= 0.0 {
+                return false;
+            }
             let start = (p - self.middle + toward * lift).as_vec3();
             self.bvh
                 .raycast(
                     &self.local,
                     &self.tris,
                     &Ray::new(start, toward.as_vec3()),
-                    f32::MAX,
+                    reach as f32,
                 )
                 .is_some()
+        };
+        // What is left of an edge.
+        let kept = |a: DVec3, b: DVec3| -> Option<(DVec3, DVec3)> {
+            let Some(c) = cut else { return Some((a, b)) };
+            let (da, db) = (c - a.dot(toward), c - b.dot(toward));
+            match (da > lift, db > lift) {
+                (true, true) => Some((a, b)),
+                (false, false) => None,
+                (true, false) => Some((a, a.lerp(b, da / (da - db)))),
+                (false, true) => Some((b.lerp(a, db / (db - da)), b)),
+            }
         };
 
         let mut lines: Vec<Line2> = Vec::new();
@@ -208,9 +212,11 @@ impl PreparedDrawing {
                     if !drawn {
                         return out;
                     }
-                    let (pa, pb) = (part.points[a as usize], part.points[b as usize]);
-                    let (sa, sb) = (view.project(pa), view.project(pb));
-                    if (sa[0] - sb[0]).hypot(sa[1] - sb[1]) < self.size * 1e-9 {
+                    let ends = kept(part.points[a as usize], part.points[b as usize]);
+                    let Some((pa, pb)) = ends else {
+                        return out;
+                    };
+                    if view.project(pa).distance(view.project(pb)) < self.size * 1e-9 {
                         return out;
                     }
                     let steps =
@@ -227,8 +233,8 @@ impl PreparedDrawing {
                             let (t0, t1) =
                                 (run_start as f64 / steps as f64, k as f64 / steps as f64);
                             out.push(Line2 {
-                                a: view.project(pa.lerp(pb, t0)),
-                                b: view.project(pa.lerp(pb, t1)),
+                                a: view.project(pa.lerp(pb, t0)).to_array(),
+                                b: view.project(pa.lerp(pb, t1)).to_array(),
                                 hidden: run_hidden,
                             });
                             run_start = k;
@@ -250,7 +256,7 @@ pub fn project_drawing(parts: &[(&MeshData, DAffine3)], view: View, crease: f64)
     let Some(prepared) = PreparedDrawing::new(parts) else {
         return Vec::new();
     };
-    prepared.project(view, crease)
+    prepared.project(view.side(), None, crease)
 }
 
 /// Exact analytic hidden-line projection of an OCCT B-rep `solid` from `view`,
@@ -259,12 +265,7 @@ pub fn project_solid_hlr(
     solid: &kreate_occt::Shape,
     view: View,
 ) -> Option<Vec<kreate_occt::HlrEdge>> {
-    let toward = view.toward();
-    let right = match view {
-        View::Top | View::Front => DVec3::X,
-        View::Right => DVec3::Y,
-        View::Iso => DVec3::Z.cross(toward).normalize(),
-    };
+    let (toward, right) = view.side().basis();
     solid.project_hlr(toward.to_array(), right.to_array())
 }
 

@@ -92,43 +92,91 @@ fn clip(mesh: &MeshData, point: Vec3, n: Vec3) -> Option<Clipped> {
     let mut segments: Vec<(u32, u32)> = Vec::new();
     for f in 0..mesh.num_faces() {
         let ring = mesh.face_verts(f);
-        let mut poly: Vec<u32> = Vec::with_capacity(ring.len() + 2);
-        let mut exit: Option<u32> = None;
-        let mut first_entry: Option<u32> = None;
-        let mut pending_exit_at_start = false;
-        for i in 0..ring.len() {
-            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
-            let (ina, inb) = (side[a as usize] <= 0.0, side[b as usize] <= 0.0);
-            if ina {
-                poly.push(keep(a, &mut out));
+        let n = ring.len();
+        let inside = |i: usize| side[ring[i % n] as usize] <= 0.0;
+        let Some(start) = (0..n).find(|i| !inside(*i) && inside(i + 1)) else {
+            if inside(0) {
+                faces.push(ring.iter().map(|v| keep(*v, &mut out)).collect());
             }
-            if ina != inb {
-                let x = cut(a, b, &mut out);
-                poly.push(x);
-                if ina {
-                    exit = Some(x);
-                } else {
-                    // Entering: the face ran exit -> x along the cut.
-                    match exit.take() {
-                        Some(e) => segments.push((x, e)),
-                        None => {
-                            first_entry = Some(x);
-                            pending_exit_at_start = true;
-                        }
-                    }
+            continue;
+        };
+        // Its stretches on the kept side, each from where it comes in to
+        // where it goes out again.
+        let mut kept_runs: Vec<Vec<u32>> = Vec::new();
+        for i in start..start + n {
+            let (a, b) = (ring[i % n], ring[(i + 1) % n]);
+            if !inside(i) && inside(i + 1) {
+                kept_runs.push(vec![cut(a, b, &mut out)]);
+            } else if let (true, Some(run)) = (inside(i), kept_runs.last_mut()) {
+                run.push(keep(a, &mut out));
+                if !inside(i + 1) {
+                    run.push(cut(a, b, &mut out));
                 }
             }
         }
-        // An exit late in the ring pairs with the entry at its start.
-        if let (true, Some(e), Some(x)) = (pending_exit_at_start, exit, first_entry) {
-            segments.push((x, e));
-        }
-        if poly.len() >= 3 {
-            faces.push(poly);
+        // The face runs from an end to a start along the cut.
+        let after = joined_across(&kept_runs, &out);
+        let mut done = vec![false; kept_runs.len()];
+        for first in 0..kept_runs.len() {
+            let mut poly: Vec<u32> = Vec::new();
+            let mut at = first;
+            while !std::mem::replace(&mut done[at], true) {
+                poly.extend(&kept_runs[at]);
+                let next = after[at];
+                segments.push((kept_runs[next][0], kept_runs[at][kept_runs[at].len() - 1]));
+                at = next;
+            }
+            if poly.len() >= 3 {
+                faces.push(poly);
+            }
         }
     }
 
     Some((out, faces, segments))
+}
+
+/// For each stretch of a cut face, the one its end goes on to along the cut.
+/// A face with one is closed by it; one that is hollow along the cut, a wall
+/// about a door, has several, which are in the face between the first and the
+/// second of the places the cut crosses its edge, the third and the fourth.
+fn joined_across(runs: &[Vec<u32>], points: &[Vec3]) -> Vec<usize> {
+    let mut after: Vec<usize> = (0..runs.len()).collect();
+    if runs.len() < 2 {
+        return after;
+    }
+    let ends = |k: usize| [runs[k][0], runs[k][runs[k].len() - 1]].map(|v| points[v as usize]);
+    let from = ends(0)[0];
+    let far = (0..runs.len())
+        .flat_map(ends)
+        .max_by(|a, b| {
+            a.distance_squared(from)
+                .total_cmp(&b.distance_squared(from))
+        })
+        .unwrap_or(from);
+    let way = (far - from).normalize_or_zero();
+    // How far along the cut, whose, and whether it comes in there.
+    let mut places: Vec<(f32, usize, bool)> = (0..runs.len())
+        .flat_map(|k| {
+            let [start, end] = ends(k).map(|p| (p - from).dot(way));
+            [(start, k, true), (end, k, false)]
+        })
+        .collect();
+    places.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for i in (0..places.len()).step_by(2) {
+        // Two at one place, where an edge goes to a hole and back, come in
+        // either order.
+        if places[i].2 == places[i + 1].2 && i + 2 < places.len() {
+            places.swap(i + 1, i + 2);
+        }
+        let (a, b) = (places[i], places[i + 1]);
+        match (a.2, b.2) {
+            (false, true) => after[a.1] = b.1,
+            (true, false) => after[b.1] = a.1,
+            // Not a face that lies in a plane: each on its own.
+            _ => return (0..runs.len()).collect(),
+        }
+    }
+    after
 }
 
 /// Where a plane cuts a mesh: each closed loop of the cut, in order, points
@@ -401,6 +449,49 @@ mod tests {
                 (got - want).abs() < 1e-3,
                 "{w} x {h} with {holes:?}: {got}, not {want}"
             );
+        }
+    }
+
+    /// A wall with a doorway, whose faces go round the door in one ring: cut
+    /// across the door it is two pieces, not one with a hole its size.
+    #[test]
+    fn a_hollow_face_is_cut_where_it_is() {
+        // Seen from the front, 4 wide and 3 high, the door 1 by 2.
+        let front = [
+            (0.0, 0.0),
+            (1.5, 0.0),
+            (1.5, 2.0),
+            (2.5, 2.0),
+            (2.5, 0.0),
+            (4.0, 0.0),
+            (4.0, 3.0),
+            (0.0, 3.0),
+        ];
+        let n = front.len() as u32;
+        let points: Vec<Vec3> = [0.0, 0.5]
+            .iter()
+            .flat_map(|y| front.iter().map(|(x, z)| Vec3::new(*x, *y, *z)))
+            .collect();
+        let mut faces: Vec<Vec<u32>> = vec![(0..n).collect(), (n..2 * n).rev().collect()];
+        for i in 0..n {
+            let j = (i + 1) % n;
+            faces.push(vec![j, i, i + n, j + n]);
+        }
+        let wall = MeshData::from_faces(points, &faces);
+        assert!((volume(&wall) - 5.0).abs() < 1e-4, "{}", volume(&wall));
+        for normal in [Vec3::Z, -Vec3::Z] {
+            let at = Vec3::new(0.0, 0.0, 1.0);
+            let loops = section_loops(&wall, at, normal);
+            assert_eq!(loops.len(), 2, "{loops:?}");
+            for l in &loops {
+                let wide = l.iter().map(|p| p.x).fold(f32::MIN, f32::max)
+                    - l.iter().map(|p| p.x).fold(f32::MAX, f32::min);
+                assert!((wide - 1.5).abs() < 1e-5, "{l:?}");
+            }
+            let part = section(&wall, at, normal, true);
+            assert!(crate::measure::is_closed(&part));
+            let want = if normal.z > 0.0 { 1.5 } else { 3.5 };
+            assert!((volume(&part) - want).abs() < 1e-4, "{}", volume(&part));
         }
     }
 

@@ -19,6 +19,8 @@ kreate-geom2d.workspace = true
 # The paste operator decodes the fragment it carries. The other direction —
 # io depending on ops — is what would be a cycle, and it does not exist.
 kreate-io.workspace = true
+# The shapes a drawing sheet's exact lines come from.
+kreate-occt.workspace = true
 kreate-ops-derive.workspace = true
 kreate-reflect.workspace = true
 glam.workspace = true
@@ -30,4 +32,4 @@ kreate-shader.workspace = true
 
 [features]
 # Feature bodies built exactly by OpenCASCADE: see kreate-occt.
-occt = ["kreate-scene/occt"]
+occt = ["kreate-io/occt", "kreate-occt/occt", "kreate-scene/occt"]

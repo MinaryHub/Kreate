@@ -29,6 +29,14 @@ use kreate_scene::Document;
 use kreate_ui::outliner::{OutlinerRow, RowKind};
 use kreate_ui::{Command, CommandQueue};
 
+mod keys;
+mod references;
+mod rig;
+mod sounds;
+
+use keys::{draw_dope_sheet, draw_graph_editor, draw_timeline};
+use rig::{draw_armature_data, draw_bone_tab, draw_pose_bone_fields, draw_rest_bone_fields};
+
 /// What the panels need from the application, without being able to touch it.
 /// What the right-click menu offers, rebuilt when the mode changes.
 ///
@@ -557,7 +565,10 @@ pub struct ShellState {
     pub fits: FitsDialog,
     /// Object ▸ Animation ▸ Make Motion.
     pub make_motion: crate::make_motion::MakeMotion,
-    pub sheet: SheetDialog,
+    /// File ▸ Drawing Sheets.
+    pub sheets: crate::sheets::SheetDesk,
+    /// The storeys and the grid of a building, and the walls being drawn.
+    pub building: crate::building::BuildingDesk,
     /// The feature list: every sketch and feature, in the order made.
     pub features: Vec<FeatureRow>,
     /// A feature being edited from the list.
@@ -573,6 +584,9 @@ pub struct ShellState {
     /// The active object's volume, surface and middle, in the world, as it
     /// is evaluated. See `kreate_mesh::measure`.
     pub mass: Option<kreate_mesh::measure::MassProperties>,
+    /// What it weighs in kilograms, by what each piece of it is made of;
+    /// `None` when nothing says.
+    pub weight: Option<f64>,
     /// The thinnest wall Mesh Check allows, in metres.
     pub check_thickness: f64,
     /// Sketch mode cuts away what is in front of the drawing's plane.
@@ -603,6 +617,17 @@ pub struct ShellState {
     /// Where the active object or bone goes over the scene's frames: see
     /// [`crate::motion`].
     pub show_motion_path: bool,
+    /// What is animated as it is at the frames round this one.
+    pub onion: crate::onion::Settings,
+    /// Whether bones are being posed, published by the application: what the
+    /// dope sheet and the graph editor show depends on it.
+    pub posing: bool,
+    /// Whether those two then show the selected bones' keys alone.
+    pub keys_only_selected: bool,
+    /// The keys last copied, as text.
+    pub key_clipboard: Option<String>,
+    /// What is being typed in the armature's panels.
+    rig: rig::RigPanels,
     /// Objects being chosen by clicking them in the viewport, when they are.
     pub object_pick: Option<ObjectPick>,
     /// The history's step names and how many are applied, for the Undo
@@ -836,6 +861,13 @@ impl ShellState {
     /// Asks to switch workspace when the frame ends.
     pub fn switch_workspace(&mut self, index: usize) {
         self.area_edits.push(AreaEdit::Switch(index));
+    }
+
+    /// The same, by its name as the application ships it; one that is not
+    /// there changes nothing.
+    pub fn open_workspace(&mut self, name: &str) {
+        let index = self.workspaces.iter().position(|w| w.name == name);
+        index.into_iter().for_each(|i| self.switch_workspace(i));
     }
 
     /// Opens or closes the sidebar of every viewport area.
@@ -1083,7 +1115,16 @@ impl ShellState {
                 }
                 AreaEdit::Switch(index) => {
                     self.maximized_area = None;
+                    let cad = |s: &Self| s.workspaces.active().name == kreate_ui::workspace::CAD;
+                    let was = cad(self);
                     self.workspaces.switch_to(index);
+                    // A part's steps are what a designer goes back to: they
+                    // are under the CAD workspace, where nothing else is.
+                    match (was, cad(self), self.bottom_shelf) {
+                        (false, true, None) => self.bottom_shelf = Some(BottomShelf::Features),
+                        (true, false, Some(BottomShelf::Features)) => self.bottom_shelf = None,
+                        _ => {}
+                    }
                 }
                 AreaEdit::Undock(area, rect, follow) => {
                     // A little in from where it was, so it is seen to lift
@@ -1304,7 +1345,8 @@ impl Default for ShellState {
             pattern_dialog: PatternDialog::default(),
             fits: FitsDialog::default(),
             make_motion: Default::default(),
-            sheet: SheetDialog::default(),
+            sheets: Default::default(),
+            building: Default::default(),
             features: Vec::new(),
             feature_edit: None,
             feature_rename: None,
@@ -1312,6 +1354,7 @@ impl Default for ShellState {
             edges_picked: Vec::new(),
             edges_hover: Vec::new(),
             mass: None,
+            weight: None,
             check_thickness: 0.001,
             sketch_slice: false,
             mesh_check: None,
@@ -1326,6 +1369,11 @@ impl Default for ShellState {
             show_dimensions: true,
             show_cursor: true,
             show_motion_path: false,
+            onion: Default::default(),
+            posing: false,
+            keys_only_selected: true,
+            key_clipboard: None,
+            rig: Default::default(),
             object_pick: None,
             history_steps: Vec::new(),
             history_at: 0,
@@ -1384,6 +1432,17 @@ pub struct ToastItem {
 
 impl ShellState {
     /// Queues a transient notification toast translated through the active catalog.
+    /// Whether only the selected bones' keys are shown, and edited.
+    pub fn only_selected_bones(&self) -> bool {
+        self.posing && self.keys_only_selected
+    }
+
+    /// Says something in the status bar, as the application does.
+    fn say(&mut self, message: &str) {
+        self.status = Some(message.to_string());
+        self.push_toast(message);
+    }
+
     pub fn push_toast(&mut self, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1463,7 +1522,6 @@ impl ShellState {
             || self.welcome_open
             || self.shortcuts_open
             || self.preferences_open
-            || self.sheet.open
             || self.fits.open
             || self.make_motion.open
             || self.update_check.is_some()
@@ -2271,10 +2329,8 @@ struct Labels {
     graph_handles: String,
     handle_auto: String,
     handle_flat: String,
-    sheet_interpolation: String,
     interp_constant: String,
     interp_linear: String,
-    interp_bezier: String,
     time_pause: String,
     time_play_menu: String,
     time_jump_start: String,
@@ -2358,6 +2414,8 @@ struct Labels {
     curve_convert: String,
     add_camera: String,
     add_empty: String,
+    add_reference: String,
+    add_sound: String,
     add_armature: String,
     menu_pose: String,
     menu_sculpt: String,
@@ -2383,6 +2441,8 @@ struct Labels {
     pose_paste: String,
     pose_paste_mirrored: String,
     pose_ik_add: String,
+    pose_bake_spring: String,
+    pose_library_add: String,
     menu_weights: String,
     group_add: String,
     weights_normalize: String,
@@ -2468,6 +2528,7 @@ struct Labels {
     overlay_statistics: String,
     overlay_dimensions: String,
     overlay_motion_path: String,
+    overlay_onion_skin: String,
     overlay_cursor: String,
     overlay_ao: String,
     overlay_xray: String,
@@ -2677,10 +2738,8 @@ impl Labels {
             graph_handles: t("graph-handles"),
             handle_auto: t("handle-auto"),
             handle_flat: t("handle-flat"),
-            sheet_interpolation: t("sheet-interpolation"),
             interp_constant: t("interp-constant"),
             interp_linear: t("interp-linear"),
-            interp_bezier: t("interp-bezier"),
             time_pause: t("time-pause"),
             time_play_menu: t("op-time-play"),
             time_jump_start: t("time-jump-start"),
@@ -2771,6 +2830,8 @@ impl Labels {
             curve_convert: t("curve-convert"),
             add_camera: t("menu-add-camera"),
             add_empty: t("menu-add-empty"),
+            add_reference: t("menu-add-reference"),
+            add_sound: t("menu-add-sound"),
             add_armature: t("menu-add-armature"),
             menu_pose: t("menu-pose"),
             menu_sculpt: t("menu-sculpt"),
@@ -2800,6 +2861,8 @@ impl Labels {
             pose_paste: t("op-pose-paste"),
             pose_paste_mirrored: t("pose-paste-mirrored"),
             pose_ik_add: t("op-pose-ik-add"),
+            pose_bake_spring: t("op-pose-bake-spring"),
+            pose_library_add: t("op-pose-library-add"),
             menu_weights: t("menu-weights"),
             group_add: t("op-object-vertex-group-add"),
             weights_normalize: t("op-paint-weights-normalize"),
@@ -2896,6 +2959,7 @@ impl Labels {
             overlay_statistics: t("overlay-statistics"),
             overlay_dimensions: t("overlay-dimensions"),
             overlay_motion_path: t("overlay-motion-path"),
+            overlay_onion_skin: t("overlay-onion-skin"),
             overlay_cursor: t("overlay-cursor"),
             overlay_ao: t("overlay-ao"),
             overlay_xray: t("overlay-xray"),
@@ -3281,6 +3345,7 @@ pub fn draw(
         });
     // The toolbar under it: the workspace, the mode tabs, the mode's tools.
     draw_ribbon(ui, state, doc, &l, mode);
+    draw_trade_tools(ui, state, &l, mode);
 
     Panel::bottom("status")
         .frame(safe_panel_frame(
@@ -4612,6 +4677,8 @@ fn draw_area(
                             draw_sketch_dimensions(&painter, &projector, doc);
                         }
                         draw_measurement(&painter, &projector, &state.measure_preview, true);
+                        crate::building::draw_over(&painter, &projector, doc, &state.building);
+                        crate::footage::draw_edges(&painter, &projector, doc, theme_accent(ui));
                         // Construction planes and axes.
                         for (id, o) in doc.objects() {
                             let Some(datum) = kreate_ops::ops::datum::datum_of(o) else {
@@ -5747,6 +5814,8 @@ enum Run {
     Sheet,
     /// Opens the Make Motion window, the shell's own too.
     MakeMotion,
+    /// Shows the storeys and the grid in the Scene tab.
+    Building,
 }
 
 /// One entry.
@@ -5788,7 +5857,7 @@ impl MenuEntry {
     pub fn runs(&self) -> Option<&'static str> {
         match &self.run {
             Run::Op(id, _) | Run::Dispatch(id, _) => Some(id),
-            Run::Command(_) | Run::Fits | Run::Sheet | Run::MakeMotion => None,
+            Run::Command(_) | Run::Fits | Run::Sheet | Run::MakeMotion | Run::Building => None,
         }
     }
 }
@@ -6168,6 +6237,10 @@ fn viewport_menus(l: &Labels, mode: kreate_ops::operator::Mode, select_mode: u32
                         n
                     },
                 },
+                TopMenu {
+                    label: l.add_architecture.clone(),
+                    nodes: architecture_nodes(l),
+                },
             ]),
             kreate_ops::mode::Menu::Mesh => out.extend(mesh_menus(l, select_mode)),
             kreate_ops::mode::Menu::Pose => out.push(TopMenu {
@@ -6535,8 +6608,12 @@ fn run_entry(state: &mut ShellState, entry: &MenuEntry) {
         Run::Dispatch(id, params) => state.queue.dispatch(*id, params.clone()),
         Run::Command(command) => state.queue.push(command.clone()),
         Run::Fits => state.fits.open = true,
-        Run::Sheet => state.sheet.open = true,
+        Run::Sheet => state.sheets.open = true,
         Run::MakeMotion => state.make_motion.show(),
+        Run::Building => {
+            state.building.show = true;
+            state.focus_properties_tab(PropertiesTab::Scene);
+        }
     }
 }
 
@@ -6667,6 +6744,16 @@ fn pose_nodes(l: &Labels) -> Vec<MenuNode> {
         ),
         MenuNode::Separator,
         entry("pose.ik_add", &l.pose_ik_add, op("pose.ik_add", &[])),
+        entry(
+            "pose.bake_spring",
+            &l.pose_bake_spring,
+            op("pose.bake_spring", &[]),
+        ),
+        entry(
+            "pose.library_add",
+            &l.pose_library_add,
+            op("pose.library_add", &[]),
+        ),
         entry("anim.make_motion", &l.make_motion, Run::MakeMotion),
         MenuNode::Separator,
     ];
@@ -6764,11 +6851,7 @@ fn add_nodes(l: &Labels) -> Vec<MenuNode> {
             manufacturing.push(MenuNode::Entry(e));
         }
     }
-    let architecture: Vec<MenuNode> = ADD_ARCHITECTURE
-        .iter()
-        .zip(&l.add_arch)
-        .map(|((id, _), label)| entry(id, label, op(id, &[])))
-        .collect();
+    let architecture = element_nodes(l);
     let curves: Vec<MenuNode> = (0..4u32)
         .map(|shape| {
             MenuNode::Entry(
@@ -6825,6 +6908,16 @@ fn add_nodes(l: &Labels) -> Vec<MenuNode> {
             op("object.add_empty", &[]),
         ),
         entry(
+            "app.add_reference",
+            &l.add_reference,
+            Run::Dispatch("app.add_reference", PropertyMap::new()),
+        ),
+        entry(
+            "app.add_sound",
+            &l.add_sound,
+            Run::Dispatch("app.add_sound", PropertyMap::new()),
+        ),
+        entry(
             "object.add_armature",
             &l.add_armature,
             op("object.add_armature", &[]),
@@ -6832,8 +6925,55 @@ fn add_nodes(l: &Labels) -> Vec<MenuNode> {
     ]
 }
 
+/// A building's elements, each to be added.
+fn element_nodes(l: &Labels) -> Vec<MenuNode> {
+    ADD_ARCHITECTURE
+        .iter()
+        .zip(&l.add_arch)
+        .map(|((id, _), label)| entry(id, label, op(id, &[])))
+        .collect()
+}
+
+/// The Architecture menu: walls drawn by clicking and what is done to them,
+/// the elements, the storeys and the grid, and a building's drawings.
+fn architecture_nodes(l: &Labels) -> Vec<MenuNode> {
+    let mut out = vec![
+        entry(
+            "app.draw_walls",
+            &l.m("arch-draw-walls"),
+            Run::Dispatch("app.draw_walls", PropertyMap::new()),
+        ),
+        MenuNode::Separator,
+    ];
+    out.extend(element_nodes(l));
+    out.push(MenuNode::Separator);
+    for (key, id) in ARCH_MENU {
+        out.push(match *id {
+            "" => MenuNode::Separator,
+            "app.building" => MenuNode::Entry(MenuEntry::new(id, &l.m(key), Run::Building)),
+            "file.drawing_sheet" => MenuNode::Entry(MenuEntry::new(id, &l.m(key), Run::Sheet)),
+            _ => entry(id, &l.m(key), op(id, &[])),
+        });
+    }
+    out
+}
+
+/// What the Architecture menu has after the elements: each entry's name key
+/// and operator, or a line.
+const ARCH_MENU: &[(&str, &str)] = &[
+    ("arch-join-walls", "object.join_walls"),
+    ("arch-set-in-wall", "object.set_in_wall"),
+    ("", ""),
+    ("arch-building", "app.building"),
+    ("arch-storeys-find", "building.storeys_find"),
+    ("arch-storey-copy", "building.storey_copy"),
+    ("arch-grid-add", "building.grid_add"),
+    ("", ""),
+    ("arch-drawings", "file.drawing_sheet"),
+];
+
 /// The Add menu's Architecture group: each element's operator and name key.
-pub const ADD_ARCHITECTURE: [(&str, &str); 9] = [
+pub const ADD_ARCHITECTURE: [(&str, &str); 10] = [
     ("object.add_room", "menu-add-room"),
     ("object.add_wall", "menu-add-wall"),
     ("object.add_door", "menu-add-door"),
@@ -6843,6 +6983,7 @@ pub const ADD_ARCHITECTURE: [(&str, &str); 9] = [
     ("object.add_railing", "menu-add-railing"),
     ("object.add_slab", "menu-add-slab"),
     ("object.add_roof", "menu-add-roof"),
+    ("object.add_curtain_wall", "menu-add-curtain-wall"),
 ];
 
 /// The parts the Add menu's Manufacturing group holds after the gears, in
@@ -6854,6 +6995,7 @@ const ADD_MANUFACTURING_PARTS: &[&[MechEntry]] = &[
         ("mech-shaft", "object.add_shaft", MechArg::None),
         ("mech-pulley", "object.add_pulley", MechArg::None),
         ("mech-sprocket", "object.add_sprocket", MechArg::None),
+        ("mech-o-ring", "object.add_o_ring", MechArg::None),
     ],
     &[
         (
@@ -6883,14 +7025,40 @@ const ADD_MANUFACTURING_PARTS: &[&[MechEntry]] = &[
             "object.add_fastener",
             MechArg::Enum("kind", 1),
         ),
+        (
+            "mech-countersunk-screw",
+            "object.add_fastener",
+            MechArg::Enum("kind", 4),
+        ),
+        (
+            "mech-button-screw",
+            "object.add_fastener",
+            MechArg::Enum("kind", 5),
+        ),
+        (
+            "mech-set-screw",
+            "object.add_fastener",
+            MechArg::Enum("kind", 6),
+        ),
         ("mech-nut", "object.add_fastener", MechArg::Enum("kind", 2)),
         (
             "mech-washer",
             "object.add_fastener",
             MechArg::Enum("kind", 3),
         ),
+        ("mech-pin", "object.add_pin", MechArg::None),
+        (
+            "mech-retaining-ring",
+            "object.add_retaining_ring",
+            MechArg::None,
+        ),
     ],
     &[
+        (
+            "mech-frame-profile",
+            "object.add_frame_profile",
+            MechArg::None,
+        ),
         (
             "mech-sheet-folded",
             "object.add_sheet_metal",
@@ -6948,12 +7116,14 @@ const MECH_MENU: &[(&str, &[MechEntry])] = &[
             // Edges clicked on the body, then the radius: Fusion's way.
             ("mech-fillet", "app.fillet_edges", MechArg::Tool(0)),
             ("mech-chamfer", "app.chamfer_edges", MechArg::Tool(0)),
-            ("mech-shell-feature", "feature.shell", MechArg::None),
+            ("mech-shell-feature", "app.shell_faces", MechArg::Tool(0)),
             ("mech-draft-feature", "feature.draft", MechArg::None),
             ("mech-rib-feature", "feature.rib", MechArg::None),
             ("mech-pattern", "feature.pattern", MechArg::None),
             ("mech-circular", "feature.circular", MechArg::None),
             ("mech-mirror", "feature.mirror", MechArg::None),
+            ("mech-split", "app.split_body", MechArg::Tool(0)),
+            ("mech-split-face", "app.split_face", MechArg::Tool(0)),
         ],
     ),
     (
@@ -6988,11 +7158,32 @@ const MECH_MENU: &[(&str, &[MechEntry])] = &[
                 "object.add_fastener",
                 MechArg::Enum("kind", 1),
             ),
+            (
+                "mech-countersunk-screw",
+                "object.add_fastener",
+                MechArg::Enum("kind", 4),
+            ),
+            (
+                "mech-button-screw",
+                "object.add_fastener",
+                MechArg::Enum("kind", 5),
+            ),
+            (
+                "mech-set-screw",
+                "object.add_fastener",
+                MechArg::Enum("kind", 6),
+            ),
             ("mech-nut", "object.add_fastener", MechArg::Enum("kind", 2)),
             (
                 "mech-washer",
                 "object.add_fastener",
                 MechArg::Enum("kind", 3),
+            ),
+            ("mech-pin", "object.add_pin", MechArg::None),
+            (
+                "mech-retaining-ring",
+                "object.add_retaining_ring",
+                MechArg::None,
             ),
         ],
     ),
@@ -7011,6 +7202,7 @@ const MECH_MENU: &[(&str, &[MechEntry])] = &[
             ("mech-shaft", "object.add_shaft", MechArg::None),
             ("mech-pulley", "object.add_pulley", MechArg::None),
             ("mech-sprocket", "object.add_sprocket", MechArg::None),
+            ("mech-o-ring", "object.add_o_ring", MechArg::None),
         ],
     ),
     (
@@ -7032,6 +7224,14 @@ const MECH_MENU: &[(&str, &[MechEntry])] = &[
                 MechArg::Enum("kind", 2),
             ),
         ],
+    ),
+    (
+        "",
+        &[(
+            "mech-frame-profile",
+            "object.add_frame_profile",
+            MechArg::None,
+        )],
     ),
     ("", &[("mech-gear-link", "object.gear_link", MechArg::None)]),
     (
@@ -7134,6 +7334,7 @@ const MECH_MENU: &[(&str, &[MechEntry])] = &[
                 "feature.sheet_metal",
                 MechArg::None,
             ),
+            ("mech-flange", "app.edge_flange", MechArg::Tool(0)),
         ],
     ),
 ];
@@ -7154,6 +7355,10 @@ fn mech_keys() -> Vec<&'static str> {
         "menu-symmetrize",
     ];
     keys.extend(FITS_KEYS);
+    keys.push("arch-draw-walls");
+    keys.extend(TRADE_KEYS);
+    keys.extend(ADD_ARCHITECTURE.iter().map(|(_, k)| *k));
+    keys.extend(ARCH_MENU.iter().map(|(k, _)| *k).filter(|k| !k.is_empty()));
     for (group, entries) in MECH_MENU {
         if !group.is_empty() {
             keys.push(group);
@@ -7454,7 +7659,11 @@ fn draw_shading_pills(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
 /// nobody can read. Each entry says which key does the same thing.
 fn draw_overlays_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
     let on = state.view_status.overlays;
-    ui.menu_button(&l.overlays, |ui| {
+    // It stays while its switches are thrown, several of them at a time.
+    let stays = egui::containers::menu::MenuConfig::new()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let button = egui::containers::menu::MenuButton::new(&l.overlays).config(stays);
+    button.ui(ui, |ui| {
         kreate_ui::context_menu::style_menu_popup(ui, state.touch);
         let empty = PropertyMap::new();
         type OverlayItem<'a> = (&'a str, &'a str, bool);
@@ -7510,6 +7719,11 @@ fn draw_overlays_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
                         l.overlay_motion_path.as_str(),
                         on.motion_path,
                     ),
+                    (
+                        "view.toggle_onion_skin",
+                        l.overlay_onion_skin.as_str(),
+                        state.onion.on,
+                    ),
                 ],
             ),
             (
@@ -7557,6 +7771,9 @@ fn draw_overlays_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
                 if response.clicked() {
                     state.queue.dispatch(op, PropertyMap::new());
                 }
+                if op == "view.toggle_onion_skin" && checked {
+                    draw_onion_settings(ui, state);
+                }
             }
         }
         kreate_ui::context_menu::menu_separator(ui);
@@ -7580,6 +7797,38 @@ fn draw_overlays_menu(ui: &mut Ui, state: &mut ShellState, l: &Labels) {
         {
             state.show_touch_bar = !state.show_touch_bar;
         }
+    });
+}
+
+/// How many ghosts there are, and of which frames.
+fn draw_onion_settings(ui: &mut Ui, state: &mut ShellState) {
+    let t = |key: &str| state.catalog.get(key);
+    let (before, after, step, keys) = (
+        t("onion-before"),
+        t("onion-after"),
+        t("onion-step"),
+        t("onion-keys"),
+    );
+    let onion = &mut state.onion;
+    let most = crate::onion::Settings::MOST;
+    ui.indent("onion", |ui| {
+        ui.checkbox(&mut onion.on_keys, keys);
+        egui::Grid::new("onion").num_columns(2).show(ui, |ui| {
+            for (label, count) in [(before, &mut onion.before), (after, &mut onion.after)] {
+                ui.label(label);
+                ui.add(egui::DragValue::new(count).range(0..=most).speed(0.05));
+                ui.end_row();
+            }
+            if !onion.on_keys {
+                ui.label(step);
+                ui.add(
+                    egui::DragValue::new(&mut onion.step)
+                        .range(1..=100)
+                        .speed(0.05),
+                );
+                ui.end_row();
+            }
+        });
     });
 }
 
@@ -8495,21 +8744,31 @@ pub fn bone_under(
     let (_, armature) = doc.armature_of(object)?;
     let frames = doc.posed_bones(object);
     let mut best: Option<(f32, String)> = None;
-    for (bone, frame) in armature.bones.iter().zip(&frames) {
-        let tail = frame.transform_point3(kreate_math::DVec3::Y * bone.length());
-        let (Some(a), Some(b)) = (
-            projector.project(frame.translation),
-            projector.project(tail),
-        ) else {
+    for (i, (bone, frame)) in armature.bones.iter().zip(&frames).enumerate() {
+        if !armature.is_shown(i) {
+            continue;
+        }
+        // What is drawn is what is aimed at: its shape, or the bone.
+        let mut runs = bone.outline();
+        if runs.is_empty() {
+            let tail = kreate_math::DVec3::Y * bone.length();
+            runs.push(vec![kreate_math::DVec3::ZERO, tail]);
+        }
+        let pairs = runs.iter().flat_map(|run| run.windows(2));
+        let near = pairs.filter_map(|pair| {
+            let a = projector.project(frame.transform_point3(pair[0]))?;
+            let b = projector.project(frame.transform_point3(pair[1]))?;
+            let ab = b - a;
+            let t = if ab.length_sq() > 0.0 {
+                ((at - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Some((a + ab * t).distance(at))
+        });
+        let Some(distance) = near.min_by(f32::total_cmp) else {
             continue;
         };
-        let ab = b - a;
-        let t = if ab.length_sq() > 0.0 {
-            ((at - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let distance = (a + ab * t).distance(at);
         if distance <= BONE_REACH && best.as_ref().is_none_or(|(d, _)| distance < *d) {
             best = Some((distance, bone.name.clone()));
         }
@@ -9082,6 +9341,10 @@ fn draw_arch_panel(
         params.set(name, value.clone());
     }
     let title = state.catalog.get("panel-architecture");
+    // What the design's parameters hold is changed there, and in their own
+    // list here: typed over, it would only go back.
+    let uid = doc.object_uid(id);
+    let held = uid.map_or_else(Vec::new, |uid| crate::driven::held(&doc.design, uid));
     let mut changed = false;
     let shown = params.clone();
     kreate_ui::panel::section(ui, &title, true, |ui| {
@@ -9092,10 +9355,27 @@ fn draw_arch_panel(
             info.schema,
             &mut params,
             |name| {
-                !matches!(name, "location" | "rotation" | "in_wall")
+                !matches!(name, "location" | "rotation" | "in_wall" | "layers")
+                    && !held.iter().any(|(n, _)| n == name)
                     && kreate_ops::ops::arch::answers(info.id, &shown, name)
             },
         );
+        if params.get("layers").is_some() {
+            changed |= draw_wall_layers(ui, state, doc, id, &mut params);
+        }
+        if let Some(uid) = uid {
+            crate::driven::draw(
+                ui,
+                &state.catalog,
+                doc,
+                uid,
+                info.id,
+                info.schema,
+                &shown,
+                &mut state.param_edits,
+                &mut state.queue,
+            );
+        }
         draw_quantities(ui, state, doc, id);
     });
     if changed {
@@ -9216,6 +9496,109 @@ fn draw_hairstyles(ui: &mut Ui, state: &mut ShellState, doc: &Document, body: Ob
 
 /// What an element comes to: of a room or a wall, the floor to cover, the
 /// walls to paint and the skirting to cut; of a stair, how it is to climb.
+/// What a wall is built of: chosen among the usual ones and those the
+/// building has already, or written layer by layer. Whether it was changed.
+fn draw_wall_layers(
+    ui: &mut Ui,
+    state: &ShellState,
+    doc: &Document,
+    id: ObjectId,
+    params: &mut PropertyMap,
+) -> bool {
+    use kreate_ops::layers;
+    let c = &state.catalog;
+    let now = match params.get("layers") {
+        Some(kreate_reflect::PropertyValue::Text(t)) => t.clone(),
+        _ => String::new(),
+    };
+    let plain = c.get("wall-layers-plain");
+    let name = |text: &str| match text.trim().is_empty() {
+        true => plain.clone(),
+        false => layers::type_name(text),
+    };
+    let mut to = now.clone();
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(c.get("wall-layers"));
+        egui::ComboBox::from_id_salt("wall-layers")
+            .width(ui.available_width().clamp(80.0, 230.0))
+            .truncate()
+            .selected_text(name(&now))
+            .show_ui(ui, |ui| {
+                kreate_ui::context_menu::style_menu_popup(ui, false);
+                let mut row = |ui: &mut Ui, text: &str| {
+                    let same = text == now;
+                    let label = name(text);
+                    if kreate_ui::context_menu::menu_choice_row(ui, &label, same, false).clicked() {
+                        to = text.to_string();
+                        ui.close();
+                    }
+                };
+                row(ui, "");
+                for (_, text) in layers::WALL_TYPES {
+                    row(ui, text);
+                }
+                let usual = |t: &String| layers::WALL_TYPES.iter().any(|(_, u)| u == t);
+                for text in layers::used(doc).iter().filter(|t| !usual(t)) {
+                    row(ui, text);
+                }
+            });
+    })
+    .response
+    .on_hover_text(c.get("wall-layers-hint"));
+    // Written, and sent when it is left: half a line is no wall.
+    let key = egui::Id::new(("wall-layers-text", id));
+    let typed: Option<String> = ui.data(|d| d.get_temp(key));
+    let mut text = typed.clone().unwrap_or_else(|| now.clone());
+    let field = egui::TextEdit::multiline(&mut text)
+        .desired_rows(2)
+        .hint_text(c.get("wall-layers-example"))
+        .return_key(None)
+        .desired_width(ui.available_width().max(60.0));
+    let r = ui.add(field).on_hover_text(c.get("wall-layers-hint"));
+    let read = layers::read(&text);
+    let entered = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if r.lost_focus() || entered {
+        let left = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if left || read.is_ok() {
+            ui.data_mut(|d| d.remove::<String>(key));
+        }
+        if read.is_ok() && !left && typed.is_some() {
+            to = text.trim().to_string();
+        }
+    } else if r.changed() {
+        ui.data_mut(|d| d.insert_temp(key, text.clone()));
+    }
+    match &read {
+        Err(why) => {
+            let theme = kreate_ui::theme::from_ui(ui);
+            ui.colored_label(theme.axis_x, why);
+        }
+        Ok(all) if !all.is_empty() => {
+            egui::Grid::new("wall-layers-list")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for layer in all {
+                        ui.weak(&layer.name);
+                        ui.weak(kreate_reflect::format_length(layer.thick));
+                        ui.end_row();
+                    }
+                    ui.label(c.get("wall-layers-whole"));
+                    let whole = all.iter().map(|l| l.thick).sum();
+                    ui.label(kreate_reflect::format_length(whole));
+                    ui.end_row();
+                });
+        }
+        Ok(_) => {}
+    }
+    if to == now {
+        return false;
+    }
+    ui.data_mut(|d| d.remove::<String>(key));
+    params.set("layers", kreate_reflect::PropertyValue::Text(to));
+    true
+}
+
 fn draw_quantities(ui: &mut Ui, state: &ShellState, doc: &Document, id: ObjectId) {
     use kreate_reflect::{format_area, format_length, format_volume};
     let rows = if let Some(f) = kreate_ops::ops::arch::stair_figures(doc, id) {
@@ -9274,7 +9657,14 @@ fn draw_physical_panel(
     // What the part is made of: a physical material's density wins over the
     // scene's, which is then only the fallback for parts made of nothing.
     let active = doc.selection.active;
-    let density = active.map_or(doc.design.density, |a| doc.density_of(a));
+    let by_scene = active.map_or(doc.design.density, |a| doc.density_of(a));
+    let weight = state.weight.unwrap_or_else(|| mass.volume.abs() * by_scene);
+    // Of all of it together: a door of wood, glass and steel has one too.
+    let density = if mass.volume.abs() > 0.0 {
+        weight / mass.volume.abs()
+    } else {
+        by_scene
+    };
     let made_of = active
         .and_then(|a| doc.object(a)?.mesh())
         .and_then(|m| {
@@ -9307,10 +9697,7 @@ fn draw_physical_panel(
                     kreate_reflect::format_volume(mass.volume.abs()),
                 ),
                 ("physical-area", kreate_reflect::format_area(mass.area)),
-                (
-                    "physical-mass",
-                    kreate_reflect::format_mass(mass.volume.abs() * density),
-                ),
+                ("physical-mass", kreate_reflect::format_mass(weight)),
                 (
                     "physical-centroid",
                     format!(
@@ -10003,7 +10390,8 @@ fn draw_help_windows(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
     draw_render_result(ctx, state, l);
     draw_render_progress(ctx, state);
     draw_fits(ctx, state, l);
-    draw_sheet(ctx, state);
+    let sheets = crate::sheets::draw(ctx, &mut state.sheets, &state.catalog, &mut state.queue);
+    state.viewport_blockers.extend(sheets);
     draw_shortcuts_window(ctx, state);
 }
 
@@ -10222,286 +10610,6 @@ const FITS_KEYS: [&str; 10] = [
     "fits-min",
     "fits-none",
 ];
-
-/// One GD&T Feature Control Frame row inside [`SheetDialog`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct SheetGdtRow {
-    /// ISO 1101 characteristic symbol (`1..=8`; `0` = disabled/ignored).
-    pub symbol: usize,
-    /// Tolerance value in millimetres.
-    pub tolerance_mm: f64,
-    /// Material condition modifier (`0` = None, `1` = `(M)` MMC, `2` = `(L)` LMC).
-    pub material_condition: usize,
-    /// Space- or comma-separated datum references (e.g. `"A"` or `"A B"`).
-    pub datum: String,
-}
-
-impl Default for SheetGdtRow {
-    fn default() -> Self {
-        Self {
-            symbol: 1,
-            tolerance_mm: 0.05,
-            material_condition: 0,
-            datum: "A".to_string(),
-        }
-    }
-}
-
-/// The drawing sheet's choices, kept between openings: see
-/// `kreate_io::sheet`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SheetDialog {
-    pub open: bool,
-    /// Into `kreate_io::sheet::Paper::ALL`.
-    pub paper: usize,
-    pub landscape: bool,
-    /// Zero for the largest that fits; otherwise one past an index into
-    /// `kreate_io::sheet::SCALES`.
-    pub scale: usize,
-    pub third_angle: bool,
-    pub iso: bool,
-    /// A section A-A in the isometric view's place.
-    pub section: bool,
-    /// Emit one overview sheet + one detail page per distinct part in PDF export.
-    pub multi_page: bool,
-    /// Include a circular magnified Detail View (`DETAIL A`) extracted from the Front view.
-    pub detail_enabled: bool,
-    /// Detail View magnification multiplier relative to the sheet scale (e.g. `2.0`).
-    pub detail_scale: f64,
-    /// Normalised horizontal centre inside the Front view (`0.1..=0.9`).
-    pub detail_x: f64,
-    /// Normalised vertical centre inside the Front view (`0.1..=0.9`).
-    pub detail_y: f64,
-    /// Multi-frame ISO 1101 / ASME Y14.5 GD&T callouts placed beside the Front view.
-    pub gdt_rows: Vec<SheetGdtRow>,
-    pub title: String,
-    pub number: String,
-    pub material: String,
-    pub author: String,
-    pub date: String,
-}
-
-impl Default for SheetDialog {
-    fn default() -> Self {
-        // A3 across, third angle as KS B 0001 draws, with an isometric view.
-        Self {
-            open: false,
-            paper: 1,
-            landscape: true,
-            scale: 0,
-            third_angle: true,
-            iso: true,
-            section: false,
-            multi_page: true,
-            detail_enabled: false,
-            detail_scale: 2.0,
-            detail_x: 0.5,
-            detail_y: 0.5,
-            gdt_rows: Vec::new(),
-            title: String::new(),
-            number: String::new(),
-            material: String::new(),
-            author: String::new(),
-            date: String::new(),
-        }
-    }
-}
-
-/// The drawing sheet: the paper, the scale, the projection and the title
-/// block's words, then a PDF or a DXF of the shown parts.
-fn draw_sheet(ctx: &egui::Context, state: &mut ShellState) {
-    use kreate_io::sheet::{scale_label, Paper, SCALES};
-    if !state.sheet.open {
-        return;
-    }
-    let mut d = state.sheet.clone();
-    let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    let t = |key: &str| state.catalog.get(key);
-    let mut export = None;
-    let gdt_labels = [
-        t("sheet-gdt-none"),
-        t("sheet-gdt-flatness"),
-        t("sheet-gdt-perp"),
-        t("sheet-gdt-parallel"),
-        t("sheet-gdt-circular"),
-        t("sheet-gdt-concentric"),
-        t("sheet-gdt-position"),
-    ];
-    let mc_labels = [
-        t("sheet-gdt-mc-none"),
-        t("sheet-gdt-mc-mmc"),
-        t("sheet-gdt-mc-lmc"),
-    ];
-    let max_body_h = (ctx.content_rect().height() - 140.0).max(260.0);
-    let win = egui::Window::new(t("sheet-window"))
-        .id(egui::Id::new("drawing-sheet"))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .constrain_to(ctx.content_rect())
-        .default_pos(egui::pos2(24.0, 226.0))
-        .show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("drawing-sheet-scroll")
-                .max_height(max_body_h)
-                .show(ui, |ui| {
-                    ui.weak(t("sheet-hint"));
-                    egui::Grid::new("sheet-grid").num_columns(2).show(ui, |ui| {
-                        ui.label(t("sheet-paper"));
-                        ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("sheet-paper")
-                                .width(60.0)
-                                .selected_text(Paper::ALL[d.paper.min(4)].name())
-                                .show_ui(ui, |ui| {
-                                    for (i, p) in Paper::ALL.iter().enumerate() {
-                                        ui.selectable_value(&mut d.paper, i, p.name());
-                                    }
-                                });
-                            ui.checkbox(&mut d.landscape, t("sheet-landscape"));
-                        });
-                        ui.end_row();
-                        ui.label(t("sheet-scale"));
-                        let shown = |i: usize| {
-                            if i == 0 {
-                                t("sheet-scale-auto")
-                            } else {
-                                scale_label(SCALES[i - 1])
-                            }
-                        };
-                        egui::ComboBox::from_id_salt("sheet-scale")
-                            .width(90.0)
-                            .selected_text(shown(d.scale))
-                            .show_ui(ui, |ui| {
-                                for i in 0..=SCALES.len() {
-                                    ui.selectable_value(&mut d.scale, i, shown(i));
-                                }
-                            });
-                        ui.end_row();
-                        ui.label(t("sheet-projection"));
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut d.third_angle, true, t("sheet-l-third"));
-                            ui.radio_value(&mut d.third_angle, false, t("sheet-l-first"));
-                        });
-                        ui.end_row();
-                        ui.label(t("sheet-views"));
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut d.iso, t("sheet-iso"));
-                            ui.checkbox(&mut d.section, t("sheet-section"));
-                            ui.checkbox(&mut d.multi_page, t("sheet-multi-page"));
-                        });
-                        ui.end_row();
-                        ui.label(t("sheet-detail"));
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut d.detail_enabled, t("sheet-detail-scale"));
-                            if d.detail_enabled {
-                                ui.add(
-                                    egui::DragValue::new(&mut d.detail_scale)
-                                        .range(1.5..=10.0)
-                                        .speed(0.1)
-                                        .fixed_decimals(1)
-                                        .suffix("×"),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut d.detail_x)
-                                        .range(0.1..=0.9)
-                                        .speed(0.02)
-                                        .fixed_decimals(2)
-                                        .prefix("X "),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut d.detail_y)
-                                        .range(0.1..=0.9)
-                                        .speed(0.02)
-                                        .fixed_decimals(2)
-                                        .prefix("Y "),
-                                );
-                            }
-                        });
-                        ui.end_row();
-                        ui.label(t("sheet-gdt-label"));
-                        ui.vertical(|ui| {
-                            let mut remove_idx = None;
-                            for (idx, row) in d.gdt_rows.iter_mut().enumerate() {
-                                ui.horizontal(|ui| {
-                                    let cur = row.symbol.min(gdt_labels.len() - 1);
-                                    egui::ComboBox::from_id_salt(("sheet-gdt-sym", idx))
-                                        .width(92.0)
-                                        .selected_text(&gdt_labels[cur])
-                                        .show_ui(ui, |ui| {
-                                            for (i, lbl) in gdt_labels.iter().enumerate().skip(1) {
-                                                ui.selectable_value(&mut row.symbol, i, lbl);
-                                            }
-                                        });
-                                    ui.add(
-                                        egui::DragValue::new(&mut row.tolerance_mm)
-                                            .range(0.001..=10.0)
-                                            .speed(0.005)
-                                            .suffix(" mm"),
-                                    );
-                                    let cur_mc = row.material_condition.min(mc_labels.len() - 1);
-                                    egui::ComboBox::from_id_salt(("sheet-gdt-mc", idx))
-                                        .width(44.0)
-                                        .selected_text(&mc_labels[cur_mc])
-                                        .show_ui(ui, |ui| {
-                                            for (i, lbl) in mc_labels.iter().enumerate() {
-                                                ui.selectable_value(
-                                                    &mut row.material_condition,
-                                                    i,
-                                                    lbl,
-                                                );
-                                            }
-                                        });
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut row.datum)
-                                            .desired_width(36.0)
-                                            .hint_text("A B"),
-                                    );
-                                    if ui.small_button("×").clicked() {
-                                        remove_idx = Some(idx);
-                                    }
-                                });
-                            }
-                            if let Some(idx) = remove_idx {
-                                d.gdt_rows.remove(idx);
-                            }
-                            if d.gdt_rows.len() < 8 && ui.small_button(t("sheet-gdt-add")).clicked()
-                            {
-                                d.gdt_rows.push(SheetGdtRow::default());
-                            }
-                        });
-                        ui.end_row();
-                        for (key, value) in [
-                            ("sheet-l-title", &mut d.title),
-                            ("sheet-l-number", &mut d.number),
-                            ("sheet-l-material", &mut d.material),
-                            ("sheet-l-drawn", &mut d.author),
-                            ("sheet-l-date", &mut d.date),
-                        ] {
-                            ui.label(t(key));
-                            ui.add(egui::TextEdit::singleline(value).desired_width(220.0));
-                            ui.end_row();
-                        }
-                    });
-                });
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button(t("sheet-export-pdf")).clicked() {
-                    export = Some(true);
-                }
-                if ui.button(t("sheet-export-dxf")).clicked() {
-                    export = Some(false);
-                }
-            });
-        });
-    if let Some(win) = win {
-        state.viewport_blockers.push(win.response.rect);
-    }
-    d.open = open;
-    state.sheet = d;
-    if let Some(pdf) = export {
-        state.queue.push(Command::ExportSheet { pdf });
-    }
-}
 
 /// The fit calculator's choices, kept between openings.
 #[derive(Clone, Debug, PartialEq)]
@@ -11724,6 +11832,25 @@ fn draw_scene_tab(
     kreate_ui::panel::section(ui, &l.design_parameters, params_open, |ui| {
         draw_parameters(ui, state, doc, l);
     });
+    let building_title = state.catalog.get("panel-building");
+    if std::mem::take(&mut state.building.show) {
+        kreate_ui::panel::open_section(ui, &building_title);
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
+    let building_open = !doc.design.storeys.is_empty() || !doc.design.grid.is_empty();
+    kreate_ui::panel::section(ui, &building_title, building_open, |ui| {
+        crate::building::panel(
+            ui,
+            &mut state.building,
+            doc,
+            &state.catalog,
+            &mut state.queue,
+        );
+    });
+    let sounds_title = state.catalog.get("panel-sounds");
+    kreate_ui::panel::section(ui, &sounds_title, !doc.sounds.is_empty(), |ui| {
+        sounds::draw_sounds(ui, state, doc, registry);
+    });
     let section_open = doc.design.section.is_some();
     kreate_ui::panel::section(ui, &l.design_section, section_open, |ui| {
         if let Some(info) = registry.get("scene.section_set") {
@@ -12554,85 +12681,6 @@ fn draw_uv_editor(
     }
 }
 
-/// The timeline, turning what the pointer asks for into the application's
-/// clock actions — the same ones the keys and the menus reach.
-fn draw_timeline(ui: &mut Ui, state: &mut ShellState, area: kreate_ui::AreaId, l: &Labels) {
-    use kreate_reflect::PropertyValue as V;
-    use kreate_ui::timeline::TimelineEdit as E;
-    let text = kreate_ui::timeline::TimelineText {
-        play: l.time_play.clone(),
-        pause: l.time_pause.clone(),
-        jump_start: l.time_jump_start.clone(),
-        jump_end: l.time_jump_end.clone(),
-        start: l.time_start.clone(),
-        end: l.time_end.clone(),
-        fps: state.catalog.get("timeline-fps"),
-        autokey: l.time_autokey.clone(),
-        add_marker: l.marker_add.clone(),
-        bind_camera: l.marker_bind_camera.clone(),
-        rename_marker: l.marker_rename.clone(),
-        remove_marker: l.marker_remove.clone(),
-    };
-    let view = state.timeline.clone();
-    let mut panel = state.timeline_views.remove(&area).unwrap_or_default();
-    let edits = kreate_ui::timeline::timeline(ui, &view, &mut panel, &text);
-    state.timeline_views.insert(area, panel);
-    for edit in edits {
-        let mut p = PropertyMap::new();
-        if let E::SetFps(fps) = edit {
-            p.set("start", V::Int(view.start as i64));
-            p.set("end", V::Int(view.end as i64));
-            p.set("fps", V::Float(fps));
-            state.queue.run("scene.set_frame_range", p);
-            continue;
-        }
-        let id = match edit {
-            E::SetFrame(frame) => {
-                p.set("frame", V::Float(frame));
-                "time.set_frame"
-            }
-            E::TogglePlay => "time.play",
-            E::JumpStart => "time.jump",
-            E::JumpEnd => {
-                p.set("to_end", V::Bool(true));
-                "time.jump"
-            }
-            E::SetRange { start, end } => {
-                p.set("start", V::Int(start as i64));
-                p.set("end", V::Int(end as i64));
-                "time.set_range"
-            }
-            E::SetFps(_) => unreachable!(),
-            E::ToggleAutokey => "time.toggle_autokey",
-            // Without a frame, the clock's, filled in by the application.
-            E::AddMarker => "marker.add",
-            E::BindCamera { frame } => {
-                if let Some(frame) = frame {
-                    p.set("frame", V::Float(frame as f64));
-                }
-                "marker.camera_bind"
-            }
-            E::RemoveMarker { frame } => {
-                if let Some(frame) = frame {
-                    p.set("frame", V::Float(frame as f64));
-                }
-                "marker.remove"
-            }
-            E::MoveMarker { from, to } => {
-                p.set("frame", V::Float(from as f64));
-                p.set("to", V::Float(to as f64));
-                "marker.move"
-            }
-            E::RenameMarker { frame, name } => {
-                p.set("frame", V::Float(frame as f64));
-                p.set("name", V::Text(name));
-                "marker.rename"
-            }
-        };
-        state.queue.dispatch(id, p);
-    }
-}
-
 /// Why a driver cannot be evaluated, in the reader's language.
 fn driver_error_text(catalog: &Catalog, error: &kreate_scene::driver::DriverError) -> String {
     use kreate_scene::driver::DriverError as D;
@@ -12804,377 +12852,6 @@ fn draw_drivers(ui: &mut Ui, state: &mut ShellState, doc: &Document, area: kreat
                 p.set("target", V::Text(target));
                 p.set("variable", V::Int(variable as i64));
                 state.queue.run("anim.driver_variable_remove", p);
-            }
-        }
-    }
-}
-
-/// The graph editor, over the curves of every action the dope sheet shows.
-fn draw_graph_editor(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    doc: &Document,
-    area: kreate_ui::AreaId,
-    l: &Labels,
-) {
-    use kreate_reflect::PropertyValue as V;
-    use kreate_ui::graph_editor::{GraphCurve, GraphEdit as E, GraphKey};
-    let p = doc.playback;
-    let mut curves = Vec::new();
-    for action_id in kreate_ops::ops::anim::shown_actions(doc) {
-        let (Some(action), Some(uid)) = (doc.action(action_id), doc.action_uid(action_id)) else {
-            continue;
-        };
-        let owner = owner_name(doc, action_id).unwrap_or_else(|| action.name.clone());
-        for curve in &action.curves {
-            let (Some(index), Some(first), Some(last)) =
-                (curve.path.index, curve.keys.first(), curve.keys.last())
-            else {
-                continue;
-            };
-            let property = curve.path.property.as_ref();
-            let (components, is_color) =
-                kreate_scene::animation::describe(action.animates, property)
-                    .map(|d| (d.components, d.kind == kreate_reflect::PropertyKind::Color))
-                    .unwrap_or((1, false));
-            // A quaternion's W first, then its X, Y, Z in the axes' colours.
-            let (components, index) = if components == 4 {
-                if index == 0 {
-                    (1, 0)
-                } else {
-                    (3, index - 1)
-                }
-            } else {
-                (components, index)
-            };
-            let quaternion = kreate_scene::animation::describe(action.animates, property)
-                .is_some_and(|d| d.components == 4);
-            // X red, Y green, Z blue, as the axes everywhere else are; a
-            // colour's R, G and B the same, and a single number white.
-            let color = match (components, index) {
-                (1, _) => egui::Color32::from_gray(210),
-                (_, 0) => egui::Color32::from_rgb(0xe0, 0x5a, 0x5a),
-                (_, 1) => egui::Color32::from_rgb(0x7c, 0xc4, 0x4c),
-                _ => egui::Color32::from_rgb(0x5a, 0x8c, 0xe0),
-            };
-            let axis = if quaternion && components == 1 {
-                "W".to_string()
-            } else if components == 1 {
-                String::new()
-            } else if is_color {
-                ["R", "G", "B"]
-                    .get(index as usize)
-                    .copied()
-                    .unwrap_or("")
-                    .to_string()
-            } else {
-                ["X", "Y", "Z"]
-                    .get(index as usize)
-                    .copied()
-                    .unwrap_or("")
-                    .to_string()
-            };
-            let channel = channel_label(&state.catalog, property);
-            // Sampled over the range and the keys, with room either side, at
-            // most a thousand points: enough to draw, not a thousand per frame
-            // of a long scene.
-            let from = first.frame.min(p.start as f64) - 20.0;
-            let to = last.frame.max(p.end as f64) + 20.0;
-            let step = ((to - from) / 1000.0).max(0.25);
-            let mut samples = Vec::new();
-            let mut f = from;
-            while f <= to {
-                if let Some(v) = curve.evaluate(f) {
-                    samples.push([f, v]);
-                }
-                f += step;
-            }
-            let keys = curve
-                .keys
-                .iter()
-                .enumerate()
-                .map(|(i, k)| GraphKey {
-                    frame: k.frame,
-                    value: k.value,
-                    selected: k.selected,
-                    slope: curve.slope(i),
-                    before: i
-                        .checked_sub(1)
-                        .map(|j| k.frame - curve.keys[j].frame)
-                        .unwrap_or(10.0),
-                    after: curve
-                        .keys
-                        .get(i + 1)
-                        .map(|n| n.frame - k.frame)
-                        .unwrap_or(10.0),
-                })
-                .collect();
-            curves.push(GraphCurve {
-                // i18n-exempt: the owner's name is the user's own text
-                label: format!("{owner}: {channel} {axis}"),
-                target: kreate_ops::ops::anim::curve_target(uid.raw(), property, index),
-                color,
-                keys,
-                samples,
-            });
-        }
-    }
-    let view = kreate_ui::graph_editor::GraphView {
-        curves,
-        frame: p.frame,
-        start: p.start,
-        end: p.end,
-    };
-    let text = kreate_ui::graph_editor::GraphText {
-        empty: l.sheet_empty.clone(),
-        interpolation: l.sheet_interpolation.clone(),
-        constant: l.interp_constant.clone(),
-        linear: l.interp_linear.clone(),
-        bezier: l.interp_bezier.clone(),
-        handles: l.graph_handles.clone(),
-        auto: l.handle_auto.clone(),
-        flat: l.handle_flat.clone(),
-        extrapolation: state.catalog.get("graph-extrapolation"),
-        cyclic: state.catalog.get("extrapolation-cyclic"),
-    };
-    let mut panel = state.graph_views.remove(&area).unwrap_or_default();
-    let edits = kreate_ui::graph_editor::graph_editor(ui, &view, &mut panel, &text);
-    state.graph_views.insert(area, panel);
-    for edit in edits {
-        let mut p = PropertyMap::new();
-        match edit {
-            E::Select {
-                targets,
-                frames,
-                values,
-                extend,
-            } => {
-                p.set("targets", V::Text(targets.join(" ")));
-                p.set("frame_min", V::Float(frames.0));
-                p.set("frame_max", V::Float(frames.1));
-                p.set("value_min", V::Float(values.0));
-                p.set("value_max", V::Float(values.1));
-                p.set("extend", V::Bool(extend));
-                state.queue.run("anim.keys_select_region", p);
-            }
-            E::SelectAll(action) => {
-                p.set("action", V::Enum(action));
-                state.queue.run("anim.keys_select_all", p);
-            }
-            E::Move { frames, value } => {
-                p.set("offset", V::Float(frames));
-                p.set("value", V::Float(value));
-                state.queue.run("anim.keys_move", p);
-            }
-            E::Delete => state.queue.run("anim.keys_delete", p),
-            E::Interpolation(kind) => {
-                p.set("interpolation", V::Enum(kind));
-                state.queue.run("anim.keys_interpolation", p);
-            }
-            E::HandleType(kind) => {
-                p.set("kind", V::Enum(kind));
-                state.queue.run("anim.keys_handle_type", p);
-            }
-            E::Extrapolation(mode) => {
-                p.set("extrapolation", V::Enum(mode));
-                state.queue.run("anim.keys_extrapolation", p);
-            }
-            E::Smooth => state.queue.run("anim.keys_smooth", p),
-            E::Bake => state.queue.run("anim.keys_bake", p),
-            E::SetSlope {
-                target,
-                frame,
-                slope,
-            } => {
-                p.set("target", V::Text(target));
-                p.set("frame", V::Float(frame));
-                p.set("slope", V::Float(slope));
-                state.queue.run("anim.key_set_slope", p);
-            }
-            E::SetFrame(frame) => {
-                p.set("frame", V::Float(frame));
-                state.queue.dispatch("time.set_frame", p);
-            }
-        }
-    }
-}
-
-/// A curve's property as a person reads it: the channel's name, and for a
-/// bone's the bone's name before it — "Upper: Rotation".
-fn channel_label(catalog: &Catalog, property: &str) -> String {
-    let channel = |p: &str| {
-        catalog.format(
-            &format!("channel-{}", p.replace('_', "-")),
-            TextKind::Ui,
-            &[],
-        )
-    };
-    match kreate_scene::animation::parse_bone_path(property) {
-        // i18n-exempt: a bone's name is the user's own text
-        Some((bone, p)) => format!("{bone}: {}", channel(p)),
-        None => channel(property),
-    }
-}
-
-/// What plays an action: the object, material or lamp it belongs to, by name.
-fn owner_name(doc: &Document, action: kreate_scene::ActionId) -> Option<String> {
-    doc.objects()
-        .find(|(_, o)| o.action == Some(action))
-        .map(|(_, o)| o.name.clone())
-        .or_else(|| {
-            doc.materials()
-                .find(|(_, m)| m.action == Some(action))
-                .map(|(_, m)| m.name.clone())
-        })
-        .or_else(|| {
-            doc.lights()
-                .find(|(_, l)| l.action == Some(action))
-                .map(|(_, l)| l.name.clone())
-        })
-}
-
-/// The dope sheet, over the selected objects' actions — what Blender's shows
-/// with Only Show Selected, and what the `anim.keys_*` operators act on.
-fn draw_dope_sheet(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    doc: &Document,
-    area: kreate_ui::AreaId,
-    l: &Labels,
-) {
-    use kreate_reflect::PropertyValue as V;
-    use kreate_ui::dope_sheet::{SheetEdit as E, SheetKey, SheetRow};
-    let mut rows = Vec::new();
-    // Every action on show — the objects', then their materials' and lamps' —
-    // in the order the operators act on them, each with its owner's name and
-    // a row per property its kind animates.
-    for action_id in kreate_ops::ops::anim::shown_actions(doc) {
-        let (Some(action), Some(uid)) = (doc.action(action_id), doc.action_uid(action_id)) else {
-            continue;
-        };
-        let owner = owner_name(doc, action_id).unwrap_or_else(|| action.name.clone());
-        // A key per frame on a row, selected if any key there is — what the
-        // summary row and a property's row both mean by one diamond.
-        let keys_of = |property: Option<&str>| -> Vec<SheetKey> {
-            let mut keys: Vec<SheetKey> = Vec::new();
-            for curve in action
-                .curves
-                .iter()
-                .filter(|c| property.is_none_or(|p| c.path.property.as_ref() == p))
-            {
-                for k in &curve.keys {
-                    match keys
-                        .iter_mut()
-                        .find(|s| (s.frame - k.frame).abs() < kreate_scene::animation::SAME_FRAME)
-                    {
-                        Some(s) => s.selected |= k.selected,
-                        None => keys.push(SheetKey {
-                            frame: k.frame,
-                            selected: k.selected,
-                        }),
-                    }
-                }
-            }
-            keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
-            keys
-        };
-        rows.push(SheetRow {
-            // i18n-exempt: a datablock's name is the user's own text
-            label: owner,
-            depth: 0,
-            target: kreate_ops::ops::anim::row_target(uid.raw(), None),
-            keys: keys_of(None),
-        });
-        for desc in kreate_scene::animation::animatable(action.animates) {
-            if action
-                .curves
-                .iter()
-                .any(|c| c.path.property.as_ref() == desc.name)
-            {
-                rows.push(SheetRow {
-                    label: state.catalog.format(
-                        &format!("channel-{}", desc.name.replace('_', "-")),
-                        TextKind::Ui,
-                        &[],
-                    ),
-                    depth: 1,
-                    target: kreate_ops::ops::anim::row_target(uid.raw(), Some(desc.name)),
-                    keys: keys_of(Some(desc.name)),
-                });
-            }
-        }
-        // Then each bone's channels, in the order they were first keyed.
-        let mut bone_paths: Vec<&str> = Vec::new();
-        for c in &action.curves {
-            let path = c.path.property.as_ref();
-            if kreate_scene::animation::parse_bone_path(path).is_some()
-                && !bone_paths.contains(&path)
-            {
-                bone_paths.push(path);
-            }
-        }
-        for path in bone_paths {
-            rows.push(SheetRow {
-                label: channel_label(&state.catalog, path),
-                depth: 1,
-                target: kreate_ops::ops::anim::row_target(uid.raw(), Some(path)),
-                keys: keys_of(Some(path)),
-            });
-        }
-    }
-    let view = kreate_ui::dope_sheet::SheetView {
-        rows,
-        frame: doc.playback.frame,
-        start: doc.playback.start,
-        end: doc.playback.end,
-    };
-    let text = kreate_ui::dope_sheet::SheetText {
-        empty: l.sheet_empty.clone(),
-        interpolation: l.sheet_interpolation.clone(),
-        constant: l.interp_constant.clone(),
-        linear: l.interp_linear.clone(),
-        bezier: l.interp_bezier.clone(),
-        duplicate: state.catalog.get("op-anim-keys-duplicate"),
-        delete: state.catalog.get("op-anim-keys-delete"),
-    };
-    let mut panel = state.sheet_views.remove(&area).unwrap_or_default();
-    let edits = kreate_ui::dope_sheet::dope_sheet(ui, &view, &mut panel, &text);
-    state.sheet_views.insert(area, panel);
-    for edit in edits {
-        let mut p = PropertyMap::new();
-        match edit {
-            E::Select {
-                targets,
-                frame_min,
-                frame_max,
-                extend,
-            } => {
-                p.set("targets", V::Text(targets.join(" ")));
-                p.set("frame_min", V::Float(frame_min));
-                p.set("frame_max", V::Float(frame_max));
-                p.set("extend", V::Bool(extend));
-                state.queue.run("anim.keys_select_box", p);
-            }
-            E::SelectAll(action) => {
-                p.set("action", V::Enum(action));
-                state.queue.run("anim.keys_select_all", p);
-            }
-            E::Move { offset } => {
-                p.set("offset", V::Float(offset));
-                state.queue.run("anim.keys_move", p);
-            }
-            E::Duplicate => {
-                p.set("offset", V::Float(0.0));
-                state.queue.run("anim.keys_duplicate", p);
-            }
-            E::Delete => state.queue.run("anim.keys_delete", p),
-            E::Interpolation(kind) => {
-                p.set("interpolation", V::Enum(kind));
-                state.queue.run("anim.keys_interpolation", p);
-            }
-            E::SetFrame(frame) => {
-                p.set("frame", V::Float(frame));
-                state.queue.dispatch("time.set_frame", p);
             }
         }
     }
@@ -14466,6 +14143,10 @@ fn draw_item_sidebar(
                         ui.strong(&name);
                         if op_id == "pose.set_bone" {
                             draw_pose_bone_fields(ui, state, doc, registry, object, &name);
+                            ui.separator();
+                            if let Some((_, armature)) = doc.armature_of(object) {
+                                rig::draw_rig_sections(ui, state, armature);
+                            }
                         } else {
                             draw_rest_bone_fields(ui, state, doc, registry, object, index);
                         }
@@ -16572,7 +16253,8 @@ fn draw_adjust_fields(
         |name| {
             use kreate_ops::ops::human_params::{BODY, OPTIONS};
             if !person {
-                return kreate_ops::ops::arch::answers(info.id, &shown, name);
+                // A wall's layers are chosen in its own panel.
+                return name != "layers" && kreate_ops::ops::arch::answers(info.id, &shown, name);
             }
             matches!(name, "location" | "rotation")
                 || (BODY.contains(&name) && kreate_ops::ops::human::answers(&shown, name))
@@ -16815,6 +16497,7 @@ pub fn available_tabs(doc: &Document) -> Vec<PropertiesTab> {
                 | ObjectData::Armature(_)
                 | ObjectData::Mesh(_)
         ) || o.drawing.is_some()
+            || o.reference.is_some()
     });
     let has_mesh = active.is_some_and(|o| o.mesh().is_some());
     let has_bone = doc
@@ -17787,6 +17470,8 @@ enum FieldOwner {
     Material(u32),
     /// The active object's light.
     Light,
+    /// The active object's camera.
+    Camera,
 }
 
 /// Does what a value's right-click menu chose.
@@ -17804,6 +17489,7 @@ fn field_action(
         FieldOwner::Object(_) => (2u32, 0u32, object_animated(field)),
         FieldOwner::Material(slot) => (0, slot, material_animated(field)),
         FieldOwner::Light => (1, 0, light_animated(field)),
+        FieldOwner::Camera => (3, 0, camera_animated(field)),
     };
     match action {
         A::InsertKey | A::DeleteKey => {
@@ -17929,21 +17615,41 @@ fn draw_camera_data(
         |ui: &mut Ui, state: &mut ShellState, id_salt: &str, keep: &dyn Fn(&str) -> bool| {
             let mut params =
                 kreate_reflect::OpParams::to_map(&kreate_ops::ops::object::camera_params(camera));
-            let changed = ui
+            let text = field_menu_text(&state.catalog);
+            let tip = state.catalog.get("key-property");
+            let mark = |name: &str| camera_animated(name).map(|p| key_mark(doc, camera.action, p));
+            let out = ui
                 .push_id(id_salt, |ui| {
-                    kreate_ui::property_editor::property_editor_where(
+                    kreate_ui::property_editor_full(
                         ui,
                         &state.catalog,
                         info.id,
                         info.schema,
                         &mut params,
                         keep,
+                        mark,
+                        &tip,
+                        |name| {
+                            Some(kreate_ui::FieldMenu {
+                                animatable: mark(name).is_some(),
+                                keyed_here: mark(name) == Some(kreate_ui::KeyMark::Keyed),
+                                driven: Vec::new(),
+                                resettable: true,
+                            })
+                        },
+                        &text,
                     )
                 })
                 .inner;
-            if changed {
+            if out.changed {
                 let dragging = ui.ctx().input(|i| i.pointer.any_down());
-                send_edit(state, "camera.set_properties", params, dragging);
+                send_edit(state, "camera.set_properties", params.clone(), dragging);
+            }
+            if let Some(property) = out.keyed.and_then(camera_animated) {
+                toggle_key(state, doc, camera.action, 3, 0, property);
+            }
+            if let Some((field, action)) = out.action {
+                field_action(state, info, params, field, action, FieldOwner::Camera);
             }
         };
 
@@ -19083,7 +18789,7 @@ fn draw_world_tab(
         }
         if state.environment_file.is_some()
             && ui
-                .small_button("✕")
+                .small_button("×")
                 .on_hover_text(state.catalog.get("render-environment-remove"))
                 .clicked()
         {
@@ -19280,6 +18986,9 @@ fn draw_data_tab(
             if let Some(d) = active.drawing.as_deref() {
                 draw_drawing_panel(ui, state, d);
             }
+            if let Some(r) = active.reference.as_deref() {
+                references::draw_reference(ui, state, registry, r);
+            }
         }
     }
 }
@@ -19409,7 +19118,7 @@ fn draw_parameters(ui: &mut Ui, state: &mut ShellState, doc: &Document, l: &Labe
             ui.label(egui::RichText::new(&p.name).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .small_button("✕")
+                    .small_button("×")
                     .on_hover_text(&l.param_remove)
                     .clicked()
                 {
@@ -19500,6 +19209,14 @@ fn draw_parameters(ui: &mut Ui, state: &mut ShellState, doc: &Document, l: &Labe
         let any = !doc.design.parameters.is_empty();
         button(ui, "param-export", "app.parameters_export", any);
     });
+    crate::configtable::draw(
+        ui,
+        &state.catalog,
+        doc,
+        &state.features,
+        &mut state.param_edits,
+        &mut state.queue,
+    );
     for (op, m) in run {
         state.queue.run(op, m);
     }
@@ -19972,397 +19689,6 @@ fn active_bone(doc: &Document, object: ObjectId) -> Option<(usize, String)> {
     armature.bone_index(&name).map(|i| (i, name))
 }
 
-/// The Armature tab: how the skeleton is drawn.
-fn draw_armature_data(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    doc: &Document,
-    registry: &OperatorRegistry,
-    id: kreate_scene::ArmatureId,
-) {
-    let (Some(armature), Some(info)) = (doc.armature(id), registry.get("armature.set_display"))
-    else {
-        return;
-    };
-    // i18n-exempt: the datablock's name is the user's own text
-    ui.strong(&armature.name);
-    ui.separator();
-    let mut params =
-        kreate_reflect::OpParams::to_map(&kreate_ops::ops::armature::display_params(armature));
-    let title = state.catalog.get("panel-viewport-display");
-    kreate_ui::panel::section(ui, &title, true, |ui| {
-        if kreate_ui::property_editor::property_editor(
-            ui,
-            &state.catalog,
-            info.id,
-            info.schema,
-            &mut params,
-        ) {
-            send_edit(state, "armature.set_display", params, false);
-        }
-    });
-}
-
-/// The Bone tab: the active bone's pose, then the bone as built.
-///
-/// Both at once rather than one per mode: the pose is what an animator
-/// changes, the rest is what a rigger changes, and seeing the one while
-/// changing the other is how a person finds out which they meant.
-fn draw_bone_tab(ui: &mut Ui, state: &mut ShellState, doc: &Document, registry: &OperatorRegistry) {
-    let Some(object) = doc.selection.active else {
-        return;
-    };
-    let Some((index, name)) = active_bone(doc, object) else {
-        return;
-    };
-    // i18n-exempt: the bone's name is the user's own text
-    ui.strong(&name);
-    ui.separator();
-    let title = state.catalog.get("panel-pose");
-    kreate_ui::panel::section(ui, &title, true, |ui| {
-        draw_pose_bone_fields(ui, state, doc, registry, object, &name);
-    });
-    let title = state.catalog.get("panel-bone-rest");
-    kreate_ui::panel::section(ui, &title, true, |ui| {
-        draw_rest_bone_fields(ui, state, doc, registry, object, index);
-    });
-    let title = state.catalog.get("panel-bone-ik");
-    kreate_ui::panel::section(ui, &title, true, |ui| {
-        draw_ik_fields(ui, state, doc, object, &name);
-    });
-    let title = state.catalog.get("panel-bone-constraints");
-    kreate_ui::panel::section(ui, &title, true, |ui| {
-        draw_constraint_fields(ui, state, doc, registry, object, &name);
-    });
-}
-
-/// The bone's constraints, each drawn from the set operator's schema, and a
-/// menu to add one.
-fn draw_constraint_fields(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    doc: &Document,
-    registry: &OperatorRegistry,
-    object: ObjectId,
-    bone: &str,
-) {
-    use kreate_reflect::PropertyValue as V;
-    let Some(o) = doc.object(object) else { return };
-    let Some((_, armature)) = doc.armature_of(object) else {
-        return;
-    };
-    let kinds = [
-        "constraint-copy-location",
-        "constraint-copy-rotation",
-        "constraint-copy-scale",
-        "constraint-damped-track",
-        "constraint-limit-rotation",
-        "constraint-limit-location",
-    ];
-    ui.menu_button(state.catalog.get("op-pose-constraint-add"), |ui| {
-        kreate_ui::context_menu::style_menu_popup(ui, state.touch);
-        for (i, key) in kinds.iter().enumerate() {
-            let label = state.catalog.get(key);
-            if kreate_ui::context_menu::menu_row(ui, &label, "", true, true).clicked() {
-                let mut p = PropertyMap::new();
-                p.set("kind", V::Int(i as i64));
-                p.set("bone", V::Text(bone.to_string()));
-                state.queue.run("pose.constraint_add", p);
-                ui.close();
-            }
-        }
-    });
-    let Some(info) = registry.get("pose.constraint_set") else {
-        return;
-    };
-    for (index, c) in o.pose.constraints.iter().enumerate() {
-        if c.bone != bone {
-            continue;
-        }
-        ui.separator();
-        let params = kreate_ops::ops::pose::constraint_params(index, c);
-        let mut enabled = c.enabled;
-        let mut target = c.target.clone();
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut enabled, "");
-            ui.strong(state.catalog.get(kinds[c.kind.index() as usize]));
-            if ui
-                .small_button(state.catalog.get("modifier-remove-button"))
-                .on_hover_text(state.catalog.get("op-pose-constraint-remove"))
-                .clicked()
-            {
-                let mut p = PropertyMap::new();
-                p.set("index", V::Int(index as i64));
-                state.queue.run("pose.constraint_remove", p);
-            }
-        });
-        if c.kind.has_target() {
-            ui.horizontal(|ui| {
-                ui.label(state.catalog.get("ik-target"));
-                egui::ComboBox::from_id_salt(("constraint-target", index))
-                    .selected_text(if target.is_empty() {
-                        "\u{2014}".to_string()
-                    } else {
-                        target.clone()
-                    })
-                    .show_ui(ui, |ui| {
-                        for b in armature.bones.iter().filter(|b| b.name != bone) {
-                            ui.selectable_value(&mut target, b.name.clone(), b.name.as_str());
-                        }
-                    });
-            });
-        }
-        let mut map = kreate_reflect::OpParams::to_map(&params);
-        let shown = |field: &str| {
-            matches!(field, "influence") || (!c.kind.has_target() && matches!(field, "min" | "max"))
-        };
-        let changed = kreate_ui::property_editor::property_editor_where(
-            ui,
-            &state.catalog,
-            info.id,
-            info.schema,
-            &mut map,
-            shown,
-        );
-        if changed || enabled != c.enabled || target != c.target {
-            map.set("enabled", V::Bool(enabled));
-            map.set("target", V::Text(target));
-            state.queue.run("pose.constraint_set", map);
-        }
-    }
-}
-
-/// The bone's IK constraint: which bone it reaches for, how many bones turn,
-/// whether it is on — or a button to give it one.
-fn draw_ik_fields(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    doc: &Document,
-    object: ObjectId,
-    bone: &str,
-) {
-    use kreate_reflect::PropertyValue as V;
-    let Some(o) = doc.object(object) else { return };
-    let Some((_, armature)) = doc.armature_of(object) else {
-        return;
-    };
-    let send =
-        |state: &mut ShellState, op: &str, target: &str, chain: u32, enabled: bool, pole: &str| {
-            let mut p = PropertyMap::new();
-            p.set("bone", V::Text(bone.to_string()));
-            p.set("target", V::Text(target.to_string()));
-            p.set("chain", V::Int(chain as i64));
-            p.set("enabled", V::Bool(enabled));
-            p.set("pole", V::Text(pole.to_string()));
-            state.queue.run(op, p);
-        };
-    let Some(ik) = o.pose.ik.iter().find(|c| c.bone == bone).cloned() else {
-        if ui.button(state.catalog.get("op-pose-ik-add")).clicked() {
-            send(state, "pose.ik_add", "", 2, true, "");
-        }
-        return;
-    };
-    let (mut target, mut chain, mut enabled, mut pole) =
-        (ik.target.clone(), ik.chain, ik.enabled, ik.pole.clone());
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut enabled, state.catalog.get("ik-enabled"));
-        if ui
-            .small_button(state.catalog.get("modifier-remove-button"))
-            .on_hover_text(state.catalog.get("op-pose-ik-remove"))
-            .clicked()
-        {
-            send(state, "pose.ik_remove", "", 0, true, "");
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label(state.catalog.get("ik-target"));
-        egui::ComboBox::from_id_salt(("ik-target", bone))
-            .selected_text(if target.is_empty() {
-                "\u{2014}".to_string()
-            } else {
-                target.clone()
-            })
-            .show_ui(ui, |ui| {
-                for b in armature.bones.iter().filter(|b| b.name != bone) {
-                    ui.selectable_value(&mut target, b.name.clone(), b.name.as_str());
-                }
-            });
-    });
-    ui.horizontal(|ui| {
-        ui.label(state.catalog.get("ik-pole"));
-        egui::ComboBox::from_id_salt(("ik-pole", bone))
-            .selected_text(if pole.is_empty() {
-                "\u{2014}".to_string()
-            } else {
-                pole.clone()
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut pole, String::new(), "\u{2014}");
-                for b in armature.bones.iter().filter(|b| b.name != bone) {
-                    ui.selectable_value(&mut pole, b.name.clone(), b.name.as_str());
-                }
-            })
-            .response
-            .on_hover_text(state.catalog.get("ik-pole-desc"));
-    });
-    ui.horizontal(|ui| {
-        ui.label(state.catalog.get("ik-chain"));
-        ui.add(egui::DragValue::new(&mut chain).range(0..=64))
-            .on_hover_text(state.catalog.get("ik-chain-desc"));
-    });
-    if (target.as_str(), chain, enabled, pole.as_str())
-        != (ik.target.as_str(), ik.chain, ik.enabled, ik.pole.as_str())
-    {
-        send(state, "pose.ik_set", &target, chain, enabled, &pole);
-    }
-}
-
-/// The pose property a Bone tab field drives, as its curve names it.
-fn pose_animated(field: &str) -> Option<&'static str> {
-    Some(match field {
-        "location" => "location",
-        "rotation" => "rotation_quaternion",
-        "scale" => "scale",
-        _ => return None,
-    })
-}
-
-/// A bone's pose, with diamonds and the right-click menu: the Bone tab and
-/// the sidebar in pose mode.
-fn draw_pose_bone_fields(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    doc: &Document,
-    registry: &OperatorRegistry,
-    object: ObjectId,
-    bone: &str,
-) {
-    let (Some(o), Some(info)) = (doc.object(object), registry.get("pose.set_bone")) else {
-        return;
-    };
-    let mut params =
-        kreate_reflect::OpParams::to_map(&kreate_ops::ops::pose::pose_bone_params(&o.pose, bone));
-    let path =
-        |field: &str| pose_animated(field).map(|p| kreate_scene::animation::bone_path(bone, p));
-    let text = field_menu_text(&state.catalog);
-    let tip = state.catalog.get("key-property");
-    let out = kreate_ui::property_editor_full(
-        ui,
-        &state.catalog,
-        info.id,
-        info.schema,
-        &mut params,
-        |_| true,
-        |field| path(field).map(|p| key_mark(doc, o.action, &p)),
-        &tip,
-        |field| {
-            let p = path(field)?;
-            Some(kreate_ui::FieldMenu {
-                animatable: true,
-                keyed_here: key_mark(doc, o.action, &p) == kreate_ui::KeyMark::Keyed,
-                driven: Vec::new(),
-                resettable: true,
-            })
-        },
-        &text,
-    );
-    if out.changed {
-        let dragging = ui.ctx().input(|i| i.pointer.any_down());
-        send_edit(state, "pose.set_bone", params.clone(), dragging);
-    }
-    if let Some(p) = out.keyed.and_then(path) {
-        toggle_key(state, doc, o.action, 2, 0, &p);
-    }
-    if let Some((field, action)) = out.action {
-        match (action, path(field)) {
-            (kreate_ui::FieldAction::InsertKey | kreate_ui::FieldAction::DeleteKey, Some(p)) => {
-                use kreate_reflect::PropertyValue as V;
-                let mut k = PropertyMap::new();
-                k.set("datablock", V::Enum(2));
-                k.set("property", V::Text(p));
-                let op = if action == kreate_ui::FieldAction::InsertKey {
-                    "anim.keyframe_insert_property"
-                } else {
-                    "anim.keyframe_delete_property"
-                };
-                state.queue.dispatch(op, k);
-            }
-            (kreate_ui::FieldAction::Reset, _) => {
-                if let Some(default) = info.defaults().get(field).cloned() {
-                    params.set(field, default);
-                    state.queue.run(info.id, params);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// A bone as built, with its parent picked from the armature's other bones:
-/// the Bone tab and the sidebar in the skeleton's edit mode.
-fn draw_rest_bone_fields(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    doc: &Document,
-    registry: &OperatorRegistry,
-    object: ObjectId,
-    index: usize,
-) {
-    let (Some((_, armature)), Some(info)) =
-        (doc.armature_of(object), registry.get("armature.bone_set"))
-    else {
-        return;
-    };
-    let Some(bone) = kreate_ops::ops::armature::bone_params(armature, index) else {
-        return;
-    };
-    let mut params = kreate_reflect::OpParams::to_map(&bone);
-    let mut changed = kreate_ui::property_editor::property_editor_where(
-        ui,
-        &state.catalog,
-        info.id,
-        info.schema,
-        &mut params,
-        |name| name != "parent",
-    );
-    // The parent from a list, as Blender's is: every bone that would not make
-    // a loop, and none.
-    let none = state.catalog.get("drivers-none");
-    let current = if bone.parent.is_empty() {
-        none.clone()
-    } else {
-        bone.parent.clone()
-    };
-    ui.horizontal(|ui| {
-        ui.label(state.catalog.get("bone-parent"));
-        egui::ComboBox::from_id_salt(("bone-parent", index))
-            .selected_text(current)
-            .show_ui(ui, |ui| {
-                let mut pick = |value: &str, shown: &str| {
-                    if ui.selectable_label(bone.parent == value, shown).clicked()
-                        && bone.parent != value
-                    {
-                        params.set(
-                            "parent",
-                            kreate_reflect::PropertyValue::Text(value.to_string()),
-                        );
-                        changed = true;
-                    }
-                };
-                pick("", &none);
-                for (i, b) in armature.bones.iter().enumerate() {
-                    if !kreate_scene::armature::is_ancestor(armature, index, i) {
-                        pick(&b.name, &b.name);
-                    }
-                }
-            });
-    });
-    if changed {
-        let dragging = ui.ctx().input(|i| i.pointer.any_down());
-        send_edit(state, "armature.bone_set", params, dragging);
-    }
-}
-
 fn draw_light_data(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -20562,6 +19888,13 @@ fn light_animated(field: &str) -> Option<&'static str> {
     })
 }
 
+/// The animatable property a camera panel field drives, if any: they have
+/// the same names.
+fn camera_animated(field: &str) -> Option<&'static str> {
+    let all = kreate_scene::animation::CAMERA_ANIMATABLE.iter();
+    all.map(|d| d.name).find(|name| *name == field)
+}
+
 /// How a property's diamond looks: keyed on the frame the clock is on, keyed
 /// elsewhere, or not at all.
 fn key_mark(
@@ -20744,6 +20077,10 @@ enum RibbonIcon {
     MaskInvert,
     Remesh,
     NewTexture,
+    Wall,
+    Door,
+    Window,
+    Storeys,
 }
 
 #[allow(dead_code)]
@@ -20847,6 +20184,10 @@ impl RibbonIcon {
             },
             "sculpt.remesh" | "sculpt.quad" => Self::Remesh,
             "paint.new_texture" => Self::NewTexture,
+            "app.draw_walls" => Self::Wall,
+            "object.add_door" => Self::Door,
+            "object.add_window" => Self::Window,
+            "app.building" => Self::Storeys,
             _ if id.starts_with("mesh.extrude") || id == "armature.extrude" => Self::Extrude,
             _ if id.ends_with(".translate") => Self::Move,
             _ if id.ends_with(".rotate") => Self::Rotate,
@@ -21117,6 +20458,41 @@ impl RibbonIcon {
                 line(vec![p(0.15, 0.85), p(0.85, 0.15)]);
                 painter.circle_filled(p(0.15, 0.85), 0.08 * s, colour);
                 painter.circle_filled(p(0.85, 0.15), 0.08 * s, colour);
+            }
+            // Two walls that meet, from above.
+            Self::Wall => {
+                closed(vec![
+                    p(0.12, 0.12),
+                    p(0.88, 0.12),
+                    p(0.88, 0.34),
+                    p(0.34, 0.34),
+                    p(0.34, 0.88),
+                    p(0.12, 0.88),
+                ]);
+            }
+            Self::Door => {
+                line(vec![p(0.1, 0.9), p(0.9, 0.9)]);
+                closed(vec![p(0.26, 0.9), p(0.26, 0.1), p(0.74, 0.1), p(0.74, 0.9)]);
+                painter.circle_filled(p(0.62, 0.54), 0.05 * s, colour);
+            }
+            Self::Window => {
+                closed(vec![
+                    p(0.16, 0.14),
+                    p(0.84, 0.14),
+                    p(0.84, 0.8),
+                    p(0.16, 0.8),
+                ]);
+                line(vec![p(0.5, 0.14), p(0.5, 0.8)]);
+                line(vec![p(0.08, 0.9), p(0.92, 0.9)]);
+            }
+            // One floor over the other.
+            Self::Storeys => {
+                for y in [0.2, 0.5, 0.8] {
+                    line(vec![p(0.1, y), p(0.9, y)]);
+                }
+                for x in [0.22, 0.78] {
+                    line(vec![p(x, 0.2), p(x, 0.8)]);
+                }
             }
             Self::SkRect => {
                 closed(vec![
@@ -22625,6 +22001,183 @@ fn draw_ribbon(
         });
 }
 
+/// Names a trade's tools have on their row, where the menu's is a sentence.
+const TRADE_KEYS: [&str; 10] = [
+    "mode-sketch",
+    "sketch-extrude",
+    "sketch-revolve",
+    "trade-hole",
+    "trade-screw",
+    "trade-bearing",
+    "trade-joint",
+    "trade-drawings",
+    "trade-storeys",
+    "trade-storey-copy",
+];
+
+/// What a trade works with all day, as buttons in groups: the CAD workspace
+/// has a part's steps, the Architecture one a building's elements. The same
+/// entries as the menus', which have the rest.
+fn trade_tools(l: &Labels, workspace: &str) -> Vec<Vec<MenuEntry>> {
+    // Each by the menu's name for it, and a shorter one where that is long.
+    type Tool = (&'static str, &'static str);
+    let (menu, groups): (Vec<MenuNode>, &[&[Tool]]) = match workspace {
+        kreate_ui::workspace::CAD => {
+            let tool = |name: &str| {
+                let mut p = PropertyMap::new();
+                p.set("tool", kreate_reflect::PropertyValue::Text(name.into()));
+                Run::Dispatch("app.sketch_tool", p)
+            };
+            let mut menu = vec![
+                MenuNode::Entry(MenuEntry::new(
+                    "mode.sketch",
+                    &l.m("mode-sketch"),
+                    Run::Command(Command::SetMode("sketch".into())),
+                )),
+                entry("trade.extrude", &l.m("sketch-extrude"), tool("extrude")),
+                entry("trade.revolve", &l.m("sketch-revolve"), tool("revolve")),
+                MenuNode::Entry(MenuEntry::new(
+                    "file.drawing_sheet",
+                    &l.m("arch-drawings"),
+                    Run::Sheet,
+                )),
+            ];
+            menu.extend(mechanical_nodes(l));
+            (
+                menu,
+                &[
+                    &[
+                        ("mode-sketch", ""),
+                        ("sketch-extrude", ""),
+                        ("sketch-revolve", ""),
+                    ],
+                    &[
+                        ("mech-fillet", ""),
+                        ("mech-chamfer", ""),
+                        ("mech-shell-feature", ""),
+                        ("mech-hole-feature", "trade-hole"),
+                    ],
+                    &[
+                        ("mech-pattern", ""),
+                        ("mech-circular", ""),
+                        ("mech-mirror", ""),
+                        ("mech-split", ""),
+                    ],
+                    &[
+                        ("mech-cap-screw", "trade-screw"),
+                        ("mech-bearing", "trade-bearing"),
+                        ("mech-joint-pick-rigid", "trade-joint"),
+                    ],
+                    &[("arch-drawings", "trade-drawings")],
+                ],
+            )
+        }
+        kreate_ui::workspace::ARCHITECTURE => (
+            architecture_nodes(l),
+            &[
+                &[("arch-draw-walls", ""), ("menu-add-room", "")],
+                &[("menu-add-door", ""), ("menu-add-window", "")],
+                &[
+                    ("menu-add-slab", ""),
+                    ("menu-add-stairs", ""),
+                    ("menu-add-column", ""),
+                    ("menu-add-railing", ""),
+                    ("menu-add-roof", ""),
+                    ("menu-add-curtain-wall", ""),
+                ],
+                &[
+                    ("arch-building", "trade-storeys"),
+                    ("arch-storey-copy", "trade-storey-copy"),
+                ],
+                &[("arch-drawings", "trade-drawings")],
+            ],
+        ),
+        _ => return Vec::new(),
+    };
+    let all: Vec<MenuEntry> = flatten(&[TopMenu {
+        label: String::new(),
+        nodes: menu,
+    }])
+    .into_iter()
+    .map(|(_, e)| e)
+    .collect();
+    let find = |(key, short): &Tool| {
+        let named = l.m(key);
+        let mut e = all.iter().find(|e| e.label == named)?.clone();
+        if !short.is_empty() {
+            e.label = l.m(short);
+        }
+        Some(e)
+    };
+    groups
+        .iter()
+        .map(|g| g.iter().filter_map(find).collect())
+        .collect()
+}
+
+/// The row under the ribbon in a trade's own workspace, where whole objects
+/// are worked on: what one draws and builds with, without opening a menu.
+fn draw_trade_tools(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    l: &Labels,
+    mode: kreate_ops::operator::Mode,
+) {
+    if state.phone || state.viewport_only || mode.acts_on() != kreate_ops::mode::ActsOn::Objects {
+        return;
+    }
+    let tools = trade_tools(l, &state.workspaces.active().name);
+    if tools.is_empty() {
+        return;
+    }
+    let theme = kreate_ui::theme::from_ui(ui);
+    let [inset_l, _, inset_r, _] = state.safe_insets;
+    Panel::top("trade-tools")
+        .frame(
+            egui::Frame::new()
+                .fill(theme.base)
+                .stroke(egui::Stroke::new(1.0, theme.border))
+                .inner_margin(egui::Margin {
+                    left: (8.0 + inset_l).round().clamp(0.0, 120.0) as i8,
+                    right: (8.0 + inset_r).round().clamp(0.0, 120.0) as i8,
+                    top: 3,
+                    bottom: 3,
+                }),
+        )
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("trade-tools-bar")
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (i, group) in tools.iter().enumerate() {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            for e in group {
+                                let mut map = PropertyMap::new();
+                                for (name, value) in &e.variant {
+                                    map.set(name, value.clone());
+                                }
+                                let tip = menu_tooltip(state, e.id, &map);
+                                let button = egui::Button::new(&e.label).corner_radius(4);
+                                let button = ui.add(button);
+                                let button = match tip.is_empty() {
+                                    true => button,
+                                    false => button
+                                        .on_hover_text(kreate_ui::text::wrap_tooltip(ui, &tip)),
+                                };
+                                if button.clicked() {
+                                    run_entry(state, e);
+                                }
+                            }
+                        }
+                    });
+                });
+        });
+}
+
 const BOTTOM_SHELF_TIMELINE_AREA: kreate_ui::AreaId = kreate_ui::AreaId(0xBEEF_0001);
 
 /// Collapsible bottom shelf bar (`26px`) and optional expanded drawer hosting
@@ -23079,11 +22632,13 @@ pub struct SolidDialog {
     /// What it could act on: the parts there are, those the extrude meets
     /// first.
     pub targets: Vec<String>,
-    /// The rest of an extrude, shown when asked for: through all of the
-    /// part; a second side's distance and a start offset, in the scene's
-    /// unit; a taper, in degrees.
+    /// Where an extrude ends: at its distance, past all of the part, at a
+    /// face or a plane; and the planes there are.
+    pub end: crate::featureform::End,
+    pub planes: Vec<String>,
+    /// The rest of an extrude, shown when asked for: a second side's distance
+    /// and a start offset, in the scene's unit; a taper, in degrees.
     pub more: bool,
-    pub through: bool,
     pub second: f64,
     pub offset: f64,
     pub taper: f64,
@@ -23099,8 +22654,9 @@ impl Default for SolidDialog {
             chosen: false,
             target: String::new(),
             targets: Vec::new(),
+            end: Default::default(),
+            planes: Vec::new(),
             more: false,
-            through: false,
             second: 0.0,
             offset: 0.0,
             taper: 0.0,
@@ -23148,6 +22704,8 @@ pub struct FeatureRow {
     pub feature_order: u64,
     /// Why it made nothing, when it did: its sketch gone, its edges gone.
     pub failed: Option<String>,
+    /// It is there all the same, but of flat faces: a warning, not a failure.
+    pub made: bool,
     /// Past the rollback marker: left out until the timeline is rolled on.
     pub rolled_out: bool,
 }
@@ -23170,6 +22728,8 @@ pub struct FeatureEdit {
     /// An expression of the parameters to hold the amount to; empty for
     /// the number alone.
     pub expression: String,
+    /// What it has beside its numbers, once it has been looked up.
+    pub form: Option<crate::featureform::Form>,
 }
 
 fn tool_label(state: &ShellState, name: &str) -> String {
@@ -24116,13 +23676,18 @@ fn draw_solid_dialog(ui: &Ui, state: &mut ShellState, view: &SketchView, inner: 
                             ui.label(state.catalog.get("feature-symmetric"));
                             ui.checkbox(&mut d.symmetric, "");
                             ui.end_row();
-                            // Through all, a second side, a start offset
-                            // and a taper: what Fusion's and SolidWorks's
-                            // extrudes have under the distance. Out of the
-                            // way until asked for.
-                            ui.label(state.catalog.get("feature-through"));
-                            ui.checkbox(&mut d.through, "")
-                                .on_hover_text(state.catalog.get("feature-through-hint"));
+                            // Where it ends; and a second side, a start
+                            // offset and a taper: what Fusion's and
+                            // SolidWorks's extrudes have under the distance,
+                            // out of the way until asked for.
+                            ui.label(state.catalog.get("feature-end"));
+                            crate::featureform::choose_end(
+                                ui,
+                                &state.catalog,
+                                &d.planes,
+                                &mut d.end,
+                                true,
+                            );
                             ui.end_row();
                             ui.label("");
                             ui.checkbox(&mut d.more, state.catalog.get("feature-more"));
@@ -24244,16 +23809,24 @@ fn draw_solid_dialog(ui: &Ui, state: &mut ShellState, view: &SketchView, inner: 
             } else {
                 p.set("distance", V::Float(d.distance * view.unit.0));
                 p.set("symmetric", V::Bool(d.symmetric));
-                p.set("through", V::Bool(d.through));
+                use crate::featureform::End;
+                p.set("through", V::Bool(d.end == End::Through));
+                if let End::Plane(name) = &d.end {
+                    p.set("to_plane", V::Text(name.clone()));
+                }
                 if d.more {
                     let second = if d.symmetric { 0.0 } else { d.second };
                     p.set("second", V::Float(second * view.unit.0));
                     p.set("offset", V::Float(d.offset * view.unit.0));
                     p.set("taper", V::Float(d.taper.to_radians()));
                 }
-                state.queue.run("feature.extrude", p);
-                // Through all is this extrude's, not the next one's.
-                state.solid_dialog.through = false;
+                // Its end is this extrude's, not the next one's.
+                state.solid_dialog.end = End::Distance;
+                match d.end {
+                    // Made once the face is clicked.
+                    End::Pick => state.queue.dispatch("app.extrude_to", p),
+                    _ => state.queue.run("feature.extrude", p),
+                }
             }
             // The sketch is finished with, as Fusion leaves it.
             state.queue.push(Command::SetMode("object".into()));
@@ -24271,6 +23844,7 @@ fn draw_solid_dialog(ui: &Ui, state: &mut ShellState, view: &SketchView, inner: 
 /// Double-click a sketch to draw in it again, a feature to change it.
 fn draw_feature_list(ui: &mut Ui, state: &mut ShellState) {
     if state.features.is_empty() {
+        ui.weak(state.catalog.get("feature-list-empty"));
         return;
     }
     let theme = kreate_ui::theme::from_ui(ui);
@@ -24332,8 +23906,10 @@ fn draw_feature_list(ui: &mut Ui, state: &mut ShellState) {
                                 continue;
                             }
                         }
-                        let colour = if row.failed.is_some() {
+                        let colour = if row.failed.is_some() && !row.made {
                             theme.axis_x
+                        } else if row.failed.is_some() {
+                            theme.warn_color()
                         } else if row.suppressed || row.rolled_out {
                             theme.text_faint
                         } else if row.cut {
@@ -24347,7 +23923,8 @@ fn draw_feature_list(ui: &mut Ui, state: &mut ShellState) {
                         } else {
                             format!("{icon}  {}  · {}", row.label, row.body)
                         };
-                        // A feature that made nothing, marked as Fusion marks it.
+                        // A feature that made nothing, marked as Fusion marks
+                        // it, or one the exact kernel could not make.
                         let text = if row.failed.is_some() {
                             format!("⚠ {text}")
                         } else {
@@ -24489,6 +24066,7 @@ fn draw_feature_list(ui: &mut Ui, state: &mut ShellState) {
                                     aux_vec,
                                     aux_vec2,
                                     expression: row.expression.clone().unwrap_or_default(),
+                                    form: None,
                                     row: row.clone(),
                                 });
                             }
@@ -24504,10 +24082,14 @@ fn unitless(kind: &str) -> bool {
     matches!(kind, "pattern" | "circular" | "sweep" | "loft" | "mirror")
 }
 
-fn draw_feature_edit(ui: &Ui, state: &mut ShellState, _doc: &Document, viewport: egui::Rect) {
+fn draw_feature_edit(ui: &Ui, state: &mut ShellState, doc: &Document, viewport: egui::Rect) {
     let Some(mut edit) = state.feature_edit.take() else {
         return;
     };
+    let mut form = edit.form.take().unwrap_or_else(|| {
+        let unit = state.length_unit.max(1e-12);
+        crate::featureform::Form::of(doc, &edit.row, &state.features, unit)
+    });
     let mut keep = !ui.input(|i| i.key_pressed(egui::Key::Escape));
     if !keep {
         return;
@@ -24735,6 +24317,12 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState, _doc: &Document, viewport:
                             } else if kind == "loft" {
                                 ui.label("");
                                 ui.label("");
+                            } else if kind == "split" {
+                                form.rows(ui, &state.catalog, kind, unit_suffix);
+                                ui.end_row();
+                                ui.label(state.catalog.get("feature-split-other"));
+                                ui.checkbox(&mut edit.row.symmetric, "")
+                                    .on_hover_text(state.catalog.get("feature-split-other-hint"));
                             } else if kind == "imported_brep" {
                                 ui.label("");
                                 ui.weak(state.catalog.get("feature-imported-brep-hint"));
@@ -24755,9 +24343,7 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState, _doc: &Document, viewport:
                                     ui.end_row();
                                     ui.label(state.catalog.get("feature-symmetric"));
                                     ui.checkbox(&mut edit.row.symmetric, "");
-                                    ui.end_row();
-                                    ui.label(state.catalog.get("feature-through-all"));
-                                    ui.checkbox(&mut edit.row.through, "");
+                                    form.rows(ui, &state.catalog, kind, unit_suffix);
                                     ui.end_row();
                                     ui.label(state.catalog.get("feature-second-side"));
                                     ui.add(
@@ -24878,8 +24464,13 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState, _doc: &Document, viewport:
                                                 .range(0.0..=10000.0)
                                                 .suffix(unit_suffix),
                                         );
+                                    } else {
+                                        form.rows(ui, &state.catalog, "fillet", unit_suffix);
                                     }
                                 }
+                            }
+                            if !matches!(kind, "extrude" | "split" | "fillet" | "chamfer") {
+                                form.rows(ui, &state.catalog, kind, unit_suffix);
                             }
                             ui.end_row();
                             ui.label(state.catalog.get("feature-operation"));
@@ -24922,7 +24513,8 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState, _doc: &Document, viewport:
                         if ui.button(&cancel).clicked() || escape {
                             keep = false;
                         }
-                        if ui.button(&ok).clicked() || enter {
+                        let ready = ui.add_enabled(form.ready(), egui::Button::new(&ok));
+                        if ready.clicked() || (enter && form.ready()) {
                             use kreate_reflect::PropertyValue as V;
                             let mut p = PropertyMap::new();
                             p.set("body", V::Text(edit.row.body.clone()));
@@ -24941,7 +24533,6 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState, _doc: &Document, viewport:
                             p.set("operation", V::Enum(edit.row.operation.min(2)));
                             match edit.row.kind.as_str() {
                                 "extrude" => {
-                                    p.set("through", V::Bool(edit.row.through));
                                     p.set("second", V::Float(edit.second * unit));
                                     p.set("offset", V::Float(edit.offset * unit));
                                     p.set("taper", V::Float(edit.taper_deg.to_radians()));
@@ -25008,7 +24599,14 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState, _doc: &Document, viewport:
                                 }
                                 _ => {}
                             }
+                            let kind = match edit.row.kind.as_str() {
+                                "fillet" | "chamfer" if edit.aux_u32 == 0 => "fillet",
+                                "fillet" => "chamfer",
+                                other => other,
+                            };
+                            form.write(kind, &mut p, unit);
                             state.queue.run("feature.set", p);
+                            form.after(&edit.row, &mut state.queue, unit);
                             // Then held to the parameters, or let go.
                             let order = edit.row.order / 2;
                             let expression = edit.expression.trim().to_string();
@@ -25033,6 +24631,7 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState, _doc: &Document, viewport:
         });
     state.viewport_blockers.push(shown.response.rect);
     if keep {
+        edit.form = Some(form);
         state.feature_edit = Some(edit);
     }
 }
@@ -25107,39 +24706,44 @@ fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
                             confirmed = true;
                         }
                     });
-                    if dialog.chamfer {
-                        ui.horizontal(|ui| {
-                            ui.label(state.catalog.get("fillet-dialog-distance2"));
-                            let mut d2_val = dialog
-                                .distance2_text
-                                .trim()
-                                .parse::<f64>()
-                                .ok()
-                                .filter(|v| *v >= 0.0)
-                                .unwrap_or(0.0);
-                            let drag2 = ui.add(
-                                egui::DragValue::new(&mut d2_val)
-                                    .speed(step)
-                                    .range(0.0..=10_000.0)
-                                    .max_decimals(3)
-                                    .suffix(format!(" {}", dialog.unit_symbol))
-                                    .update_while_editing(false),
-                            );
-                            if drag2.changed() {
-                                dialog.distance2_text = if d2_val <= 1e-6 {
-                                    String::new()
-                                } else {
-                                    format!("{d2_val:.3}")
-                                        .trim_end_matches('0')
-                                        .trim_end_matches('.')
-                                        .to_string()
-                                };
-                            }
-                            if drag2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                confirmed = true;
-                            }
-                        });
-                    }
+                    ui.horizontal(|ui| {
+                        let (key, hint) = match dialog.chamfer {
+                            true => ("fillet-dialog-distance2", None),
+                            false => ("feature-radius2", Some("feature-radius2-hint")),
+                        };
+                        let label = ui.label(state.catalog.get(key));
+                        if let Some(hint) = hint {
+                            label.on_hover_text(state.catalog.get(hint));
+                        }
+                        let mut d2_val = dialog
+                            .distance2_text
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| *v >= 0.0)
+                            .unwrap_or(0.0);
+                        let drag2 = ui.add(
+                            egui::DragValue::new(&mut d2_val)
+                                .speed(step)
+                                .range(0.0..=10_000.0)
+                                .max_decimals(3)
+                                .suffix(format!(" {}", dialog.unit_symbol))
+                                .update_while_editing(false),
+                        );
+                        if drag2.changed() {
+                            dialog.distance2_text = if d2_val <= 1e-6 {
+                                String::new()
+                            } else {
+                                format!("{d2_val:.3}")
+                                    .trim_end_matches('0')
+                                    .trim_end_matches('.')
+                                    .to_string()
+                            };
+                        }
+                        if drag2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            confirmed = true;
+                        }
+                    });
                     ui.checkbox(
                         &mut dialog.tangent_chain,
                         state.catalog.get("fillet-dialog-tangent-chain"),
@@ -25882,10 +25486,22 @@ fn draw_export_dialog(ctx: &egui::Context, state: &mut ShellState, doc: &Documen
         None => base_title,
     };
     let ext = fmt.and_then(|f| f.extensions.first().copied());
-    let supports_scope = !matches!(ext, Some("urdf" | "csv" | "dxf"));
+    let supports_scope = !matches!(ext, Some("urdf" | "csv" | "dxf" | "pdf"));
     let supports_unit = !matches!(
         ext,
-        Some("glb" | "gltf" | "fbx" | "usd" | "usda" | "usdc" | "usdz" | "urdf" | "csv")
+        Some(
+            "glb"
+                | "gltf"
+                | "fbx"
+                | "usd"
+                | "usda"
+                | "usdc"
+                | "usdz"
+                | "urdf"
+                | "csv"
+                | "pdf"
+                | "ifc"
+        )
     );
     let scope_lbl = state.catalog.get("export-scope");
     let scope_vis = state.catalog.get("export-scope-visible");
@@ -27343,6 +26959,7 @@ mod tests {
             "overlay-ground-shadow",
             "overlay-cursor",
             "overlay-motion-path",
+            "overlay-onion-skin",
             "overlay-wireframe",
             "transform-move",
             "transform-rotate",
@@ -27507,6 +27124,8 @@ mod tests {
             "menu-add-light",
             "menu-add-camera",
             "menu-add-empty",
+            "menu-add-reference",
+            "menu-add-sound",
             "menu-add-text",
             "menu-add-manufacturing",
             "panel-architecture",
@@ -27520,6 +27139,7 @@ mod tests {
             "menu-add-railing",
             "menu-add-slab",
             "menu-add-roof",
+            "menu-add-curtain-wall",
             "menu-add-curve",
             "design-parameters",
             "sketch-construction",
@@ -28222,6 +27842,46 @@ mod outliner_sketches {
 #[cfg(test)]
 mod ribbon {
     use super::*;
+
+    /// The rows of the CAD and Architecture workspaces have every tool they
+    /// name, each one that runs something and says what; and no other
+    /// workspace has a row.
+    #[test]
+    fn a_trades_tools_are_all_there() {
+        let catalog = load_catalog("en");
+        let l = Labels::new(&catalog);
+        let mut registry = OperatorRegistry::new();
+        kreate_ops::register_builtin(&mut registry);
+        let mut seen = 0;
+        for space in kreate_ui::Workspaces::default().iter() {
+            let groups = trade_tools(&l, &space.name);
+            let all: Vec<&MenuEntry> = groups.iter().flatten().collect();
+            let wanted = match space.name.as_str() {
+                kreate_ui::workspace::CAD => 15,
+                kreate_ui::workspace::ARCHITECTURE => 13,
+                _ => 0,
+            };
+            assert_eq!(all.len(), wanted, "{}: {all:?}", space.name);
+            for e in all {
+                seen += 1;
+                assert!(!e.label.contains('-'), "no name for {:?}", e.label);
+                assert!(e.label.len() < 18, "too long for a button: {}", e.label);
+                if let Some(id) = e.runs() {
+                    let known = registry.get(id).is_some();
+                    assert!(known || id.starts_with("app.") || id == "assembly.joint_tool");
+                }
+                let mut ids = vec![e.id.to_string()];
+                let mut map = PropertyMap::new();
+                for (name, value) in &e.variant {
+                    map.set(name, value.clone());
+                }
+                ids.push(kreate_ui::command_info::variant_id(e.id, &map));
+                let said = |id: &String| catalog.has(&kreate_ui::command_info::description_key(id));
+                assert!(ids.iter().any(said), "{} says nothing", e.id);
+            }
+        }
+        assert_eq!(seen, 28);
+    }
 
     /// Every group of the ribbon, in every mode, shows at least one button:
     /// a group that was its name alone was a feature found only by opening

@@ -41,7 +41,11 @@ impl App {
         };
         self.made_for = Some((whom, self.doc.playback.frame.round()));
         let window = &self.ui.make_motion;
+        self.made_from = None;
         if let Some(order) = window.order() {
+            if let Order::Voice { sound, .. } = &order {
+                self.made_from = window.with_sound.then(|| sound.clone());
+            }
             self.begin_making(order);
             return;
         }
@@ -150,11 +154,31 @@ impl App {
         self.run_op(op, params);
         let done = self.history.last().map(|step| step.serial()) != before;
         let said = self.ui.status.clone().unwrap_or_default();
+        if let Some(recording) = self.made_from.take().filter(|_| done) {
+            self.lay_under(&recording, start);
+        }
         self.ui.make_motion.said = if done {
             Said::Done(said)
         } else {
             Said::Wrong(said)
         };
+    }
+
+    /// Puts a recording on the timeline from `start` on, unless it is there
+    /// from the time before: a face is often made again in another mood.
+    fn lay_under(&mut self, recording: &std::path::Path, start: f64) {
+        let there = std::fs::read(recording).is_ok_and(|data| {
+            let mut sounds = self.doc.sounds.iter();
+            sounds.any(|s| s.start == start && *s.data == data)
+        });
+        if there {
+            return;
+        }
+        let path = recording.display().to_string();
+        let mut params = PropertyMap::new();
+        params.set("path", PropertyValue::Text(path));
+        params.set("frame", PropertyValue::Float(start));
+        self.run_op("sound.add", params);
     }
 }
 
@@ -274,6 +298,23 @@ mod tests {
             .filter(|(_, o)| o.action.is_some())
             .map(|(id, _)| id);
         assert_eq!(moved.collect::<Vec<_>>(), [whom]);
+
+        // The voice it was made from is laid under it, once.
+        assert!(app.doc.sounds.is_empty());
+        let mut wav = b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(8_000_u32.to_le_bytes());
+        wav.extend(16_000_u32.to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data\x08\0\0\0\0\0\x01\0\x02\0\x03\0");
+        let voice = std::env::temp_dir().join(format!("kreate-line-{}.wav", std::process::id()));
+        std::fs::write(&voice, wav).unwrap();
+        for _ in 0..2 {
+            app.made_for = app.doc.object_uid(whom).map(|uid| (uid, 5.0));
+            app.made_from = Some(voice.clone());
+            app.put_on(Made::Face(path.clone()));
+        }
+        std::fs::remove_file(&voice).unwrap();
+        let starts = app.doc.sounds.iter().map(|s| s.start);
+        assert_eq!(starts.collect::<Vec<_>>(), [5.0]);
 
         // And one that is gone gets nothing; where the file is, is said.
         app.made_for = app.doc.object_uid(whom).map(|uid| (uid, 1.0));

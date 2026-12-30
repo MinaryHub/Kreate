@@ -10,6 +10,7 @@
 //! faces −Y, the way it is first seen.
 
 mod column;
+mod curtain;
 mod door;
 mod parts;
 mod pieces;
@@ -20,13 +21,16 @@ mod wall;
 mod window;
 
 pub use column::{column, Column, ColumnStyle};
+pub use curtain::{curtain_wall, CurtainWall, CURTAIN_SLOTS};
 pub use door::{door, Door, Handle, LeafStyle, DOOR_SLOTS};
 pub use pieces::Pieces;
 pub use railing::{railing, Infill, Railing, RAILING_SLOTS};
 pub use roof::{roof, Covering, Roof, RoofKind, ROOF_SLOTS};
-pub use stairs::{stairs, StairShape, Stairs, Stringers, STAIR_SLOTS};
+pub use stairs::{
+    stair_plan, stairs, stairwell, StairPlan, StairShape, Stairs, Stringers, STAIR_SLOTS,
+};
 pub use wall::{
-    offset_outline, opening, room, signed_area, slab, slab_of, wall, WallTrim, ROOM_SLOTS,
-    SKIRTING_THICKNESS, TRIM, WALL_SLOTS,
+    offset_outline, opening, room, signed_area, slab, slab_of, wall, wall_along, Stretch, WallTrim,
+    ROOM_SLOTS, SKIRTING_THICKNESS, TRIM, WALL_SLOTS,
 };
 pub use window::{window, Window, WindowStyle, WINDOW_SLOTS};

@@ -1242,9 +1242,9 @@ fn the_formats_in_parts_are_known() {
     for format in kreate::formats::EXPORT {
         for ending in format.extensions {
             let path = PathBuf::from(format!("a.{ending}"));
-            // A drawing is all there is to a DXF, and this scene has none.
+            // A drawing is all there is to these, and this scene has none.
             let Ok(made) = app.make_export(&path, false, 1.0) else {
-                assert_eq!(*ending, "dxf");
+                assert!(["dxf", "pdf"].contains(ending), "{ending}");
                 continue;
             };
             let parts = made.files(&path).len() > 1;
@@ -1418,7 +1418,7 @@ fn only_what_changes_something_is_asked_about() {
             Err("only the method is wanted".into())
         }
     }
-    const LOOK: [&str; 22] = [
+    const LOOK: [&str; 23] = [
         "guide",
         "get_scene",
         "list_operators",
@@ -1428,6 +1428,7 @@ fn only_what_changes_something_is_asked_about() {
         "get_mesh",
         "get_sketch",
         "get_drawing",
+        "get_sheet",
         "measure",
         "check_overlaps",
         "check_proportions",

@@ -75,7 +75,13 @@ impl Document {
                     None => continue,
                 },
                 ObjectData::Camera(camera) => match self.camera(*camera) {
-                    Some(c) => ObjectData::Camera(out.add_camera(c.clone())),
+                    Some(c) => {
+                        let mut c = c.clone();
+                        c.action = c
+                            .action
+                            .and_then(|a| self.copy_action(a, &mut out, &mut actions));
+                        ObjectData::Camera(out.add_camera(c))
+                    }
                     None => continue,
                 },
                 ObjectData::Armature(armature) => match self.armature(*armature) {
@@ -197,7 +203,13 @@ impl Document {
                     None => continue,
                 },
                 ObjectData::Camera(camera) => match other.camera(*camera) {
-                    Some(c) => ObjectData::Camera(self.add_camera(c.clone())),
+                    Some(c) => {
+                        let mut c = c.clone();
+                        c.action = c
+                            .action
+                            .and_then(|a| other.copy_action(a, self, &mut actions));
+                        ObjectData::Camera(self.add_camera(c))
+                    }
                     None => continue,
                 },
                 ObjectData::Armature(armature) => match other.armature(*armature) {
@@ -303,19 +315,7 @@ impl Document {
                 }
             }
             for f in &mut copy.features {
-                f.sketch = re(f.sketch);
-                match &mut f.shape {
-                    crate::feature::Shape::Sweep { path, .. } => *path = re(*path),
-                    crate::feature::Shape::Loft { sections } => {
-                        sections.iter_mut().for_each(|s| *s = re(*s));
-                    }
-                    // Round nothing it knows, a ring turns about the body's
-                    // own axis, as one that was never given an object does.
-                    crate::feature::Shape::Circular { around, .. } => {
-                        *around = around.and_then(|u| uids.get(&u).copied());
-                    }
-                    _ => {}
-                }
+                f.repoint(|u| uids.get(&u).copied());
             }
             if let Some(p) = &mut copy.path {
                 p.curve = re(p.curve);
@@ -583,6 +583,7 @@ mod tests {
             });
         doc.object_mut(body).unwrap().features = vec![crate::feature::Feature {
             shape: crate::feature::Shape::Circular {
+                of: Vec::new(),
                 count: 3,
                 axis: 2,
                 angle: 0.0,

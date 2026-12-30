@@ -68,7 +68,8 @@ libraries may accompany release distributions:
   `OpenImageDenoise-third-party*.txt` beside the program.
 
 ## Symphonia
-- **Built in**: `crates/kreate-voice`, which reads sound files with it
+- **Built in**: `crates/kreate-voice`, which reads sound files, and the sound of
+  MP4 files, with it
 - **Version**: 0.6, unchanged
 - **License**: Mozilla Public License 2.0 (https://mozilla.org/MPL/2.0/)
 - **Source**: https://github.com/pdeljanov/Symphonia

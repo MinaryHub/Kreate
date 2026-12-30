@@ -122,6 +122,7 @@ fn ik_is_saved_with_the_pose() {
         target: "Goal".into(),
         chain: 3,
         enabled: false,
+        influence: 0.25,
         pole: "Knee".into(),
     };
     doc.object_mut(rig).unwrap().pose.ik.push(ik.clone());

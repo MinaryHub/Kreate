@@ -213,6 +213,17 @@ fn ask(name: &str, mut params: Fields, app: &mut dyn App) -> Result<Told, String
             told.show((png, whole(answer)));
             told
         }
+        "sheet" => {
+            let mut answer = app.call(method, params.into())?;
+            let png = taken(&mut answer, "png_base64");
+            let what = whole(answer);
+            let mut told = Told::default();
+            match png.is_null() {
+                true => told.say(what),
+                false => told.show((png, what)),
+            }
+            told
+        }
         "operators" => Told::text(answer::operators(app.call(method, params.into())?)),
         "mesh" => {
             params.entry("limit").or_insert(json!(MESH_ROWS));

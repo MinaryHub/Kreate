@@ -29,6 +29,8 @@ pub fn described(registry: &OperatorRegistry, doc: &Document, id: ObjectId) -> M
         }
     };
     put("bones", bones(doc, id, o));
+    put("bone_groups", bone_groups(doc, id));
+    put("poses", kept_poses(doc, id));
     put("ik", ik(registry, o));
     put("constraints", constraints(registry, doc, o));
     put("rig", o.skin.and_then(|rig| name_of(doc, rig)));
@@ -104,6 +106,9 @@ fn bones(doc: &Document, id: ObjectId, o: &Object) -> Option<Value> {
         if !bone.deform {
             said["deform"] = json!(false);
         }
+        if !bone.group.is_empty() {
+            said["group"] = json!(bone.group);
+        }
         let now = [DVec3::ZERO, DVec3::Y * bone.length()].map(|p| posed.transform_point3(p));
         let moved = |i: usize| now[i].distance(rest[i]) > bone.length() * 1e-6;
         if moved(0) || moved(1) {
@@ -126,6 +131,23 @@ fn bones(doc: &Document, id: ObjectId, o: &Object) -> Option<Value> {
     Some(all.collect::<Vec<_>>().into())
 }
 
+/// The groups its bones are in: `armature.group_set` and
+/// `pose.select_group` take their names.
+fn bone_groups(doc: &Document, id: ObjectId) -> Option<Value> {
+    let (_, armature) = doc.armature_of(id)?;
+    let of =
+        |g: &kreate_scene::armature::BoneGroup| json!({ "name": g.name, "visible": g.visible });
+    let all: Vec<Value> = armature.groups.iter().map(of).collect();
+    (!all.is_empty()).then(|| json!(all))
+}
+
+/// The poses kept for it, by the names `pose.library_apply` takes.
+fn kept_poses(doc: &Document, id: ObjectId) -> Option<Value> {
+    let (_, armature) = doc.armature_of(id)?;
+    let all: Vec<&str> = armature.poses.iter().map(|p| p.name.as_str()).collect();
+    (!all.is_empty()).then(|| json!(all))
+}
+
 /// The IK of its pose, each as the line that adds it.
 fn ik(registry: &OperatorRegistry, o: &Object) -> Option<Value> {
     let one = |ik: &kreate_scene::armature::IkConstraint| {
@@ -135,6 +157,8 @@ fn ik(registry: &OperatorRegistry, o: &Object) -> Option<Value> {
             chain: ik.chain,
             enabled: ik.enabled,
             pole: ik.pole.clone(),
+            influence: ik.influence,
+            ..Default::default()
         };
         line(registry, "pose.ik_add", params.to_map())
     };
@@ -421,6 +445,17 @@ kreate.ops.pose.constraint_add(bone=\"Mast\", kind=\"limit_rotation\", min=(0, -
             rig["ik"],
             json!(["ik_add(bone=\"Arm\", target=\"Goal\", chain=1)"])
         );
+        assert!(rig.get("poses").is_none() && rig.get("bone_groups").is_none());
+        s.run(
+            "pose",
+            "kreate.ops.pose.library_add(name=\"Stand\")
+kreate.ops.armature.group_add(name=\"Reach\", bones=\"Arm\")",
+        );
+        let kept = s.of("Crane");
+        assert_eq!(kept["poses"], json!(["Stand"]));
+        let groups = json!([{ "name": "Reach", "visible": true }]);
+        assert_eq!(kept["bone_groups"], groups);
+        assert_eq!(kept["bones"][1]["group"], "Reach");
         let limit = rig["constraints"][0].as_str().unwrap();
         assert!(limit.starts_with("constraint_add(bone=\"Mast\", kind=\"limit_rotation\""));
     }

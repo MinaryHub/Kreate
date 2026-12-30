@@ -36,7 +36,8 @@ struct EdgeObject {
     // x: draw only the selected edges — the wireframe overlay is off and the
     // mesh is being edited. y: draw only the shape's edges, and the selected
     // ones — the material preview, drawn as a CAD program draws a part. z: the
-    // shape's edges too are fainter where they lie close together.
+    // shape's edges too are fainter where they lie close together. w: a
+    // selected edge shows as one; 0 where the mesh's elements are not shown.
     show: vec4<f32>,
     // How dense lines thin out. x: the draw as a whole. y: its lines over
     // smooth surfaces, on top. z: how long one of them is on screen, in widths
@@ -142,6 +143,11 @@ fn vs_main(
         out.clip = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         out.across_px = 0.0;
         return out;
+    }
+    // What was selected when the mesh was last edited stays marked in it, and
+    // is no selection to show once its elements are not.
+    if (object.show.w < 0.5) {
+        out.flags = out.flags & ~FLAG_SELECTED;
     }
     // The preview is folded into the flag rather than carried alongside it, so
     // everything downstream — the colour rules, the diagnostic states — treats a

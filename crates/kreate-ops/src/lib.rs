@@ -11,13 +11,19 @@
 // here exercise the real macro rather than a hand-written stand-in.
 extern crate self as kreate_ops;
 
+pub mod bim;
+pub mod building;
 pub mod history;
+pub mod layers;
 pub mod mode;
 pub mod operator;
 pub mod ops;
+mod partsolid;
 pub mod program;
 pub mod report;
+mod schedule;
 pub mod script;
+pub mod sheets;
 /// The reflection types, re-exported so that `#[derive(OpParams)]` can keep
 /// emitting `::kreate_ops::property::…` paths.
 ///

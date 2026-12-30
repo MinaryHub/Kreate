@@ -1098,7 +1098,12 @@ fn assemble(
         Ok(_) => {
             // Kept only if it opened nothing: merging faces across a fine
             // cut has been seen to leave an edge with one face.
-            let tidied = bm.to_mesh_data();
+            let mut tidied = bm.to_mesh_data();
+            // Dissolving leaves the face it made selected, as the tool of
+            // that name should; nobody selected anything here.
+            if !crate::selection::any_selected(&mesh) {
+                crate::selection::select_none(&mut tidied);
+            }
             if tidied.validate().is_empty() && unmatched_edges(&tidied) <= unmatched_edges(&mesh) {
                 tidied
             } else {
@@ -1845,6 +1850,30 @@ fn barycentric_on_face(
 
 #[cfg(test)]
 mod tests {
+    /// Two boxes joined side by side have their tops merged, and a box cut
+    /// through leaves its rim: what is made has nothing selected, for nobody
+    /// selected anything.
+    #[test]
+    fn what_is_joined_or_cut_comes_out_with_nothing_selected() {
+        let a = crate::primitives::cube(1.0);
+        let mut b = crate::primitives::cube(1.0);
+        for p in b.positions_mut() {
+            p.x += 0.5;
+        }
+        for op in [
+            BooleanOp::Union,
+            BooleanOp::Difference,
+            BooleanOp::Intersect,
+        ] {
+            let made = try_boolean(&a, &b, op).unwrap();
+            assert!(made.num_faces() >= 6, "{op:?}");
+            assert!(!crate::selection::any_selected(&made), "{op:?}");
+        }
+        // The union's top is one face: the merging did run.
+        let joined = try_boolean(&a, &b, BooleanOp::Union).unwrap();
+        assert_eq!(joined.num_faces(), 6);
+    }
+
     /// A finely divided sphere with a box cut out of its middle: past what
     /// the tree could do in time, the arrangement does it closed, and the
     /// volume is the sphere's less the box's.

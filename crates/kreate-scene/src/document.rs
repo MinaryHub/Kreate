@@ -300,6 +300,9 @@ pub struct Object {
     /// The mate that puts it against another part, kept so its gap and its
     /// turn can be changed after: see [`Mate`].
     pub mate: Option<Mate>,
+    /// The picture or the film it is, stood in the scene to work from: see
+    /// [`crate::reference`].
+    pub reference: Option<Box<crate::reference::Reference>>,
     /// The script line that made its mesh — `object.add_door(width=0.9, …)`
     /// — kept so its parameters can be changed after (the Properties
     /// editor's Architecture panel), which makes the mesh again. Where it
@@ -356,6 +359,7 @@ impl Object {
             curve: None,
             path: None,
             mate: None,
+            reference: None,
             generator: None,
             host_face: None,
             entity_uid: None,
@@ -1104,6 +1108,8 @@ pub struct Document {
     pub scene_camera: Option<ObjectId>,
     /// The timeline's markers, in frame order, at most one to a frame.
     pub markers: Vec<crate::animation::Marker>,
+    /// What is heard while it plays, in the order they are listed.
+    pub sounds: Vec<crate::sound::Sound>,
     /// The unit it is drawn in, and what else a design keeps. See
     /// [`crate::design`].
     pub design: crate::design::DesignSettings,
@@ -2419,6 +2425,10 @@ impl Document {
         };
         if let Some(a) = self.armature_mut(armature) {
             a.bones[i].name = new.to_string();
+            let kept = a.poses.iter_mut().flat_map(|p| &mut p.bones);
+            for (bone, _) in kept.filter(|(bone, _)| bone == old) {
+                *bone = new.to_string();
+            }
         }
         let holders: Vec<ObjectId> = self
             .objects
@@ -2808,6 +2818,21 @@ impl Document {
                 moved += usize::from(before != (l.color, l.intensity, l.exposure));
             }
         }
+        let cameras: Vec<(CameraId, ActionId)> = self
+            .cameras
+            .iter()
+            .filter_map(|(id, c)| c.action.map(|a| (id, a)))
+            .collect();
+        for (id, action) in cameras {
+            let Some(action) = self.actions.get(action).cloned() else {
+                continue;
+            };
+            if let Some(c) = self.cameras.get_mut(id).map(Arc::make_mut) {
+                let before = c.clone();
+                crate::animation::apply_to_camera(&action, frame, c);
+                moved += usize::from(*c != before);
+            }
+        }
         for (object, action) in animated {
             let action = action.and_then(|a| self.actions.get(a).cloned());
             // The strips, bottom to top, each with the action it plays.
@@ -2843,6 +2868,12 @@ impl Document {
                     for curve in &played.curves {
                         let property = curve.path.property.as_ref();
                         if let Some((bone, channel)) = crate::animation::parse_bone_path(property) {
+                            // What holds a bone is on, and all of it, until
+                            // something says otherwise.
+                            if let Some((part, what)) = crate::animation::parse_rig(channel) {
+                                o.pose.set_rig_value(bone, part, what, 1.0);
+                                continue;
+                            }
                             let rest = &mut o.pose.entry(bone).transform;
                             match channel {
                                 "location" => rest.translation = DVec3::ZERO,
@@ -2927,12 +2958,21 @@ impl Document {
                 let mut own = crate::armature::Pose::default();
                 for curve in &played.curves {
                     let bone = crate::animation::parse_bone_path(&curve.path.property);
-                    if let Some((bone, _)) = bone {
-                        own.entry(bone).transform = match strip.blend {
-                            crate::nla::NlaBlend::Replace => o.pose.transform(bone),
-                            blend => blend.nothing(),
-                        };
+                    let Some((bone, channel)) = bone else {
+                        continue;
+                    };
+                    if let Some((part, what)) = crate::animation::parse_rig(channel) {
+                        let under = o.pose.rig_value(bone, part, what);
+                        if let (Some(under), Some(value)) = (under, curve.evaluate(local)) {
+                            let value = strip.blend.mix(under, value, t);
+                            o.pose.set_rig_value(bone, part, what, value);
+                        }
+                        continue;
                     }
+                    own.entry(bone).transform = match strip.blend {
+                        crate::nla::NlaBlend::Replace => o.pose.transform(bone),
+                        blend => blend.nothing(),
+                    };
                 }
                 crate::animation::apply_to_pose(played, local, &mut own);
                 for bone in &own.bones {

@@ -227,7 +227,8 @@ struct EdgeObject {
     selected_color: [f32; 4],
     flags_params: [f32; 4],
     /// x: only the selected edges (see [`EdgeShow::Selected`]). y: only the
-    /// shape's. z: those as much fainter as they lie closer than `fade.z`.
+    /// shape's. z: those as much fainter as they lie closer than `fade.z`. w:
+    /// a selected edge shows as one, for the mesh's elements are shown.
     show: [f32; 4],
     /// x: the density fade of the draw as a whole. y: that of its lines over
     /// smooth surfaces, on top. z: how long one of them is on screen, in widths
@@ -1928,6 +1929,9 @@ pub struct Viewport {
     aa: crate::fxaa::Fxaa,
     /// The orange line around selected objects.
     outline: crate::outline::Outline,
+    /// What is moving, at the frames round this one.
+    ghosts: crate::ghosts::Ghosts,
+    references: crate::references::References,
     /// Baked smoke and fire, marched over the picture.
     volumes: crate::volume::Volumes,
     /// What the volumes were last frame, so a change starts the mean again.
@@ -3382,6 +3386,8 @@ impl Viewport {
             depth: depth_0,
             aa,
             outline: outline_0,
+            ghosts: crate::ghosts::Ghosts::new(color_format),
+            references: crate::references::References::new(color_format),
             volumes: volumes_0,
             volume_signature: 0,
             accum: accum_0,
@@ -4088,6 +4094,11 @@ impl Viewport {
             }),
         );
 
+        self.references
+            .prepare(queue, overlay_view_proj, camera.eye());
+        self.ghosts
+            .prepare(device, queue, overlay_view_proj, camera.eye(), self.size);
+
         queue.write_buffer(
             &self.element_globals_buf,
             0,
@@ -4152,6 +4163,7 @@ impl Viewport {
             || draws.iter().any(|d| d.weights || d.sculpt_overlay);
         let need_rendered = self.mode().lit();
         let need_elements = self.show_elements;
+        let any_editing = draws.iter().any(|d| d.editing);
         let need_edges = draws.iter().any(|d| self.edge_show(d) != EdgeShow::None);
         let need_shadows = (need_rendered && !self.path_tracing()) || self.show_ground_shadow;
         let count = draws.len();
@@ -4303,7 +4315,12 @@ impl Viewport {
                                 EdgeShow::Features | EdgeShow::Shape
                             ))),
                             f32::from(u8::from(draw.shape_only)),
-                            0.0,
+                            // A mesh keeps what was selected in it after it
+                            // was last edited; that is nothing to show once
+                            // its elements are not.
+                            f32::from(u8::from(
+                                self.show_elements && (!any_editing || draw.editing),
+                            )),
                         ],
                         fade: self.edge_fade(draw, show),
                     },
@@ -4403,7 +4420,8 @@ impl Viewport {
         surfaces
             && !self.traced_only
             && (self.ground.is_some()
-                || (!rendered && (self.show_grid || markers))
+                || (!rendered
+                    && (self.show_grid || markers || self.ghosts.any() || self.references.any()))
                 || self.show_elements
                 || (self.show_outline && draws.iter().any(|d| d.selected))
                 || draws.iter().any(|d| self.edge_show(d) != EdgeShow::None))
@@ -5939,6 +5957,7 @@ impl Viewport {
             self.encode_solid(&mut pass, draws, Pass::Second);
         }
         self.draw_outline(encoder, target, draws);
+        self.draw_ghosts(encoder, target);
         {
             let mut pass = self.begin_pass(encoder, target, false);
             self.encode_overlays(&mut pass, draws);
@@ -6487,8 +6506,41 @@ impl Viewport {
         // so a still view's smoke is as sharp as its frame.
         self.volumes.draw(encoder, target, false);
         self.draw_outline(encoder, target, draws);
+        self.draw_ghosts(encoder, target);
         let mut pass = self.begin_pass(encoder, target, false);
         self.encode_overlays(&mut pass, draws);
+    }
+
+    /// Takes the ghosts to be seen from now on: what is moving as it is at
+    /// other frames. See [`crate::ghosts`].
+    pub fn set_ghosts(
+        &mut self,
+        device: &wgpu::Device,
+        ghosts: Option<&std::sync::Arc<Vec<crate::ghosts::Ghost>>>,
+    ) {
+        self.ghosts.set(device, ghosts);
+    }
+
+    /// Takes the pictures to be seen from now on, the farthest first: what
+    /// is worked from. See [`crate::references`].
+    pub fn set_references(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        references: Vec<crate::references::Reference>,
+    ) {
+        self.references.set(device, queue, references);
+    }
+
+    /// What is worked from and the ghosts, over the surfaces and under the
+    /// overlays. The rendered view is the picture as it will be, and has none.
+    fn draw_ghosts(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        if self.mode() != ShadingMode::Rendered {
+            self.references
+                .draw(&self.device, encoder, target, &self.depth, self.render_size);
+            self.ghosts
+                .draw(&self.device, encoder, target, &self.depth, self.render_size);
+        }
     }
 
     /// The selection outline, over the surfaces and under the overlays.
@@ -7701,6 +7753,7 @@ impl Viewport {
         }
         self.encode_overlay_depth(encoder, draws);
         self.draw_outline(encoder, target, draws);
+        self.draw_ghosts(encoder, target);
 
         {
             let mut pass = self.begin_pass(encoder, target, false);

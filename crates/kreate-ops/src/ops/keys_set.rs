@@ -10,7 +10,8 @@ use kreate_math::{DQuat, DVec3, Srgb};
 use kreate_ops_derive::OpParams;
 use kreate_reflect::AnimatableDesc;
 use kreate_scene::animation::{self, Extrapolation, Interpolation};
-use kreate_scene::document::ObjectData;
+use kreate_scene::armature::{ConstraintKind, Pose, RigPart};
+use kreate_scene::document::{CameraId, ObjectData};
 use kreate_scene::{DatablockKind, DocMut, Document, LightId, MaterialId, ObjectId};
 
 use crate::operator::{Context, OpError, OpResult, Operator};
@@ -24,7 +25,9 @@ pub struct KeysSetParams {
     /// What to key: "Ball/location/z" is one number, "Ball/location" all three
     /// of them. An object has location, rotation and scale, and its shape keys,
     /// "Face/shape:Smile"; a bone the same three, "Rig/Hand.L/rotation", about
-    /// its own axes; a light color, intensity and exposure; a material, by its
+    /// its own axes, and how much it takes of its IK or a constraint,
+    /// "Rig/Hand.L/ik/influence"; a light color, intensity and exposure; a
+    /// camera focal_length_mm, focus_distance and f_stop; a material, by its
     /// own name, base_color, metallic, roughness, alpha and normal_strength.
     pub target: String,
     /// When: one frame after another.
@@ -46,7 +49,8 @@ pub struct KeysSetParams {
 
 const HOW: &str =
     "`target` says what to key: \"Ball/location/z\" for one number, \"Ball/rotation\" \
-                   for three, \"Rig/Hand.L/rotation\", \"Face/shape:Smile\", \"Lamp/intensity\", \
+                   for three, \"Rig/Hand.L/rotation\", \"Rig/Hand.L/ik/influence\", \
+                   \"Face/shape:Smile\", \"Lamp/intensity\", \"Camera/focal_length_mm\", \
                    \"Oak/base_color\"";
 
 /// Whose action the curves are on.
@@ -55,6 +59,7 @@ enum Whose {
     Object(ObjectId),
     Material(MaterialId),
     Light(LightId),
+    Camera(CameraId),
 }
 
 /// What a line's numbers are, that a curve holds in its own way.
@@ -66,6 +71,8 @@ enum Said {
     Swatch,
     /// Angles about a bone's own axes, held as a quaternion.
     Turn,
+    /// A lens, in millimetres: with its unit said, `35mm`, it comes in metres.
+    Lens,
 }
 
 /// The curves a target names.
@@ -129,6 +136,37 @@ fn of_block(
     })
 }
 
+/// What of a bone's rig `what` names: its IK, or one of its own constraints
+/// by the name of its kind or by its number from 0.
+fn rig_part(pose: &Pose, bone: &str, what: &str) -> Result<RigPart, OpError> {
+    let own: Vec<&'static str> = pose
+        .constraints
+        .iter()
+        .filter(|c| c.bone == bone)
+        .map(|c| ConstraintKind::NAMES[c.kind.index() as usize])
+        .collect();
+    let numbered = what
+        .strip_prefix("constraints[")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|k| k.parse::<usize>().ok());
+    let ik = pose.ik.iter().any(|c| c.bone == bone);
+    if what == "ik" && ik {
+        return Ok(RigPart::Ik);
+    }
+    let at = numbered.or_else(|| own.iter().position(|kind| *kind == what));
+    if let Some(at) = at.filter(|at| *at < own.len()) {
+        return Ok(RigPart::Constraint(at));
+    }
+    let mut there: Vec<&str> = own;
+    if ik {
+        there.insert(0, "ik");
+    }
+    Err(failed(match there.is_empty() {
+        true => format!("{bone} has no IK and no constraint to key"),
+        false => format!("{bone} has {} to key, and no {what:?}", there.join(", ")),
+    }))
+}
+
 fn asked(doc: &Document, target: &str) -> Result<Keyed, OpError> {
     let parts: Vec<String> = target
         .split('/')
@@ -180,12 +218,25 @@ fn asked(doc: &Document, target: &str) -> Result<Keyed, OpError> {
     }
     if let (Some((_, armature)), [channel, axis @ ..]) = (doc.armature_of(object), rest) {
         let bone = &armature.bones[super::bone_asked(armature, property)?].name;
+        let what = axis.first().map(String::as_str);
+        if let Some(what @ ("influence" | "enabled")) = what {
+            let part = rig_part(&o.pose, bone, channel)?;
+            return Ok(Keyed {
+                whose,
+                path: animation::rig_path(bone, part, what),
+                axis: Some(0),
+                parts: 1,
+                said: Said::AsHeld,
+            });
+        }
         let Some(path) = transform_of(channel) else {
             return Err(failed(format!(
-                "a bone has location, rotation and scale to key, and no {channel:?}"
+                "a bone has location, rotation and scale to key, and influence and enabled of \
+                 its ik or a constraint, \"ik/influence\"; no {channel:?}"
             )));
         };
-        let turn = path == "rotation_euler";
+        // One keyed as angles holds them as they are said.
+        let turn = path == "rotation_euler" && !o.pose.is_euler(bone);
         return Ok(Keyed {
             whose,
             path: animation::bone_path(bone, if turn { "rotation_quaternion" } else { path }),
@@ -197,6 +248,17 @@ fn asked(doc: &Document, target: &str) -> Result<Keyed, OpError> {
     if let ObjectData::Light(light) = o.data {
         if let Some(property) = plain(DatablockKind::Light, property) {
             return of_block(Whose::Light(light), property, rest.first());
+        }
+    }
+    if let ObjectData::Camera(camera) = o.data {
+        let lens = matches!(property.as_str(), "focal_length" | "lens");
+        let name = if lens { "focal_length_mm" } else { property };
+        if let Some(property) = plain(DatablockKind::Camera, name) {
+            let mut keyed = of_block(Whose::Camera(camera), property, rest.first())?;
+            if property.name == "focal_length_mm" {
+                keyed.said = Said::Lens;
+            }
+            return Ok(keyed);
         }
     }
     if let Some(property) = plain(DatablockKind::Material, property) {
@@ -231,6 +293,9 @@ fn asked(doc: &Document, target: &str) -> Result<Keyed, OpError> {
     if matches!(o.data, ObjectData::Light(_)) {
         there.push(names(DatablockKind::Light));
     }
+    if matches!(o.data, ObjectData::Camera(_)) {
+        there.push(names(DatablockKind::Camera));
+    }
     if o.mesh().is_some() {
         there.push(names(DatablockKind::Material));
     }
@@ -250,6 +315,14 @@ fn names(kind: DatablockKind) -> String {
 fn held(keyed: &Keyed, rows: &[&[f64]], from: Option<DQuat>) -> Result<Vec<Vec<f64>>, OpError> {
     match keyed.said {
         Said::AsHeld => Ok(rows.iter().map(|row| row.to_vec()).collect()),
+        // No lens is under a millimetre, and none is a metre long.
+        Said::Lens => Ok(rows
+            .iter()
+            .map(|row| match row[0].abs() < 1.0 {
+                true => vec![row[0] * 1000.0],
+                false => row.to_vec(),
+            })
+            .collect()),
         Said::Swatch => rows
             .iter()
             .map(|row| {
@@ -290,6 +363,7 @@ fn action_of(d: &mut Document, whose: Whose) -> Option<kreate_scene::ActionId> {
     let made = |name: &str, kind| animation::Action::for_kind(format!("{name}Action"), kind);
     let there = match whose {
         Whose::Object(id) => return super::anim::object_action(d, id),
+        Whose::Camera(id) => return super::anim::camera_action(d, id),
         Whose::Material(id) => d.material(id)?.action,
         Whose::Light(id) => d.light(id)?.action,
     };
@@ -297,7 +371,7 @@ fn action_of(d: &mut Document, whose: Whose) -> Option<kreate_scene::ActionId> {
         return Some(there);
     }
     match whose {
-        Whose::Object(_) => None,
+        Whose::Object(_) | Whose::Camera(_) => None,
         Whose::Material(id) => {
             let action = made(&d.material(id)?.name, DatablockKind::Material);
             let action = d.add_action(action);
@@ -393,7 +467,12 @@ impl Operator for KeysSet {
             ));
         }
 
+        let switch = animation::parse_bone_path(&keyed.path)
+            .and_then(|(_, what)| animation::parse_rig(what))
+            .is_some_and(|(_, what)| what == "enabled");
         let interpolation = match params.interpolation {
+            // On or off, and nothing between.
+            _ if switch => Interpolation::Constant,
             1 => Interpolation::Linear,
             2 => Interpolation::Constant,
             _ => Interpolation::Bezier,

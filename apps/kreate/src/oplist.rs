@@ -45,6 +45,7 @@ fn is_the_programs(d: &PropertyDesc) -> bool {
                     | "join"
                     | "joins"
                     | "key_frame"
+                    | "only_selected"
                     | "own_space"
                     | "staged"
                     | "symmetry"

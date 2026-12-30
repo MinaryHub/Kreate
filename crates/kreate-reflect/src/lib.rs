@@ -499,6 +499,11 @@ impl PropertyMap {
         }
     }
 
+    /// Takes a value out, for whoever fills in what is left out to say it.
+    pub fn unset(&mut self, name: &str) {
+        self.entries.retain(|(n, _)| *n != name);
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&'static str, &PropertyValue)> {
         self.entries.iter().map(|(n, v)| (*n, v))
     }

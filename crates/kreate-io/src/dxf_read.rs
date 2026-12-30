@@ -7,7 +7,8 @@
 //!
 //! A block inserted is drawn out where it is put: the drawing has no blocks,
 //! and a title block or a bolt symbol drawn out is what the person sees in the
-//! program it came from. Only the ASCII form is read; a binary DXF is refused.
+//! program it came from. So is the picture a dimension has of itself. Only the
+//! ASCII form is read; a binary DXF is refused.
 //!
 //! Units: `$INSUNITS` when the file says, millimetres when it does not — the
 //! unit nearly every mechanical drawing is in, and the guess a drafting
@@ -714,6 +715,22 @@ impl Out<'_, '_> {
                         for item in items.clone().iter() {
                             self.entity(item, &place, depth + 1);
                         }
+                    }
+                }
+            }
+            // Its picture is a block of its own, in the drawing's own places.
+            "DIMENSION" | "ARC_DIMENSION" | "LARGE_RADIAL_DIMENSION" => {
+                if depth >= MAX_NESTING {
+                    return;
+                }
+                let Some((_, items)) = r.get(2).and_then(|n| self.blocks.get(n)) else {
+                    return;
+                };
+                for item in items.clone().iter() {
+                    // The places it measures, which no program prints.
+                    let own = item.get(8).unwrap_or("");
+                    if !own.eq_ignore_ascii_case("DEFPOINTS") {
+                        self.entity(item, place, depth + 1);
                     }
                 }
             }

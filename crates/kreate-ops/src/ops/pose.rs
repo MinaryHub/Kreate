@@ -18,7 +18,7 @@
 
 use kreate_math::{DAffine3, DQuat, DTransform, DVec3};
 use kreate_ops_derive::OpParams;
-use kreate_scene::armature::{self, Armature, IkConstraint};
+use kreate_scene::armature::{self, Armature, IkConstraint, RigPart};
 use kreate_scene::document::{Object, ObjectData, ObjectId};
 use kreate_scene::{DocMut, Document};
 
@@ -156,6 +156,33 @@ fn autokey(
         }
     }
     Ok(done)
+}
+
+/// Keys what of `part` is not as it was before, when auto-keying asked for it.
+fn autokey_rig(
+    d: &mut Document,
+    object: ObjectId,
+    bone: &str,
+    part: RigPart,
+    before: (f64, bool),
+    key: (bool, f64),
+) {
+    let Some(pose) = d.object(object).map(|o| &o.pose) else {
+        return;
+    };
+    let value = |property| pose.rig_value(bone, part, property);
+    let mut changed = Vec::new();
+    if value("influence") != Some(before.0) {
+        changed.push("influence");
+    }
+    if value("enabled") != Some(f64::from(u8::from(before.1))) {
+        changed.push("enabled");
+    }
+    if key.0 && key.1.is_finite() {
+        for property in changed {
+            super::anim::key_rig(d, object, bone, part, property, key.1);
+        }
+    }
 }
 
 fn in_pose_mode(ctx: &Context, doc: &Document) -> bool {
@@ -321,17 +348,25 @@ impl Operator for SelectAll {
             return Ok(OpResult::Cancelled);
         };
         let names: Vec<String> = armature.bones.iter().map(|b| b.name.clone()).collect();
+        // Those of a group that is not shown are not taken along unseen.
+        let hidden: Vec<&String> = (0..names.len())
+            .filter(|i| !armature.is_shown(*i))
+            .map(|i| &names[i])
+            .collect();
         let before = doc
             .document()
             .object(object)
             .map(|o| o.pose.clone())
             .unwrap_or_default();
         let any = names.iter().any(|n| before.is_selected(n));
-        let want = |n: &str| match params.action {
-            0 => true,
-            1 => false,
-            2 => !any,
-            _ => !before.is_selected(n),
+        let want = |n: &String| {
+            !hidden.contains(&n)
+                && match params.action {
+                    0 => true,
+                    1 => false,
+                    2 => !any,
+                    _ => !before.is_selected(n),
+                }
         };
         if names.iter().all(|n| want(n) == before.is_selected(n)) {
             return Ok(OpResult::Cancelled);
@@ -587,6 +622,10 @@ pub struct SetPoseBoneParams {
     #[param(unit = "angle")]
     pub rotation: [f64; 3],
     pub scale: [f64; 3],
+    #[param(hidden)]
+    pub autokey: bool,
+    #[param(hidden)]
+    pub key_frame: f64,
 }
 
 impl Default for SetPoseBoneParams {
@@ -596,6 +635,8 @@ impl Default for SetPoseBoneParams {
             location: [0.0; 3],
             rotation: [0.0; 3],
             scale: [1.0; 3],
+            autokey: false,
+            key_frame: 1.0,
         }
     }
 }
@@ -613,6 +654,15 @@ pub struct IkParams {
     pub enabled: bool,
     /// The bone the first joint bends towards; empty for none.
     pub pole: String,
+    /// How much of the reach it takes: 0 leaves the chain to its own keys, 1
+    /// holds its tip on the target. Keyed, a hand goes from swinging along to
+    /// holding on.
+    #[param(min = 0.0, max = 1.0)]
+    pub influence: f64,
+    #[param(hidden)]
+    pub autokey: bool,
+    #[param(hidden)]
+    pub key_frame: f64,
 }
 
 impl Default for IkParams {
@@ -623,6 +673,9 @@ impl Default for IkParams {
             chain: 2,
             enabled: true,
             pole: String::new(),
+            influence: 1.0,
+            autokey: false,
+            key_frame: 1.0,
         }
     }
 }
@@ -698,6 +751,7 @@ impl Operator for AddIk {
             chain: params.chain,
             enabled: params.enabled,
             pole,
+            influence: params.influence.clamp(0.0, 1.0),
         });
         Ok(OpResult::Finished)
     }
@@ -741,6 +795,8 @@ impl Operator for SetIk {
             chain: ik.chain,
             enabled: ik.enabled,
             pole: ik.pole.clone(),
+            influence: ik.influence,
+            ..Default::default()
         })
     }
     fn execute(
@@ -759,18 +815,20 @@ impl Operator for SetIk {
             chain: params.chain,
             enabled: params.enabled,
             pole: bone_beside(d, object, &params.pole)?,
+            influence: params.influence.clamp(0.0, 1.0),
         };
-        let Some(o) = doc.document_mut().object_mut(object) else {
+        let d = doc.document_mut();
+        let Some(o) = d.object_mut(object) else {
             return Ok(OpResult::Cancelled);
         };
-        match o.pose.ik.iter_mut().find(|c| c.bone == bone) {
-            Some(c) if *c == wanted => Ok(OpResult::Cancelled),
-            Some(c) => {
-                *c = wanted;
-                Ok(OpResult::Finished)
-            }
-            None => Ok(OpResult::Cancelled),
-        }
+        let before = match o.pose.ik.iter_mut().find(|c| c.bone == bone) {
+            Some(c) if *c != wanted => std::mem::replace(c, wanted),
+            _ => return Ok(OpResult::Cancelled),
+        };
+        let before = (before.influence, before.enabled);
+        let key = (params.autokey, params.key_frame);
+        autokey_rig(d, object, &bone, RigPart::Ik, before, key);
+        Ok(OpResult::Finished)
     }
 }
 
@@ -802,11 +860,11 @@ impl Operator for RemoveIk {
         };
         let before = o.pose.ik.len();
         o.pose.ik.retain(|c| c.bone != bone);
-        Ok(if o.pose.ik.len() < before {
-            OpResult::Finished
-        } else {
-            OpResult::Cancelled
-        })
+        if o.pose.ik.len() == before {
+            return Ok(OpResult::Cancelled);
+        }
+        super::anim::forget_rig(doc.document_mut(), object, &bone, RigPart::Ik);
+        Ok(OpResult::Finished)
     }
 }
 
@@ -841,6 +899,10 @@ pub struct ConstraintParams {
     pub min: [f64; 3],
     /// A limit's highest XYZ, in the same units.
     pub max: [f64; 3],
+    #[param(hidden)]
+    pub autokey: bool,
+    #[param(hidden)]
+    pub key_frame: f64,
 }
 
 impl Default for ConstraintParams {
@@ -855,6 +917,8 @@ impl Default for ConstraintParams {
             enabled: true,
             min: [-180.0; 3],
             max: [180.0; 3],
+            autokey: false,
+            key_frame: 1.0,
         }
     }
 }
@@ -917,6 +981,7 @@ pub fn constraint_params(index: usize, c: &armature::BoneConstraint) -> Constrai
         enabled: c.enabled,
         min,
         max,
+        ..Default::default()
     }
 }
 
@@ -1022,19 +1087,26 @@ impl Operator for SetConstraint {
             Some(c) => c.bone.clone(),
             None => return Ok(OpResult::Cancelled),
         };
-        let Some(wanted) = params.constraint(doc.document(), bone) else {
+        let Some(wanted) = params.constraint(doc.document(), bone.clone()) else {
             return Err(OpError::Failed("no such constraint".into()));
         };
-        let Some(o) = doc.document_mut().object_mut(object) else {
+        let d = doc.document_mut();
+        let Some(o) = d.object_mut(object) else {
             return Ok(OpResult::Cancelled);
         };
+        let own = o.pose.own_index(params.index as usize);
         let Some(c) = o.pose.constraints.get_mut(params.index as usize) else {
             return Ok(OpResult::Cancelled);
         };
         if *c == wanted {
             return Ok(OpResult::Cancelled);
         }
-        *c = wanted;
+        let before = std::mem::replace(c, wanted);
+        if let Some(own) = own {
+            let before = (before.influence, before.enabled);
+            let key = (params.autokey, params.key_frame);
+            autokey_rig(d, object, &bone, RigPart::Constraint(own), before, key);
+        }
         Ok(OpResult::Finished)
     }
 }
@@ -1064,10 +1136,12 @@ impl Operator for RemoveConstraint {
         let Some(o) = doc.document_mut().object_mut(object) else {
             return Ok(OpResult::Cancelled);
         };
-        if (params.index as usize) >= o.pose.constraints.len() {
+        let Some(own) = o.pose.own_index(params.index as usize) else {
             return Ok(OpResult::Cancelled);
-        }
-        o.pose.constraints.remove(params.index as usize);
+        };
+        let gone = o.pose.constraints.remove(params.index as usize);
+        let part = RigPart::Constraint(own);
+        super::anim::forget_rig(doc.document_mut(), object, &gone.bone, part);
         Ok(OpResult::Finished)
     }
 }
@@ -1075,11 +1149,13 @@ impl Operator for RemoveConstraint {
 /// What the Bone tab shows for a posed bone, as the operator's parameters.
 pub fn pose_bone_params(pose: &kreate_scene::armature::Pose, bone: &str) -> SetPoseBoneParams {
     let t = pose.transform(bone);
+    let angles = pose.get(bone).map(|b| b.angles()).unwrap_or_default();
     SetPoseBoneParams {
         bone: bone.to_string(),
         location: t.translation.to_array(),
-        rotation: kreate_scene::animation::to_euler(t.rotation).to_array(),
+        rotation: angles.to_array(),
         scale: t.scale.to_array(),
+        ..Default::default()
     }
 }
 
@@ -1130,17 +1206,36 @@ impl Operator for SetPoseBone {
             rotation: kreate_scene::animation::from_euler(r).normalize(),
             scale: s,
         };
-        let now = doc
-            .document()
-            .object(object)
-            .map(|o| o.pose.transform(&bone));
-        if now == Some(wanted) {
-            return Ok(OpResult::Cancelled);
-        }
-        let Some(o) = doc.document_mut().object_mut(object) else {
+        let Some(pose) = doc.document().object(object).map(|o| &o.pose) else {
             return Ok(OpResult::Cancelled);
         };
-        o.pose.entry(&bone).transform = wanted;
+        let now = pose.transform(&bone);
+        let euler = pose.is_euler(&bone).then_some(r);
+        let said = pose.get(&bone).and_then(|b| b.euler);
+        if now == wanted && euler == said {
+            return Ok(OpResult::Cancelled);
+        }
+        let d = doc.document_mut();
+        let Some(o) = d.object_mut(object) else {
+            return Ok(OpResult::Cancelled);
+        };
+        let entry = o.pose.entry(&bone);
+        (entry.transform, entry.euler) = (wanted, euler);
+        if params.autokey && params.key_frame.is_finite() {
+            // Only what was changed: a turn typed in is no request to pin the
+            // bone where it is.
+            let mut changed = Vec::new();
+            if now.translation != l {
+                changed.push("location");
+            }
+            if now.rotation != wanted.rotation || euler != said {
+                changed.push("rotation_quaternion");
+            }
+            if now.scale != s {
+                changed.push("scale");
+            }
+            super::anim::key_bones(d, object, &[bone], params.key_frame, &changed);
+        }
         Ok(OpResult::Finished)
     }
 }

@@ -61,6 +61,8 @@ pub struct MakeMotion {
     /// And its `blend`, in frames.
     pub blend: f64,
     pub wish: Wish,
+    /// Whether the recording goes on the timeline with the face that says it.
+    pub with_sound: bool,
     /// The megabytes a voice still needs fetched; none when it is all there.
     pub to_fetch: u64,
     pub said: Said,
@@ -79,6 +81,7 @@ impl Default for MakeMotion {
             place: 0,
             blend: 0.0,
             wish: Wish::default(),
+            with_sound: true,
             to_fetch: 0,
             said: Said::Nothing,
         }
@@ -360,6 +363,8 @@ fn face(ui: &mut egui::Ui, m: &mut MakeMotion, catalog: &Catalog, queue: &mut Co
             }
         });
     ui.checkbox(&mut m.wish.blinks, t("motion-blinks"));
+    ui.checkbox(&mut m.with_sound, t("motion-with-sound"))
+        .on_hover_text(t("motion-with-sound-hint"));
     note(ui, t("motion-voice-note"));
     if ui.small_button(t("motion-remove")).clicked() {
         queue.push(Command::RemoveVoice);

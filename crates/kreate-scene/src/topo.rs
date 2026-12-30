@@ -506,19 +506,114 @@ impl<'a> Edges<'a> {
     }
 }
 
-/// Resolves persistent [`FaceRef`]s to their current 3D centroids (for OCCT
-/// `Shape::shell` open-face selection on arbitrary/angled/multi-face shells).
-pub fn resolve_face_centers(refs: &[FaceRef], sigs: &[FaceSignature]) -> Vec<[f64; 3]> {
-    if refs.is_empty() || sigs.is_empty() {
-        return Vec::new();
+/// The face of a body that is at a point, or nearest to it: of the solid the
+/// kernel makes of it, or of its mesh.
+pub fn face_of(body: &Body<'_>, at: DVec3) -> Option<FaceSignature> {
+    match body {
+        Body::Solid(solid) => {
+            let place = solid.face_at(at.to_array())?;
+            solid.face_signatures().get(place as usize).copied()
+        }
+        Body::Mesh(mesh) => {
+            let pos = mesh.positions();
+            let far = |f: u32| {
+                let ring = mesh.face_verts(f);
+                let first = pos[ring[0] as usize].as_dvec3();
+                ring[1..]
+                    .windows(2)
+                    .map(|p| {
+                        let [a, b] = [p[0], p[1]].map(|v| pos[v as usize].as_dvec3());
+                        nearest_on([first, a, b], at).distance(at)
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let faces = (0..mesh.num_faces()).filter(|f| mesh.face_verts(*f).len() >= 3);
+            let place = faces.min_by(|a, b| far(*a).total_cmp(&far(*b)))?;
+            let found = face_signatures_from_mesh(mesh);
+            found.into_iter().find(|s| s.index == place)
+        }
     }
-    refs.iter()
-        .filter_map(|r| r.resolve(sigs).map(|s| s.center))
-        .collect()
 }
 
-/// Resolves persistent [`FaceRef`]s to mesh face indices (for mesh-kernel
-/// `Shell` open-face selection on arbitrary/angled/multi-face shells).
+/// A body as one of the two kernels has it.
+pub enum Body<'a> {
+    Solid(&'a kreate_occt::Shape),
+    Mesh(&'a MeshData),
+}
+
+/// The point of a triangle nearest to `p`.
+fn nearest_on([a, b, c]: [DVec3; 3], p: DVec3) -> DVec3 {
+    let n = (b - a).cross(c - a);
+    let size = n.length_squared();
+    if size > 0.0 {
+        let over = p - n * ((p - a).dot(n) / size);
+        let inside = |u: DVec3, v: DVec3| (v - u).cross(over - u).dot(n) >= -1e-12 * size;
+        if inside(a, b) && inside(b, c) && inside(c, a) {
+            return over;
+        }
+    }
+    let on = |u: DVec3, v: DVec3| {
+        let way = (p - u).dot(v - u) / (v - u).length_squared();
+        u.lerp(
+            v,
+            if way.is_finite() {
+                way.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+        )
+    };
+    [on(a, b), on(b, c), on(c, a)]
+        .into_iter()
+        .min_by(|u, v| u.distance(p).total_cmp(&v.distance(p)))
+        .unwrap_or(a)
+}
+
+/// Faces of a mesh, and all that go on from them in the same plane: a flat
+/// face with a hole in it is several.
+pub fn level_with(mesh: &MeshData, faces: &[u32]) -> Vec<u32> {
+    let told = face_signatures_from_mesh(mesh);
+    let told: std::collections::HashMap<u32, FaceSignature> =
+        told.into_iter().map(|s| (s.index, s)).collect();
+    let mut beside: std::collections::HashMap<[u32; 2], Vec<u32>> = Default::default();
+    for f in 0..mesh.num_faces() {
+        let ring = mesh.face_verts(f);
+        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            beside.entry([a.min(b), a.max(b)]).or_default().push(f);
+        }
+    }
+    let size = {
+        let b = mesh.bounds();
+        f64::from((b.max - b.min).length())
+    };
+    let mut out: Vec<u32> = Vec::new();
+    for &start in faces {
+        let Some(from) = told.get(&start) else {
+            continue;
+        };
+        let (at, way) = (DVec3::from(from.center), DVec3::from(from.normal));
+        let mut next = vec![start];
+        while let Some(f) = next.pop() {
+            if out.contains(&f) {
+                continue;
+            }
+            out.push(f);
+            let ring = mesh.face_verts(f);
+            for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                next.extend(beside[&[a.min(b), a.max(b)]].iter().filter(|g| {
+                    told.get(g).is_some_and(|s| {
+                        way.dot(s.normal.into()) > 1.0 - 1e-6
+                            && (DVec3::from(s.center) - at).dot(way).abs() < size * 1e-6
+                    })
+                }));
+            }
+        }
+    }
+    out
+}
+
+/// Resolves persistent [`FaceRef`]s to the places of the faces among `sigs`:
+/// a mesh's, or a solid's as `kreate_occt` lists them.
 pub fn resolve_face_indices(refs: &[FaceRef], sigs: &[FaceSignature]) -> Vec<u32> {
     if refs.is_empty() || sigs.is_empty() {
         return Vec::new();

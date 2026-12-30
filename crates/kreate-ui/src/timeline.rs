@@ -15,6 +15,8 @@
 //! animator means by "go to frame 12" — a key inserted at 12.37 because the
 //! pointer was not quite still is a key nobody can hit again.
 
+use std::sync::Arc;
+
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 /// What one frame of the panel shows.
@@ -33,6 +35,24 @@ pub struct TimelineView {
     pub markers: Vec<TimelineMarker>,
     /// Whether the active object is a camera, which a marker can be bound to.
     pub active_camera: bool,
+    /// The shorter stretch that is played over and over, where one is set.
+    pub preview: Option<(i32, i32)>,
+    pub sounds: Vec<TimelineSound>,
+    /// Whether there are keys on both sides of the clock to put one between.
+    pub tween: bool,
+}
+
+/// A sound as the ruler shows it: the wave of it, where it is heard.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TimelineSound {
+    pub name: String,
+    /// The frames it is heard from and to.
+    pub start: f64,
+    pub end: f64,
+    /// How loud it is all along, 0 to 1, evenly spread. Empty while it is
+    /// still being read.
+    pub wave: Arc<Vec<f32>>,
+    pub mute: bool,
 }
 
 /// A marker as the ruler shows it.
@@ -56,6 +76,15 @@ pub enum TimelineEdit {
         end: i32,
     },
     SetFps(f64),
+    /// The stretch to play over and over, or the scene's own range again.
+    SetPreview(Option<(i32, i32)>),
+    /// A key on the clock's frame out of those on either side: how far, and
+    /// `anim.tween`'s number for which way.
+    Tween {
+        factor: f64,
+        mode: u32,
+    },
+    AddSound,
     ToggleAutokey,
     /// A marker on the frame the clock is on.
     AddMarker,
@@ -80,6 +109,7 @@ pub enum TimelineEdit {
 }
 
 /// The panel's strings.
+#[derive(Default)]
 pub struct TimelineText {
     pub play: String,
     pub pause: String,
@@ -89,6 +119,16 @@ pub struct TimelineText {
     pub end: String,
     pub fps: String,
     pub autokey: String,
+    pub preview: String,
+    pub preview_tip: String,
+    pub tween: String,
+    pub tween_tip: String,
+    /// In `anim.tween`'s order.
+    pub tween_modes: Vec<String>,
+    pub preview_from: String,
+    pub preview_to: String,
+    pub preview_off: String,
+    pub add_sound: String,
     /// The ruler's right-click menu.
     pub add_marker: String,
     pub bind_camera: String,
@@ -105,13 +145,21 @@ pub struct TimelineState {
     scrubbing: bool,
     /// A marker being dragged: the frame it is on and the one it would go to.
     dragging: Option<(i32, i32)>,
-    /// The marker the right-click menu is about, when it was opened on one.
+    /// The marker the right-click menu is about, when it was opened on one,
+    /// and the frame it was opened over.
     menu_marker: Option<i32>,
+    menu_frame: Option<i32>,
     /// A marker's name being typed: its frame and the text so far.
     renaming: Option<(i32, String)>,
     /// Whether the name field still has to take the keyboard.
     rename_focus: bool,
+    /// Where the tween's slider is while it is held, and which way it goes.
+    tween: Option<f64>,
+    tween_mode: u32,
 }
+
+/// How wide the controls have to be for the tween's slider beside them.
+const ROOM_TO_TWEEN: f32 = 700.0;
 
 /// The flag and name of the marker under `pos`, if any: its frame.
 fn marker_at(pos: Pos2, markers: &[TimelineMarker], range: (f64, f64), track: Rect) -> Option<i32> {
@@ -234,7 +282,19 @@ pub fn timeline(
                 out.push(TimelineEdit::SetFrame(frame as f64));
             }
             ui.separator();
-            let (mut start, mut end) = (view.start, view.end);
+            // The stretch that is played: the scene's, or while the button is
+            // lit a shorter one of its own.
+            let (mut start, mut end) = view.preview.unwrap_or((view.start, view.end));
+            if ui
+                .selectable_label(view.preview.is_some(), &text.preview)
+                .on_hover_text(&text.preview_tip)
+                .clicked()
+            {
+                out.push(TimelineEdit::SetPreview(match view.preview {
+                    Some(_) => None,
+                    None => Some((view.start, view.end)),
+                }));
+            }
             ui.label(&text.start);
             let a = ui.add(
                 egui::DragValue::new(&mut start)
@@ -249,9 +309,10 @@ pub fn timeline(
                     .update_while_editing(false),
             );
             if a.changed() || b.changed() {
-                out.push(TimelineEdit::SetRange {
-                    start,
-                    end: end.max(start + 1),
+                let end = end.max(start + 1);
+                out.push(match view.preview {
+                    Some(_) => TimelineEdit::SetPreview(Some((start, end))),
+                    None => TimelineEdit::SetRange { start, end },
                 });
             }
             if view.fps > 0.0 && !text.fps.is_empty() {
@@ -290,6 +351,10 @@ pub fn timeline(
                             out.push(TimelineEdit::SetFps(fps));
                         }
                     });
+            }
+            if full.width() >= ROOM_TO_TWEEN {
+                ui.separator();
+                tween_slider(ui, view.tween, state, text, &mut out);
             }
         });
     });
@@ -357,6 +422,40 @@ pub fn timeline(
             theme.text_faint,
         );
         f += step as i64;
+    }
+
+    // What is played over and over, in a colour of its own over the numbers.
+    if let Some((from, to)) = view.preview {
+        let (a, b) = (
+            frame_to_x(from as f64, range, track),
+            frame_to_x(to as f64, range, track),
+        );
+        let ink = Color32::from_rgb(0xe0, 0x9a, 0x3c);
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(a, track.min.y),
+                Pos2::new(b.max(a + 1.0), track.min.y + label_band),
+            ),
+            0.0,
+            ink.gamma_multiply(0.25),
+        );
+        for x in [a, b] {
+            painter.line_segment(
+                [Pos2::new(x, track.min.y), Pos2::new(x, track.max.y)],
+                Stroke::new(1.5, ink),
+            );
+        }
+    }
+
+    // Sounds, each a wave to key to, one under the other.
+    let lane = (track.max.y - track.min.y - label_band) / view.sounds.len().max(1) as f32;
+    for (i, sound) in view.sounds.iter().enumerate() {
+        let top = track.min.y + label_band + lane * i as f32;
+        let place = Rect::from_min_max(
+            Pos2::new(frame_to_x(sound.start, range, track), top + 1.0),
+            Pos2::new(frame_to_x(sound.end, range, track), top + lane - 1.0),
+        );
+        draw_wave(&painter, &theme, place, sound);
     }
 
     // Keys, as diamonds on the middle of the track.
@@ -464,8 +563,37 @@ pub fn timeline(
     let target = state
         .menu_marker
         .or_else(|| view.markers.iter().any(|m| m.frame == here).then_some(here));
+    if response.secondary_clicked() {
+        let at = response.interact_pointer_pos();
+        state.menu_frame = at.map(|p| x_to_frame(p.x, range, track).round() as i32);
+    }
+    let menu_frame = state.menu_frame.unwrap_or(here);
     response.context_menu(|ui| {
         crate::context_menu::style_menu_popup(ui, false);
+        let (from, to) = view.preview.unwrap_or((view.start, view.end));
+        if crate::context_menu::menu_row(ui, &text.preview_from, "", true, true).clicked() {
+            let to = if menu_frame < to { to } else { view.end };
+            let to = to.max(menu_frame + 1);
+            out.push(TimelineEdit::SetPreview(Some((menu_frame, to))));
+            ui.close();
+        }
+        if crate::context_menu::menu_row(ui, &text.preview_to, "", true, true).clicked() {
+            let from = if from < menu_frame { from } else { view.start };
+            let from = from.min(menu_frame - 1);
+            out.push(TimelineEdit::SetPreview(Some((from, menu_frame))));
+            ui.close();
+        }
+        let set = view.preview.is_some();
+        if crate::context_menu::menu_row(ui, &text.preview_off, "", set, true).clicked() {
+            out.push(TimelineEdit::SetPreview(None));
+            ui.close();
+        }
+        crate::context_menu::menu_separator(ui);
+        if crate::context_menu::menu_row(ui, &text.add_sound, "", true, true).clicked() {
+            out.push(TimelineEdit::AddSound);
+            ui.close();
+        }
+        crate::context_menu::menu_separator(ui);
         if crate::context_menu::menu_row(ui, &text.add_marker, "", true, true).clicked() {
             out.push(TimelineEdit::AddMarker);
             ui.close();
@@ -584,6 +712,106 @@ pub fn timeline(
         state.scrubbing = false;
     }
     out
+}
+
+/// The slider that puts a key between two others: where it is held the pose
+/// follows, and let go it is back in the middle for the next.
+fn tween_slider(
+    ui: &mut Ui,
+    enabled: bool,
+    state: &mut TimelineState,
+    text: &TimelineText,
+    out: &mut Vec<TimelineEdit>,
+) {
+    // Half way between the two keys, and nothing yet of the other two.
+    let rest = if state.tween_mode == 0 { 0.5 } else { 0.0 };
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.menu_button(
+            text.tween_modes
+                .get(state.tween_mode as usize)
+                .unwrap_or(&text.tween),
+            |ui| {
+                crate::context_menu::style_menu_popup(ui, false);
+                for (i, label) in text.tween_modes.iter().enumerate() {
+                    let on = state.tween_mode == i as u32;
+                    if crate::context_menu::menu_choice_row(ui, label, on, false).clicked() {
+                        state.tween_mode = i as u32;
+                        ui.close();
+                    }
+                }
+            },
+        )
+        .response
+        .on_hover_text(&text.tween_tip);
+        let mut factor = state.tween.unwrap_or(rest);
+        ui.spacing_mut().slider_width = 110.0;
+        let slider = ui
+            .add(
+                egui::Slider::new(&mut factor, 0.0..=1.0)
+                    .clamping(egui::SliderClamping::Never)
+                    .custom_formatter(|n, _| format!("{:.0}%", n * 100.0))
+                    .custom_parser(|s| {
+                        let percent: f64 = s.trim().trim_end_matches('%').parse().ok()?;
+                        Some(percent / 100.0)
+                    }),
+            )
+            .on_hover_text(&text.tween_tip);
+        if slider.changed() {
+            state.tween = Some(factor);
+            out.push(TimelineEdit::Tween {
+                factor,
+                mode: state.tween_mode,
+            });
+        }
+        if !ui.input(|i| i.pointer.any_down()) && !slider.has_focus() {
+            state.tween = None;
+        }
+    });
+}
+
+/// A sound where it is heard: as loud as it is there, about the middle.
+fn draw_wave(
+    painter: &egui::Painter,
+    theme: &crate::theme::Theme,
+    place: Rect,
+    sound: &TimelineSound,
+) {
+    let clip = painter.clip_rect().intersect(place);
+    if clip.width() <= 0.0 || clip.height() <= 0.0 {
+        return;
+    }
+    let painter = painter.with_clip_rect(clip);
+    let strength = if sound.mute { 0.25 } else { 0.6 };
+    let ink = Color32::from_rgb(0x4f, 0xa8, 0x9a).gamma_multiply(strength);
+    painter.rect_filled(place, 2.0, ink.gamma_multiply(0.3));
+    let (middle, half) = (place.center().y, place.height() * 0.5);
+    if !sound.wave.is_empty() {
+        // The loudest of what falls on each point across.
+        let across = |x: f32| (x - place.min.x) / place.width() * sound.wave.len() as f32;
+        let mut x = clip.min.x.floor();
+        while x < clip.max.x {
+            let from = (across(x).max(0.0) as usize).min(sound.wave.len() - 1);
+            let to =
+                (across(x + 1.0).max(0.0) as usize).clamp(from + 1, sound.wave.len().max(from + 1));
+            let loud = sound.wave[from..to].iter().fold(0.0f32, |a, b| a.max(*b));
+            let reach = (loud.min(1.0) * half).max(0.5);
+            painter.line_segment(
+                [
+                    Pos2::new(x + 0.5, middle - reach),
+                    Pos2::new(x + 0.5, middle + reach),
+                ],
+                Stroke::new(1.0, ink),
+            );
+            x += 1.0;
+        }
+    }
+    painter.text(
+        Pos2::new(clip.min.x + 4.0, place.min.y + 1.0),
+        egui::Align2::LEFT_TOP,
+        &sound.name,
+        egui::FontId::proportional(10.0),
+        theme.text_faint,
+    );
 }
 
 /// The auto-key toggle: a dot, red and on a lit button while recording.
@@ -740,21 +968,18 @@ mod tests {
                 camera: true,
             }],
             active_camera: false,
+            // What lies under the track does not catch it either.
+            preview: Some((30, 50)),
+            sounds: vec![TimelineSound {
+                name: "Voice".into(),
+                start: 10.0,
+                end: 90.0,
+                wave: Arc::new(vec![0.0, 1.0, 0.4, 2.0]),
+                mute: false,
+            }],
+            tween: false,
         };
-        let text = TimelineText {
-            play: String::new(),
-            pause: String::new(),
-            jump_start: String::new(),
-            jump_end: String::new(),
-            start: String::new(),
-            end: String::new(),
-            fps: String::new(),
-            autokey: String::new(),
-            add_marker: String::new(),
-            bind_camera: String::new(),
-            rename_marker: String::new(),
-            remove_marker: String::new(),
-        };
+        let text = TimelineText::default();
         let mut out = Vec::new();
         let mut time = 0.0;
         let mut run =

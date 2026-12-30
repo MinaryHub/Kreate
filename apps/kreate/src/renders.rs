@@ -247,10 +247,25 @@ pub fn carry_out(
     let film = matches!(order.what, What::Frames(..) | What::Turntable(_))
         .then(|| order.settings.video_path(&order.folder))
         .filter(|_| order.settings.video());
+    // What is heard is what the scene's clock goes by; round a turntable it
+    // stands still.
+    let reel = match &order.what {
+        What::Frames(first, _) if film.is_some() => match crate::sounds::tracks_of(&order.doc) {
+            Ok(tracks) if tracks.is_empty() => None,
+            Ok(tracks) => Some(crate::sounds::Reel::new(
+                tracks,
+                f64::from(*first),
+                order.doc.playback.fps,
+            )),
+            Err(why) => return Ended::failed(why),
+        },
+        _ => None,
+    };
     let film = film.map(|path| Film {
         path,
         fps: order.doc.playback.fps,
         quality: order.settings.video_quality,
+        reel,
         video: None,
     });
     let format = order.settings.format;
@@ -422,6 +437,8 @@ struct Film {
     path: PathBuf,
     fps: f64,
     quality: u32,
+    /// What is heard along it.
+    reel: Option<crate::sounds::Reel>,
     /// Opened with the first frame, which says how large it is.
     video: Option<crate::video::Video>,
 }
@@ -431,13 +448,13 @@ impl Film {
         let (w, h) = (picture.width, picture.height);
         let video = match &mut self.video {
             Some(video) => video,
-            none => none.insert(crate::video::Video::new(
-                &self.path,
-                w,
-                h,
-                self.fps,
-                self.quality,
-            )?),
+            none => {
+                let mut video = crate::video::Video::new(&self.path, w, h, self.fps, self.quality)?;
+                if let Some(reel) = self.reel.take() {
+                    video.hear(reel)?;
+                }
+                none.insert(video)
+            }
         };
         video.push(&picture.rgba, w, h)
     }

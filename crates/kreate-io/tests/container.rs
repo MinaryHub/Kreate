@@ -1094,6 +1094,7 @@ fn an_animation_and_the_clock_survive_a_save() {
         start: 10,
         end: 90,
         fps: 30.0,
+        preview: None,
     };
 
     let after = round_trip(&doc).document;

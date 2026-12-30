@@ -1199,6 +1199,9 @@ struct App {
     pose_clipboard: Option<String>,
     /// The path the active object or bone takes, while it is shown.
     motion_path: kreate::motion::Shown,
+    onion: kreate::onion::Shown,
+    /// What is worked from, as it is drawn.
+    footage: kreate::footage::Footage,
     /// The key name of the keystroke being dispatched, while it is.
     ///
     /// A pie closes when the key that opened it is let go, so the action that
@@ -1210,6 +1213,8 @@ struct App {
     /// Application state, not the document's: a file saved mid-play opens
     /// stopped, the way every animation tool's does.
     playing: Option<std::time::Instant>,
+    /// The scene's sounds, read and played.
+    sounds: kreate::sounds::Sounds,
     /// When the interface asked to be drawn again, if it did.
     ///
     /// egui says so after a frame: a menu that opened on a click is measured
@@ -1296,6 +1301,8 @@ struct App {
     maker: kreate::movement::Maker,
     /// Whom what it makes is for, and the frame it is to begin in.
     made_for: Option<(kreate_scene::Uid, f64)>,
+    /// The recording it is made from, when it is to be heard with it.
+    made_from: Option<std::path::PathBuf>,
     /// The sketch the camera was last turned to face, so entering turns it
     /// once and leaves the user's own orbit alone after.
     sketch_faced: Option<kreate_scene::Uid>,
@@ -1309,6 +1316,8 @@ struct App {
     drawing_pinned: (u64, Vec<kreate_scene::drawing::EntityId>),
     /// The Measure tool, while it is out. See `begin_measure`.
     measure: Option<MeasureTool>,
+    /// Drawing walls, and what there is to go by. See `begin_walls`.
+    walls: Option<(kreate::wallpen::WallPen, kreate::wallpen::Around)>,
     /// Walk Navigation, while it runs, and when it last moved the view.
     /// See `walking.rs`.
     walk: Option<kreate::walk::Walk>,
@@ -1324,6 +1333,9 @@ struct App {
     /// The Fillet or Chamfer tool: the body, whether it chamfers, the
     /// edges picked (a point on each, in the world) and the radius typed.
     fillet_tool: Option<FilletTool>,
+    /// Faces or edges being clicked for a feature: where an extrude ends, the
+    /// faces a shell takes off.
+    feature_pick: Option<kreate::featurepick::Tool>,
     /// A construction plane being made from faces: an offset plane (0) or
     /// a midplane (1), and the faces picked so far, each its middle and
     /// normal.
@@ -1338,6 +1350,9 @@ struct App {
     /// placement they were measured for: measured again only when either
     /// changes.
     mass_cache: Option<(usize, [f64; 12], kreate_mesh::measure::MassProperties)>,
+    /// Its weight in kilograms, for the same, and for what each of its
+    /// material slots weighs.
+    weight_cache: Option<Weighed>,
     /// The section view's cut meshes, by the evaluated mesh and the plane in
     /// its space they were cut from.
     sectioned: kreate::evaluate::Cuts,
@@ -1584,8 +1599,11 @@ impl App {
             clipboard: None,
             pose_clipboard: None,
             motion_path: Default::default(),
+            onion: Default::default(),
+            footage: Default::default(),
             dispatching_key: None,
             playing: None,
+            sounds: Default::default(),
             ui_repaint_at: None,
             driven_at: u64::MAX,
             sketch_snap_cache: None,
@@ -1629,11 +1647,13 @@ impl App {
             pending_pick: None,
             maker: kreate::movement::Maker::new(|| {}),
             made_for: None,
+            made_from: None,
             sketch_faced: None,
             sketch_prev_camera: None,
             sketch_pinned: (0, Vec::new()),
             drawing_pinned: (u64::MAX, Vec::new()),
             measure: None,
+            walls: None,
             walk: None,
             walk_clock: None,
             asking: false,
@@ -1641,9 +1661,11 @@ impl App {
             mate: None,
             datum_faces: None,
             fillet_tool: None,
+            feature_pick: None,
             joint_tool: None,
             joint_anim: None,
             mass_cache: None,
+            weight_cache: None,
             sectioned: Default::default(),
             circle_radius: 40.0,
             local_view: None,
@@ -1699,6 +1721,7 @@ impl App {
                 | "object.add_railing"
                 | "object.add_slab"
                 | "object.add_roof"
+                | "object.add_curtain_wall"
                 | "object.add_human"
         ) && params.get("location").is_none()
         {
@@ -2559,6 +2582,7 @@ impl App {
                     ("mech-shaft", "object.add_shaft", None),
                     ("mech-pulley", "object.add_pulley", None),
                     ("mech-sprocket", "object.add_sprocket", None),
+                    ("mech-o-ring", "object.add_o_ring", None),
                     (
                         "mech-spring-compression",
                         "object.add_spring",
@@ -2585,6 +2609,21 @@ impl App {
                         Some(("kind", PropertyValue::Enum(1))),
                     ),
                     (
+                        "mech-countersunk-screw",
+                        "object.add_fastener",
+                        Some(("kind", PropertyValue::Enum(4))),
+                    ),
+                    (
+                        "mech-button-screw",
+                        "object.add_fastener",
+                        Some(("kind", PropertyValue::Enum(5))),
+                    ),
+                    (
+                        "mech-set-screw",
+                        "object.add_fastener",
+                        Some(("kind", PropertyValue::Enum(6))),
+                    ),
+                    (
                         "mech-nut",
                         "object.add_fastener",
                         Some(("kind", PropertyValue::Enum(2))),
@@ -2594,6 +2633,9 @@ impl App {
                         "object.add_fastener",
                         Some(("kind", PropertyValue::Enum(3))),
                     ),
+                    ("mech-pin", "object.add_pin", None),
+                    ("mech-retaining-ring", "object.add_retaining_ring", None),
+                    ("mech-frame-profile", "object.add_frame_profile", None),
                     (
                         "mech-sheet-folded",
                         "object.add_sheet_metal",
@@ -2622,6 +2664,8 @@ impl App {
                     ),
                     row(self, t("menu-add-camera"), "object.add_camera", &[]),
                     row(self, t("menu-add-empty"), "object.add_empty", &[]),
+                    row(self, t("menu-add-reference"), "app.add_reference", &[]),
+                    row(self, t("menu-add-sound"), "app.add_sound", &[]),
                     row(self, t("menu-add-text"), "app.place_text", &[]),
                     row(self, t("menu-add-armature"), "object.add_armature", &[]),
                 ];
@@ -4147,6 +4191,7 @@ impl App {
             plane: (self.ui.tools.orientation == 2).then_some(self.doc.cursor_rotation),
             auto_merge: self.ui.tools.auto_merge,
             frame: self.doc.playback.frame.round(),
+            only_selected: self.ui.only_selected_bones(),
         }
     }
 
@@ -4510,6 +4555,9 @@ impl App {
                             .map(|p| world.transform_point3(p.as_dvec3())),
                     ),
                     None => points.push(world.translation),
+                }
+                if let Some(r) = self.doc.object(*id).and_then(|o| o.reference.as_deref()) {
+                    points.extend(r.corners().map(|c| world.transform_point3(c)));
                 }
             }
         }
@@ -4959,109 +5007,13 @@ impl App {
         self.redraw.set(RedrawReason::UI);
     }
 
-    /// The bill of materials: each part, how many there are of it (objects
-    /// sharing a mesh are one part used more than once), its size, volume and
-    /// mass by what each is made of — as CSV, in the scene's unit.
+    /// The bill of materials: each part, how many there are of it, its size,
+    /// volume and mass by what it is made of — as a table, in the scene's
+    /// unit.
     fn parts_list(&self) -> String {
-        if self.doc.objects().any(|(_, o)| o.parent.is_some()) {
-            let bom = kreate_scene::assembly::build_bom(&self.doc);
-            if !bom.is_empty() {
-                return kreate_scene::assembly::format_bom_csv(&bom);
-            }
-        }
         let unit = self.doc.design.length_unit;
-        let symbol = unit.symbol();
-        /// One part of the list.
-        struct Row {
-            name: String,
-            count: usize,
-            size: [f64; 3],
-            volume: f64,
-            faces: usize,
-            material: String,
-            density: f64,
-        }
-        let mut rows: Vec<Row> = Vec::new();
-        let mut by_mesh: Vec<(usize, usize)> = Vec::new();
-        for (name, mesh, world) in self.printable_parts() {
-            let key = Arc::as_ptr(&mesh) as usize;
-            if let Some((_, row)) = by_mesh.iter().find(|(k, _)| *k == key) {
-                rows[*row].count += 1;
-                continue;
-            }
-            let points: Vec<DVec3> = mesh
-                .positions()
-                .iter()
-                .map(|p| world.transform_point3(p.as_dvec3()))
-                .collect();
-            let (lo, hi) = points.iter().fold(
-                (DVec3::splat(f64::MAX), DVec3::splat(f64::MIN)),
-                |(lo, hi), p| (lo.min(*p), hi.max(*p)),
-            );
-            let size = if points.is_empty() {
-                DVec3::ZERO
-            } else {
-                hi - lo
-            };
-            let mass = kreate_mesh::measure::mass_properties(&mesh, |p| world.transform_point3(p));
-            // What it is made of: its first material, and that material's
-            // density or the scene's.
-            let object = self
-                .doc
-                .objects()
-                .find(|(_, o)| o.name == name)
-                .map(|(id, _)| id);
-            let material = object
-                .and_then(|id| self.doc.object(id)?.mesh())
-                .and_then(|m| self.doc.mesh_slots(m).iter().flatten().next().copied())
-                .and_then(|m| self.doc.material(m))
-                .map(|m| m.name.clone())
-                .unwrap_or_default();
-            let density = object.map_or(self.doc.design.density, |id| self.doc.density_of(id));
-            by_mesh.push((key, rows.len()));
-            rows.push(Row {
-                name,
-                count: 1,
-                size: size.to_array(),
-                volume: mass.volume.abs(),
-                faces: mesh.num_faces() as usize,
-                material,
-                density,
-            });
-        }
-        let per = unit.metres();
-        let mut out = format!(
-            "Part,Quantity,Material,Size X ({symbol}),Size Y ({symbol}),Size Z ({symbol}),Volume ({symbol}3),Mass each (kg),Faces\n"
-        );
-        let quote = |text: String| {
-            if text.contains([',', '"']) {
-                format!("\"{}\"", text.replace('"', "\"\""))
-            } else {
-                text
-            }
-        };
-        for Row {
-            name,
-            count,
-            size,
-            volume,
-            faces,
-            material,
-            density,
-        } in rows
-        {
-            let name = quote(name);
-            let material = quote(material);
-            out.push_str(&format!(
-                "{name},{count},{material},{:.4},{:.4},{:.4},{:.4},{:.6},{faces}\n",
-                size[0] / per,
-                size[1] / per,
-                size[2] / per,
-                volume / per.powi(3),
-                volume * density,
-            ));
-        }
-        out
+        let rows = kreate_scene::parts::build_bom(&self.doc);
+        kreate_scene::parts::format_bom_csv(&rows, unit.metres(), unit.symbol())
     }
 
     /// The Parameters panel's Import: a table's names and expressions, set in
@@ -5132,242 +5084,36 @@ impl App {
         let _ = self.write_drawing(&path, view);
     }
 
-    /// File > Export Drawing > Drawing Sheet: the shown parts on paper as
-    /// the sheet's dialog says — views, sizes, title block, parts list —
-    /// as a PDF or a DXF. Composed from the parts as they are now.
-    fn export_sheet(&mut self, pdf: bool) {
-        use kreate_io::sheet::{
-            add_gdt_frames_on_front, compose_with_exact, DetailSpec, GdtCallout, GdtSymbol, Labels,
-            MaterialCondition, Paper, PartRow, Projection, SheetSpec, SCALES,
-        };
-        let uncut = self.uncut();
-        let parts: Vec<(ObjectId, String, Arc<MeshData>, glam::DAffine3)> = self
-            .evaluated
-            .iter()
-            .filter(|(id, _)| self.doc.is_shown(*id))
-            .filter_map(|(id, mesh)| {
-                let object = self.doc.object(*id)?;
-                let whole = (*uncut.get(&Arc::as_ptr(mesh)).unwrap_or(&mesh)).clone();
-                if whole.is_empty() {
-                    return None;
-                }
-                Some((
-                    *id,
-                    object.name.clone(),
-                    whole,
-                    self.doc.world_transform(*id),
-                ))
-            })
-            .collect();
-        if parts.is_empty() {
-            self.status(&self.ui.catalog.get("sheet-nothing"));
+    /// A drawing sheet as a file, composed from the parts as they are now, or
+    /// all of them a page each: `sheet` is one's identity, or 0.
+    fn export_sheet(&mut self, sheet: u32, pdf: bool) {
+        let sheets = &self.doc.design.sheets;
+        let of = sheets.iter().filter(|s| sheet == 0 || s.id == sheet);
+        let of: Vec<_> = of.cloned().collect();
+        let pages = self.sheet_pages(&of);
+        let Some(first) = pages.first() else {
             return;
-        }
-        // The parts list: a part once, however many objects show its mesh.
-        let mut rows: Vec<(usize, PartRow)> = Vec::new();
-        let mut unique_indices: Vec<usize> = Vec::new();
-        for (idx, (id, name, mesh, _)) in parts.iter().enumerate() {
-            let key = Arc::as_ptr(mesh) as usize;
-            if let Some((_, row)) = rows.iter_mut().find(|(k, _)| *k == key) {
-                row.count += 1;
-                continue;
-            }
-            let material = self
-                .doc
-                .object(*id)
-                .and_then(|o| o.mesh())
-                .and_then(|m| self.doc.mesh_slots(m).iter().flatten().next().copied())
-                .and_then(|m| self.doc.material(m))
-                .map(|m| m.name.clone())
-                .unwrap_or_default();
-            unique_indices.push(idx);
-            rows.push((
-                key,
-                PartRow {
-                    name: name.clone(),
-                    count: 1,
-                    material,
-                },
-            ));
-        }
-        let c = &self.ui.catalog;
-        let t = |k: &str| c.get(k);
-        let labels = Labels {
-            title: t("sheet-l-title"),
-            number: t("sheet-l-number"),
-            scale: t("sheet-l-scale"),
-            projection: t("sheet-l-projection"),
-            first_angle: t("sheet-l-first"),
-            third_angle: t("sheet-l-third"),
-            material: t("sheet-l-material"),
-            drawn: t("sheet-l-drawn"),
-            date: t("sheet-l-date"),
-            unit: t("sheet-l-unit"),
-            item: t("sheet-l-item"),
-            part: t("sheet-l-part"),
-            quantity: t("sheet-l-qty"),
-            more: c.format("sheet-l-more", kreate_i18n::TextKind::Ui, &[("n", "{n}")]),
-            section: t("sheet-l-section"),
         };
-        let d = self.ui.sheet.clone();
-        let unit = self.doc.design.length_unit;
-        let detail = d.detail_enabled.then(|| DetailSpec {
-            center_norm: [d.detail_x.clamp(0.1, 0.9), d.detail_y.clamp(0.1, 0.9)],
-            radius_norm: 0.22,
-            scale_factor: d.detail_scale.clamp(1.5, 10.0),
-            label: "A".into(),
-        });
-        let spec = SheetSpec {
-            paper: Paper::ALL[d.paper.min(Paper::ALL.len() - 1)],
-            landscape: d.landscape,
-            scale: d.scale.checked_sub(1).and_then(|i| SCALES.get(i).copied()),
-            projection: if d.third_angle {
-                Projection::Third
-            } else {
-                Projection::First
-            },
-            iso: d.iso,
-            section: d.section,
-            detail,
-            title: d.title.clone(),
-            number: d.number.clone(),
-            material: d.material.clone(),
-            author: d.author.clone(),
-            date: d.date.clone(),
-            metres_per_unit: unit.metres(),
-            unit: unit.symbol().to_string(),
-            parts: rows.into_iter().map(|(_, r)| r).collect(),
-            labels,
-        };
-        let refs: Vec<(&MeshData, glam::DAffine3)> = parts
-            .iter()
-            .map(|(_, _, mesh, world)| (&**mesh, *world))
-            .collect();
         let (ext, filter) = if pdf { ("pdf", "PDF") } else { ("dxf", "DXF") };
-        let stem = if spec.number.trim().is_empty() {
-            self.file
-                .path()
-                .and_then(|p| p.file_stem())
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "drawing".into())
-        } else {
-            spec.number.trim().to_string()
+        let number = of[0].block.number.trim();
+        let stem = match self.file.path().and_then(|p| p.file_stem()) {
+            _ if sheet != 0 && !number.is_empty() => number.to_string(),
+            Some(name) if sheet == 0 => name.to_string_lossy().into_owned(),
+            _ => of[0].name.clone(),
         };
+        // What a file cannot be called.
+        let stem = stem.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "-");
         let Some(path) = rfd::FileDialog::new()
             .add_filter(filter, &[ext])
-            .set_title("Drawing Sheet")
+            .set_title(self.ui.catalog.get("sheets-window"))
             .set_file_name(format!("{stem}.{ext}"))
             .save_file()
         else {
             return;
         };
-        let gdt_callouts: Vec<GdtCallout> = d
-            .gdt_rows
-            .iter()
-            .filter_map(|row| {
-                let symbol = match row.symbol {
-                    1 => GdtSymbol::Flatness,
-                    2 => GdtSymbol::Perpendicularity,
-                    3 => GdtSymbol::Parallelism,
-                    4 => GdtSymbol::Cylindricity,
-                    5 => GdtSymbol::Concentricity,
-                    6 => GdtSymbol::Position,
-                    _ => return None,
-                };
-                let material_condition = match row.material_condition {
-                    1 => MaterialCondition::Mmc,
-                    2 => MaterialCondition::Lmc,
-                    _ => MaterialCondition::None,
-                };
-                let datums: Vec<String> = row
-                    .datum
-                    .split(|ch: char| ch.is_whitespace() || ch == ',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                Some(GdtCallout {
-                    symbol,
-                    tolerance: row.tolerance_mm.max(0.001),
-                    diameter: matches!(symbol, GdtSymbol::Position | GdtSymbol::Concentricity),
-                    material_condition,
-                    datums,
-                })
-            })
-            .collect();
-        // Build exact OCCT solids when available so views get true smooth arcs/circles
-        // and multi-part hidden-line occlusion via OCCT HLR.
-        let mut part_solids: Vec<Option<kreate_occt::Shape>> = Vec::with_capacity(parts.len());
-        let mut has_exact_solid = false;
-        if kreate_scene::feature::exact::enabled() {
-            for (id, _, mesh, world) in &parts {
-                if let Some(s) = kreate_scene::feature::exact::world_solid(&self.doc, *id) {
-                    has_exact_solid = true;
-                    part_solids.push(Some(s));
-                } else {
-                    part_solids.push(mesh_to_occt_shape(mesh, *world));
-                }
-            }
-        }
-        let exact_compound = if has_exact_solid && part_solids.iter().all(Option::is_some) {
-            let refs: Vec<&kreate_occt::Shape> = part_solids.iter().flatten().collect();
-            kreate_occt::Shape::compound(&refs)
-        } else {
-            None
-        };
-        let mut sheet = compose_with_exact(&refs, exact_compound.as_ref(), &spec);
-        add_gdt_frames_on_front(&mut sheet, &gdt_callouts);
-        let bytes = if pdf {
-            if d.multi_page && unique_indices.len() > 1 {
-                let mut detail_sheets = Vec::with_capacity(unique_indices.len());
-                for (page_no, &part_idx) in unique_indices.iter().enumerate() {
-                    let (_, part_name, mesh, world) = &parts[part_idx];
-                    let mut part_spec = spec.clone();
-                    part_spec.title = if spec.title.trim().is_empty() {
-                        part_name.clone()
-                    } else {
-                        format!("{} — {part_name}", spec.title.trim())
-                    };
-                    part_spec.number = if spec.number.trim().is_empty() {
-                        format!("P{}", page_no + 2)
-                    } else {
-                        format!("{}-{}", spec.number.trim(), page_no + 2)
-                    };
-                    part_spec.parts.clear();
-                    let part_exact = part_solids.get(part_idx).and_then(|o| o.as_ref());
-                    let mut detail =
-                        compose_with_exact(&[(&**mesh, *world)], part_exact, &part_spec);
-                    add_gdt_frames_on_front(&mut detail, &gdt_callouts);
-                    detail_sheets.push(detail);
-                }
-                let mut page_refs: Vec<(&kreate_scene::drawing::Drawing, f64, f64)> =
-                    Vec::with_capacity(1 + detail_sheets.len());
-                page_refs.push((
-                    &sheet.drawing,
-                    sheet.width_mm * 1e-3,
-                    sheet.height_mm * 1e-3,
-                ));
-                for detail in &detail_sheets {
-                    page_refs.push((
-                        &detail.drawing,
-                        detail.width_mm * 1e-3,
-                        detail.height_mm * 1e-3,
-                    ));
-                }
-                kreate_io::pdf::write_pages(&page_refs)
-            } else {
-                kreate_io::pdf::write(
-                    &sheet.drawing,
-                    sheet.width_mm * 1e-3,
-                    sheet.height_mm * 1e-3,
-                )
-            }
-        } else {
-            kreate_io::dxf_write::write(&sheet.drawing, 1e-3).into_bytes()
-        };
-        match std::fs::write(&path, bytes) {
+        match std::fs::write(&path, kreate::sheets::as_file(&pages, pdf)) {
             Ok(()) => {
-                let scale = kreate_io::sheet::scale_label(sheet.scale);
+                let scale = kreate_io::sheet::scale_label(first.scale);
                 self.status(&self.ui.catalog.format(
                     "sheet-written",
                     kreate_i18n::TextKind::Ui,
@@ -5376,6 +5122,26 @@ impl App {
             }
             Err(e) => self.status(&format!("cannot write the drawing: {e}")),
         }
+    }
+
+    /// Drawing sheets as they come out now.
+    fn sheet_pages(&mut self, of: &[kreate_scene::sheet::Sheet]) -> Vec<kreate_io::sheet::Page> {
+        let ctx = self.eval_ctx();
+        let labels = kreate::sheets::labels(&self.ui.catalog);
+        kreate::sheets::pages(&self.doc, of, &mut self.modifiers, &ctx, &labels)
+    }
+
+    /// The sheet called `name` as a PDF or a DXF. With no name, all of them in
+    /// one PDF, or the last one as a DXF.
+    fn sheets_as(&mut self, name: &str, pdf: bool) -> Result<Vec<u8>, String> {
+        let at = kreate_ops::ops::sheet::asked(&self.doc, name).map_err(|e| e.to_string())?;
+        let sheets = &self.doc.design.sheets;
+        let of = match name.trim().is_empty() && pdf {
+            true => sheets.clone(),
+            false => vec![sheets[at].clone()],
+        };
+        let pages = self.sheet_pages(&of);
+        Ok(kreate::sheets::as_file(&pages, pdf))
     }
 
     /// File > Export Drawing > Sheet Metal Flat Pattern: the active sheet
@@ -5496,7 +5262,7 @@ impl App {
                     has_exact = true;
                 } else if let Some((_, mesh)) = self.evaluated.iter().find(|(eid, _)| eid == id) {
                     let world = self.doc.world_transform(*id);
-                    if let Some(s) = mesh_to_occt_shape(mesh, world) {
+                    if let Some(s) = kreate_ops::sheets::faceted(mesh, world) {
                         solids.push(s);
                     }
                 }
@@ -5722,7 +5488,9 @@ impl App {
         });
         let Some((id, mesh)) = found else {
             self.mass_cache = None;
+            self.weight_cache = None;
             self.ui.mass = None;
+            self.ui.weight = None;
             return;
         };
         let to_world = self.doc.world_transform(id);
@@ -5737,6 +5505,30 @@ impl App {
             }
         };
         self.ui.mass = (mesh.num_faces() > 0).then_some(props);
+        // What it weighs, by what it is made of: all of one thing, or piece
+        // by piece, which is only gone through when something of it changes.
+        let of: Vec<Option<f64>> = {
+            let slots = self
+                .doc
+                .object(id)
+                .and_then(|o| o.mesh())
+                .map_or(0, |m| self.doc.mesh_slots(m).len());
+            (0..slots.max(1))
+                .map(|slot| self.doc.known_density(self.doc.material_at(id, slot)))
+                .collect()
+        };
+        self.ui.weight = if of.iter().all(|d| *d == of[0]) {
+            of[0].map(|density| density * props.volume.abs())
+        } else {
+            match &self.weight_cache {
+                Some((of_key, of_was, weight)) if *of_key == key && *of_was == of => *weight,
+                _ => {
+                    let weight = self.doc.weight_of(id, &mesh, &to_world).mass;
+                    self.weight_cache = Some((key, of, weight));
+                    weight
+                }
+            }
+        };
     }
 
     /// The face under the pointer: whose it is, its middle and its outward
@@ -5811,6 +5603,167 @@ impl App {
             }
         }
         self.status("");
+    }
+
+    /// Starts clicking for a feature: where an extrude ends, the faces a shell
+    /// takes off. With no body to click on, says so.
+    fn begin_feature_pick(&mut self, what: kreate::featurepick::For) {
+        self.end_loop_cut_hover();
+        self.feature_pick = Some(kreate::featurepick::Tool::new(what));
+        self.say_feature_pick();
+    }
+
+    /// The active body's name, for a tool that works on one; said when there
+    /// is none.
+    fn body_to_work_on(&mut self) -> Option<String> {
+        let active = self.doc.selection.active;
+        let body = active.filter(|id| kreate_ops::ops::feature::takes_features(&self.doc, *id));
+        let name = body
+            .and_then(|id| self.doc.object(id))
+            .map(|o| o.name.clone());
+        if name.is_none() {
+            let message = self.ui.catalog.get("fillet-pick-body");
+            self.status(&message);
+        }
+        name
+    }
+
+    fn say_feature_pick(&mut self) {
+        let Some(tool) = &self.feature_pick else {
+            return;
+        };
+        let count = tool.count().to_string();
+        let said = self.ui.catalog.format(
+            tool.what.asks(),
+            kreate_i18n::TextKind::Ui,
+            &[("count", count.as_str())],
+        );
+        self.status(&said);
+    }
+
+    fn end_feature_pick(&mut self) {
+        self.feature_pick = None;
+        self.ui.edges_hover.clear();
+        self.ui.edges_picked.clear();
+        self.status("");
+        self.redraw.set(RedrawReason::UI);
+    }
+
+    /// Where the pointer is on the skin of a body the clicks are for: the
+    /// point, the face of its mesh, and the piece of the skin that is of.
+    fn feature_pick_under(&mut self) -> Option<(DVec3, u32, kreate::featurepick::Piece)> {
+        use kreate::featurepick::{plate_edge, For};
+        let wanted = self.feature_pick.as_ref()?.what.body().map(str::to_string);
+        let ndc = self.cursor_ndc()?;
+        let aspect = self.viewport_aspect();
+        let hit = self
+            .pick
+            .raycast_ndc(&self.doc, &self.evaluated, &self.camera, ndc, aspect)?;
+        let object = self.doc.object(hit.object)?;
+        if wanted.is_some_and(|name| name != object.name) {
+            return None;
+        }
+        let name = object.name.clone();
+        let mesh = self
+            .evaluated
+            .iter()
+            .find(|(id, _)| *id == hit.object)?
+            .1
+            .clone();
+        let place = self.doc.world_transform(hit.object);
+        let tool = self.feature_pick.as_mut()?;
+        let mut piece = tool.piece(&mesh, place, hit.face);
+        if matches!(tool.what, For::Flange { .. }) {
+            piece.outline = vec![plate_edge(&self.doc, &name, hit.point)?];
+        }
+        Some((hit.point, hit.face, piece))
+    }
+
+    /// What a click would take, drawn over the body.
+    fn update_feature_pick(&mut self) {
+        let under = self.feature_pick_under();
+        let Some(tool) = &self.feature_pick else {
+            return;
+        };
+        self.ui.edges_hover = under.map(|(_, _, piece)| piece.outline).unwrap_or_default();
+        self.ui.edges_picked = tool.outlines();
+        self.redraw.set(RedrawReason::UI);
+    }
+
+    fn feature_pick_click(&mut self) {
+        let Some((at, face, piece)) = self.feature_pick_under() else {
+            return;
+        };
+        let Some(tool) = &mut self.feature_pick else {
+            return;
+        };
+        let run = tool.click(at, face, piece);
+        let on =
+            tool.what.several() || matches!(tool.what, kreate::featurepick::For::Flange { .. });
+        if !on {
+            self.end_feature_pick();
+        }
+        if let Some((op, params)) = run {
+            self.run_op(op, params);
+        } else {
+            self.say_feature_pick();
+        }
+        self.update_feature_pick();
+    }
+
+    /// A key while clicking for a feature: Enter ends the clicks, Escape gives
+    /// them up. Whether it was the tool's.
+    fn feature_pick_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Escape => self.end_feature_pick(),
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                let run = self.feature_pick.as_ref().and_then(|t| t.run());
+                self.end_feature_pick();
+                if let Some((op, params)) = run {
+                    self.run_op(op, params);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Mechanical ▸ Split Body: along the construction plane that is selected
+    /// with the body, or through its middle, across the way it is longest. The
+    /// Adjust panel has the rest.
+    fn split_body(&mut self) {
+        use kreate_ops::ops::datum::{datum_of, Datum};
+        let planes: Vec<String> = {
+            let selected = self.doc.selection.objects.iter();
+            let objects = selected.filter_map(|id| self.doc.object(*id));
+            let plane =
+                |o: &&kreate_scene::Object| matches!(datum_of(o), Some(Datum::Plane { .. }));
+            objects.filter(plane).map(|o| o.name.clone()).collect()
+        };
+        let bodies: Vec<ObjectId> = {
+            let selected = self.doc.selection.objects.iter().copied();
+            let takes = |id: &ObjectId| kreate_ops::ops::feature::takes_features(&self.doc, *id);
+            selected.filter(takes).collect()
+        };
+        let active = self.doc.selection.active.filter(|a| bodies.contains(a));
+        let Some(body) = active.or(bodies.first().copied()) else {
+            let message = self.ui.catalog.get("fillet-pick-body");
+            self.status(&message);
+            return;
+        };
+        let name = self.doc.object(body).map(|o| o.name.clone());
+        let mut p = PropertyMap::new();
+        p.set("body", PropertyValue::Text(name.unwrap_or_default()));
+        if let Some(plane) = planes.into_iter().next() {
+            p.set("plane", PropertyValue::Text(plane));
+        } else if let Some((_, mesh)) = self.evaluated.iter().find(|(id, _)| *id == body) {
+            let b = mesh.bounds();
+            let (size, middle) = (b.max - b.min, (b.max + b.min) * 0.5);
+            let axis = (0..3).fold(0, |best, i| if size[i] > size[best] { i } else { best });
+            p.set("axis", PropertyValue::Enum(axis as u32));
+            p.set("offset", PropertyValue::Float(f64::from(middle[axis])));
+        }
+        self.run_op("feature.split", p);
     }
 
     /// The Fillet tool's state, in the status line.
@@ -6029,17 +5982,15 @@ impl App {
             .filter(|r| *r > 0.0)
             .unwrap_or(1.0)
             * unit;
-        let distance2 = if tool.chamfer {
-            tool.distance2_typed
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|d| *d > 0.0)
-                .unwrap_or(0.0)
-                * unit
-        } else {
-            0.0
-        };
+        // A chamfer's second distance, or a fillet's radius at the other end.
+        let second = tool
+            .distance2_typed
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|d| *d > 0.0)
+            .unwrap_or(0.0)
+            * unit;
         let name = self
             .doc
             .object(tool.body)
@@ -6049,7 +6000,8 @@ impl App {
         p.set("body", PropertyValue::Text(name));
         p.set("radius", PropertyValue::Float(radius));
         p.set("chamfer", PropertyValue::Bool(tool.chamfer));
-        p.set("distance2", PropertyValue::Float(distance2));
+        let second_is = if tool.chamfer { "distance2" } else { "radius2" };
+        p.set(second_is, PropertyValue::Float(second));
         p.set("tangent_chain", PropertyValue::Bool(tool.tangent_chain));
         p.set(
             "edges",
@@ -6365,6 +6317,136 @@ impl App {
             }
         }
         self.from_touch = false;
+    }
+
+    /// Architecture ▸ Draw Walls: corners are clicked on the floor of the
+    /// storey worked on, and Enter or a right click makes a wall round them;
+    /// clicking the first again makes a room. Then the next is drawn, until
+    /// Esc.
+    fn begin_walls(&mut self) {
+        if self.gesture.is_some() || self.measure.is_some() || self.walls.is_some() {
+            return;
+        }
+        self.end_loop_cut_hover();
+        let (level, height) = self.ui.building.floor(&self.doc);
+        let thickness = self.ui.building.wall_thickness();
+        let pen = kreate::wallpen::WallPen::on(level, height, thickness);
+        self.walls = Some((pen, Default::default()));
+        self.walls_stand();
+        let message = self.ui.catalog.get("wall-pen-prompt");
+        self.status(&message);
+        self.update_walls();
+    }
+
+    /// The walls the pen goes by, as they stand now.
+    fn walls_stand(&mut self) {
+        let Some((pen, around)) = &mut self.walls else {
+            return;
+        };
+        around.grid.clone_from(&self.doc.design.grid);
+        around.walls = kreate_ops::ops::walls::wall_runs(&self.doc);
+        let on = |z: [f64; 2]| z[0] < pen.level + 0.3 && z[1] > pen.level + 0.3;
+        around.walls.retain(|w| on(w.z));
+    }
+
+    /// Where the next corner would go: the pointer on the pen's floor.
+    fn update_walls(&mut self) {
+        let Some((mut pen, around)) = self.walls.take() else {
+            return;
+        };
+        let on_floor = |(eye, dir): (DVec3, DVec3)| {
+            let t = (pen.level - eye.z) / dir.z;
+            (dir.z.abs() > 1e-6 && t > 0.0).then(|| (eye + dir * t).truncate())
+        };
+        let at = self.cursor_ray().and_then(on_floor);
+        let height = self.gfx.as_ref().map(|g| g.viewport.render_size().1);
+        if let Some(at) = at {
+            // A dozen pixels, as far off as the floor is there.
+            let place = at.extend(pen.level);
+            let tall = match self.camera.projection {
+                kreate_render::Projection::Orthographic => self.camera.ortho_height(),
+                kreate_render::Projection::Perspective => {
+                    let deep = (place - self.camera.eye()).dot(self.camera.forward());
+                    2.0 * deep * (self.camera.fov_y * 0.5).tan()
+                }
+            };
+            let reach = tall / f64::from(height.unwrap_or(800).max(1)) * 12.0;
+            pen.point_at(at, &around, reach, self.input.ctrl_down);
+        }
+        let one = kreate_reflect::display_length_unit().metres();
+        self.ui.building.walls = Some(kreate::building::WallPreview {
+            points: pen.shown(one),
+            guides: pen.guides.clone(),
+            level: pen.level,
+            thickness: pen.thickness,
+            typed: pen.typed.clone(),
+        });
+        self.walls = Some((pen, around));
+        self.redraw.set(RedrawReason::HOVER_CHANGED);
+    }
+
+    fn walls_click(&mut self) {
+        let closed = self.walls.as_mut().is_some_and(|(pen, _)| pen.click());
+        if closed {
+            self.finish_walls(true);
+        } else {
+            self.update_walls();
+        }
+    }
+
+    /// Makes what was drawn; the pen stays for the next. With nothing drawn
+    /// it is put away.
+    fn finish_walls(&mut self, closed: bool) {
+        let Some((pen, _)) = &mut self.walls else {
+            return;
+        };
+        if pen.points.is_empty() {
+            self.end_walls();
+            return;
+        }
+        match pen.finish(closed) {
+            Some(drawn) => {
+                self.run_op(drawn.op, drawn.params);
+                self.walls_stand();
+            }
+            None => self.status(&self.ui.catalog.get("wall-pen-too-few")),
+        }
+        self.update_walls();
+    }
+
+    fn end_walls(&mut self) {
+        self.walls = None;
+        self.ui.building.walls = None;
+        self.redraw.set(RedrawReason::HOVER_CHANGED);
+    }
+
+    /// A key while walls are drawn. Says whether it was the pen's.
+    fn walls_key(&mut self, code: KeyCode) -> bool {
+        let Some((pen, _)) = &mut self.walls else {
+            return false;
+        };
+        let one = kreate_reflect::display_length_unit().metres();
+        match code {
+            KeyCode::Enter | KeyCode::NumpadEnter if pen.go(one) => {}
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => self.finish_walls(false),
+            KeyCode::KeyC => self.finish_walls(true),
+            KeyCode::Escape if pen.points.is_empty() => self.end_walls(),
+            KeyCode::Escape => {
+                pen.points.clear();
+                pen.typed.clear();
+            }
+            KeyCode::Backspace => {
+                pen.back();
+            }
+            _ => match typed_character(code, false, false) {
+                Some(c) => {
+                    pen.type_in(c);
+                }
+                None => return false,
+            },
+        }
+        self.update_walls();
+        true
     }
 
     /// The 3D path's points made a curve object, when there are two.
@@ -9493,7 +9575,23 @@ impl App {
             }
         } else {
             let mut d = dialog.distance * self.ui.length_unit;
-            if dialog.through && !dialog.target.is_empty() {
+            use kreate::featureform::End;
+            if let End::Plane(name) = &dialog.end {
+                // As far as the plane is above the middle of what is picked;
+                // one that leans is met slantwise once it is made.
+                let plane = self.doc.objects().find(|(_, o)| o.name == *name);
+                if let Some((id, _)) = plane {
+                    let to_sketch = world.inverse() * self.doc.world_transform(id);
+                    let up = to_sketch.transform_vector3(DVec3::Z);
+                    let ring = &regions[picked[0]].outline;
+                    let sum: glam::Vec2 = ring.iter().copied().sum();
+                    let middle = (sum / ring.len().max(1) as f32).as_dvec2().extend(0.0);
+                    if up.z.abs() > 1e-6 {
+                        d = up.dot(to_sketch.translation - middle) / up.z;
+                    }
+                }
+            }
+            if dialog.end == End::Through && !dialog.target.is_empty() {
                 if let Some((tid, mesh)) = self.evaluated.iter().find(|(oid, _)| {
                     self.doc
                         .object(*oid)
@@ -9660,9 +9758,11 @@ impl App {
         if seeds.is_empty() {
             // Closed: the next extrude chooses afresh.
             self.ui.solid_dialog.chosen = false;
+            self.ui.solid_dialog.end = Default::default();
             self.solid_auto = None;
             return;
         }
+        self.ui.solid_dialog.planes = kreate::featureform::planes(&self.doc);
         if self.ui.solid_dialog.chosen {
             self.ui.solid_dialog.targets = parts;
             return;
@@ -11086,7 +11186,7 @@ impl App {
                         self.status("copied rendered image to clipboard");
                     }
                 }
-                Command::ExportSheet { pdf } => self.export_sheet(pdf),
+                Command::ExportSheet { sheet, pdf } => self.export_sheet(sheet, pdf),
                 Command::PickWorldImage => self.pick_world_image(),
                 Command::EnvironmentAdd => {
                     if let Some(path) = rfd::FileDialog::new()
@@ -11122,6 +11222,8 @@ impl App {
                         self.set_brush_image_from(&path);
                     }
                 }
+                Command::AddSound => self.pick_sound(),
+                Command::AddReference => self.pick_reference(),
                 Command::PickMotionFile { slot } => self.pick_motion_file(slot),
                 Command::MakeMotion => self.make_motion(),
                 Command::StopMotion => self.stop_motion(),
@@ -11900,6 +12002,7 @@ impl App {
 
     /// Writes the scene to `path`, in the format its extension names. Says
     /// what happened.
+    #[cfg(test)]
     fn export_to(&mut self, path: &std::path::Path) -> Result<String, String> {
         let metres = self.doc.design.length_unit.metres();
         self.export_to_opts(path, false, metres)
@@ -11959,6 +12062,13 @@ impl App {
         };
         let export_doc = self.evaluated_export_document(selected_only);
         let (scene, mut notes) = kreate_io::scene_from_document(&export_doc);
+        // What is lost of a material is no loss to a file of shapes or a list.
+        if matches!(
+            ending,
+            "step" | "stp" | "ifc" | "csv" | "dxf" | "pdf" | "3mf" | "stl"
+        ) {
+            notes.clear();
+        }
         // What goes beside the file: the pictures of a stage, where it names
         // them, the meshes of a robot.
         let mut beside = Vec::new();
@@ -11984,12 +12094,7 @@ impl App {
                     metres_per_unit,
                 ) {
                     if made.faceted > 0 {
-                        notes.push(kreate_io::LossyNote::Unsupported {
-                            what: format!(
-                                "{} object(s) have no exact surfaces and went as flat faces",
-                                made.faceted
-                            ),
-                        });
+                        notes.push(flat_in_step(made.faceted));
                     }
                     Ok(made.text.into_bytes())
                 } else {
@@ -12000,13 +12105,53 @@ impl App {
                             Some((name, &**mesh, self.doc.world_transform(*id)))
                         })
                         .collect();
+                    notes.push(flat_in_step(parts.len()));
                     let name = name(path.file_name());
                     Ok(kreate_io::step::write_step(&name, &parts, metres_per_unit).into_bytes())
                 }
             }
+            // For building software: walls that know their layers and doors,
+            // rooms, storeys, and how much there is of each.
+            "ifc" => {
+                let shown = self.shown_meshes(selected_only);
+                if shown.is_empty() {
+                    Err("there is no geometry to write".to_string())
+                } else {
+                    let stem = |p: &std::path::Path| {
+                        p.file_stem()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    };
+                    // By the document's own name, so that an element is the
+                    // same one in each file written of it.
+                    let of = self.file.path().map_or_else(|| stem(path), stem);
+                    let model = kreate_ops::bim::model(&self.doc, &shown, &of, &of);
+                    let name = format!("{}.ifc", stem(path));
+                    let when = kreate::chatlog::now().replace(' ', "T");
+                    Ok(kreate_io::ifc::write(&model, &name, &when).into_bytes())
+                }
+            }
             "csv" => Ok(self.parts_list().into_bytes()),
+            // Every drawing sheet, a page each.
+            "pdf" => self.sheets_as("", true),
             // A 2D drawing: the selected object's, or the only one there is.
+            // Beside sheets that one is what the parts were made of.
             "dxf" => {
+                let mut drawn = self
+                    .doc
+                    .selection
+                    .objects
+                    .iter()
+                    .filter_map(|id| self.doc.object(*id));
+                let selected = drawn.any(|o| o.drawing.is_some());
+                if !selected && !self.doc.design.sheets.is_empty() {
+                    let bytes = self.sheets_as("", false);
+                    return Ok(Exported {
+                        beside,
+                        bytes: bytes.map_err(|e| format!("cannot export: {e}"))?,
+                        notes,
+                    });
+                }
                 let active = self
                     .doc
                     .selection
@@ -12214,6 +12359,12 @@ impl App {
             e if kreate_io::scene_file::SCENE_FORMATS.contains(&e) => self.import_into(path),
             "hdr" | "exr" => {
                 let _ = self.set_world_image_from(path);
+            }
+            e if kreate_ops::ops::reference::ENDINGS.contains(&e) => {
+                self.add_from_file("reference.add", path);
+            }
+            e if kreate_ops::ops::sound::ENDINGS.contains(&e) => {
+                self.add_from_file("sound.add", path);
             }
             _ => self.status(&format!("cannot open {} here", path.display())),
         }
@@ -12628,6 +12779,16 @@ impl App {
         self.redraw.set(RedrawReason::SCENE_CHANGED);
     }
 
+    /// Puts the clock on a frame by hand: what is heard there is heard, which
+    /// is how a mouth is keyed to a word.
+    fn go_to_frame(&mut self, frame: f64) {
+        let before = self.doc.playback.frame;
+        self.set_frame(frame);
+        if self.playing.is_none() && self.doc.playback.frame != before {
+            self.sounds.touch(&self.doc);
+        }
+    }
+
     /// Steps the clock by the wall time since the last step, while playing.
     ///
     /// By elapsed time rather than a frame per redraw, so the animation plays
@@ -12647,13 +12808,23 @@ impl App {
     fn sync_timeline(&mut self) {
         // Every action the dope sheet shows: the selection's, its materials'
         // and its lamps', so a blinking material's keys are somewhere to aim.
-        let mut keys: Vec<f64> = kreate_ops::ops::anim::shown_actions(&self.doc)
-            .into_iter()
-            .filter_map(|a| self.doc.action(a))
-            .flat_map(|a| a.key_frames())
-            .collect();
+        self.ui.posing = self.op_ctx.mode.acts_on() == kreate_ops::mode::ActsOn::Bones;
+        let bones = match self.ui.only_selected_bones() {
+            true => kreate_ops::ops::anim::BonesOnShow::of(&self.doc),
+            false => Default::default(),
+        };
+        let mut keys: Vec<f64> = Vec::new();
+        for id in kreate_ops::ops::anim::shown_actions(&self.doc) {
+            let curves = self.doc.action(id).into_iter().flat_map(|a| &a.curves);
+            let curves = curves.filter(|c| bones.has(id, &c.path.property));
+            keys.extend(curves.flat_map(|c| &c.keys).map(|k| k.frame));
+        }
         keys.sort_by(f64::total_cmp);
         keys.dedup();
+        let mut said = Vec::new();
+        let sounds = self.sounds.follow(&self.doc, &mut said);
+        said.iter().for_each(|why| self.status(why));
+        self.sounds.play(&self.doc, self.playing);
         let p = self.doc.playback;
         self.ui.timeline = kreate_ui::timeline::TimelineView {
             frame: p.frame,
@@ -12662,7 +12833,11 @@ impl App {
             fps: p.fps,
             playing: self.playing.is_some(),
             autokey: self.autokey,
+            tween: keys.first().is_some_and(|k| *k < p.frame)
+                && keys.last().is_some_and(|k| *k > p.frame),
             keys,
+            preview: p.preview,
+            sounds,
             markers: self
                 .doc
                 .markers
@@ -12697,6 +12872,40 @@ impl App {
         self.ui.sculpt.alpha = uid.raw().to_string();
         let title = self.ui.catalog.get("sculpt-alpha");
         self.status(&format!("{title}: {name}"));
+    }
+
+    /// Asks for a picture or a film to work from and stands it in the scene.
+    fn pick_reference(&mut self) {
+        let title = self.ui.catalog.get("op-reference-add");
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Picture or film", kreate_ops::ops::reference::ENDINGS)
+            .set_title(title)
+            .pick_file()
+        else {
+            return;
+        };
+        self.add_from_file("reference.add", &path);
+    }
+
+    /// Runs `op`, which takes the file at `path` into the scene.
+    fn add_from_file(&mut self, op: &'static str, path: &std::path::Path) {
+        let mut params = PropertyMap::new();
+        let path = path.to_string_lossy().into_owned();
+        params.set("path", PropertyValue::Text(path));
+        self.run_op(op, params);
+    }
+
+    /// Asks for a sound file and lays it on the timeline at the frame it is on.
+    fn pick_sound(&mut self) {
+        let title = self.ui.catalog.get("op-sound-add");
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Sound", kreate_ops::ops::sound::ENDINGS)
+            .set_title(title)
+            .pick_file()
+        else {
+            return;
+        };
+        self.add_from_file("sound.add", &path);
     }
 
     /// Opens an image file into an Image Texture node.
@@ -12954,6 +13163,8 @@ impl App {
         self.cancel_curve_drag();
         self.sketch_drag_session = None;
         self.sketching = Default::default();
+        // Edges picked for a round were the old one's.
+        self.feature_pick = None;
         // So was a bake, whose result landed on the new one as a step. A
         // render is of a copy, and goes on.
         if let Some(job) = self.bake_job.take() {
@@ -15853,7 +16064,7 @@ impl App {
                 let hit_key = match (glyph, hit) {
                     (Some(id), _) => Some(shell::object_key(id)),
                     (None, Some(hit)) => Some(hit.object),
-                    (None, None) => None,
+                    (None, None) => self.reference_under_cursor().map(shell::object_key),
                 };
                 // Picking objects for a boolean or a field: the click chooses
                 // rather than selects.
@@ -16199,6 +16410,15 @@ impl App {
         shell::glyph_under(&self.doc, &projector, at)
     }
 
+    /// The picture or film to work from that is under the cursor, if any.
+    fn reference_under_cursor(&self) -> Option<kreate_scene::ObjectId> {
+        let (x, y) = self.input.cursor?;
+        let projector = self.ui.projector?;
+        let ppp = self.egui_ctx.pixels_per_point();
+        let at = egui::pos2(x as f32 / ppp, y as f32 / ppp);
+        kreate::footage::under(&self.doc, &projector, at)
+    }
+
     /// The sketch whose line is under the cursor, if any.
     fn sketch_under_cursor(&self) -> Option<kreate_scene::ObjectId> {
         let (x, y) = self.input.cursor?;
@@ -16434,6 +16654,7 @@ impl App {
         } else {
             None
         };
+        let sheets_at = self.ui.sheets.open.then(|| self.eval_ctx());
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -16547,7 +16768,6 @@ impl App {
             || self.ui.shortcuts_open
             || self.ui.welcome_open
             || self.ui.export_dialog.is_some()
-            || self.ui.sheet.open
             || self.ui.fits.open
             || self.ui.make_motion.open
             || self.ui.contact.open
@@ -16645,6 +16865,17 @@ impl App {
                 unit_symbol: self.doc.design.length_unit.symbol(),
             });
         self.ui.sculpt_hover_world = sculpt_hover_world;
+        if let Some(eval) = sheets_at {
+            let labels = kreate::sheets::labels(&self.ui.catalog);
+            self.ui.sheets.refresh(
+                &self.doc,
+                &mut self.modifiers,
+                &eval,
+                &labels,
+                &self.egui_ctx,
+                false,
+            );
+        }
         let mut viewport_rect = egui::Rect::ZERO;
         let output = {
             let ui_state = &mut self.ui;
@@ -17683,6 +17914,27 @@ impl App {
             &marker_lines,
             &marker_points,
         );
+        let keys = &self.ui.timeline.keys;
+        let playing = self.playing.is_some();
+        if self.onion.follow(&self.doc, self.ui.onion, keys, playing) {
+            self.redraw.set(RedrawReason::UI);
+        }
+        gfx.viewport
+            .set_ghosts(&gfx.gpu.device, self.onion.ghosts());
+        let seen = kreate::footage::Seen {
+            camera: &self.camera,
+            through: self.camera_view.and(self.camera_view_object),
+        };
+        let (mut references, whole) = self.footage.follow(&self.doc, seen);
+        if !whole {
+            // A picture that is taken for somebody waits for what is on it.
+            match self.capturing {
+                true => references = self.footage.settle(&self.doc, seen),
+                false => self.redraw.set(RedrawReason::UI),
+            }
+        }
+        gfx.viewport
+            .set_references(&gfx.gpu.device, &gfx.gpu.queue, references);
 
         // 3D into the offscreen target...
         gfx.viewport
@@ -17767,6 +18019,12 @@ impl App {
             v.xray = main.xray;
             v.face_orientation = main.face_orientation;
             v.set_render_size(view.size.0, view.size.1);
+            let seen = kreate::footage::Seen {
+                camera: &view.camera,
+                through: None,
+            };
+            let (references, _) = self.footage.follow(&self.doc, seen);
+            v.set_references(&gfx.gpu.device, &gfx.gpu.queue, references);
             v.prepare(&gfx.gpu.device, &gfx.gpu.queue, &view.camera, &mut draws);
             v.render(&mut encoder, &view.target.view, &draws);
         }
@@ -18196,6 +18454,15 @@ impl App {
         {
             return;
         }
+        if self.feature_pick.is_some()
+            && (!typing || code == KeyCode::Escape)
+            && self.feature_pick_key(code)
+        {
+            return;
+        }
+        if self.walls.is_some() && !typing && self.walls_key(code) {
+            return;
+        }
         if self.measure.is_some() && !typing {
             match code {
                 KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space
@@ -18406,6 +18673,8 @@ impl App {
             // Alt+E's rows: the same gesture, along the region's normal or
             // each face's own.
             // Add > Text: the next click puts it where it lands.
+            "app.add_reference" => self.pick_reference(),
+            "app.add_sound" => self.pick_sound(),
             "app.place_text" => {
                 self.text_place = true;
                 let message = self.ui.catalog.get("text-place-prompt");
@@ -18763,6 +19032,7 @@ impl App {
             }
             "view.measure" => self.begin_measure(),
             "app.path3d" => self.begin_path3d(),
+            "app.draw_walls" => self.begin_walls(),
             "view.walk" => self.begin_walk(),
             "app.datum_face" => {
                 let kind = action
@@ -18826,6 +19096,37 @@ impl App {
                     }
                 }
             }
+            "app.feature_pick" => {
+                use kreate::featurepick::For;
+                let index = action.params.get("index").and_then(|v| v.as_int());
+                let index = index.and_then(|i| u32::try_from(i).ok()).unwrap_or(0);
+                let body = match action.params.get("body") {
+                    Some(PropertyValue::Text(name)) => name.clone(),
+                    _ => return,
+                };
+                let faces = action.params.get("faces") == Some(&PropertyValue::Bool(true));
+                self.begin_feature_pick(match faces {
+                    true => For::Shell {
+                        body,
+                        index: Some(index),
+                    },
+                    false => For::Goal { body, index },
+                });
+            }
+            "app.extrude_to" => {
+                self.begin_feature_pick(kreate::featurepick::For::Extrude(action.params.clone()));
+            }
+            "app.shell_faces" | "app.split_face" | "app.edge_flange" => {
+                use kreate::featurepick::For;
+                if let Some(body) = self.body_to_work_on() {
+                    self.begin_feature_pick(match action.op_id.as_str() {
+                        "app.shell_faces" => For::Shell { body, index: None },
+                        "app.split_face" => For::Split { body },
+                        _ => For::Flange { body },
+                    });
+                }
+            }
+            "app.split_body" => self.split_body(),
             "assembly.joint_tool" => {
                 let kind = action
                     .params
@@ -18917,6 +19218,10 @@ impl App {
             }
             "view.toggle_dimensions" => {
                 self.ui.show_dimensions = !self.ui.show_dimensions;
+                self.redraw.set(RedrawReason::UI);
+            }
+            "view.toggle_onion_skin" => {
+                self.ui.onion.on = !self.ui.onion.on;
                 self.redraw.set(RedrawReason::UI);
             }
             "view.toggle_motion_path" => {
@@ -19131,7 +19436,7 @@ impl App {
             }
             "time.set_frame" => {
                 if let Some(PropertyValue::Float(frame)) = action.params.get("frame") {
-                    self.set_frame(*frame);
+                    self.go_to_frame(*frame);
                 }
             }
             "time.step" => {
@@ -19139,12 +19444,12 @@ impl App {
                     Some(PropertyValue::Int(d)) => *d as f64,
                     _ => 1.0,
                 };
-                self.set_frame(self.doc.playback.frame.round() + delta);
+                self.go_to_frame(self.doc.playback.frame.round() + delta);
             }
             "time.jump" => {
                 let to_end = matches!(action.params.get("to_end"), Some(PropertyValue::Bool(true)));
-                let p = self.doc.playback;
-                self.set_frame(if to_end { p.end } else { p.start } as f64);
+                let (start, end) = self.doc.playback.range();
+                self.set_frame(f64::from(if to_end { end } else { start }));
             }
             "time.set_range" => {
                 let get = |name: &str| match action.params.get(name) {
@@ -19688,8 +19993,14 @@ impl App {
             if self.measure.is_some() {
                 self.update_measure();
             }
+            if self.walls.is_some() {
+                self.update_walls();
+            }
             if self.fillet_tool.is_some() {
                 self.update_fillet_hover();
+            }
+            if self.feature_pick.is_some() {
+                self.update_feature_pick();
             }
             if self.ui.brush_adjust.is_some() {
                 self.update_brush_adjust();
@@ -20208,6 +20519,20 @@ impl ApplicationHandler for App {
                         _ => {}
                     }
                 }
+                // Faces for a feature: left picks one, right gives up.
+                if self.feature_pick.is_some() && pressed {
+                    match button {
+                        MouseButton::Left if self.press_belongs_to_viewport() => {
+                            self.feature_pick_click();
+                            return;
+                        }
+                        MouseButton::Right => {
+                            self.end_feature_pick();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 // Construction from faces: left picks a face, right gives up.
                 if self.datum_faces.is_some() && pressed {
                     match button {
@@ -20262,6 +20587,20 @@ impl ApplicationHandler for App {
                         }
                         MouseButton::Right => {
                             self.end_brush_adjust(false);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                // Walls being drawn: left takes a corner, right makes them.
+                if self.walls.is_some() && pressed {
+                    match button {
+                        MouseButton::Left if self.press_belongs_to_viewport() => {
+                            self.walls_click();
+                            return;
+                        }
+                        MouseButton::Right if self.press_belongs_to_viewport() => {
+                            self.finish_walls(false);
                             return;
                         }
                         _ => {}
@@ -20458,7 +20797,9 @@ impl ApplicationHandler for App {
                     || self.op_ctx.mode == OpMode::Sketch
                     || self.curve_drag.is_some()
                     || self.measure.is_some()
+                    || self.walls.is_some()
                     || self.fillet_tool.is_some()
+                    || self.feature_pick.is_some()
                     || self.ui.brush_adjust.is_some()
                 {
                     self.hover_tool_moved = true;
@@ -20673,6 +21014,7 @@ impl ApplicationHandler for App {
             || self.motion.is_animating()
             || !self.ui.queue.is_empty()
             || self.playing.is_some()
+            || self.sounds.reading()
             // A key held in a walk moves the view every frame, not only when
             // the keyboard repeats: that came half a second late and then
             // thirty times a second, a walk in stumbles.
@@ -21299,6 +21641,10 @@ impl std::fmt::Display for Laps {
     }
 }
 
+/// A mesh and its placement, the density of each of its material slots, and
+/// what it weighs with them.
+type Weighed = ((usize, [f64; 12]), Vec<Option<f64>>, Option<f64>);
+
 /// An export, made and not written yet.
 struct Exported {
     /// Files it names, by their names from its folder: a stage's pictures, a
@@ -21316,11 +21662,21 @@ impl Exported {
         beside.chain([path.to_path_buf()]).collect()
     }
 
+    /// What the file could not hold, when there is anything: the first in
+    /// words, since a count alone tells nobody what it lacks.
+    fn lacks(&self) -> Option<String> {
+        let first = self.notes.first()?;
+        Some(match self.notes.len() - 1 {
+            0 => first.to_string(),
+            more => format!("{first} (and {more} more)"),
+        })
+    }
+
     /// Writes them, and says what happened.
     fn write(self, path: &std::path::Path) -> Result<String, String> {
         let mut said = format!("exported {}", path.display());
-        if !self.notes.is_empty() {
-            said.push_str(&format!(" ({} notes)", self.notes.len()));
+        if let Some(lacks) = self.lacks() {
+            said.push_str(&format!(". Note: {lacks}"));
         }
         for note in &self.notes {
             tracing::info!(?note, "export note");
@@ -21657,8 +22013,11 @@ struct AppParams {
     plane: Option<kreate_math::DQuat>,
     /// The header's Auto Merge, for the edit mode's move, rotate and scale.
     auto_merge: bool,
-    /// The frame the timeline is on, for the markers' operators.
+    /// The frame the timeline is on, for the markers' operators and those
+    /// that put keys there.
     frame: f64,
+    /// Whether only the selected bones' keys are shown, and edited with them.
+    only_selected: bool,
 }
 
 /// A turn whose Z is `normal` and whose X is level (along the ground) where
@@ -21706,7 +22065,9 @@ impl AppParams {
             | "object.add_railing"
             | "object.add_slab"
             | "object.add_roof"
-            | "object.add_human" => Some(DVec3::ZERO),
+            | "object.add_curtain_wall"
+            | "object.add_human"
+            | "reference.add" => Some(DVec3::ZERO),
             "object.add_light" => Some(DVec3::new(0.0, 0.0, 4.0)),
             "object.add_camera" => Some(DVec3::new(0.0, -8.0, 2.0)),
             _ => None,
@@ -21718,10 +22079,37 @@ impl AppParams {
         // A marker goes on the frame the timeline is on, unless one is named.
         if matches!(
             op_id,
-            "marker.add" | "marker.remove" | "marker.camera_bind" | "marker.camera_clear"
+            "marker.add"
+                | "marker.remove"
+                | "marker.camera_bind"
+                | "marker.camera_clear"
+                | "anim.keys_paste"
+                | "anim.keys_scale"
+                | "anim.tween"
+                | "sound.add"
+                | "reference.add"
         ) && out.get("frame").is_none()
         {
             out.set("frame", PropertyValue::Float(self.frame));
+        }
+        // Keys that are not on show are left alone.
+        if self.only_selected
+            && matches!(
+                op_id,
+                "anim.keys_select_all"
+                    | "anim.keys_move"
+                    | "anim.keys_scale"
+                    | "anim.keys_duplicate"
+                    | "anim.keys_delete"
+                    | "anim.keys_interpolation"
+                    | "anim.keys_extrapolation"
+                    | "anim.keys_smooth"
+                    | "anim.keys_bake"
+                    | "anim.keys_handle_type"
+            )
+            && out.get("only_selected").is_none()
+        {
+            out.set("only_selected", PropertyValue::Bool(true));
         }
         if matches!(op_id, "mesh.translate" | "mesh.rotate" | "mesh.scale")
             && out.get("auto_merge").is_none()
@@ -21749,6 +22137,11 @@ fn with_autokey(frame: Option<f64>, op_id: &str, params: &PropertyMap) -> Proper
             | "pose.rotate"
             | "pose.scale"
             | "pose.paste"
+            | "pose.set_bone"
+            | "pose.ik_set"
+            | "pose.constraint_set"
+            | "pose.library_apply"
+            | "object.shape_key_set"
     );
     if let (Some(frame), true) = (frame, transforms) {
         if out.get("autokey").is_none() {
@@ -21824,6 +22217,13 @@ fn save_render_image(
     }
 }
 
+/// What an export says of the objects a STEP file holds as flat faces.
+fn flat_in_step(objects: usize) -> kreate_io::LossyNote {
+    kreate_io::LossyNote::Unsupported {
+        what: format!("{objects} object(s) have no exact surfaces and went as flat faces"),
+    }
+}
+
 /// The STEP file of objects that are all bodies the CAD kernel builds, as it
 /// writes them: assemblies, names and each part's colour with them. `None`
 /// where one is anything else, or without the kernel.
@@ -21886,31 +22286,6 @@ fn bodies_as_step(
     let bytes = wrote.then(|| std::fs::read(&file).ok()).flatten();
     let _ = std::fs::remove_file(&file);
     bytes
-}
-
-/// Converts a tessellated `MeshData` placed by `world` into a faceted OCCT
-/// `Shape`, so that parts that are only meshes hide and are hidden by exact
-/// ones where a drawing projects an assembly.
-fn mesh_to_occt_shape(mesh: &MeshData, world: glam::DAffine3) -> Option<kreate_occt::Shape> {
-    if !kreate_occt::available() || mesh.num_faces() == 0 {
-        return None;
-    }
-    let positions: Vec<[f64; 3]> = mesh
-        .positions()
-        .iter()
-        .map(|p| world.transform_point3(p.as_dvec3()).to_array())
-        .collect();
-    let mut tris: Vec<[u32; 3]> = Vec::new();
-    for f in 0..mesh.num_faces() {
-        let ring = mesh.face_verts(f);
-        if ring.len() < 3 {
-            continue;
-        }
-        for i in 1..ring.len() - 1 {
-            tris.push([ring[0], ring[i], ring[i + 1]]);
-        }
-    }
-    kreate_occt::Shape::from_triangles(&positions, &tris)
 }
 
 #[cfg(test)]
@@ -22254,8 +22629,17 @@ mod tests {
             plane: None,
             auto_merge: false,
             frame: 12.0,
+            only_selected: true,
         };
         let none = PropertyMap::new();
+        // Keys that are not on show are left alone; pasted ones go to the clock.
+        let params = fill.apply("anim.keys_delete", &none);
+        let only = params.get("only_selected");
+        assert_eq!(only, Some(&PropertyValue::Bool(true)));
+        assert_eq!(
+            fill.apply("anim.keys_paste", &none).get("frame"),
+            Some(&PropertyValue::Float(12.0))
+        );
         assert_eq!(
             fill.apply("object.rotate", &none).get("pivot"),
             Some(&PropertyValue::Enum(4))
@@ -22792,6 +23176,8 @@ mod tests {
         assert_eq!(walker["object"], "Walker");
         assert_eq!(walker["action"]["name"], "Walk");
         assert_eq!(walker["strips"][0]["muted"], true);
+        assert_eq!(read["sounds"], serde_json::json!([]));
+        assert!(read["preview_range"].is_null());
 
         let moved = app
             .bridge_call("timeline", &serde_json::json!({ "frame": 13.0 }))
@@ -24403,7 +24789,7 @@ kreate.ops.object.add_primitive(size=2.0)" }),
             let text = std::fs::read_to_string(&went).expect("there");
             let of = |what: &str| text.matches(&format!("={what}(")).count();
             let kinds = ["CYLINDRICAL_SURFACE", "FACETED_BREP", "PRODUCT"].map(of);
-            (kinds, made.contains("notes)"))
+            (kinds, made.contains("flat faces"))
         };
         // The cube has nothing but flat faces to go as, which is said.
         assert_eq!(count(&mut app, false), ([1, 1, 3], true));
@@ -25346,6 +25732,60 @@ kreate.ops.object.add_primitive(size=2.0)" }),
         let before = app.doc.objects().count();
         app.finish_path3d();
         assert_eq!(app.doc.objects().count(), before);
+    }
+
+    #[test]
+    fn walls_are_drawn_by_clicking_their_corners() {
+        let mut app = app();
+        app.dispatch(&Action::new("app.draw_walls"));
+        let click = |app: &mut App, x: f64, y: f64| {
+            let (pen, around) = app.walls.as_mut().expect("the pen is out");
+            let around = around.clone();
+            pen.point_at(glam::DVec2::new(x, y), &around, 0.02, false);
+            app.walls_click();
+        };
+        let made = |app: &App| -> Vec<String> {
+            let walls = app.doc.objects();
+            let walls = walls.filter(|(_, o)| kreate_scene::modifier::is_wall(o));
+            walls.map(|(_, o)| o.name.clone()).collect()
+        };
+        // An L, its second leg by a length typed.
+        click(&mut app, 0.0, 0.0);
+        click(&mut app, 4.0, 0.0);
+        let (pen, around) = app.walls.as_mut().unwrap();
+        pen.point_at(glam::DVec2::new(4.0, 1.0), &around.clone(), 0.02, false);
+        for code in [KeyCode::Digit2, KeyCode::Period, KeyCode::Digit5] {
+            assert!(app.walls_key(code));
+        }
+        assert_eq!(app.ui.building.walls.as_ref().unwrap().typed, "2.5");
+        assert!(app.walls_key(KeyCode::Enter), "goes the length");
+        assert!(made(&app).is_empty());
+        assert!(app.walls_key(KeyCode::Enter), "and is done");
+        assert_eq!(made(&app).len(), 1);
+        let one = kreate_reflect::display_length_unit().metres();
+        let runs = kreate_ops::ops::walls::wall_runs(&app.doc);
+        let far = runs.iter().map(|w| w.from.y.max(w.to.y));
+        let far = far.fold(f64::NEG_INFINITY, f64::max);
+        assert!((far - 2.5 * one).abs() < 1e-6, "{far}");
+
+        // The pen is still out: a room, closed by its first corner.
+        for (x, y) in [
+            (10.0, 0.0),
+            (14.0, 0.0),
+            (14.0, 3.0),
+            (10.0, 3.0),
+            (10.0, 0.0),
+        ] {
+            click(&mut app, x, y);
+        }
+        assert_eq!(made(&app), ["Wall", "Room"]);
+        assert!(app.walls.as_ref().unwrap().0.points.is_empty());
+        // Esc drops what is begun, and then puts the pen away.
+        click(&mut app, 20.0, 0.0);
+        assert!(app.walls_key(KeyCode::Escape));
+        assert!(app.walls.is_some());
+        assert!(app.walls_key(KeyCode::Escape));
+        assert!(app.walls.is_none() && app.ui.building.walls.is_none());
     }
 
     /// Blender's Alt+E: the region, or each face along its own normal.

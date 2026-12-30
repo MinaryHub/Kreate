@@ -31,7 +31,7 @@ with --render:
 
 a voice made into a face's movement, once what that needs is installed
 (Object, Animation, Make Motion in the window):
-  --voice FILE      what is said: .wav, .mp3, .flac or .ogg
+  --voice FILE      what is said: .wav, .mp3, .flac, .ogg, .m4a or .mp4
   --save FILE       the table, .csv, which anim.face_motion puts on a face
   --speaker NAME    whose way of speaking: Claire, James or Mark
   --mood NAME       joy, anger, sadness, fear, ... instead of what is heard
@@ -235,8 +235,11 @@ fn carry_out(orders: &Orders) -> Result<(), String> {
         app.file.set_view(&app.camera);
     }
     if let Some(path) = &orders.save {
-        save(&mut app, path)?;
+        let lacks = save(&mut app, path)?;
         println!("saved {}", path.display());
+        if let Some(lacks) = lacks {
+            println!("note: {lacks}");
+        }
     }
     if let Some(path) = &orders.render {
         render(&mut app, orders, path)?;
@@ -306,17 +309,24 @@ fn run_script(app: &mut App, path: &Path) -> Result<usize, String> {
     Ok(failed)
 }
 
-fn save(app: &mut App, path: &Path) -> Result<(), String> {
+/// Saves the scene, or exports it by what `path` ends in: then with what that
+/// file could not hold, if anything.
+fn save(app: &mut App, path: &Path) -> Result<Option<String>, String> {
     let own = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("kreate"));
     if !own {
         app.evaluate_scene();
-        return app.export_to(path).map(|_| ());
+        let metres = app.doc.design.length_unit.metres();
+        let made = app.make_export(path, false, metres)?;
+        let lacks = made.lacks();
+        app.write_export(path, Ok(made))?;
+        return Ok(lacks);
     }
     kreate::korchestra::ensure_entity_uids(&mut app.doc);
     app.file
         .save(path, &app.doc)
+        .map(|()| None)
         .map_err(|e| format!("cannot save {}: {e}", path.display()))
 }
 

@@ -32,12 +32,12 @@ kreate.ops.anim.motion(object="Ben", copy_from="Ann", start=9)
 ```
 
 ## A face that speaks
-generate_motion(voice="C:/…/line.wav") hears a recording (.wav, .mp3, .flac, .ogg) and gives the face that says it; then
+generate_motion(voice="C:/…/line.wav") hears a recording (.wav, .mp3, .flac, .ogg, .m4a, .mp4) and gives the face that says it; then
 `kreate.ops.anim.face_motion(object="Ann", path="…", start=1)`
 - mood= joy, anger, sadness, fear, disgust, amazement, cheekiness, grief, pain or outofbreath, or nothing for what is in the voice. speaker= Claire, James or Mark: whose way of speaking.
 - It works on this computer, in about the time the recording takes, with a network of NVIDIA's that the user installs once: Object, Animation, Make Motion. Only they can say yes to its licence; ask them.
 - path= also takes the table (.csv) that face capture on a phone writes. The face needs expressions of the ARKit names; add_human makes them. strength=0.8 is a quieter face.
-- Kreate plays no sound. Start the face at the frame the voice begins in, say which that is, and the user puts the sound under the finished film.
+- The voice goes on the timeline with it: kreate.ops.sound.add(path="C:/…/line.wav", frame=1), the frame the face starts at. It is heard as the scene plays and goes into the video.
 
 Words and a voice go together: anim.motion moves the bones, anim.face_motion the expressions, each from its own start.
 

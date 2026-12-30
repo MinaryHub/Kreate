@@ -34,7 +34,7 @@ pub const SENTENCES: usize = 6;
 pub const LONGEST: f64 = 10.0;
 
 /// The sound files a voice may be in.
-pub const SOUNDS: [&str; 5] = ["wav", "mp3", "flac", "ogg", "oga"];
+pub const SOUNDS: [&str; 7] = ["wav", "mp3", "flac", "ogg", "oga", "m4a", "mp4"];
 
 /// What is to be made.
 #[derive(Clone, Debug, PartialEq)]

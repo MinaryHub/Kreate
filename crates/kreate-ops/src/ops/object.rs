@@ -406,13 +406,20 @@ impl Operator for AddGear {
                 }
             }
         }
+        use crate::partsolid::known;
+        let cut = |g: &gear::GearParams, turn: f64| {
+            known(gear::gear(g, turn), gear::gear_recipe(g, turn).as_slice())
+        };
         let mut parts: Vec<(String, kreate_mesh::MeshData, DQuat, DVec3)> = Vec::new();
         match params.kind {
             // A ring gear, and a pinion running inside it.
             1 => {
                 parts.push((
                     label("Ring gear", g.teeth),
-                    gear::internal_gear(&g, params.rim, 0.0),
+                    known(
+                        gear::internal_gear(&g, params.rim, 0.0),
+                        gear::internal_gear_recipe(&g, params.rim, 0.0).as_slice(),
+                    ),
                     DQuat::IDENTITY,
                     at,
                 ));
@@ -428,7 +435,7 @@ impl Operator for AddGear {
                     too_big("pinion's bore", g.bore, gear::bore_limit(&pinion))?;
                     parts.push((
                         label("Gear", mate),
-                        gear::gear(&pinion, 0.0),
+                        cut(&pinion, 0.0),
                         DQuat::IDENTITY,
                         at + DVec3::X * gear::internal_centre_distance(&g, &pinion),
                     ));
@@ -439,7 +446,10 @@ impl Operator for AddGear {
                 parts.push((
                     // i18n-exempt: a part's designation
                     format!("Rack m{m_mm} {}", g.teeth),
-                    gear::rack(&g, params.rim),
+                    known(
+                        gear::rack(&g, params.rim),
+                        gear::rack_recipe(&g, params.rim).as_slice(),
+                    ),
                     DQuat::IDENTITY,
                     at,
                 ));
@@ -451,7 +461,7 @@ impl Operator for AddGear {
                     let r = gear::gear_info(&pinion).pitch * 0.5;
                     parts.push((
                         label("Gear", mate),
-                        gear::gear(&pinion, gear::rack_mate_turn(mate)),
+                        cut(&pinion, gear::rack_mate_turn(mate)),
                         DQuat::IDENTITY,
                         at + DVec3::Y * r,
                     ));
@@ -525,12 +535,7 @@ impl Operator for AddGear {
             }
             // A spur or helical gear, and its mate beside it.
             _ => {
-                parts.push((
-                    label("Gear", g.teeth),
-                    gear::gear(&g, 0.0),
-                    DQuat::IDENTITY,
-                    at,
-                ));
+                parts.push((label("Gear", g.teeth), cut(&g, 0.0), DQuat::IDENTITY, at));
                 if mate >= 6 {
                     let other = gear::GearParams {
                         teeth: mate,
@@ -539,7 +544,7 @@ impl Operator for AddGear {
                     };
                     parts.push((
                         label("Gear", mate),
-                        gear::gear(&other, gear::mate_turn(mate)),
+                        cut(&other, gear::mate_turn(mate)),
                         DQuat::IDENTITY,
                         at + DVec3::X * gear::centre_distance(&g, &other),
                     ));
@@ -3181,6 +3186,10 @@ impl Operator for Duplicate {
                     c.parent = Some(*new_parent);
                 }
             }
+        }
+        for (original, copy) in &copied {
+            super::feature::own_sketches(d, *copy, &by_original);
+            super::feature::same_bindings(d, *original, *copy);
         }
         // The copies become the selection, so a duplicate-then-move macro moves
         // the new objects rather than the originals. The active one's copy is

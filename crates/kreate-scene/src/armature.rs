@@ -88,6 +88,163 @@ pub struct Bone {
     /// A connected bone's head is its parent's tail, and its flag follows.
     pub select_head: bool,
     pub select_tail: bool,
+    /// What stands for the bone where it is posed: a control is told from
+    /// the bones it moves by its shape.
+    pub shape: BoneShape,
+    /// How large that shape is, in the bone's own lengths.
+    pub shape_size: f64,
+    /// The group it is in, by name; empty for none. See
+    /// [`Armature::groups`].
+    pub group: String,
+}
+
+/// What is drawn for a bone in place of the bone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoneShape {
+    /// As the armature draws its bones.
+    #[default]
+    Bone,
+    /// A ring about the bone, for what is turned.
+    Circle,
+    /// A square about it, for a root or a foot.
+    Square,
+    /// A box, for a hand's or a foot's target.
+    Cube,
+    /// Three rings, for what is moved.
+    Sphere,
+    /// A cross of three lines, for a place to look at.
+    Cross,
+    /// Four arrows on a plane, for what the whole thing hangs from.
+    Arrows,
+}
+
+impl BoneShape {
+    /// In the order the menus and the operators number them.
+    pub const ALL: [Self; 7] = [
+        Self::Bone,
+        Self::Circle,
+        Self::Square,
+        Self::Cube,
+        Self::Sphere,
+        Self::Cross,
+        Self::Arrows,
+    ];
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Bone => "bone",
+            Self::Circle => "circle",
+            Self::Square => "square",
+            Self::Cube => "cube",
+            Self::Sphere => "sphere",
+            Self::Cross => "cross",
+            Self::Arrows => "arrows",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.tag() == tag)
+    }
+
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(0) as u32
+    }
+
+    /// Its lines, in the bone's own axes about its head, half a unit out;
+    /// empty for a bone drawn as a bone.
+    pub fn lines(self) -> Vec<Vec<DVec3>> {
+        // Across the bone: its X and Z, the bone going through the middle.
+        let ring = |a: DVec3, b: DVec3| -> Vec<DVec3> {
+            (0..=32)
+                .map(|i| {
+                    let (s, c) = (i as f64 / 32.0 * std::f64::consts::TAU).sin_cos();
+                    (a * c + b * s) * 0.5
+                })
+                .collect()
+        };
+        let square = |y: f64| -> Vec<DVec3> {
+            [
+                (-0.5, -0.5),
+                (0.5, -0.5),
+                (0.5, 0.5),
+                (-0.5, 0.5),
+                (-0.5, -0.5),
+            ]
+            .map(|(x, z)| DVec3::new(x, y, z))
+            .to_vec()
+        };
+        match self {
+            Self::Bone => Vec::new(),
+            Self::Circle => vec![ring(DVec3::X, DVec3::Z)],
+            Self::Square => vec![square(0.0)],
+            Self::Cube => {
+                let mut lines = vec![square(-0.5), square(0.5)];
+                lines.extend(
+                    [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
+                        .map(|(x, z)| vec![DVec3::new(x, -0.5, z), DVec3::new(x, 0.5, z)]),
+                );
+                lines
+            }
+            Self::Sphere => vec![
+                ring(DVec3::X, DVec3::Z),
+                ring(DVec3::X, DVec3::Y),
+                ring(DVec3::Y, DVec3::Z),
+            ],
+            Self::Cross => [DVec3::X, DVec3::Y, DVec3::Z]
+                .map(|a| vec![a * -0.5, a * 0.5])
+                .to_vec(),
+            Self::Arrows => {
+                // Round the four heads and back along the shafts, one line.
+                let (w, h) = (0.08, 0.18);
+                let arm = [
+                    (w, w),
+                    (w, 0.5 - h),
+                    (h, 0.5 - h),
+                    (0.0, 0.5),
+                    (-h, 0.5 - h),
+                    (-w, 0.5 - h),
+                    (-w, w),
+                ];
+                let mut line: Vec<DVec3> = Vec::new();
+                for turn in 0..4 {
+                    let (s, c) = (turn as f64 * std::f64::consts::FRAC_PI_2).sin_cos();
+                    line.extend(arm.map(|(x, z)| DVec3::new(x * c - z * s, 0.0, x * s + z * c)));
+                }
+                line.push(line[0]);
+                vec![line]
+            }
+        }
+    }
+}
+
+impl Bone {
+    /// The lines it is drawn with instead of a bone, in its own axes about its
+    /// head; empty where it is drawn as one.
+    pub fn outline(&self) -> Vec<Vec<DVec3>> {
+        let size = self.length() * self.shape_size;
+        let mut lines = self.shape.lines();
+        lines.iter_mut().flatten().for_each(|p| *p *= size);
+        lines
+    }
+}
+
+/// Bones that belong together, by a colour and to be put out of the way:
+/// the fingers while the arms are posed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoneGroup {
+    pub name: String,
+    /// Its bones' colour, as it looks on the screen.
+    pub color: [f32; 3],
+    /// Off, its bones are neither drawn nor picked.
+    pub visible: bool,
+}
+
+/// A pose kept to be used again: a fist, a smile, the pass of a walk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryPose {
+    pub name: String,
+    /// The bones it holds, by name, each as it is turned from its rest.
+    pub bones: Vec<(String, DTransform)>,
 }
 
 impl Default for Bone {
@@ -102,6 +259,9 @@ impl Default for Bone {
             deform: true,
             select_head: false,
             select_tail: false,
+            shape: BoneShape::Bone,
+            shape_size: 1.0,
+            group: String::new(),
         }
     }
 }
@@ -146,6 +306,10 @@ pub struct Armature {
     pub in_front: bool,
     /// How the bones are drawn.
     pub display: BoneDisplay,
+    /// The groups its bones can be in, in the order they are listed.
+    pub groups: Vec<BoneGroup>,
+    /// The poses kept for it, in the order they are listed.
+    pub poses: Vec<LibraryPose>,
 }
 
 /// How an armature's bones are drawn: Blender's first two.
@@ -175,7 +339,22 @@ impl Armature {
             }],
             in_front: false,
             display: BoneDisplay::Octahedral,
+            groups: Vec::new(),
+            poses: Vec::new(),
         }
+    }
+
+    /// The group bone `i` is in.
+    pub fn group_of(&self, i: usize) -> Option<&BoneGroup> {
+        let group = &self.bones.get(i)?.group;
+        self.groups
+            .iter()
+            .find(|g| !group.is_empty() && g.name == *group)
+    }
+
+    /// Whether bone `i` is drawn and can be picked where it is posed.
+    pub fn is_shown(&self, i: usize) -> bool {
+        self.group_of(i).is_none_or(|g| g.visible)
     }
 
     /// Puts parents before children again after a parent changed, keeping
@@ -333,6 +512,28 @@ pub struct PoseBone {
     /// Relative to the bone's rest, in its own axes.
     pub transform: DTransform,
     pub selected: bool,
+    /// The angles it is turned by, for a bone that is keyed as angles about
+    /// X, then Y, then Z; `None` for one keyed as a quaternion, which is what
+    /// a bone is until somebody asks. The turn itself is `transform`'s, and
+    /// may have been set since without these: see [`PoseBone::angles`].
+    pub euler: Option<DVec3>,
+}
+
+impl PoseBone {
+    /// The angles of its turn: those it was given, while they say it still,
+    /// and else the ones nearest to them.
+    pub fn angles(&self) -> DVec3 {
+        crate::animation::nearest_euler(self.transform.rotation, self.euler.unwrap_or(DVec3::ZERO))
+    }
+}
+
+/// Which part of what holds a bone a curve switches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RigPart {
+    /// Its inverse kinematics.
+    Ik,
+    /// Which of the bone's own constraints, in the stack's order.
+    Constraint(usize),
 }
 
 /// How an object holds its armature's bones.
@@ -462,6 +663,10 @@ pub struct IkConstraint {
     pub target: String,
     pub chain: u32,
     pub enabled: bool,
+    /// How much of the reach the chain takes, 0 to 1: from where the bones'
+    /// own keys have it to where the target is. What takes a hand from
+    /// swinging with the arm to holding on to a rail.
+    pub influence: f64,
     /// The pole: a bone whose head the chain's first joint — the elbow, the
     /// knee — bends towards. Empty for none, and the chain bends however its
     /// rest pose leans.
@@ -482,6 +687,7 @@ impl Pose {
                     name: name.into(),
                     transform: DTransform::IDENTITY,
                     selected: false,
+                    euler: None,
                 });
                 self.bones.last_mut().expect("just pushed")
             }
@@ -496,6 +702,66 @@ impl Pose {
 
     pub fn is_selected(&self, name: &str) -> bool {
         self.get(name).is_some_and(|b| b.selected)
+    }
+
+    /// Whether bone `name` is keyed as angles.
+    pub fn is_euler(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|b| b.euler.is_some())
+    }
+
+    /// The influence and the switch of what holds `bone` there.
+    fn rig(&self, bone: &str, part: RigPart) -> Option<(f64, bool)> {
+        match part {
+            RigPart::Ik => {
+                let ik = self.ik.iter().find(|c| c.bone == bone)?;
+                Some((ik.influence, ik.enabled))
+            }
+            RigPart::Constraint(k) => {
+                let c = self.constraints.iter().filter(|c| c.bone == bone).nth(k)?;
+                Some((c.influence, c.enabled))
+            }
+        }
+    }
+
+    /// `influence`, or `enabled` as 0 or 1, of what holds `bone` there.
+    pub fn rig_value(&self, bone: &str, part: RigPart, property: &str) -> Option<f64> {
+        let (influence, enabled) = self.rig(bone, part)?;
+        match property {
+            "influence" => Some(influence),
+            "enabled" => Some(f64::from(u8::from(enabled))),
+            _ => None,
+        }
+    }
+
+    /// Sets what [`Pose::rig_value`] reads; nothing happens where there is no
+    /// such part.
+    pub fn set_rig_value(&mut self, bone: &str, part: RigPart, property: &str, value: f64) {
+        let (influence, enabled) = match part {
+            RigPart::Ik => match self.ik.iter_mut().find(|c| c.bone == bone) {
+                Some(ik) => (&mut ik.influence, &mut ik.enabled),
+                None => return,
+            },
+            RigPart::Constraint(k) => {
+                let mut own = self.constraints.iter_mut().filter(|c| c.bone == bone);
+                match own.nth(k) {
+                    Some(c) => (&mut c.influence, &mut c.enabled),
+                    None => return,
+                }
+            }
+        };
+        match property {
+            "influence" => *influence = value.clamp(0.0, 1.0),
+            "enabled" => *enabled = value >= 0.5,
+            _ => {}
+        }
+    }
+
+    /// Which of its bone's own constraints the one at `index` in the stack
+    /// is.
+    pub fn own_index(&self, index: usize) -> Option<usize> {
+        let bone = &self.constraints.get(index)?.bone;
+        let before = self.constraints[..index].iter();
+        Some(before.filter(|c| c.bone == *bone).count())
     }
 }
 
@@ -516,7 +782,7 @@ pub fn posed_with_targets(
     resolve_object: &dyn Fn(kreate_reflect::Uid) -> Option<DAffine3>,
 ) -> Vec<DAffine3> {
     let mut frames = posed_fk(armature, pose);
-    for ik in pose.ik.iter().filter(|c| c.enabled) {
+    for ik in pose.ik.iter().filter(|c| c.enabled && c.influence > 0.0) {
         solve_ik(armature, pose, &mut frames, ik);
     }
     for c in pose.constraints.iter().filter(|c| c.enabled) {
@@ -689,6 +955,12 @@ fn solve_ik(armature: &Armature, pose: &Pose, frames: &mut [DAffine3], ik: &IkCo
     if chain.contains(&target) || is_ancestor(armature, tip_bone, target) {
         return;
     }
+    // Where the chain's bones have it by themselves, for a reach that is
+    // only part of the way.
+    let own: Vec<DAffine3> = match ik.influence < 1.0 {
+        true => frames.to_vec(),
+        false => Vec::new(),
+    };
     let goal = frames[target].translation;
     let length = armature.bones[tip_bone].length();
     let tip = |frames: &[DAffine3]| frames[tip_bone].transform_point3(DVec3::Y * length);
@@ -795,6 +1067,27 @@ fn solve_ik(armature: &Armature, pose: &Pose, frames: &mut [DAffine3], ik: &IkCo
                     frames[c] = about * frames[c];
                 }
             }
+        }
+    }
+    if !own.is_empty() {
+        // Each joint turned part of the way, from the root of the chain out:
+        // the tip goes over in an arc, as an arm does, and no bone stretches.
+        let turned = |frames: &[DAffine3], b: usize| {
+            let local = pose_base(armature, frames, b).inverse() * frames[b];
+            local.to_scale_rotation_translation()
+        };
+        let ways: Vec<_> = chain
+            .iter()
+            .map(|&b| (turned(&own, b), turned(frames, b)))
+            .collect();
+        for (&b, (from, to)) in chain.iter().zip(ways).rev() {
+            let t = ik.influence;
+            let local = DAffine3::from_scale_rotation_translation(
+                from.0.lerp(to.0, t),
+                from.1.slerp(to.1, t),
+                from.2.lerp(to.2, t),
+            );
+            frames[b] = pose_base(armature, frames, b) * local;
         }
     }
     // Everything else hanging from the chain follows it, as the forward pass
@@ -1218,7 +1511,55 @@ mod tests {
             target: "Target".into(),
             chain,
             enabled: true,
+            influence: 1.0,
             pole: String::new(),
+        }
+    }
+
+    /// Between swinging free and holding on, the arm goes over without a
+    /// jump at either end and keeps its lengths all the way.
+    #[test]
+    fn a_reach_of_part_influence_is_between_the_two() {
+        let a = rig();
+        let at = |influence: f64| {
+            let pose = Pose {
+                ik: vec![IkConstraint { influence, ..ik(2) }],
+                ..Default::default()
+            };
+            posed(&a, &pose)
+        };
+        let tip = |f: &[DAffine3]| f[1].transform_point3(DVec3::Y * a.bones[1].length());
+        let free = posed(&a, &Pose::default());
+        let (none, held) = (at(0.0), at(1.0));
+        assert_eq!(none, free);
+        assert!(tip(&at(0.999_9)).distance(tip(&held)) < 1e-3);
+        assert!(tip(&at(0.000_1)).distance(tip(&free)) < 1e-3);
+        let mut last = tip(&free);
+        for i in 1..=10 {
+            let frames = at(i as f64 / 10.0);
+            let now = tip(&frames);
+            assert!(
+                now.distance(last) < 0.6,
+                "{i}: jumped {}",
+                now.distance(last)
+            );
+            let elbow = frames[0].transform_point3(DVec3::Y * a.bones[0].length());
+            assert!(elbow.distance(frames[1].translation) < 1e-9, "{i}");
+            // The hand comes along.
+            assert!(frames[2].translation.distance(now) < 1e-9, "{i}");
+            last = now;
+        }
+    }
+
+    #[test]
+    fn a_control_shapes_lines_are_about_the_bone() {
+        for shape in BoneShape::ALL {
+            let lines = shape.lines();
+            assert_eq!(lines.is_empty(), shape == BoneShape::Bone);
+            for p in lines.iter().flatten() {
+                assert!(p.abs().max_element() < 0.5 + 1e-9, "{shape:?}: {p}");
+            }
+            assert_eq!(BoneShape::from_tag(shape.tag()), Some(shape));
         }
     }
 

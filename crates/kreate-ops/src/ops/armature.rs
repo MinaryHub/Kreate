@@ -442,6 +442,8 @@ impl Operator for Extrude {
                     deform: parent.deform,
                     select_head: false,
                     select_tail: true,
+                    group: parent.group.clone(),
+                    ..Bone::default()
                 });
             }
             true
@@ -601,6 +603,7 @@ impl Operator for AddBone {
                 deform: params.deform,
                 select_head: true,
                 select_tail: true,
+                ..Bone::default()
             });
             true
         })

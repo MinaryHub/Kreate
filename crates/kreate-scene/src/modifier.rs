@@ -346,6 +346,137 @@ pub fn is_opening(object: &crate::document::Object) -> bool {
         .is_some_and(|line| line.contains(".add_door(") || line.contains(".add_window("))
 }
 
+/// Whether an object is a wall or a room, by the line that made it.
+pub fn is_wall(object: &crate::document::Object) -> bool {
+    object
+        .generator
+        .as_deref()
+        .is_some_and(|line| line.contains(".add_wall(") || line.contains(".add_room("))
+}
+
+/// Whether an object is a floor slab, a room's own floor and ceiling too, by
+/// the line that made it.
+pub fn is_slab(object: &crate::document::Object) -> bool {
+    object
+        .generator
+        .as_deref()
+        .is_some_and(|line| line.contains(".add_slab("))
+}
+
+/// Whether an object is a stair, by the line that made it.
+pub fn is_stairs(object: &crate::document::Object) -> bool {
+    object
+        .generator
+        .as_deref()
+        .is_some_and(|line| line.contains(".add_stairs("))
+}
+
+/// The room over a step that a head needs: the floor over a stair is open
+/// from the step that has less.
+const HEADROOM: f32 = 2.1;
+
+/// The pieces of a floor that a stair coming up to it, or through it, needs
+/// out of the way, in the stair's own space, and from where to where up; none
+/// for one that stands on it or ends below it.
+fn stairwell_of(
+    slab: &MeshData,
+    stairs: &MeshData,
+    to_slab: &kreate_math::DAffine3,
+) -> Vec<(Vec<kreate_math::Vec2>, f32, f32)> {
+    let to_stairs = to_slab.inverse();
+    // Level floors and stairs that stand up.
+    if to_slab
+        .transform_vector3(kreate_math::DVec3::Z)
+        .normalize_or_zero()
+        .z
+        < 0.999
+    {
+        return Vec::new();
+    }
+    let b = slab.bounds();
+    let up = |z: f32| {
+        to_stairs
+            .transform_point3(kreate_math::DVec3::Z * f64::from(z))
+            .z as f32
+    };
+    let (low, high) = (up(b.min.z), up(b.max.z));
+    let s = stairs.bounds();
+    if s.min.z > low - 0.5 {
+        return Vec::new();
+    }
+    let ground = kreate_mesh::arch::stairwell(stairs, low - 0.05);
+    let arrives = !ground.is_empty();
+    if !arrives {
+        return Vec::new();
+    }
+    kreate_mesh::arch::stairwell(stairs, (low - HEADROOM).max(s.min.z + 0.02))
+        .into_iter()
+        .map(|p| (p, low - 0.02, high + 0.02))
+        .collect()
+}
+
+/// How far apart two walls may stand and be one to go through: what is left
+/// between two rooms put side by side.
+const AGAINST: f64 = 0.05;
+/// What is thicker than this the way a door goes is not a wall seen across,
+/// but one met end on, or a block.
+const THICKEST: f64 = 0.6;
+
+/// From where to where along a door's own Y a wall stands against the wall
+/// that door is in, `None` where none does. `lo` and `hi` are the door's
+/// hole in its own space, `to_wall` takes that space to the wall's.
+fn against(
+    wall: &MeshData,
+    (lo, hi): (kreate_math::Vec3, kreate_math::Vec3),
+    to_wall: &kreate_math::DAffine3,
+) -> Option<(f32, f32)> {
+    use kreate_math::DVec3;
+    let (lo, hi) = (lo.as_dvec3(), hi.as_dvec3());
+    let to_door = to_wall.inverse();
+    let points: Vec<DVec3> = wall
+        .positions()
+        .iter()
+        .map(|p| to_door.transform_point3(p.as_dvec3()))
+        .collect();
+    let reach = (lo.y - AGAINST, hi.y + AGAINST);
+    let mut found: Option<(f64, f64)> = None;
+    // Looked for at a few places of the hole: a wall may end part of the way
+    // along it, or stop short of its head.
+    for across in [0.07, 0.31, 0.52, 0.73, 0.93] {
+        for up in [0.11, 0.53, 0.91] {
+            let (x, z) = (lo.x + (hi.x - lo.x) * across, lo.z + (hi.z - lo.z) * up);
+            // Where the line through here goes into something, and out again.
+            let mut met: Vec<(f64, i32)> = Vec::new();
+            for face in wall.faces() {
+                for k in 1..face.len().saturating_sub(1) {
+                    let [a, b, c] = [face[0], face[k], face[k + 1]].map(|v| points[v as usize]);
+                    let turn = |p: DVec3, q: DVec3| (p.x - x) * (q.z - z) - (p.z - z) * (q.x - x);
+                    let (u, v, w) = (turn(b, c), turn(c, a), turn(a, b));
+                    let inside = (u > 0.0 && v > 0.0 && w > 0.0) || (u < 0.0 && v < 0.0 && w < 0.0);
+                    if inside {
+                        let y = (a.y * u + b.y * v + c.y * w) / (u + v + w);
+                        met.push((y, if u > 0.0 { 1 } else { -1 }));
+                    }
+                }
+            }
+            // In before out, so that what touches is one piece.
+            met.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+            let (mut deep, mut from) = (0, 0.0);
+            for (y, step) in met {
+                if deep == 0 {
+                    from = y;
+                }
+                deep += step;
+                if deep == 0 && from <= reach.1 && y >= reach.0 && y - from <= THICKEST {
+                    let (a, b) = found.unwrap_or((from, y));
+                    found = Some((a.min(from), b.max(y)));
+                }
+            }
+        }
+    }
+    found.map(|(a, b)| (a as f32, b as f32))
+}
+
 /// `input` with a hole for each door and window among `operands`.
 fn opened(input: &MeshData, operands: &[Operand]) -> MeshData {
     let mut wall = input.clone();
@@ -354,15 +485,42 @@ fn opened(input: &MeshData, operands: &[Operand]) -> MeshData {
         .iter()
         .map(|p| p.z)
         .fold(f32::INFINITY, f32::min);
-    for o in operands.iter().filter(|o| o.opening) {
+    for o in operands.iter().filter(|o| o.opening == Opening::Stairs) {
+        for (mut outline, low, high) in stairwell_of(input, &o.mesh, &o.to_local) {
+            // A hair past the treads: side by side they would share a plane
+            // with the floor's edge, and two pieces with each other.
+            let middle = outline.iter().copied().sum::<kreate_math::Vec2>() / outline.len() as f32;
+            for p in &mut outline {
+                *p += (*p - middle).signum() * 0.002;
+            }
+            let mut cutter = kreate_mesh::arch::Pieces::default();
+            cutter.prism_z(&outline, low, high, 0);
+            let mut cutter = cutter.finish();
+            for p in cutter.positions_mut() {
+                *p = o.to_local.transform_point3(p.as_dvec3()).as_vec3();
+            }
+            wall = boolean_or_input(&wall, &cutter, BooleanOp::Difference);
+        }
+    }
+    let of_walls = |o: &&Operand| matches!(o.opening, Opening::Own | Opening::Against);
+    for o in operands.iter().filter(of_walls) {
         let Some((mut lo, mut hi)) = kreate_mesh::arch::opening(&o.mesh) else {
             continue;
         };
-        // Through a wall somewhat thicker than the frame, and short of the
-        // one across the room.
-        let past = (hi.y - lo.y) * 0.5 + 0.02;
-        lo.y -= past;
-        hi.y += past;
+        if o.opening == Opening::Against {
+            // Just through this wall, wherever by the other one it stands.
+            let Some((from, to)) = against(input, (lo, hi), &o.to_local) else {
+                continue;
+            };
+            lo.y = from - 0.02;
+            hi.y = to + 0.02;
+        } else {
+            // Through a wall somewhat thicker than the frame, and short of
+            // the one across the room.
+            let past = (hi.y - lo.y) * 0.5 + 0.02;
+            lo.y -= past;
+            hi.y += past;
+        }
         // One that stands on the wall's foot goes through it: two faces in
         // one plane leave a boolean to guess.
         let sill = o.to_local.transform_point3(lo.as_dvec3()).z as f32;
@@ -414,8 +572,23 @@ pub struct Operand {
     pub mesh: Arc<MeshData>,
     pub to_local: kreate_math::DAffine3,
     pub lines: Arc<Vec<[u32; 2]>>,
-    /// A door or a window of the object being evaluated.
-    pub opening: bool,
+    /// A door or a window that opens the object being evaluated.
+    pub opening: Opening,
+}
+
+/// What an [`Operand`] is to a wall.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Opening {
+    /// No door or window of it.
+    #[default]
+    None,
+    /// Set in it.
+    Own,
+    /// Set in another wall that stands against it, as two rooms side by side
+    /// have: to go through the one is to go through both.
+    Against,
+    /// A stair that comes up to a floor, or goes through it.
+    Stairs,
 }
 
 impl PartialEq for Operand {
@@ -432,6 +605,7 @@ impl PartialEq for Operand {
             && same_mesh
             && self.to_local == other.to_local
             && self.lines == other.lines
+            && self.opening == other.opening
     }
 }
 
@@ -632,7 +806,7 @@ fn operands_of(
                 mesh: Arc::new(MeshData::from_faces(verts, &[])),
                 to_local: to_local * doc.world_transform(other),
                 lines: Arc::new(lines),
-                opening: false,
+                opening: Opening::None,
             });
             continue;
         }
@@ -651,15 +825,15 @@ fn operands_of(
             mesh,
             to_local: to_local * doc.world_transform(other),
             lines: Arc::new(lines),
-            opening: false,
+            opening: Opening::None,
         });
     }
     if has_openings(stack) {
-        for (other, o) in doc.objects() {
-            if o.parent != Some(id) || !is_opening(o) {
-                continue;
-            }
-            let Some(mesh) = o.mesh().and_then(|m| doc.mesh_arc(m)) else {
+        for (other, opening) in openings_in(doc, id) {
+            let Some((o, mesh)) = doc
+                .object(other)
+                .and_then(|o| Some((o, doc.mesh_arc(o.mesh()?)?)))
+            else {
                 continue;
             };
             out.push(Operand {
@@ -667,11 +841,145 @@ fn operands_of(
                 mesh: mesh.clone(),
                 to_local: to_local * doc.world_transform(other),
                 lines: Arc::default(),
-                opening: true,
+                opening,
             });
         }
     }
     out
+}
+
+/// The stairs that may come up to a floor slab: shown, under some of it.
+fn stairs_under(doc: &Document, id: ObjectId) -> Vec<(ObjectId, Opening)> {
+    let Some(slab) = doc.object(id).and_then(|o| doc.mesh_arc(o.mesh()?)) else {
+        return Vec::new();
+    };
+    let to_local = doc.world_transform(id).inverse();
+    doc.objects()
+        .filter(|(other, o)| *other != id && is_stairs(o) && doc.is_shown(*other))
+        .filter(|(other, o)| {
+            let Some(stairs) = o.mesh().and_then(|m| doc.mesh_arc(m)) else {
+                return false;
+            };
+            let place = to_local * doc.world_transform(*other);
+            !stairwell_of(slab, stairs, &place).is_empty()
+        })
+        .map(|(other, _)| (other, Opening::Stairs))
+        .collect()
+}
+
+/// The stairs a floor slab is opened for.
+pub fn stairs_through(doc: &Document, id: ObjectId) -> Vec<ObjectId> {
+    let opened = doc.object(id).is_some_and(|o| {
+        is_slab(o)
+            && !o
+                .modifiers
+                .iter()
+                .any(|m| !m.enabled && matches!(m.kind, ModifierKind::Openings))
+    });
+    if !opened {
+        return Vec::new();
+    }
+    stairs_under(doc, id)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The doors and windows that open a wall: those set in it, and those set in
+/// another wall near enough that they may go through this one too. Of a floor
+/// slab, the stairs that come up to it.
+fn openings_in(doc: &Document, id: ObjectId) -> Vec<(ObjectId, Opening)> {
+    if doc.object(id).is_some_and(is_slab) {
+        return stairs_under(doc, id);
+    }
+    let mut out = Vec::new();
+    let Some(bounds) = doc
+        .object(id)
+        .and_then(|o| doc.mesh_arc(o.mesh()?))
+        .map(|m| m.bounds())
+    else {
+        return out;
+    };
+    let mut to_local = None;
+    for (other, o) in doc.objects() {
+        let Some(parent) = o.parent.filter(|_| is_opening(o)) else {
+            continue;
+        };
+        if parent == id {
+            out.push((other, Opening::Own));
+            continue;
+        }
+        let set_in = |o: &crate::document::Object| {
+            let opens =
+                |m: &ModifierInstance| m.enabled && matches!(m.kind, ModifierKind::Openings);
+            o.modifiers.iter().any(opens)
+        };
+        // A hidden wall's doors go with it.
+        if !doc.is_shown(other) || !doc.object(parent).is_some_and(set_in) {
+            continue;
+        }
+        let Some(own) = o.mesh().and_then(|m| doc.mesh_arc(m)).map(|m| m.bounds()) else {
+            continue;
+        };
+        let to_local = *to_local.get_or_insert_with(|| doc.world_transform(id).inverse());
+        let place = to_local * doc.world_transform(other);
+        let reach = kreate_math::Vec3::Y * AGAINST as f32;
+        let mut near = kreate_math::Aabb::EMPTY;
+        for i in 0..8 {
+            let pick = |bit: usize, a: f32, b: f32| if i >> bit & 1 == 0 { a } else { b };
+            let (lo, hi) = (own.min - reach, own.max + reach);
+            let corner = kreate_math::DVec3::new(
+                f64::from(pick(0, lo.x, hi.x)),
+                f64::from(pick(1, lo.y, hi.y)),
+                f64::from(pick(2, lo.z, hi.z)),
+            );
+            near = near.extend(place.transform_point3(corner).as_vec3());
+        }
+        if near.min.cmple(bounds.max).all() && bounds.min.cmple(near.max).all() {
+            out.push((other, Opening::Against));
+        }
+    }
+    out
+}
+
+/// The doors and windows of other walls that go through this one too.
+pub fn openings_against(doc: &Document, id: ObjectId) -> Vec<ObjectId> {
+    let Some(wall) = doc.object(id).and_then(|o| doc.mesh(o.mesh()?)) else {
+        return Vec::new();
+    };
+    let to_local = doc.world_transform(id).inverse();
+    openings_in(doc, id)
+        .into_iter()
+        .filter(|(_, opening)| *opening == Opening::Against)
+        .map(|(other, _)| other)
+        .filter(|other| {
+            doc.object(*other)
+                .and_then(|o| kreate_mesh::arch::opening(doc.mesh(o.mesh()?)?))
+                .is_some_and(|hole| {
+                    against(wall, hole, &(to_local * doc.world_transform(*other))).is_some()
+                })
+        })
+        .collect()
+}
+
+/// The modifiers an object is evaluated with: its own, and for a wall that
+/// another wall's door goes through, being opened for that too, which nobody
+/// had to ask for; so for a floor slab a stair comes up to. One switched off
+/// by hand stays off.
+fn stack_of(doc: &Document, id: ObjectId) -> std::borrow::Cow<'_, [ModifierInstance]> {
+    let Some(object) = doc.object(id) else {
+        return Default::default();
+    };
+    let own = &object.modifiers;
+    if !(is_wall(object) || is_slab(object))
+        || own.iter().any(|m| matches!(m.kind, ModifierKind::Openings))
+        || openings_in(doc, id).is_empty()
+    {
+        return own.as_slice().into();
+    }
+    let mut stack = vec![ModifierInstance::new(ModifierKind::Openings)];
+    stack.extend(own.iter().cloned());
+    stack.into()
 }
 
 /// Whether what `uid` shows comes of `drawing`: made from it, cut by what is,
@@ -846,12 +1154,16 @@ fn operands_for(stack: &[ModifierInstance], operands: &[Operand]) -> Vec<Operand
         if out.iter().any(|o| o.uid == uid) {
             continue;
         }
-        if let Some(op) = operands.iter().find(|o| o.uid == uid && !o.opening) {
+        if let Some(op) = operands
+            .iter()
+            .find(|o| o.uid == uid && o.opening == Opening::None)
+        {
             out.push(op.clone());
         }
     }
     if has_openings(stack) {
-        out.extend(operands.iter().filter(|o| o.opening).cloned());
+        let opens = |o: &&Operand| o.opening != Opening::None;
+        out.extend(operands.iter().filter(opens).cloned());
     }
     out
 }
@@ -1033,7 +1345,8 @@ impl ModifierCache {
         // An operand that is a body or a curve is read as what it shows,
         // from the same cache: the same handle from one frame to the next,
         // which is what the stack's own entry is found again by.
-        let operands = operands_of(doc, id, &object.modifiers, &mut |other| {
+        let stack = stack_of(doc, id);
+        let operands = operands_of(doc, id, &stack, &mut |other| {
             let o = doc.object(other)?;
             if let Some(curve) = &o.curve {
                 Some(self.curve_mesh(o.uid, curve))
@@ -1045,7 +1358,7 @@ impl ModifierCache {
         });
         GAVE_UP_HERE.with(|f| f.set(false));
         let misses = self.misses;
-        let stacked = self.evaluate_with(&skinned, &object.modifiers, ctx, &operands);
+        let stacked = self.evaluate_with(&skinned, &stack, ctx, &operands);
         // Only an evaluation that ran says anything; a hit keeps the answer.
         if self.misses != misses {
             self.failed.retain(|f| *f != id);
@@ -1080,7 +1393,7 @@ impl ModifierCache {
         } else {
             self.body(doc, id)
         };
-        self.stacked(doc, id, &base, &object.modifiers, ctx)
+        self.stacked(doc, id, &base, &stack_of(doc, id), ctx)
     }
 
     /// `shown`, which is what [`ModifierCache::evaluated_base`] gives, as it is

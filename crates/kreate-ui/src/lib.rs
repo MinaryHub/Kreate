@@ -22,6 +22,7 @@ pub mod element_icon;
 pub mod fonts;
 pub mod graph_editor;
 pub mod icons;
+pub mod keying;
 pub mod keymap_editor;
 pub mod markdown;
 pub mod modifier_stack;
@@ -54,8 +55,9 @@ pub use modifier_stack::{modifier_stack, ModifierRow, ModifierText};
 pub use node_editor::{node_editor, GraphView, NodeEdit, NodeEditorState, NodeText};
 pub use outliner::{outliner, ClickModifiers, OutlinerRow, RowKind};
 pub use property_editor::{
-    property_editor, property_editor_full, property_editor_keyed, property_editor_where,
-    property_widget, EditorOutcome, FieldAction, FieldMenu, FieldMenuText, KeyMark, UnitDisplay,
+    key_diamond, property_editor, property_editor_full, property_editor_keyed,
+    property_editor_where, property_widget, EditorOutcome, FieldAction, FieldMenu, FieldMenuText,
+    KeyMark, UnitDisplay,
 };
 pub use text::{wrap, wrap_to_width, wrap_tooltip, wrapped_label};
 pub use theme::{install as install_theme, Appearance, Density, Theme};

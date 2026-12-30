@@ -113,7 +113,7 @@ fn render(
     // reason.
     viewport.show_grid = false;
     viewport.show_ground_shadow = false;
-    viewport.show_wireframe = false;
+    viewport.show_wireframe = WIRES.with(|w| w.get());
 
     let cpu = RenderMeshCpu::extract(mesh);
     let uploaded = GpuMesh::upload(
@@ -594,6 +594,33 @@ fn a_flags_update_is_refused_when_the_topology_changed() {
 thread_local! {
     /// Whether `render` draws two copies, only the first of them edited.
     static PAIR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether `render` lays the wireframe over the mesh.
+    static WIRES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A mesh keeps what was selected in it when edit mode is left. Its edges are
+/// drawn as any others then: an outline in the selection colour on an object
+/// nobody selected says something that is not so.
+#[test]
+fn a_mesh_not_being_edited_does_not_show_what_was_selected_in_it() {
+    let mut mesh = kreate_mesh::primitives::cube(1.0);
+    let edges = mesh.num_edges() as usize;
+    mesh.attributes_mut().insert(
+        names::SELECT_EDGE,
+        Domain::Edge,
+        AttrData::Bool(Arc::new(vec![true; edges])),
+    );
+    WIRES.with(|w| w.set(true));
+    let editing = render(&mesh, true, |_, _| {});
+    let object = render(&mesh, false, |_, _| {});
+    WIRES.with(|w| w.set(false));
+    let (Some(editing), Some(object)) = (editing, object) else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let shown = selected_pixels(&editing);
+    assert!(shown > 100, "the selection does not show: {shown}");
+    assert_eq!(selected_pixels(&object), 0);
 }
 
 /// In edit mode only the mesh being edited shows its vertices and faces. The

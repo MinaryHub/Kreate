@@ -46,12 +46,8 @@ print(size("Base"))
 ```
 Expressions are in the scene's unit and in degrees, or with units of their own.
 
-## Standard parts
-add_gear (module, teeth, mate_teeth for its pair), add_fastener (cap_screw, hex_bolt, nut, washer), add_bearing, add_shaft, add_spring, add_pulley, add_sprocket, add_sheet_metal (flat=True for its blank); object.hole cuts a screw's hole into any mesh. With a location= they stand there.
-```
-kreate.ops.object.add_gear(name="Gear", module="1", teeth=20, mate_teeth=40, width=8mm, bore=6mm, location=(0.2, 0, 0))
-kreate.ops.object.add_fastener(kind="cap_screw", size="M5", length=16mm, thread=False, location=(30mm, 15mm, 30mm))
-```
+## Standard parts, versions of a part, sheet metal
+Screws, pins, bearings, shafts, gears, profiles; extrude up to a face, split, configurations, flanges: guide("parts").
 
 ## Assemblies
 assembly.joint puts a point of one part onto a point of another and holds it there: kind rigid, revolute, slider, cylindrical, planar, ball; from/from_normal on the part that moves (uid= its name), to/to_normal on target.
@@ -62,4 +58,4 @@ kreate.ops.assembly.joint(uid="Axle", target="Base", kind="revolute", from=(0.4,
 robot.set_joint(joint=, position=) moves it within lower and upper; assembly.motion_link couples two; object.check_interference and check_overlaps find collisions; assembly.explode_view(factor=0.5) spreads the parts for a look. An assembly moves with weight and motors as a robot does: guide("robots").
 
 ## Checks and files
-measure gives volume, mass (scene.density_set or the material), gaps and wall thickness. export_file writes .step for machining (bodies and STEP parts exactly, other meshes as flat faces), .3mf or .stl for printing, .dxf for a drawing. Printing: walls of 1.2 mm or more, 0.2 to 0.3 mm of play between parts that move.
+measure gives volume, mass (scene.density_set or the material), gaps and wall thickness. export_file writes .step for machining (bodies and STEP parts exactly, other meshes as flat faces), .3mf or .stl for printing, .dxf for a 2D drawing. A sheet to have it made by, with its views, sizes and tolerances: guide("drawings"). Printing: walls of 1.2 mm or more, 0.2 to 0.3 mm of play between parts that move.

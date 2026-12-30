@@ -1,5 +1,5 @@
-//! Multi-constraint 3D assembly mate solver, non-destructive exploded states,
-//! and indented Bill of Materials (BOM) generation.
+//! Multi-constraint 3D assembly mate solver and non-destructive exploded
+//! states. What a scene is made of is counted in [`crate::parts`].
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -7,7 +7,6 @@ use kreate_math::{DAffine3, DQuat, DVec3};
 use kreate_reflect::Uid;
 
 use crate::document::{Document, ObjectId};
-use crate::modifier::{EvalCtx, ModifierCache};
 
 /// Geometric constraint between two assembly parts (`body_a` and `body_b`).
 #[derive(Clone, Debug, PartialEq)]
@@ -475,225 +474,6 @@ pub fn solve_document_assembly(doc: &mut Document) -> SolveReport {
     report
 }
 
-/// One row of an indented hierarchical Bill of Materials (BOM).
-#[derive(Clone, Debug, PartialEq)]
-pub struct BomRow {
-    /// Hierarchical item number (e.g. `"1"`, `"1.1"`, `"1.2"`, `"2"`).
-    pub item_no: String,
-    pub depth: usize,
-    pub name: String,
-    pub quantity: u32,
-    pub material: String,
-    /// Bounding box dimensions `[dx, dy, dz]` in millimetres, along the
-    /// part's own axes at the size it is in the scene.
-    pub size_mm: [f64; 3],
-    /// Estimated single-part volume in cubic centimetres. A part with others
-    /// hanging from it is an assembly, and this is all of them and itself.
-    pub volume_cm3: f64,
-    /// Estimated single-part mass in kilograms (using `doc.design.density`),
-    /// likewise.
-    pub mass_kg: f64,
-}
-
-/// Returns true if `id` is a real physical mesh part (not a camera, light,
-/// sketch/drawing, or empty helper).
-fn is_bom_part(doc: &Document, id: ObjectId) -> bool {
-    let Some(obj) = doc.object(id) else {
-        return false;
-    };
-    obj.visible
-        && obj.mesh().is_some()
-        && obj.drawing.is_none()
-        && obj.sketch_lines.is_empty()
-        && obj.curve.is_none()
-}
-
-/// Returns true if `id` is either a physical part or an assembly node that
-/// contains at least one physical part descendant.
-fn has_bom_content(doc: &Document, id: ObjectId) -> bool {
-    let Some(obj) = doc.object(id) else {
-        return false;
-    };
-    if !obj.visible {
-        return false;
-    }
-    if is_bom_part(doc, id) {
-        return true;
-    }
-    doc.objects()
-        .filter(|(_, o)| o.parent == Some(id))
-        .any(|(cid, _)| has_bom_content(doc, cid))
-}
-
-/// One part's size in millimetres and volume in cubic centimetres, as the
-/// scene shows it: what its features and modifiers make, at its scale. The
-/// mesh it holds would not do — a body made from sketches holds an empty one.
-fn measured(doc: &Document, id: ObjectId, eval: &mut ModifierCache) -> ([f64; 3], f64) {
-    let Some(mesh) = eval.evaluated(doc, id, &EvalCtx::still()) else {
-        return ([0.0; 3], 0.0);
-    };
-    let b = mesh.bounds();
-    if b.is_empty() {
-        return ([0.0; 3], 0.0);
-    }
-    let w = doc.world_transform(id).matrix3;
-    let scale = DVec3::new(w.x_axis.length(), w.y_axis.length(), w.z_axis.length());
-    let size = (b.max - b.min).as_dvec3() * scale * 1000.0;
-    let volume = kreate_mesh::measure::mass_properties(&mesh, |p| p).volume * w.determinant();
-    (size.to_array(), volume.abs() * 1e6)
-}
-
-/// Whether two measured numbers are one part's, given how they were rounded
-/// on the way: a turned copy measures the same but for the last digits.
-fn same_size(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1e-3)
-}
-
-/// Builds an indented hierarchical Bill of Materials from the visible scene tree,
-/// excluding cameras, lights, sketches, and empty helper nodes.
-pub fn build_bom(doc: &Document) -> Vec<BomRow> {
-    fn visit(
-        doc: &Document,
-        children: &[ObjectId],
-        prefix: &str,
-        depth: usize,
-        eval: &mut ModifierCache,
-        out: &mut Vec<BomRow>,
-    ) {
-        // Group sibling leaf parts that share the same mesh and material, and
-        // are the same size: a linked copy scaled up is another part to make.
-        let mut idx = 0u32;
-        let mut emitted_mesh: Vec<(Uid, usize)> = Vec::new();
-        for &id in children {
-            if !has_bom_content(doc, id) {
-                continue;
-            }
-            let Some(obj) = doc.object(id) else {
-                continue;
-            };
-            let kids: Vec<ObjectId> = doc
-                .objects()
-                .filter(|(_, o)| o.parent == Some(id))
-                .map(|(cid, _)| cid)
-                .filter(|&cid| has_bom_content(doc, cid))
-                .collect();
-            let mat_name = doc
-                .material_at(id, 0)
-                .map(|m| m.name.clone())
-                .unwrap_or_default();
-
-            // What this object is itself: nothing, for an empty that groups.
-            let (size_mm, volume_cm3) = if is_bom_part(doc, id) {
-                measured(doc, id, eval)
-            } else {
-                ([0.0; 3], 0.0)
-            };
-            let mass_kg = volume_cm3 * 1e-6 * doc.density_of(id).max(0.0);
-
-            if kids.is_empty() {
-                let mesh_uid = obj.mesh().and_then(|m| doc.mesh_uid(m));
-                let same = emitted_mesh.iter().find(|(uid, row)| {
-                    let row = &out[*row];
-                    Some(*uid) == mesh_uid
-                        && row.material == mat_name
-                        && same_size(row.volume_cm3, volume_cm3)
-                        && (0..3).all(|k| same_size(row.size_mm[k], size_mm[k]))
-                });
-                if let Some(&(_, row_idx)) = same {
-                    out[row_idx].quantity += 1;
-                    continue;
-                }
-                idx += 1;
-                let item_no = if prefix.is_empty() {
-                    format!("{idx}")
-                } else {
-                    format!("{prefix}.{idx}")
-                };
-                let row_idx = out.len();
-                out.push(BomRow {
-                    item_no,
-                    depth,
-                    name: obj.name.clone(),
-                    quantity: 1,
-                    material: mat_name,
-                    size_mm,
-                    volume_cm3,
-                    mass_kg,
-                });
-                if let Some(muid) = mesh_uid {
-                    emitted_mesh.push((muid, row_idx));
-                }
-            } else {
-                idx += 1;
-                let item_no = if prefix.is_empty() {
-                    format!("{idx}")
-                } else {
-                    format!("{prefix}.{idx}")
-                };
-                let sub_row_idx = out.len();
-                out.push(BomRow {
-                    item_no: item_no.clone(),
-                    depth,
-                    name: obj.name.clone(),
-                    quantity: 1,
-                    material: mat_name,
-                    size_mm,
-                    volume_cm3: 0.0,
-                    mass_kg: 0.0,
-                });
-                visit(doc, &kids, &item_no, depth + 1, eval, out);
-                // Roll up descendant volume and mass onto the sub-assembly
-                // row, over its own: a plate with bolts mated to it weighs
-                // what the plate does too.
-                let mut sub_vol = volume_cm3;
-                let mut sub_mass = mass_kg;
-                for child_row in &out[sub_row_idx + 1..] {
-                    if child_row.depth == depth + 1 {
-                        sub_vol += child_row.volume_cm3 * child_row.quantity as f64;
-                        sub_mass += child_row.mass_kg * child_row.quantity as f64;
-                    }
-                }
-                out[sub_row_idx].volume_cm3 = sub_vol;
-                out[sub_row_idx].mass_kg = sub_mass;
-            }
-        }
-    }
-
-    let roots: Vec<ObjectId> = doc
-        .objects()
-        .filter(|(_, o)| o.parent.is_none())
-        .map(|(id, _)| id)
-        .collect();
-    let mut rows = Vec::new();
-    visit(doc, &roots, "", 0, &mut ModifierCache::new(), &mut rows);
-    rows
-}
-
-/// Formats an indented BOM as RFC-4180 CSV.
-pub fn format_bom_csv(rows: &[BomRow]) -> String {
-    let mut csv =
-        String::from("Item,Name,Qty,Material,SizeX_mm,SizeY_mm,SizeZ_mm,Volume_cm3,Mass_kg\n");
-    for r in rows {
-        let name = r.name.replace('"', "\"\"");
-        let mat = r.material.replace('"', "\"\"");
-        use std::fmt::Write as _;
-        let _ = writeln!(
-            csv,
-            "{},\"{}\",{},\"{}\",{:.2},{:.2},{:.2},{:.3},{:.4}",
-            r.item_no,
-            name,
-            r.quantity,
-            mat,
-            r.size_mm[0],
-            r.size_mm[1],
-            r.size_mm[2],
-            r.volume_cm3,
-            r.mass_kg
-        );
-    }
-    csv
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn exploded_state_and_indented_bom_preserve_scene_transforms() {
+    fn an_exploded_state_leaves_the_scenes_transforms() {
         let mut doc = Document::new();
         let sub = doc.add_object(crate::Object::new("Gearbox", crate::ObjectData::Empty));
         let bolt_mesh = doc.add_mesh(kreate_mesh::primitives::cube(0.01));
@@ -785,128 +565,11 @@ mod tests {
         doc.set_parent(b1_id, Some(sub)).unwrap();
         doc.set_parent(b2_id, Some(sub)).unwrap();
 
-        let bom = build_bom(&doc);
-        assert_eq!(bom.len(), 2);
-        assert_eq!(bom[0].item_no, "1");
-        assert_eq!(bom[0].name, "Gearbox");
-        assert_eq!(bom[1].item_no, "1.1");
-        assert_eq!(bom[1].quantity, 2);
-        assert!(format_bom_csv(&bom).contains("1.1,\"M4_Bolt\",2"));
-
         let exploded = ExplodedState::auto_radial(&doc, 0.1);
         let w_b1 = exploded.world_transform(&doc, b1_id);
         assert!((w_b1.translation.x - 0.12).abs() < 1e-6);
         // Authored transform stays untouched.
         assert!((doc.object(b1_id).unwrap().transform.translation.x - 0.02).abs() < 1e-9);
-    }
-
-    #[test]
-    fn bom_excludes_cameras_lights_sketches_and_rolls_up_mass() {
-        let mut doc = Document::new();
-        doc.design.density = 7850.0; // Steel kg/m^3
-        let cam_id = doc.add_camera(crate::Camera::default());
-        let _cam = doc.add_object(crate::Object::new(
-            "Camera",
-            crate::ObjectData::Camera(cam_id),
-        ));
-        let light_id = doc.add_light(crate::Light::default());
-        let _light = doc.add_object(crate::Object::new(
-            "Sun",
-            crate::ObjectData::Light(light_id),
-        ));
-        let _empty = doc.add_object(crate::Object::new("Helper", crate::ObjectData::Empty));
-
-        let sub = doc.add_object(crate::Object::new("Frame", crate::ObjectData::Empty));
-        // 10 cm cube = 0.001 m^3 => 7.85 kg in steel.
-        let m = doc.add_mesh(kreate_mesh::primitives::cube(0.1));
-        let p1 = doc.add_object(crate::Object::new("Block", crate::ObjectData::Mesh(m)));
-        let p2 = doc.add_object(crate::Object::new("Block", crate::ObjectData::Mesh(m)));
-        doc.set_parent(p1, Some(sub)).unwrap();
-        doc.set_parent(p2, Some(sub)).unwrap();
-
-        let bom = build_bom(&doc);
-        assert_eq!(
-            bom.len(),
-            2,
-            "only Frame + Block should appear, got {bom:?}"
-        );
-        assert_eq!(bom[0].name, "Frame");
-        assert_eq!(bom[1].name, "Block");
-        assert_eq!(bom[1].quantity, 2);
-        assert!(
-            (bom[1].mass_kg - 7.85).abs() < 0.05,
-            "got {}",
-            bom[1].mass_kg
-        );
-        assert!(
-            (bom[0].mass_kg - 15.70).abs() < 0.1,
-            "sub-assembly should roll up qty*mass, got {}",
-            bom[0].mass_kg
-        );
-        let csv = format_bom_csv(&bom);
-        assert!(
-            csv.starts_with("Item,Name,Qty,Material,SizeX_mm,SizeY_mm,SizeZ_mm,Volume_cm3,Mass_kg")
-        );
-    }
-
-    #[test]
-    fn a_bom_measures_what_is_shown_at_its_size_and_a_parent_weighs_itself_too() {
-        let mut doc = Document::new();
-        doc.design.density = 1000.0;
-        let m = doc.add_mesh(kreate_mesh::primitives::cube(0.1));
-        let plate = doc.add_object(crate::Object::new("Plate", crate::ObjectData::Mesh(m)));
-        doc.object_mut(plate).unwrap().transform.scale = DVec3::new(2.0, 1.0, 1.0);
-        // Two the same, one of them turned, and a linked copy half as big.
-        for (name, scale, turn) in [("Pin", 1.0, 0.0), ("Pin", 1.0, 0.7), ("Stud", 0.5, 0.0)] {
-            let id = doc.add_object(crate::Object::new(name, crate::ObjectData::Mesh(m)));
-            let o = doc.object_mut(id).unwrap();
-            o.transform.scale = DVec3::splat(scale);
-            o.transform.rotation = DQuat::from_rotation_x(turn);
-            doc.set_parent(id, Some(plate)).unwrap();
-        }
-        // A body made from features holds an empty mesh, as the operators
-        // that start one leave it.
-        let empty = doc.add_mesh(kreate_mesh::MeshData::empty());
-        let hollow = doc.add_object(crate::Object::new("Body", crate::ObjectData::Mesh(empty)));
-        doc.set_parent(hollow, Some(plate)).unwrap();
-        let bom = build_bom(&doc);
-        let names: Vec<(&str, u32)> = bom.iter().map(|r| (&*r.name, r.quantity)).collect();
-        assert_eq!(names, [("Plate", 1), ("Pin", 2), ("Stud", 1), ("Body", 1)]);
-        assert!((bom[0].size_mm[0] - 200.0).abs() < 1e-3, "{:?}", bom[0]);
-        assert!((bom[2].size_mm[0] - 50.0).abs() < 1e-3, "{:?}", bom[2]);
-        // 2 kg of plate, two pins of one, and an eighth.
-        assert!((bom[0].mass_kg - 4.125).abs() < 1e-3, "{:?}", bom[0]);
-        assert_eq!(bom[3].size_mm, [0.0; 3], "nothing, not minus infinity");
-    }
-
-    #[test]
-    fn a_bom_measures_the_body_a_sketch_makes() {
-        let mut doc = Document::new();
-        doc.design.density = 1000.0;
-        let corners = [(0.0, 0.0), (0.1, 0.0), (0.1, 0.1), (0.0, 0.1)]
-            .map(|(x, y)| kreate_math::Vec3::new(x, y, 0.0));
-        let square = kreate_mesh::MeshData::from_faces(corners.to_vec(), &[]);
-        let sketch = doc.add_mesh_object("Sketch", square);
-        doc.object_mut(sketch).unwrap().sketch_lines = vec![[0, 1], [1, 2], [2, 3], [3, 0]];
-        let held = doc.add_mesh(kreate_mesh::MeshData::empty());
-        let body = doc.add_object(crate::Object::new("Body", crate::ObjectData::Mesh(held)));
-        doc.object_mut(body).unwrap().features = vec![crate::feature::Feature {
-            sketch: doc.object_uid(sketch).unwrap(),
-            shape: crate::feature::Shape::Extrude {
-                distance: 0.2,
-                symmetric: false,
-                more: Default::default(),
-            },
-            seeds: vec![[0.05, 0.05]],
-            operation: crate::feature::Operation::Join,
-            order: 1,
-            suppressed: false,
-            name: String::new(),
-        }];
-        let bom = build_bom(&doc);
-        assert_eq!(bom.len(), 1, "{bom:?}");
-        assert!((bom[0].mass_kg - 2.0).abs() < 1e-3, "{:?}", bom[0]);
-        assert!((bom[0].size_mm[2] - 200.0).abs() < 1e-3, "{:?}", bom[0]);
     }
 
     /// A face-to-face mate of `a`'s bottom onto `b`'s top, cubes of side one

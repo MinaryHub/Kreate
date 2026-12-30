@@ -10,17 +10,21 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
 
 - **Model & Parametric CAD** — mesh editing (extrude, bevel, inset, loop cut,
   UV unwrapping & packing), parametric 2D sketching with dimensions and
-  constraints, solid features (extrude, revolve, fillet, chamfer, shell),
-  mechanical part generators (helical gears, bearings, shafts, ISO fasteners,
-  springs), non-destructive modifiers, and full undo history.
-- **Engineering & 3D Printing** — multi-page engineering drawing sheets (PDF /
-  DXF) with third/first-angle projections, section views and ISO 1101 GD&T
-  feature control frames, plus 3D print-bed volume checks and manifold mesh
-  repair.
-- **Architecture** — rooms and walls that open for the doors and windows set in
-  them, stairs, railings, columns and roofs, each with its real parts and
-  materials: hinges and handles, sashes and double glazing, tiles, gutters and
-  skirting boards. The sun stands where it does at a place, a day and an hour.
+  constraints, solid features (extrude up to a face, revolve, fillet, chamfer,
+  shell, split, sheet metal with flanges), configurations of one part in
+  several sizes, mechanical part generators (gears, bearings, shafts, ISO
+  fasteners, pins, retaining rings, springs), non-destructive modifiers, and
+  full undo history.
+- **Engineering & 3D Printing** — drawing sheets kept in the scene and drawn up
+  on screen, with third/first-angle views, sections, details, sizes, ISO 1101
+  GD&T frames, a title block and a parts list, that follow their parts and go
+  out as PDF or DXF; plus 3D print-bed volume checks and manifold mesh repair.
+- **Architecture** — walls drawn by clicking their corners, in layers if wanted,
+  that open for the doors and windows set in them; stairs, railings, columns,
+  roofs and curtain walls, each with its real parts and materials. Storeys and
+  grid lines, floor plans, elevations and sections on paper, schedules, and IFC
+  for other building programs. The sun stands where it does at a place, a day
+  and an hour.
 - **Sculpt** — a full brush set (Clay Strips, Crease, Flatten, Snake Hook,
   Mask, Face Sets …), live 3D X-symmetry mirror preview, pen pressure, Voxel
   Remesh and dynamic topology.
@@ -33,9 +37,11 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
   material library with real densities and surface finishes, real-time studio
   HDRI reflections, and a GPU compute path tracer with denoising that runs the
   exact same node graphs as the viewport.
-- **Rig & Animate** — armatures, IK, bone constraints, Dope Sheet, timeline
-  with custom FPS, and physics for rigid bodies, cloth, hair in the wind and
-  fluids. Robots from URDF, and assemblies with joints, are posed with an
+- **Rig & Animate** — armatures, IK, bone constraints, bone shapes and groups, a
+  pose library, onion skin, breakdowns, Dope Sheet and Graph Editor with
+  easings, sound on the timeline and in the video, reference films to work
+  from, tails that swing after, and physics for rigid bodies, cloth, hair in
+  the wind and fluids. Robots from URDF, and assemblies with joints, are posed with an
   armature, simulated with their motors, and written to URDF for robot
   simulators.
 - **Built-in AI Assistant & MCP** — chat directly inside Kreate with **Claude**,
@@ -45,7 +51,7 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
   the same undoable operator pipeline as manual tools.
 - **Files & Assets** — glTF (Draco and meshopt too), FBX and USD (rigged and
   animated), OBJ, COLLADA, STL, 3MF, PLY, OFF, STEP, URDF and DXF in; glTF, FBX,
-  USD, USDZ, OBJ, STL, 3MF, STEP, URDF, PDF and DXF out; a STEP part keeps its
+  USD, USDZ, OBJ, STL, 3MF, STEP, IFC, URDF, PDF and DXF out; a STEP part keeps its
   exact surfaces from the one CAD program to the next; versioned `.kreate`
   project files; local folders, free assets from Poly Haven, ambientCG, NVIDIA
   and Objaverse, and models made from words or a picture with TRELLIS.2.
@@ -90,6 +96,10 @@ kreate --help                      # every option
 A render goes through the scene's camera and needs a graphics card, as the
 window does. `kreatec` converts and checks files without one.
 
+On Linux, Kreate needs the ALSA library to start. Every desktop has it; on a
+server it may have to be installed: `sudo apt install libasound2t64` (Debian 12
+and Ubuntu 22.04: `libasound2`).
+
 ## Layout
 
 | Path | What it is |
@@ -102,7 +112,8 @@ window does. `kreatec` converts and checks files without one.
 
 ## Building
 
-Requires Rust 1.94 or newer.
+Requires Rust 1.94 or newer. On Linux, also the headers of ALSA:
+`sudo apt install libasound2-dev`.
 
 ```sh
 cargo run -p kreate --release      # the application

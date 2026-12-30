@@ -10,8 +10,9 @@ use std::f64::consts::TAU;
 
 use std::f64::consts::PI;
 
-use kreate_math::{DVec2, Vec2, Vec3};
+use kreate_math::{DAffine3, DMat3, DVec2, DVec3, Vec2, Vec3};
 
+use crate::recipe::{Recipe, Section, Step};
 use crate::MeshData;
 
 /// One ISO metric size: its name and what a hole for it measures, in mm.
@@ -184,6 +185,17 @@ pub fn hole_cutter(
     depth: f64,
     through: bool,
 ) -> MeshData {
+    hole_recipe(kind, size, diameter, depth, through).mesh(48)
+}
+
+/// [`hole_cutter`], as it is turned.
+pub fn hole_recipe(
+    kind: HoleKind,
+    size: &MetricSize,
+    diameter: Option<f64>,
+    depth: f64,
+    through: bool,
+) -> Recipe {
     let mm = 0.001;
     let r = 0.5
         * mm
@@ -208,33 +220,33 @@ pub fn hole_cutter(
     // Never shallower than its head, for the same reason.
     let depth = depth.max(head.map_or(1e-5, |(_, cd)| cd));
     // Bottom to top, so the faces point out (see `primitives::lathe`).
-    let mut profile: Vec<(f32, f32)> = Vec::new();
+    let v = DVec2::new;
+    let mut profile: Vec<DVec2> = Vec::new();
     if through {
-        profile.push((0.0, -depth as f32));
+        profile.push(v(0.0, -depth));
     } else {
         // The drill's point: 118° included, so its sides fall at 31° from
         // the hole's floor.
         let tip = r * (31f64.to_radians()).tan();
-        profile.push((0.0, (-depth - tip) as f32));
+        profile.push(v(0.0, -depth - tip));
     }
-    profile.push((r as f32, -depth as f32));
+    profile.push(v(r, -depth));
     if let Some((cr, cd)) = head {
         if depth > cd + 1e-6 {
-            profile.push((r as f32, -cd as f32));
+            profile.push(v(r, -cd));
         }
         if kind == HoleKind::Counterbore {
-            profile.push((cr as f32, -cd as f32));
-            profile.push((cr as f32, above as f32));
+            profile.push(v(cr, -cd));
+            profile.push(v(cr, above));
         } else {
-            profile.push((cr as f32, 0.0));
-            profile.push(((cr + above) as f32, above as f32));
+            profile.push(v(cr, 0.0));
+            profile.push(v(cr + above, above));
         }
     } else {
-        profile.push((r as f32, above as f32));
+        profile.push(v(r, above));
     }
-    let top = profile.last().map(|p| p.1).unwrap_or(0.0);
-    profile.push((0.0, top));
-    crate::primitives::lathe(&profile, 48)
+    profile.push(v(0.0, above));
+    Recipe::of(vec![Step::Turned(profile)])
 }
 
 /// A helical thread round Z from z = 0 to `length`: an axial section that
@@ -598,6 +610,48 @@ pub fn fastener(kind: FastenerKind, size: usize, length: f64, thread: bool) -> M
     }
 }
 
+/// The true solid of a [`fastener`], its shank plain and a nut's bore at the
+/// minor diameter: a thread is drawn on a part and not modelled in a CAD file.
+pub fn fastener_recipe(kind: FastenerKind, size: usize, length: f64) -> Recipe {
+    let mm = 0.001;
+    let s = METRIC[size.min(METRIC.len() - 1)];
+    let f = FASTENERS[size.min(FASTENERS.len() - 1)];
+    let d = s.d * mm;
+    let prism = |outline: Vec<DVec2>, hole: Vec<DVec2>, from: f64, to: f64| Step::Prism {
+        of: Section::with(outline, hole),
+        from,
+        to,
+    };
+    let shank = || prism(round(d * 0.5, 48), Vec::new(), -length.max(d), 0.0);
+    match kind {
+        FastenerKind::CapScrew => {
+            let sunk = (f.socket_depth * mm).min(d * 0.8);
+            let head = round(f.cap_head * 0.5 * mm, 48);
+            let socket = hexagon(f.socket * mm);
+            Recipe::of(vec![shank(), prism(head, Vec::new(), 0.0, d)]).without(prism(
+                socket,
+                Vec::new(),
+                d - sunk,
+                d * 1.2,
+            ))
+        }
+        FastenerKind::HexBolt => {
+            let head = hexagon(f.across_flats * mm);
+            Recipe::of(vec![shank(), prism(head, Vec::new(), 0.0, f.hex_head * mm)])
+        }
+        FastenerKind::Nut => {
+            let minor = (s.d - 1.0825 * s.pitch) * mm;
+            let (outside, bore) = (hexagon(f.across_flats * mm), round(minor * 0.5, 48));
+            Recipe::of(vec![prism(outside, bore, 0.0, f.nut_height * mm)])
+        }
+        FastenerKind::Washer => {
+            let outside = round(f.washer_od * 0.5 * mm, 64);
+            let bore = round(f.washer_bore * 0.5 * mm, 48);
+            Recipe::of(vec![prism(outside, bore, 0.0, f.washer_thickness * mm)])
+        }
+    }
+}
+
 // --- bearings -------------------------------------------------------------------
 
 /// A deep groove ball bearing's designation and size, in mm (ISO 15):
@@ -662,6 +716,13 @@ pub fn bearing(size: &BearingSize) -> MeshData {
 /// the top face (a "Z"), 2 on both ("2Z"). Each a thin ring set just in from
 /// the face, held by the outer ring and clear of the inner.
 pub fn bearing_shielded(size: &BearingSize, shields: u32) -> MeshData {
+    let parts = bearing_recipes(size, shields);
+    let parts: Vec<MeshData> = parts.iter().map(|p| p.mesh(96)).collect();
+    together(&parts)
+}
+
+/// The rings, the balls and the shields of [`bearing_shielded`], each a solid.
+pub fn bearing_recipes(size: &BearingSize, shields: u32) -> Vec<Recipe> {
     let mm = 0.001;
     let (d, big, w) = (size.bore * mm, size.outside * mm, size.width * mm);
     let ball = 0.3 * (big - d);
@@ -671,50 +732,49 @@ pub fn bearing_shielded(size: &BearingSize, shields: u32) -> MeshData {
     let inner_out = pitch - ball * 0.32;
     let outer_in = pitch + ball * 0.32;
     let groove = ball * 0.52;
-    let race = |from: f64, to: f64, n: usize| -> Vec<(f32, f32)> {
+    // Half as wide as it is where it comes to the ring's face.
+    let reach = (groove.powi(2) - (ball * 0.32).powi(2)).sqrt();
+    let v = DVec2::new;
+    let race = |from: f64, to: f64, n: usize| -> Vec<DVec2> {
         // A circular groove of radius `groove` about (pitch, w/2), from the
         // ring face at radius `from` across to `to`: the arc's points
         // where it is inside the ring.
         let mut pts = Vec::new();
         for i in 0..=n {
             let t = i as f64 / n as f64;
-            let z = w * 0.5 + (t - 0.5) * 2.0 * ball * 0.42;
+            let z = w * 0.5 + (t - 0.5) * 2.0 * reach;
             let dz = z - w * 0.5;
             let dr = (groove * groove - dz * dz).max(0.0).sqrt();
             let r = if to > from { pitch + dr } else { pitch - dr };
             let r = if to > from { r.max(from) } else { r.min(from) };
-            pts.push((r as f32, z as f32));
+            pts.push(v(r, z));
         }
         pts
     };
     // The outer ring, bottom to top round its section: outside, top, the
     // bore with its groove, bottom.
-    let mut outer: Vec<(f32, f32)> = vec![
-        ((outer_in) as f32, 0.0),
-        ((big * 0.5) as f32, 0.0),
-        ((big * 0.5) as f32, w as f32),
-        (outer_in as f32, w as f32),
+    let mut outer: Vec<DVec2> = vec![
+        v(outer_in, 0.0),
+        v(big * 0.5, 0.0),
+        v(big * 0.5, w),
+        v(outer_in, w),
     ];
     let mut groove_out = race(outer_in, big, 8);
     groove_out.reverse();
     outer.extend(groove_out);
-    let mut inner: Vec<(f32, f32)> = vec![((d * 0.5) as f32, 0.0), (inner_out as f32, 0.0)];
+    let mut inner: Vec<DVec2> = vec![v(d * 0.5, 0.0), v(inner_out, 0.0)];
     inner.extend(race(inner_out, 0.0, 8));
-    inner.push((inner_out as f32, w as f32));
-    inner.push(((d * 0.5) as f32, w as f32));
-    let outer = ring_of(&outer, 96);
-    let inner = ring_of(&inner, 96);
+    inner.push(v(inner_out, w));
+    inner.push(v(d * 0.5, w));
+    let one = |step: Step| Recipe::of(vec![step]);
     let count = ((PI * 2.0 * pitch) / (ball * 1.25)).floor().max(3.0) as usize;
-    let mut parts = vec![outer, inner];
+    let mut parts = vec![one(Step::Ring(outer)), one(Step::Ring(inner))];
     for k in 0..count {
         let a = k as f64 * TAU / count as f64;
-        let mut s = crate::primitives::uv_sphere(((ball - gap) * 0.5) as f32, 16, 8);
-        for p in s.positions_mut() {
-            p.x += (pitch * a.cos()) as f32;
-            p.y += (pitch * a.sin()) as f32;
-            p.z += (w * 0.5) as f32;
-        }
-        parts.push(s);
+        parts.push(one(Step::Ball {
+            at: DVec3::new(pitch * a.cos(), pitch * a.sin(), w * 0.5),
+            radius: (ball - gap) * 0.5,
+        }));
     }
     let thick = (w * 0.04).max(0.0002);
     let recess = (w * 0.03).max(0.0001);
@@ -726,20 +786,19 @@ pub fn bearing_shielded(size: &BearingSize, shields: u32) -> MeshData {
         } else {
             (recess, recess + thick)
         };
-        let section = [
-            ((inner_out + clear) as f32, z0 as f32),
-            (outer_in as f32, z0 as f32),
-            (outer_in as f32, z1 as f32),
-            ((inner_out + clear) as f32, z1 as f32),
-        ];
-        parts.push(ring_of(&section, 96));
+        parts.push(one(Step::Ring(vec![
+            v(inner_out + clear, z0),
+            v(outer_in, z0),
+            v(outer_in, z1),
+            v(inner_out + clear, z1),
+        ])));
     }
-    together(&parts)
+    parts
 }
 
 /// A closed section `(r, z)`, anticlockwise in the (r, z) plane, turned
 /// once round Z: a ring.
-fn ring_of(section: &[(f32, f32)], segments: usize) -> MeshData {
+pub(crate) fn ring_of(section: &[(f32, f32)], segments: usize) -> MeshData {
     let n = section.len();
     let mut positions: Vec<Vec3> = Vec::with_capacity(n * segments);
     for s in 0..segments {
@@ -817,27 +876,11 @@ pub fn key_for(d: f64) -> Option<KeySize> {
 /// A retaining ring groove for a shaft of `d` mm (DIN 471): the groove's
 /// diameter and width, from the nearest size not larger.
 pub fn ring_groove_for(d: f64) -> (f64, f64) {
-    const TABLE: [(f64, f64, f64); 11] = [
-        (10.0, 9.6, 1.1),
-        (12.0, 11.5, 1.1),
-        (15.0, 14.3, 1.1),
-        (17.0, 16.2, 1.1),
-        (20.0, 19.0, 1.3),
-        (25.0, 23.9, 1.3),
-        (30.0, 28.6, 1.6),
-        (35.0, 33.0, 1.6),
-        (40.0, 37.5, 1.85),
-        (45.0, 42.5, 1.85),
-        (50.0, 47.0, 2.15),
-    ];
-    let row = TABLE
-        .iter()
-        .rev()
-        .find(|r| r.0 <= d + 1e-9)
-        .copied()
-        .unwrap_or(TABLE[0]);
+    let rings = &crate::stdparts::SHAFT_RINGS;
+    let row = rings.iter().rev().find(|r| r.of <= d + 1e-9);
+    let row = row.unwrap_or(&rings[0]);
     // Scaled to the diameter between the table's sizes.
-    (d * row.1 / row.0, row.2)
+    (d * row.groove / row.of, row.width)
 }
 
 /// A key's outline: `length` long along X, `width` across, its ends round
@@ -862,54 +905,66 @@ pub fn key_outline(length: f64, width: f64) -> Vec<DVec2> {
 /// keyway is a separate cutter — [`keyway_cutter`] — for a boolean to take
 /// out, as a mill would.
 pub fn shaft(d: f64, length: f64, groove_at: f64) -> MeshData {
+    shaft_recipe(d, length, groove_at).mesh(64)
+}
+
+/// [`shaft`], as it is turned.
+pub fn shaft_recipe(d: f64, length: f64, groove_at: f64) -> Recipe {
     let r = d * 0.5;
-    let mut profile: Vec<(f32, f32)> = vec![(0.0, 0.0), (r as f32, 0.0)];
+    let v = DVec2::new;
+    let mut profile: Vec<DVec2> = vec![v(0.0, 0.0), v(r, 0.0)];
     let mm = 0.001;
     if groove_at > 0.0 && groove_at * 2.0 < length {
         let (gd, gw) = ring_groove_for(d / mm);
         let (gr, gw) = (gd * 0.5 * mm, gw * mm);
         for at in [groove_at, length - groove_at - gw] {
-            profile.push((r as f32, at as f32));
-            profile.push((gr as f32, at as f32));
-            profile.push((gr as f32, (at + gw) as f32));
-            profile.push((r as f32, (at + gw) as f32));
+            profile.push(v(r, at));
+            profile.push(v(gr, at));
+            profile.push(v(gr, at + gw));
+            profile.push(v(r, at + gw));
         }
     }
-    profile.push((r as f32, length as f32));
-    profile.push((0.0, length as f32));
-    crate::primitives::lathe(&profile, 64)
+    profile.push(v(r, length));
+    profile.push(v(0.0, length));
+    Recipe::of(vec![Step::Turned(profile)])
 }
 
 /// A keyway's cutter on a shaft of `d` standing up Z: the key's outline
 /// `length` long up the shaft, centred at height `at`, sunk `depth` into
 /// the +Y side, and standing proud of it so the cut is clean.
 pub fn keyway_cutter(d: f64, key: &KeySize, length: f64, at: f64) -> MeshData {
+    keyway_recipe(d, key, length, at).mesh(64)
+}
+
+/// [`keyway_cutter`], as it is milled.
+pub fn keyway_recipe(d: f64, key: &KeySize, length: f64, at: f64) -> Recipe {
     let mm = 0.001;
-    let outline = key_outline(length, key.width * mm);
-    let depth = key.shaft_depth * mm;
-    // The key's outline lies in the shaft's X–Z plane, swept along +Y from
-    // the keyway's floor to past the surface.
-    let mut m = prism(&outline, &[], d * 0.5 - depth, d * 0.5 + key.height * mm);
-    for p in m.positions_mut() {
-        // Its outline's X up the shaft, its Z out along +Y.
-        let (x, y, z) = (p.x, p.y, p.z);
-        *p = Vec3::new(y, z, x + at as f32);
-    }
+    let floor = d * 0.5 - key.shaft_depth * mm;
+    up_a_shaft(key, length, at, floor, d * 0.5 + key.height * mm)
+}
+
+/// A key's outline in a shaft's X–Z plane, its length up the shaft and its
+/// middle at height `at`, from one distance along +Y to another.
+fn up_a_shaft(key: &KeySize, length: f64, at: f64, from: f64, to: f64) -> Recipe {
+    let of = Section::whole(key_outline(length, key.width * 0.001));
     // A cyclic turn of the axes: a rotation, the faces still outward.
-    m
+    let turn = DMat3::from_cols(DVec3::Z, DVec3::X, DVec3::Y);
+    Recipe {
+        place: DAffine3::from_mat3_translation(turn, DVec3::Z * at),
+        ..Recipe::of(vec![Step::Prism { of, from, to }])
+    }
 }
 
 /// The key that sits in that keyway, `length` long, standing in it.
 pub fn key(d: f64, key: &KeySize, length: f64, at: f64) -> MeshData {
+    key_recipe(d, key, length, at).mesh(64)
+}
+
+/// [`key`], as it is milled.
+pub fn key_recipe(d: f64, key: &KeySize, length: f64, at: f64) -> Recipe {
     let mm = 0.001;
-    let outline = key_outline(length, key.width * mm);
     let floor = d * 0.5 - key.shaft_depth * mm;
-    let mut m = prism(&outline, &[], floor, floor + key.height * mm);
-    for p in m.positions_mut() {
-        let (x, y, z) = (p.x, p.y, p.z);
-        *p = Vec3::new(y, z, x + at as f32);
-    }
-    m
+    up_a_shaft(key, length, at, floor, floor + key.height * mm)
 }
 
 // --- pulleys and sprockets -------------------------------------------------------
@@ -1002,6 +1057,17 @@ pub fn pulley_outline(belt: &BeltProfile, teeth: u32) -> Vec<DVec2> {
 /// flange each side a millimetre thick standing out past the teeth, and a
 /// bore.
 pub fn pulley(belt: &BeltProfile, teeth: u32, width: f64, bore: f64, flanges: bool) -> MeshData {
+    pulley_recipe(belt, teeth, width, bore, flanges).mesh(48)
+}
+
+/// [`pulley`], as it is put together.
+pub fn pulley_recipe(
+    belt: &BeltProfile,
+    teeth: u32,
+    width: f64,
+    bore: f64,
+    flanges: bool,
+) -> Recipe {
     let mm = 0.001;
     let outline = pulley_outline(belt, teeth);
     let hole = if bore > 0.0 {
@@ -1009,16 +1075,20 @@ pub fn pulley(belt: &BeltProfile, teeth: u32, width: f64, bore: f64, flanges: bo
     } else {
         Vec::new()
     };
-    let mut parts = Vec::new();
+    let slab = |outline: &[DVec2], from: f64, to: f64| Step::Prism {
+        of: Section::with(outline.to_vec(), hole.clone()),
+        from,
+        to,
+    };
     let (z0, f) = if flanges { (mm, mm) } else { (0.0, 0.0) };
-    parts.push(prism(&outline, &hole, z0, z0 + width));
+    let mut parts = vec![slab(&outline, z0, z0 + width)];
     if flanges {
         let ro = outline.iter().map(|q| q.length()).fold(0.0, f64::max) + 1.5 * mm;
         let disc = round(ro, 96);
-        parts.push(prism(&disc, &hole, 0.0, f));
-        parts.push(prism(&disc, &hole, z0 + width, z0 + width + f));
+        parts.push(slab(&disc, 0.0, f));
+        parts.push(slab(&disc, z0 + width, z0 + width + f));
     }
-    together(&parts)
+    Recipe::of(parts)
 }
 
 /// A roller chain (ISO 606): its pitch, roller diameter and inner width, mm.
@@ -1124,6 +1194,11 @@ pub fn sprocket_outline(chain: &ChainSize, teeth: u32) -> Vec<DVec2> {
 /// A sprocket standing on z = 0, as thick as its chain allows (0.93 of its
 /// inner width), with a bore.
 pub fn sprocket(chain: &ChainSize, teeth: u32, bore: f64) -> MeshData {
+    sprocket_recipe(chain, teeth, bore).mesh(48)
+}
+
+/// [`sprocket`], as it is cut.
+pub fn sprocket_recipe(chain: &ChainSize, teeth: u32, bore: f64) -> Recipe {
     let mm = 0.001;
     let outline = sprocket_outline(chain, teeth);
     let hole = if bore > 0.0 {
@@ -1131,7 +1206,11 @@ pub fn sprocket(chain: &ChainSize, teeth: u32, bore: f64) -> MeshData {
     } else {
         Vec::new()
     };
-    prism(&outline, &hole, 0.0, 0.93 * chain.inner_width * mm)
+    Recipe::of(vec![Step::Prism {
+        of: Section::with(outline, hole),
+        from: 0.0,
+        to: 0.93 * chain.inner_width * mm,
+    }])
 }
 
 // --- springs ----------------------------------------------------------------------
@@ -1677,7 +1756,7 @@ pub fn sheet_metal(p: &SheetMetal) -> MeshData {
 pub struct Flange {
     /// The edge, by its first point in [`plate_outline`]'s order.
     pub edge: usize,
-    /// From flat, radians: π/2 square up.
+    /// From flat, radians: π/2 square up, −π/2 square down.
     pub angle: f32,
     /// Its straight length past the bend.
     pub height: f32,
@@ -1761,23 +1840,48 @@ pub fn flangeable_edges(outline: &[Vec2], min_length: f32) -> Vec<usize> {
 impl Plate {
     /// The length of sheet a flange's bend takes up, along the neutral line.
     pub fn bend_allowance(&self, angle: f32) -> f32 {
-        bend_angle(angle) * (self.radius + self.k_factor * self.thickness)
+        bend_angle(angle).abs() * (self.radius + self.k_factor * self.thickness)
+    }
+
+    /// Its flanges, by the edges of [`plate_outline`] they stand on: those on
+    /// edges that do not exist, that have one already, or that meet another at
+    /// an inward corner are left off.
+    pub fn flanged(&self, outline: &[Vec2]) -> Vec<Option<Flange>> {
+        let n = outline.len();
+        let mut out = vec![None; n];
+        for f in &self.flanges {
+            if f.edge < n
+                && out[f.edge].is_none()
+                && !reflex_at(outline, f.edge)
+                && !reflex_at(outline, (f.edge + 1) % n)
+                && outline[f.edge].distance(outline[(f.edge + 1) % n]) >= 1e-9
+            {
+                out[f.edge] = Some(*f);
+            }
+        }
+        out
+    }
+
+    /// The inside radius its bends are made with: nought cannot be bent.
+    pub fn bend_radius(&self) -> f32 {
+        self.radius.max(self.thickness * 0.01)
     }
 }
 
-/// A bend's angle as it can be made: from flat to folded right back. One
-/// from a file or a script is not trusted — a huge one asked for memory by
-/// the terabyte, a negative one bent the flange into the plate.
-fn bend_angle(angle: f32) -> f32 {
+/// A bend's angle as it can be made: from flat to folded right back, up or
+/// down. One from a file or a script is not trusted: a huge one asked for
+/// memory by the terabyte.
+pub fn bend_angle(angle: f32) -> f32 {
+    use std::f32::consts::PI;
     if angle.is_finite() {
-        angle.clamp(0.0, std::f32::consts::PI)
+        angle.clamp(-PI, PI)
     } else {
         0.0
     }
 }
 
-/// The plate as a solid, its underside at z = 0. Flanges on edges that do
-/// not exist or that meet another at an inward corner are left off.
+/// The plate as a solid, its underside at z = 0, with the flanges that
+/// [`Plate::flanged`] tells of.
 pub fn plate(p: &Plate) -> MeshData {
     use std::f32::consts::PI;
     let outline = plate_outline(&p.outline);
@@ -1785,7 +1889,7 @@ pub fn plate(p: &Plate) -> MeshData {
         return MeshData::empty();
     }
     let t = p.thickness;
-    let r = p.radius.max(t * 0.01);
+    let r = p.bend_radius();
     let region = crate::regions::Region {
         outline: outline.clone(),
         holes: p.holes.clone(),
@@ -1794,26 +1898,14 @@ pub fn plate(p: &Plate) -> MeshData {
     let mut positions: Vec<Vec3> = base.positions().to_vec();
     let mut faces: Vec<Vec<u32>> = base.faces().map(|f| f.to_vec()).collect();
     let n = outline.len();
-    let mut used = vec![false; n];
-    for f in &p.flanges {
-        if f.edge >= n
-            || used[f.edge]
-            || reflex_at(&outline, f.edge)
-            || reflex_at(&outline, (f.edge + 1) % n)
-        {
-            continue;
-        }
-        used[f.edge] = true;
+    for f in p.flanged(&outline).into_iter().flatten() {
         let (a, b) = (outline[f.edge], outline[(f.edge + 1) % n]);
         let span = (b - a).length();
-        if span < 1e-9 {
-            continue;
-        }
         let along2 = (b - a) / span;
         // Out of an anticlockwise outline: to the right of its way.
         let out2 = Vec2::new(along2.y, -along2.x);
         let out = Vec3::new(out2.x, out2.y, 0.0);
-        let angle = bend_angle(f.angle);
+        let (angle, down) = (bend_angle(f.angle).abs(), f.angle < 0.0);
         let section: Vec<(Vec2, Vec2)> = if p.flat {
             let u = p.bend_allowance(f.angle) + f.height;
             vec![
@@ -1834,6 +1926,12 @@ pub fn plate(p: &Plate) -> MeshData {
             let (i, o) = *s.last().expect("a bend");
             if f.height > 0.0 {
                 s.push((i + d, o + d));
+            }
+            if down {
+                // The other side up: what is outside round the bend is the
+                // plate's top.
+                let over = |q: Vec2| Vec2::new(q.x, t - q.y);
+                s = s.into_iter().map(|(i, o)| (over(o), over(i))).collect();
             }
             s
         };
@@ -1941,7 +2039,7 @@ fn weld_and_cancel(positions: Vec<Vec3>, faces: Vec<Vec<u32>>) -> MeshData {
 pub struct BendLine {
     pub a: Vec2,
     pub b: Vec2,
-    /// Radians from flat, up.
+    /// Radians from flat: up, or below nought down.
     pub angle: f32,
     pub radius: f32,
 }
@@ -1954,16 +2052,7 @@ pub fn plate_flat_pattern(p: &Plate) -> (Vec<[Vec2; 2]>, Vec<BendLine>) {
     let n = outline.len();
     let mut cut: Vec<[Vec2; 2]> = Vec::new();
     let mut bends = Vec::new();
-    let mut flanged = vec![None; n];
-    for f in &p.flanges {
-        if f.edge < n
-            && flanged[f.edge].is_none()
-            && !reflex_at(&outline, f.edge)
-            && !reflex_at(&outline, (f.edge + 1) % n)
-        {
-            flanged[f.edge] = Some(*f);
-        }
-    }
+    let flanged = p.flanged(&outline);
     for i in 0..n {
         let (a, b) = (outline[i], outline[(i + 1) % n]);
         let Some(f) = flanged[i] else {
@@ -1982,7 +2071,7 @@ pub fn plate_flat_pattern(p: &Plate) -> (Vec<[Vec2; 2]>, Vec<BendLine>) {
         bends.push(BendLine {
             a: a + mid,
             b: b + mid,
-            angle: f.angle,
+            angle: bend_angle(f.angle),
             radius: p.radius,
         });
     }

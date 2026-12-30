@@ -120,6 +120,51 @@ pub struct DesignSettings {
     /// Non-destructive exploded view state (visual offset only; never mutates
     /// authored object transforms).
     pub exploded: crate::assembly::ExplodedState,
+    /// The drawing sheets, in the order they are listed.
+    pub sheets: Vec<crate::sheet::Sheet>,
+    /// A building's storeys, from the lowest up.
+    pub storeys: Vec<Storey>,
+    /// The lines a building is set out by.
+    pub grid: Vec<GridLine>,
+    /// The makes of the design, each a row of its table.
+    pub configurations: Vec<Configuration>,
+    /// Which of them the design is now, by its place among them. What is in
+    /// the scene is that one, and what it holds is as old as the last change
+    /// to another: see [`Document::keep_configuration`].
+    pub configuration: Option<usize>,
+}
+
+/// One make of a design: the short bracket and the long one, with the hole and
+/// without.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Configuration {
+    pub name: String,
+    /// What the parameters are in it, by name.
+    pub values: Vec<(String, String)>,
+    /// The features it leaves out, by their body and their order.
+    pub left_out: Vec<(Uid, u64)>,
+}
+
+/// A storey of a building: where its floor is, and how high it goes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Storey {
+    pub name: String,
+    /// Its finished floor, along Z in the world, in metres.
+    pub level: f64,
+    /// To the floor of the next one up, or, of the top one, to its ceiling.
+    pub height: f64,
+}
+
+/// A line of a building's grid: where its columns and bearing walls stand.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridLine {
+    /// What stands in the circle at its end: `1`, `A`, `X1`.
+    pub name: String,
+    /// Which axis it is across: 0 for a line at an X, running along Y; 1 for
+    /// one at a Y, running along X.
+    pub axis: u32,
+    /// Where along that axis, in metres.
+    pub at: f64,
 }
 
 /// One named number.
@@ -144,6 +189,11 @@ pub enum Bound {
     /// dimension's id — which, unlike a sketch constraint's place, does not
     /// move when something before it is deleted.
     DrawingDimension { drawing: Uid, dim: u32 },
+    /// A number of what makes an object, by the object's identity and the
+    /// parameter's name in its generator's line: a wall's `length`, a
+    /// stair's `steps`. What makes it is the operators' to run, so it is
+    /// they that have it follow and not [`Document::apply_parameters`].
+    Element { object: Uid, name: String },
 }
 
 /// A dimension held to an expression.
@@ -285,6 +335,76 @@ impl DesignSettings {
 }
 
 impl Document {
+    /// The design as it is now, as a make of it called `name`.
+    pub fn as_configuration(&self, name: &str) -> Configuration {
+        let parameters = self.design.parameters.iter();
+        let bodies = self.objects().filter_map(|(id, o)| {
+            let left_out = o.features.iter().filter(|f| f.suppressed);
+            Some((self.object_uid(id)?, left_out))
+        });
+        Configuration {
+            name: name.to_string(),
+            values: parameters
+                .map(|p| (p.name.clone(), p.expression.clone()))
+                .collect(),
+            left_out: bodies
+                .flat_map(|(uid, left_out)| left_out.map(move |f| (uid, f.order)))
+                .collect(),
+        }
+    }
+
+    /// Writes the design as it is now to the make of it that it is.
+    pub fn keep_configuration(&mut self) {
+        let Some(at) = self.design.configuration else {
+            return;
+        };
+        let Some(name) = self.design.configurations.get(at).map(|c| c.name.clone()) else {
+            self.design.configuration = None;
+            return;
+        };
+        self.design.configurations[at] = self.as_configuration(&name);
+    }
+
+    /// Makes the design the one at this place in its table, what it was until
+    /// now kept in its own. A parameter that one says nothing of stays as it
+    /// is. False when there is none there.
+    pub fn use_configuration(&mut self, at: usize) -> bool {
+        let Some(want) = self.design.configurations.get(at).cloned() else {
+            return false;
+        };
+        if self.design.configuration == Some(at) {
+            return true;
+        }
+        self.keep_configuration();
+        for (name, expression) in &want.values {
+            let mut parameters = self.design.parameters.iter_mut();
+            if let Some(p) = parameters.find(|p| p.name == *name) {
+                p.expression.clone_from(expression);
+            }
+        }
+        let ids: Vec<_> = self.objects().map(|(id, _)| id).collect();
+        for id in ids {
+            let Some(uid) = self.object_uid(id) else {
+                continue;
+            };
+            let wanted = |order: u64| want.left_out.contains(&(uid, order));
+            let differs = self.object(id).is_some_and(|o| {
+                let mut features = o.features.iter();
+                features.any(|f| f.suppressed != wanted(f.order))
+            });
+            if let Some(o) = self.object_mut(id).filter(|_| differs) {
+                for f in &mut o.features {
+                    f.suppressed = wanted(f.order);
+                }
+            }
+        }
+        self.design.configuration = Some(at);
+        self.design.evaluate_parameters();
+        self.apply_parameters();
+        self.touch_version();
+        true
+    }
+
     /// Puts every bound dimension and feature where the parameters have it,
     /// and solves the sketches that moved. Like the drivers, not an edit:
     /// what the parameters say the dimensions are. Returns how many changed.
@@ -302,6 +422,7 @@ impl Document {
                 continue;
             };
             match b.target {
+                Bound::Element { .. } => continue,
                 Bound::SketchDimension { sketch, index } => {
                     let Some(id) = self.object_by_uid(sketch) else {
                         continue;
@@ -442,11 +563,40 @@ impl Default for DesignSettings {
             assembly_mates: Vec::new(),
             grounded: Vec::new(),
             exploded: crate::assembly::ExplodedState::default(),
+            sheets: Vec::new(),
+            storeys: Vec::new(),
+            grid: Vec::new(),
+            configurations: Vec::new(),
+            configuration: None,
         }
     }
 }
 
 impl DesignSettings {
+    /// The storey a height is in: the highest whose floor is not above it,
+    /// or the lowest there is.
+    pub fn storey_at(&self, z: f64) -> Option<usize> {
+        let under = |s: &Storey| s.level <= z + 1e-6;
+        let mut found: Option<usize> = None;
+        for (i, s) in self.storeys.iter().enumerate() {
+            if under(s) && found.is_none_or(|f| s.level > self.storeys[f].level) {
+                found = Some(i);
+            }
+        }
+        found.or_else(|| {
+            let level = |i: &usize| self.storeys[*i].level;
+            (0..self.storeys.len()).min_by(|a, b| level(a).total_cmp(&level(b)))
+        })
+    }
+
+    pub fn sheet(&self, id: u32) -> Option<&crate::sheet::Sheet> {
+        self.sheets.iter().find(|s| s.id == id)
+    }
+
+    pub fn sheet_mut(&mut self, id: u32) -> Option<&mut crate::sheet::Sheet> {
+        self.sheets.iter_mut().find(|s| s.id == id)
+    }
+
     /// Nothing set: what a file without design settings reads as.
     pub fn is_default(&self) -> bool {
         *self == Self::default()

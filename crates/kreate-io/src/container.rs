@@ -82,12 +82,19 @@ pub const VERSION_MAJOR: u32 = 1;
 /// dimensions on layers, held by constraints — the 2D drafting mode's, and
 /// what a sketch becomes. An older reader keeps the record in its `extra`
 /// map and does not draw it.
-pub const VERSION_MINOR: u32 = 5;
+///
+/// 6: sounds and references (`SceneFile::sounds`, `ObjectRecord::reference`,
+/// `sounds/`, `references/`), drawing sheets, storeys and configurations. An
+/// older reader keeps the records in its `extra` maps and the files as unknown
+/// entries, and a reference is an empty to it.
+pub const VERSION_MINOR: u32 = 6;
 
 const MANIFEST: &str = "manifest.json";
 const SCENE: &str = "scene.json";
 const MESH_DIR: &str = "meshes/";
 const IMAGE_DIR: &str = "images/";
+const SOUND_DIR: &str = "sounds/";
+const REFERENCE_DIR: &str = "references/";
 /// The physics bake, when there is one. See `kbake`.
 const PHYSICS_BAKE: &str = "physics/bake.kbake";
 
@@ -413,6 +420,9 @@ pub struct ObjectRecord {
     /// The mate that puts it against another part, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mate: Option<MateRecord>,
+    /// The picture or the film it is, to work from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<ReferenceRecord>,
     /// The script line that made its mesh, for its parameters to be changed
     /// after. See `Object::generator`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -548,6 +558,30 @@ pub struct ArmatureRecord {
     /// `stick`, or absent for octahedral.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
+    /// The groups its bones can be in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<BoneGroupRecord>,
+    /// The poses kept for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poses: Vec<LibraryPoseRecord>,
+}
+
+/// A group of bones: its name, its colour and whether its bones are shown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BoneGroupRecord {
+    pub name: String,
+    #[serde(default)]
+    pub color: [f32; 3],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
+
+/// A pose kept to be used again.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LibraryPoseRecord {
+    pub name: String,
+    #[serde(default)]
+    pub bones: Vec<PoseBoneRecord>,
 }
 
 /// One bone at rest, in the armature's space. Its parent by index into the
@@ -570,6 +604,15 @@ pub struct BoneRecord {
     pub select_head: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub select_tail: bool,
+    /// What is drawn for it; absent for the bone itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+    /// How large that is; absent for one bone's length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape_size: Option<f64>,
+    /// The group it is in.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }
 
 fn default_bone_deform() -> bool {
@@ -591,6 +634,34 @@ pub struct PoseBoneRecord {
     pub scale: [f64; 3],
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub selected: bool,
+    /// The angles it is turned by, for a bone keyed as angles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub euler: Option<[f64; 3]>,
+}
+
+fn pose_bone_record(
+    name: &str,
+    transform: &kreate_math::DTransform,
+    selected: bool,
+    euler: Option<glam::DVec3>,
+) -> PoseBoneRecord {
+    let r = transform.rotation;
+    PoseBoneRecord {
+        bone: name.to_string(),
+        translation: transform.translation.to_array(),
+        rotation: [r.x, r.y, r.z, r.w],
+        scale: transform.scale.to_array(),
+        selected,
+        euler: euler.map(|e| e.to_array()),
+    }
+}
+
+fn pose_bone_transform(b: &PoseBoneRecord) -> kreate_math::DTransform {
+    kreate_math::DTransform {
+        translation: glam::DVec3::from_array(b.translation),
+        rotation: glam::DQuat::from_array(b.rotation),
+        scale: glam::DVec3::from_array(b.scale),
+    }
 }
 
 /// One driver: what it drives, and the expression and names it reads.
@@ -658,6 +729,15 @@ pub struct KeyRecord {
     /// Optional incoming (left) handle slope when broken from `slope`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slope_in: Option<f64>,
+    /// How far each handle reaches, as a share of the way to the next key;
+    /// absent for a third.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach_in: Option<f64>,
+    /// Which end an easing is at; absent for where it looks right.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub easing: Option<String>,
 }
 
 /// One modifier: its kind by its stable id, whether it is on, and the
@@ -985,6 +1065,8 @@ pub struct IkRecord {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pole: String,
+    #[serde(default = "full_influence")]
+    pub influence: f64,
 }
 
 /// One NLA strip; its action as an index into [`SceneFile::actions`].
@@ -1054,6 +1136,47 @@ pub struct MarkerRecord {
     pub camera: Option<usize>,
 }
 
+/// A sound on the timeline. The file itself is `sounds/<k>.<ending>`, the
+/// k-th sound's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SoundRecord {
+    pub name: String,
+    #[serde(default)]
+    pub ending: String,
+    pub start: f64,
+    #[serde(default)]
+    pub skip: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<f64>,
+    #[serde(default = "full_influence")]
+    pub volume: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mute: bool,
+}
+
+/// A picture or a film to work from. The file itself is
+/// `references/<file>.<ending>`: the same one for all that show it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReferenceRecord {
+    pub file: usize,
+    #[serde(default)]
+    pub ending: String,
+    pub size: [u32; 2],
+    pub height: f64,
+    #[serde(default = "full_influence")]
+    pub opacity: f64,
+    /// Absent for one that is seen where it stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_camera: bool,
+    pub start: f64,
+    #[serde(default)]
+    pub skip: f64,
+    #[serde(default = "full_influence")]
+    pub speed: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CollectionRecord {
     pub name: String,
@@ -1105,6 +1228,34 @@ pub struct DesignRecord {
     /// The exploded view, when there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exploded: Option<ExplodedRecord>,
+    /// The drawing sheets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sheets: Vec<crate::sheet_record::SheetRecord>,
+    /// A building's storeys: name, floor level and height, in metres.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storeys: Vec<(String, f64, f64)>,
+    /// A building's grid: name, the axis it is across (0 for X, 1 for Y), and
+    /// where along it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grid: Vec<(String, u32, f64)>,
+    /// The makes of the design.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configurations: Vec<ConfigurationRecord>,
+    /// Which of them it is, by its place among them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<usize>,
+}
+
+/// One make of a design: see `kreate_scene::design::Configuration`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigurationRecord {
+    pub name: String,
+    /// What the parameters are in it: name and expression.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<(String, String)>,
+    /// The features it leaves out: their body's identity and their order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<(u64, u64)>,
 }
 
 /// One assembly mate: see `kreate_scene::assembly::AssemblyMate`. Each side is
@@ -1175,6 +1326,9 @@ pub struct PlaybackRecord {
     pub start: i32,
     pub end: i32,
     pub fps: f64,
+    /// The shorter stretch that is played while one is worked on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<[i32; 2]>,
 }
 
 /// The scene graph, as the file describes it.
@@ -1236,6 +1390,9 @@ pub struct CameraRecord {
     /// stops would come out white if the meter did the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meter_picture: Option<bool>,
+    /// The action it plays, as an index into [`SceneFile::actions`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<usize>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -1824,6 +1981,9 @@ pub struct SceneFile {
     /// The timeline's markers, when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub markers: Vec<MarkerRecord>,
+    /// What is heard while it plays.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<SoundRecord>,
     /// The 3D cursor, when it is anywhere but the world origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<[f64; 3]>,
@@ -2357,6 +2517,7 @@ pub fn write_to<W: Write + Seek>(
         // is only meaningful to the process that made it. Writing one to a file
         // would be writing down a pointer.
         let mut scene = SceneFile::default();
+        let shown = references_of(document);
         let index_of: BTreeMap<ObjectId, usize> = document
             .objects()
             .enumerate()
@@ -2405,6 +2566,8 @@ pub fn write_to<W: Write + Seek>(
                 shift_y: camera.shift_y,
                 auto_exposure: camera.auto_exposure,
                 meter_picture: Some(camera.meter_picture),
+                // Its number is known once the actions are listed.
+                action: None,
                 extra: BTreeMap::new(),
             })
             .collect();
@@ -2432,6 +2595,9 @@ pub fn write_to<W: Write + Seek>(
                         deform: b.deform,
                         select_head: b.select_head,
                         select_tail: b.select_tail,
+                        shape: (b.shape != Default::default()).then(|| b.shape.tag().to_string()),
+                        shape_size: (b.shape_size != 1.0).then_some(b.shape_size),
+                        group: b.group.clone(),
                     })
                     .collect(),
                 in_front: a.in_front,
@@ -2439,6 +2605,27 @@ pub fn write_to<W: Write + Seek>(
                     kreate_scene::armature::BoneDisplay::Octahedral => None,
                     kreate_scene::armature::BoneDisplay::Stick => Some("stick".into()),
                 },
+                groups: a
+                    .groups
+                    .iter()
+                    .map(|g| BoneGroupRecord {
+                        name: g.name.clone(),
+                        color: g.color,
+                        hidden: !g.visible,
+                    })
+                    .collect(),
+                poses: a
+                    .poses
+                    .iter()
+                    .map(|p| LibraryPoseRecord {
+                        name: p.name.clone(),
+                        bones: p
+                            .bones
+                            .iter()
+                            .map(|(bone, t)| pose_bone_record(bone, t, false, None))
+                            .collect(),
+                    })
+                    .collect(),
             })
             .collect();
 
@@ -2455,6 +2642,9 @@ pub fn write_to<W: Write + Seek>(
             .enumerate()
             .map(|(i, (id, _))| (id, i))
             .collect();
+        for (record, (_, camera)) in scene.cameras.iter_mut().zip(document.cameras()) {
+            record.action = camera.action.and_then(|a| action_index.get(&a).copied());
+        }
         scene.actions = document
             .actions()
             .map(|(_, a)| ActionRecord {
@@ -2484,6 +2674,10 @@ pub fn write_to<W: Write + Seek>(
                                     selected: k.selected,
                                     slope: k.slope,
                                     slope_in: k.slope_in,
+                                    reach: k.reach,
+                                    reach_in: k.reach_in,
+                                    easing: (k.easing != Default::default())
+                                        .then(|| k.easing.tag().to_string()),
                                 })
                                 .collect(),
                         })
@@ -2520,6 +2714,19 @@ pub fn write_to<W: Write + Seek>(
                 camera: m.camera.and_then(|c| index_of.get(&c).copied()),
             })
             .collect();
+        scene.sounds = document
+            .sounds
+            .iter()
+            .map(|s| SoundRecord {
+                name: s.name.clone(),
+                ending: s.ending.clone(),
+                start: s.start,
+                skip: s.skip,
+                length: s.length,
+                volume: s.volume,
+                mute: s.mute,
+            })
+            .collect();
         scene.physics = crate::physics_record::write_world(&document.physics);
         scene.render =
             (document.render != kreate_scene::render::RenderSettings::default()).then(|| {
@@ -2545,6 +2752,7 @@ pub fn write_to<W: Write + Seek>(
                     start: p.start,
                     end: p.end,
                     fps: p.fps,
+                    preview: p.preview.map(|(a, b)| [a, b]),
                 }
             });
         scene.materials = document
@@ -2695,19 +2903,12 @@ pub fn write_to<W: Write + Seek>(
                 .pose
                 .bones
                 .iter()
-                .filter(|b| b.selected || b.transform != kreate_math::DTransform::IDENTITY)
-                .map(|b| PoseBoneRecord {
-                    bone: b.name.clone(),
-                    translation: b.transform.translation.to_array(),
-                    rotation: [
-                        b.transform.rotation.x,
-                        b.transform.rotation.y,
-                        b.transform.rotation.z,
-                        b.transform.rotation.w,
-                    ],
-                    scale: b.transform.scale.to_array(),
-                    selected: b.selected,
+                .filter(|b| {
+                    b.selected
+                        || b.euler.is_some()
+                        || b.transform != kreate_math::DTransform::IDENTITY
                 })
+                .map(|b| pose_bone_record(&b.name, &b.transform, b.selected, b.euler))
                 .collect();
             let t = &object.transform;
             let m = object.parent_inverse;
@@ -2769,6 +2970,7 @@ pub fn write_to<W: Write + Seek>(
                         chain: c.chain,
                         enabled: c.enabled,
                         pole: c.pole.clone(),
+                        influence: c.influence,
                     })
                     .collect(),
                 skin: object.skin.map(|u| u.raw()),
@@ -2801,6 +3003,21 @@ pub fn write_to<W: Write + Seek>(
                     to_normal: m.to_normal.to_array(),
                     offset: m.offset,
                     angle: m.angle,
+                }),
+                reference: object.reference.as_deref().map(|r| ReferenceRecord {
+                    file: shown
+                        .iter()
+                        .position(|s| std::sync::Arc::ptr_eq(&s.data, &r.data))
+                        .unwrap_or(shown.len()),
+                    ending: r.ending.clone(),
+                    size: r.size,
+                    height: r.height,
+                    opacity: r.opacity,
+                    depth: (r.depth != Default::default()).then(|| r.depth.tag().into()),
+                    in_camera: r.in_camera,
+                    start: r.start,
+                    skip: r.skip,
+                    speed: r.speed,
                 }),
                 generator: object.generator.clone(),
                 host_face: object.host_face.map(|hf| FaceRefRecord {
@@ -2961,6 +3178,17 @@ pub fn write_to<W: Write + Seek>(
             }
         }
 
+        // What is worked from, and the sounds: each the file it was, packed
+        // already, whatever it is.
+        for (k, shown) in references_of(document).into_iter().enumerate() {
+            zip.start_file(entry_in(REFERENCE_DIR, k, &shown.ending), binary)?;
+            zip.write_all(&shown.data)?;
+        }
+        for (k, sound) in document.sounds.iter().enumerate() {
+            zip.start_file(entry_in(SOUND_DIR, k, &sound.ending), binary)?;
+            zip.write_all(&sound.data)?;
+        }
+
         // The bake, so a baked scene opens baked. STORED: it is mostly floats
         // that do not compress, and it is read whole.
         if !document.physics_cache.is_empty() {
@@ -3056,6 +3284,20 @@ fn read_as_written_inner<R: Read + Seek>(
     let mut image_tiles: BTreeMap<String, RawBytes<'_>> = BTreeMap::new();
     let mut unknown = Vec::new();
     let mut bake = None;
+    let mut sounds: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let heard: Vec<String> = scene
+        .sounds
+        .iter()
+        .enumerate()
+        .map(|(k, s)| entry_in(SOUND_DIR, k, &s.ending))
+        .collect();
+    let mut references: BTreeMap<String, std::sync::Arc<Vec<u8>>> = BTreeMap::new();
+    let seen: Vec<String> = scene
+        .objects
+        .iter()
+        .filter_map(|o| o.reference.as_ref())
+        .map(|r| entry_in(REFERENCE_DIR, r.file, &r.ending))
+        .collect();
     for name in names {
         if name == MANIFEST || name == SCENE {
             continue;
@@ -3084,7 +3326,11 @@ fn read_as_written_inner<R: Read + Seek>(
         }
         let mut file = zip.by_name(&name)?;
         let bytes = budget.read(&mut file)?;
-        if name == PHYSICS_BAKE {
+        if heard.contains(&name) {
+            sounds.insert(name, bytes);
+        } else if seen.contains(&name) {
+            references.insert(name, std::sync::Arc::new(bytes));
+        } else if name == PHYSICS_BAKE {
             // A bake this build cannot read is dropped, not carried: it would
             // be a record of a simulation the scene may no longer match.
             bake = crate::kbake::read(&bytes);
@@ -3192,6 +3438,8 @@ fn read_as_written_inner<R: Read + Seek>(
             exposure_compensation: record.exposure_compensation,
             shift_x: record.shift_x,
             shift_y: record.shift_y,
+            // Once there are actions to find it among.
+            action: None,
         };
         camera_ids.push(document.restore_camera(camera, kreate_scene::Uid::from_raw(record.uid)));
     }
@@ -3274,6 +3522,13 @@ fn read_as_written_inner<R: Read + Seek>(
                         selected: k.selected,
                         slope: k.slope.filter(|s| s.is_finite()),
                         slope_in: k.slope_in.filter(|s| s.is_finite()),
+                        reach: k.reach.filter(|r| (0.0..=1.0).contains(r)),
+                        reach_in: k.reach_in.filter(|r| (0.0..=1.0).contains(r)),
+                        easing: k
+                            .easing
+                            .as_deref()
+                            .and_then(kreate_scene::animation::Easing::from_tag)
+                            .unwrap_or_default(),
                     })
                     .collect();
                 made.extrapolation = curve
@@ -3287,6 +3542,12 @@ fn read_as_written_inner<R: Read + Seek>(
             document.restore_action(action, kreate_scene::Uid::from_raw(record.uid))
         })
         .collect();
+    for (record, id) in scene.cameras.iter().zip(&camera_ids) {
+        let action = record.action.and_then(|i| action_ids.get(i).copied());
+        if let (Some(_), Some(camera)) = (action, document.camera_mut(*id)) {
+            camera.action = action;
+        }
+    }
     let mut material_ids: Vec<kreate_scene::MaterialId> = Vec::with_capacity(scene.materials.len());
     for record in &scene.materials {
         let material = kreate_scene::Material {
@@ -3384,8 +3645,36 @@ fn read_as_written_inner<R: Read + Seek>(
                     deform: b.deform,
                     select_head: b.select_head,
                     select_tail: b.select_tail,
+                    shape: b
+                        .shape
+                        .as_deref()
+                        .and_then(kreate_scene::armature::BoneShape::from_tag)
+                        .unwrap_or_default(),
+                    shape_size: b.shape_size.filter(|s| s.is_finite()).unwrap_or(1.0),
+                    group: b.group.clone(),
                 });
             }
+            armature.groups = record
+                .groups
+                .iter()
+                .map(|g| kreate_scene::armature::BoneGroup {
+                    name: g.name.clone(),
+                    color: g.color,
+                    visible: !g.hidden,
+                })
+                .collect();
+            armature.poses = record
+                .poses
+                .iter()
+                .map(|p| kreate_scene::armature::LibraryPose {
+                    name: p.name.clone(),
+                    bones: p
+                        .bones
+                        .iter()
+                        .map(|b| (b.bone.clone(), pose_bone_transform(b)))
+                        .collect(),
+                })
+                .collect();
             armature.in_front = record.in_front;
             armature.display = match record.display.as_deref() {
                 Some("stick") => kreate_scene::armature::BoneDisplay::Stick,
@@ -3477,7 +3766,12 @@ fn read_as_written_inner<R: Read + Seek>(
                         drawing: kreate_scene::Uid::from_raw(*a),
                         dim: u32::try_from(*b).ok()?,
                     },
-                    _ => return None,
+                    // The name goes with the kind, where an older Kreate
+                    // finds a kind it does not know and leaves it out.
+                    other => kreate_scene::design::Bound::Element {
+                        object: kreate_scene::Uid::from_raw(*a),
+                        name: other.strip_prefix("element ")?.to_string(),
+                    },
                 };
                 Some(kreate_scene::design::Binding {
                     target,
@@ -3506,6 +3800,45 @@ fn read_as_written_inner<R: Read + Seek>(
             .iter()
             .filter_map(assembly_mate_from)
             .collect();
+        document.design.sheets = d
+            .sheets
+            .iter()
+            .map(crate::sheet_record::sheet_from)
+            .collect();
+        document.design.storeys = d
+            .storeys
+            .iter()
+            .filter(|(_, level, height)| level.is_finite() && height.is_finite())
+            .map(|(name, level, height)| kreate_scene::design::Storey {
+                name: name.clone(),
+                level: *level,
+                height: *height,
+            })
+            .collect();
+        document.design.grid = d
+            .grid
+            .iter()
+            .filter(|(_, axis, at)| *axis < 2 && at.is_finite())
+            .map(|(name, axis, at)| kreate_scene::design::GridLine {
+                name: name.clone(),
+                axis: *axis,
+                at: *at,
+            })
+            .collect();
+        document.design.configurations = d
+            .configurations
+            .iter()
+            .map(|c| kreate_scene::design::Configuration {
+                name: c.name.clone(),
+                values: c.values.clone(),
+                left_out: c
+                    .left_out
+                    .iter()
+                    .map(|(body, order)| (kreate_scene::Uid::from_raw(*body), *order))
+                    .collect(),
+            })
+            .collect();
+        document.design.configuration = d.configuration.filter(|at| *at < d.configurations.len());
         document.design.grounded = d
             .grounded
             .iter()
@@ -3528,6 +3861,26 @@ fn read_as_written_inner<R: Read + Seek>(
             };
         }
     }
+    document.sounds = scene
+        .sounds
+        .iter()
+        .enumerate()
+        // One whose file is not there has nothing to be heard.
+        .filter_map(|(k, r)| {
+            Some(kreate_scene::sound::Sound {
+                name: r.name.clone(),
+                data: std::sync::Arc::new(sounds.remove(&entry_in(SOUND_DIR, k, &r.ending))?),
+                ending: r.ending.clone(),
+                start: if r.start.is_finite() { r.start } else { 1.0 },
+                skip: r.skip.max(0.0),
+                length: r.length.filter(|l| *l > 0.0),
+                volume: r
+                    .volume
+                    .clamp(0.0, kreate_scene::sound::Sound::LOUDEST),
+                mute: r.mute,
+            })
+        })
+        .collect();
     if let Some(w) = &scene.physics {
         document.physics = crate::physics_record::read_world(w);
     }
@@ -3561,6 +3914,7 @@ fn read_as_written_inner<R: Read + Seek>(
                 start: p.start,
                 end: p.end.max(p.start),
                 fps: p.fps,
+                preview: p.preview.map(|[a, b]| (a, b.max(a))),
             };
         }
     }
@@ -3673,6 +4027,7 @@ fn read_as_written_inner<R: Read + Seek>(
                     target: r.target.clone(),
                     chain: r.chain,
                     enabled: r.enabled,
+                    influence: r.influence.clamp(0.0, 1.0),
                     pole: r.pole.clone(),
                 })
                 .collect(),
@@ -3681,17 +4036,9 @@ fn read_as_written_inner<R: Read + Seek>(
                 .iter()
                 .map(|b| kreate_scene::armature::PoseBone {
                     name: b.bone.clone(),
-                    transform: kreate_math::DTransform {
-                        translation: glam::DVec3::from_array(b.translation),
-                        rotation: glam::DQuat::from_xyzw(
-                            b.rotation[0],
-                            b.rotation[1],
-                            b.rotation[2],
-                            b.rotation[3],
-                        ),
-                        scale: glam::DVec3::from_array(b.scale),
-                    },
+                    transform: pose_bone_transform(b),
                     selected: b.selected,
+                    euler: b.euler.map(glam::DVec3::from_array),
                 })
                 .collect(),
             active: record.active_bone.clone(),
@@ -3830,6 +4177,28 @@ fn read_as_written_inner<R: Read + Seek>(
                     .and_then(kreate_scene::curve::Front::from_tag)
                     .unwrap_or_default(),
             });
+        object.reference = record.reference.as_ref().and_then(|r| {
+            use kreate_scene::reference::{Depth, Reference};
+            // One whose file is not there has nothing to be seen.
+            let data = references.get(&entry_in(REFERENCE_DIR, r.file, &r.ending))?;
+            let (low, high) = Reference::HEIGHTS.into_inner();
+            Some(Box::new(Reference {
+                data: data.clone(),
+                ending: r.ending.clone(),
+                size: r.size.map(|s| s.max(1)),
+                height: r.height.clamp(low, high),
+                opacity: r.opacity.clamp(0.0, 1.0),
+                depth: r
+                    .depth
+                    .as_deref()
+                    .and_then(Depth::from_tag)
+                    .unwrap_or_default(),
+                in_camera: r.in_camera,
+                start: r.start,
+                skip: r.skip.max(0.0),
+                speed: r.speed.clamp(0.0, Reference::FASTEST),
+            }))
+        });
         object.mate = record
             .mate
             .as_ref()
@@ -4015,6 +4384,31 @@ fn rename_legacy_uv(mesh: &mut MeshData) {
     }
 }
 
+/// One reference for each file there is among them, in the objects' order.
+fn references_of(document: &Document) -> Vec<&kreate_scene::reference::Reference> {
+    let mut out: Vec<&kreate_scene::reference::Reference> = Vec::new();
+    for r in document
+        .objects()
+        .filter_map(|(_, o)| o.reference.as_deref())
+    {
+        if !out.iter().any(|o| std::sync::Arc::ptr_eq(&o.data, &r.data)) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Where the `k`-th file of its kind is in the archive. Its ending is somebody
+/// else's text, and goes into a path only as letters and figures.
+fn entry_in(dir: &str, k: usize, ending: &str) -> String {
+    let ending: String = ending
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    format!("{dir}{k}.{ending}")
+}
+
 fn mesh_key(slot: usize) -> String {
     format!("{slot:06}")
 }
@@ -4069,6 +4463,11 @@ fn design_record(design: &kreate_scene::design::DesignSettings) -> DesignRecord 
         assembly_mates,
         grounded,
         exploded,
+        sheets,
+        storeys,
+        grid,
+        configurations,
+        configuration,
     } = design;
     DesignRecord {
         length_unit: (*length_unit != Default::default()).then(|| length_unit.tag().to_string()),
@@ -4086,16 +4485,17 @@ fn design_record(design: &kreate_scene::design::DesignSettings) -> DesignRecord 
         bindings: bindings
             .iter()
             .map(|b| {
-                let (kind, of, at) = match b.target {
+                let (kind, of, at) = match &b.target {
                     Bound::SketchDimension { sketch, index } => {
-                        ("sketch", sketch.raw(), u64::from(index))
+                        ("sketch".to_string(), sketch.raw(), u64::from(*index))
                     }
-                    Bound::FeatureAmount { body, order } => ("feature", body.raw(), order),
+                    Bound::FeatureAmount { body, order } => ("feature".into(), body.raw(), *order),
                     Bound::DrawingDimension { drawing, dim } => {
-                        ("drawing", drawing.raw(), u64::from(dim))
+                        ("drawing".into(), drawing.raw(), u64::from(*dim))
                     }
+                    Bound::Element { object, name } => (format!("element {name}"), object.raw(), 0),
                 };
-                (kind.to_string(), of, at, b.expression.clone())
+                (kind, of, at, b.expression.clone())
             })
             .collect(),
         rollback: *rollback,
@@ -4118,6 +4518,26 @@ fn design_record(design: &kreate_scene::design::DesignSettings) -> DesignRecord 
                     .collect(),
             }
         }),
+        sheets: sheets.iter().map(crate::sheet_record::record).collect(),
+        storeys: storeys
+            .iter()
+            .filter(|s| s.level.is_finite() && s.height.is_finite())
+            .map(|s| (s.name.clone(), s.level, s.height))
+            .collect(),
+        grid: grid
+            .iter()
+            .filter(|g| g.at.is_finite())
+            .map(|g| (g.name.clone(), g.axis, g.at))
+            .collect(),
+        configurations: configurations
+            .iter()
+            .map(|c| ConfigurationRecord {
+                name: c.name.clone(),
+                values: c.values.clone(),
+                left_out: c.left_out.iter().map(|(u, o)| (u.raw(), *o)).collect(),
+            })
+            .collect(),
+        configuration: *configuration,
     }
 }
 
@@ -4223,6 +4643,20 @@ pub struct FeatureRecord {
     /// Persistent toponaming open-face references for `Shell`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_faces: Vec<FaceRefRecord>,
+    /// What an extrude goes up to, or a split cuts along.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<GoalRecord>,
+    /// The features a pattern, a ring or a mirror repeats, by their orders;
+    /// none for the one before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub of: Vec<u64>,
+    /// What a fillet's radius is at its other end; zero for the same.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub radius2: f64,
+    /// The flanges of a plate that are not as the rest: a point by the edge in
+    /// the sketch's plane, the height, and the angle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub own: Vec<[f64; 4]>,
     /// Lossless serialized OCCT BREP text for `Shape::ImportedBrep`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub brep_text: String,
@@ -4243,6 +4677,70 @@ pub struct FeatureRecord {
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+
+/// What a feature goes up to: a face of its body, or the plane of an object by
+/// its identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<FaceRefRecord>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub plane: u64,
+    /// Square to an axis of the body, this far along it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub across: Option<(u32, f64)>,
+}
+
+fn goal_record(goal: &kreate_scene::feature::Goal) -> GoalRecord {
+    use kreate_scene::feature::Goal;
+    let mut r = GoalRecord {
+        face: None,
+        plane: 0,
+        across: None,
+    };
+    match goal {
+        Goal::Face(face) => r.face = Some(face_ref_record(face)),
+        Goal::Plane(plane) => r.plane = plane.raw(),
+        Goal::Across { axis, at } => r.across = Some((*axis, *at)),
+    }
+    r
+}
+
+fn goal_from(r: &GoalRecord) -> Option<kreate_scene::feature::Goal> {
+    use kreate_scene::feature::Goal;
+    match (&r.face, r.across) {
+        (Some(face), _) => {
+            let numbers = face.normal.iter().chain(&face.center);
+            let finite = numbers.chain([&face.area]).all(|v| v.is_finite());
+            finite.then(|| Goal::Face(face_ref_from(face)))
+        }
+        (None, Some((axis, at))) => at.is_finite().then_some(Goal::Across {
+            axis: axis.min(2),
+            at,
+        }),
+        (None, None) => (r.plane != 0).then(|| Goal::Plane(kreate_scene::Uid::from_raw(r.plane))),
+    }
+}
+
+fn face_ref_record(r: &kreate_scene::topo::FaceRef) -> FaceRefRecord {
+    FaceRefRecord {
+        feature_order: r.feature_order,
+        normal: r.normal,
+        center: r.center,
+        area: r.area,
+        surface_kind: r.surface_kind,
+    }
+}
+
+fn face_ref_from(r: &FaceRefRecord) -> kreate_scene::topo::FaceRef {
+    kreate_scene::topo::FaceRef {
+        feature_order: r.feature_order,
+        normal: r.normal,
+        center: r.center,
+        area: r.area,
+        surface_kind: r.surface_kind,
+    }
 }
 
 fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
@@ -4285,15 +4783,22 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
         _ => Vec::new(),
     };
     let open_faces = match &f.shape {
-        Shape::Shell { open_faces, .. } => open_faces
+        Shape::Shell { open_faces, .. } => open_faces.iter().map(face_ref_record).collect(),
+        _ => Vec::new(),
+    };
+    let to = match &f.shape {
+        Shape::Extrude { more, .. } => more.to.as_ref().map(goal_record),
+        Shape::Split { by, .. } => Some(goal_record(by)),
+        _ => None,
+    };
+    let radius2 = match &f.shape {
+        Shape::Round { radius2, .. } => *radius2,
+        _ => 0.0,
+    };
+    let own = match &f.shape {
+        Shape::SheetMetal { own, .. } => own
             .iter()
-            .map(|r| FaceRefRecord {
-                feature_order: r.feature_order,
-                normal: r.normal,
-                center: r.center,
-                area: r.area,
-                surface_kind: r.surface_kind,
-            })
+            .map(|f| [f.at[0], f.at[1], f.height, f.angle])
             .collect(),
         _ => Vec::new(),
     };
@@ -4347,7 +4852,9 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
         Shape::Circular {
             count, axis, angle, ..
         } => (0.0, false, [*axis, 0], *angle, *count, [0.0; 3], 0),
-        Shape::Mirror { axis } => (0.0, false, [*axis, 0], 0.0, 0, [0.0; 3], 0),
+        Shape::Mirror { axis, .. } => (0.0, false, [*axis, 0], 0.0, 0, [0.0; 3], 0),
+        // Which side a split leaves out in `symmetric`.
+        Shape::Split { other, .. } => (0.0, *other, [0, 0], 0.0, 0, [0.0; 3], 0),
         // A sweep's end size in `distance`, its caps in `symmetric`.
         Shape::Sweep {
             scale_end, caps, ..
@@ -4402,6 +4909,10 @@ fn feature_record(f: &kreate_scene::feature::Feature) -> FeatureRecord {
         points,
         edge_refs,
         open_faces,
+        to,
+        of: f.repeats().map(<[u64]>::to_vec).unwrap_or_default(),
+        radius2,
+        own,
         brep_text,
         taper_widens,
         suppressed: f.suppressed,
@@ -4429,7 +4940,7 @@ fn features_record(object: &Object) -> Vec<FeatureRecord> {
 /// one it cannot read is damaged, not newer.
 fn known_feature(r: &FeatureRecord) -> bool {
     use kreate_scene::feature::Operation;
-    const KINDS: [&str; 15] = [
+    const KINDS: [&str; 16] = [
         "extrude",
         "revolve",
         "fillet",
@@ -4441,6 +4952,7 @@ fn known_feature(r: &FeatureRecord) -> bool {
         "pattern",
         "circular",
         "mirror",
+        "split",
         "sweep",
         "loft",
         "sheet_metal",
@@ -4465,6 +4977,7 @@ fn feature_from(r: &FeatureRecord) -> Option<kreate_scene::feature::Feature> {
                     offset,
                     taper,
                     through: r.open != 0,
+                    to: r.to.as_ref().and_then(goal_from),
                     old_lean: taper != 0.0 && !r.taper_widens,
                 },
             }
@@ -4504,21 +5017,14 @@ fn feature_from(r: &FeatureRecord) -> Option<kreate_scene::feature::Feature> {
                     }),
                 })
                 .collect(),
+            radius2: Some(r.radius2)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.0),
         },
         "shell" if r.distance.is_finite() => Shape::Shell {
             thickness: r.distance,
             open: r.open.min(6),
-            open_faces: r
-                .open_faces
-                .iter()
-                .map(|fr| kreate_scene::topo::FaceRef {
-                    feature_order: fr.feature_order,
-                    normal: fr.normal,
-                    center: fr.center,
-                    area: fr.area,
-                    surface_kind: fr.surface_kind,
-                })
-                .collect(),
+            open_faces: r.open_faces.iter().map(face_ref_from).collect(),
         },
         "draft" if r.angle.is_finite() && r.step.iter().all(|v| v.is_finite()) => Shape::Draft {
             angle: r.angle.clamp(-1.4, 1.4),
@@ -4554,6 +5060,7 @@ fn feature_from(r: &FeatureRecord) -> Option<kreate_scene::feature::Feature> {
                 .copied()
                 .filter(|p| p.iter().all(|v| v.is_finite()))
                 .unwrap_or([0.0; 3]),
+            of: r.of.clone(),
         },
         "circular" => Shape::Circular {
             count: r.count.clamp(1, 1000),
@@ -4565,9 +5072,15 @@ fn feature_from(r: &FeatureRecord) -> Option<kreate_scene::feature::Feature> {
                 std::f64::consts::TAU
             },
             around: (r.path != 0).then(|| kreate_scene::Uid::from_raw(r.path)),
+            of: r.of.clone(),
         },
         "mirror" => Shape::Mirror {
             axis: r.axis[0].min(2),
+            of: r.of.clone(),
+        },
+        "split" => Shape::Split {
+            by: goal_from(r.to.as_ref()?)?,
+            other: r.symmetric,
         },
         "sweep" if r.distance.is_finite() && r.path != 0 => Shape::Sweep {
             path: kreate_scene::Uid::from_raw(r.path),
@@ -4593,6 +5106,16 @@ fn feature_from(r: &FeatureRecord) -> Option<kreate_scene::feature::Feature> {
                     .copied()
                     .collect(),
                 flat: r.symmetric,
+                own: r
+                    .own
+                    .iter()
+                    .filter(|f| f.iter().all(|v| v.is_finite()))
+                    .map(|f| kreate_scene::feature::OwnFlange {
+                        at: [f[0], f[1]],
+                        height: f[2].max(0.0),
+                        angle: f[3],
+                    })
+                    .collect(),
             }
         }
         "hole" if r.distance.is_finite() && r.angle.is_finite() => Shape::Hole {

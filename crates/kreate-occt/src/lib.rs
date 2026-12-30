@@ -125,6 +125,26 @@ pub struct Mesh {
     pub faces: Vec<u32>,
 }
 
+/// A face of a drum or a cone: part of a hole's wall, of a shaft or of a
+/// rounded corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Barrel {
+    /// A point of its axis, and the way that goes.
+    pub at: [f64; 3],
+    pub axis: [f64; 3],
+    /// How far along the axis from `at` it starts and ends.
+    pub along: [f64; 2],
+    /// How far from the axis it is at each of those: the same, for a drum.
+    pub radii: [f64; 2],
+    /// How far round it goes, in radians: a whole turn for a hole's.
+    pub turn: f64,
+    /// The body is outside it, as about a hole, and not within.
+    pub hole: bool,
+    /// The way its middle lies from the axis, for one that does not go all
+    /// the way round.
+    pub mid: [f64; 3],
+}
+
 /// Geometric signature of one B-rep face, used for persistent topological
 /// naming across feature regeneration.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -218,8 +238,8 @@ pub use imp::{
 #[cfg(feature = "occt")]
 mod imp {
     use super::{
-        encode, Boolean, EdgeSignature, FaceSignature, HlrCurve, HlrEdge, Loop, Mesh, Sides,
-        XdeReadPart, XdeWriteNode,
+        encode, Barrel, Boolean, EdgeSignature, FaceSignature, HlrCurve, HlrEdge, Loop, Mesh,
+        Sides, XdeReadPart, XdeWriteNode,
     };
     use std::ffi::{c_char, c_int, CStr, CString};
     use std::sync::{Mutex, MutexGuard, Once, PoisonError};
@@ -288,6 +308,13 @@ mod imp {
             edge_pts: *const f64,
             n_pts: usize,
         ) -> *mut KShape;
+        fn kocc_fillet_between(
+            s: *const KShape,
+            r1: f64,
+            r2: f64,
+            edge_pts: *const f64,
+            n_pts: usize,
+        ) -> *mut KShape;
         fn kocc_chamfer(
             s: *const KShape,
             dist: f64,
@@ -321,9 +348,10 @@ mod imp {
         fn kocc_from_brep(data: *const c_char, len: usize) -> *mut KShape;
         fn kocc_shell(
             s: *const KShape,
+            core: *const KShape,
             thickness: f64,
-            open_pts: *const f64,
-            n_pts: usize,
+            open: *const u32,
+            n_open: usize,
             has_dir: c_int,
             dx: f64,
             dy: f64,
@@ -358,6 +386,8 @@ mod imp {
         fn kocc_count_faces(s: *const KShape) -> usize;
         fn kocc_count_edges(s: *const KShape) -> usize;
         fn kocc_face_signatures(s: *const KShape) -> *mut KTopoSig;
+        fn kocc_face_at(s: *const KShape, x: f64, y: f64, z: f64) -> c_int;
+        fn kocc_barrels(s: *const KShape) -> *mut KTopoSig;
         fn kocc_edges_near(
             s: *const KShape,
             px: f64,
@@ -555,6 +585,22 @@ mod imp {
             own(unsafe { kocc_fillet(self.at(&turn), radius, ptr, edges.len()) })
         }
 
+        /// Rounds the edges nearest `edges` (or all edges when empty), to
+        /// `r1` at one end of each and `r2` at the other, evenly between: `r1`
+        /// is at the end that is lower along X, or else along Y, or along Z.
+        /// `None` for an edge that closes, which has no ends.
+        pub fn fillet_between(&self, r1: f64, r2: f64, edges: &[[f64; 3]]) -> Option<Shape> {
+            let flat: Vec<f64> = edges.iter().flatten().copied().collect();
+            let ptr = if flat.is_empty() {
+                std::ptr::null()
+            } else {
+                flat.as_ptr()
+            };
+            let turn = turn();
+            // SAFETY: live shape and contiguous flat xyz array.
+            own(unsafe { kocc_fillet_between(self.at(&turn), r1, r2, ptr, edges.len()) })
+        }
+
         /// Chamfers the edges nearest `edges` (or all edges when empty) by `distance`.
         pub fn chamfer(&self, distance: f64, edges: &[[f64; 3]]) -> Option<Shape> {
             let flat: Vec<f64> = edges.iter().flatten().copied().collect();
@@ -569,28 +615,53 @@ mod imp {
         }
 
         /// Hollows the solid inward by `thickness`, opening either the faces
-        /// nearest `open_faces` or (when empty) the extreme face along `open_dir`.
+        /// at the places `open_faces`, as [`Shape::face_signatures`] lists
+        /// them, or (when empty) the extreme face along `open_dir`.
         pub fn shell(
             &self,
             thickness: f64,
-            open_faces: &[[f64; 3]],
+            open_faces: &[u32],
             open_dir: Option<[f64; 3]>,
         ) -> Option<Shape> {
-            let flat: Vec<f64> = open_faces.iter().flatten().copied().collect();
-            let ptr = if flat.is_empty() {
+            self.hollowed(None, thickness, open_faces, open_dir)
+        }
+
+        /// [`Shape::shell`], the room inside made from `core`: this body
+        /// before its edges were rounded by no more than `thickness`. Inside,
+        /// such an edge is sharp, and a face that shrinks to nothing on its
+        /// way in is more than the kernel can move.
+        pub fn shell_of(
+            &self,
+            core: &Shape,
+            thickness: f64,
+            open_faces: &[u32],
+            open_dir: Option<[f64; 3]>,
+        ) -> Option<Shape> {
+            self.hollowed(Some(core), thickness, open_faces, open_dir)
+        }
+
+        fn hollowed(
+            &self,
+            core: Option<&Shape>,
+            thickness: f64,
+            open_faces: &[u32],
+            open_dir: Option<[f64; 3]>,
+        ) -> Option<Shape> {
+            let ptr = if open_faces.is_empty() {
                 std::ptr::null()
             } else {
-                flat.as_ptr()
+                open_faces.as_ptr()
             };
             let (has_dir, d) = match open_dir {
                 Some(v) => (1, v),
                 None => (0, [0.0; 3]),
             };
             let turn = turn();
-            // SAFETY: live shape and contiguous flat xyz array.
+            // SAFETY: live shapes, or none, and as many numbers as it is told.
             own(unsafe {
                 kocc_shell(
                     self.at(&turn),
+                    core.map_or(std::ptr::null(), |c| c.at(&turn)),
                     thickness,
                     ptr,
                     open_faces.len(),
@@ -726,6 +797,41 @@ mod imp {
                         surface_kind: chunk[7] as u8,
                     });
                 }
+                kocc_topo_sig_free(ptr);
+                out
+            }
+        }
+
+        /// The place among [`Shape::face_signatures`] of the face nearest to a
+        /// point.
+        pub fn face_at(&self, at: [f64; 3]) -> Option<u32> {
+            let turn = turn();
+            // SAFETY: a live shape.
+            let place = unsafe { kocc_face_at(self.at(&turn), at[0], at[1], at[2]) };
+            u32::try_from(place).ok()
+        }
+
+        /// Its faces that are of a drum or a cone.
+        pub fn barrels(&self) -> Vec<Barrel> {
+            let turn = turn();
+            // SAFETY: shim allocates KTopoSig and frees via kocc_topo_sig_free.
+            unsafe {
+                let ptr = kocc_barrels(self.at(&turn));
+                if ptr.is_null() {
+                    return Vec::new();
+                }
+                let sig = &*ptr;
+                let raw = std::slice::from_raw_parts(sig.data, sig.count * 15);
+                let one = |b: &[f64; 15]| Barrel {
+                    at: [b[0], b[1], b[2]],
+                    axis: [b[3], b[4], b[5]],
+                    along: [b[6], b[7]],
+                    radii: [b[8], b[9]],
+                    turn: b[10],
+                    hole: b[11] > 0.5,
+                    mid: [b[12], b[13], b[14]],
+                };
+                let out = raw.as_chunks().0.iter().map(one).collect();
                 kocc_topo_sig_free(ptr);
                 out
             }
@@ -1216,7 +1322,8 @@ mod imp {
 #[cfg(not(feature = "occt"))]
 mod imp {
     use super::{
-        Boolean, EdgeSignature, FaceSignature, HlrEdge, Loop, Mesh, XdeReadPart, XdeWriteNode,
+        Barrel, Boolean, EdgeSignature, FaceSignature, HlrEdge, Loop, Mesh, XdeReadPart,
+        XdeWriteNode,
     };
 
     /// No kernel: there is never a shape, and every operation says so.
@@ -1238,6 +1345,9 @@ mod imp {
         pub fn fillet(&self, _radius: f64, _edges: &[[f64; 3]]) -> Option<Shape> {
             None
         }
+        pub fn fillet_between(&self, _r1: f64, _r2: f64, _edges: &[[f64; 3]]) -> Option<Shape> {
+            None
+        }
         pub fn chamfer(&self, _distance: f64, _edges: &[[f64; 3]]) -> Option<Shape> {
             None
         }
@@ -1256,7 +1366,16 @@ mod imp {
         pub fn shell(
             &self,
             _thickness: f64,
-            _open_faces: &[[f64; 3]],
+            _open_faces: &[u32],
+            _open_dir: Option<[f64; 3]>,
+        ) -> Option<Shape> {
+            None
+        }
+        pub fn shell_of(
+            &self,
+            _core: &Shape,
+            _thickness: f64,
+            _open_faces: &[u32],
             _open_dir: Option<[f64; 3]>,
         ) -> Option<Shape> {
             None
@@ -1289,6 +1408,12 @@ mod imp {
             0
         }
         pub fn face_signatures(&self) -> Vec<FaceSignature> {
+            Vec::new()
+        }
+        pub fn face_at(&self, _at: [f64; 3]) -> Option<u32> {
+            None
+        }
+        pub fn barrels(&self) -> Vec<Barrel> {
             Vec::new()
         }
         pub fn edges_near(&self, _from: [f64; 3], _within: f64) -> Vec<EdgeSignature> {
@@ -1529,6 +1654,44 @@ mod tests {
                     assert!(part > 0.0 && part < 0.95, "{wall}: {part}");
                 }
             }
+        }
+    }
+
+    /// A box with every edge rounded, then hollowed with its top off: the
+    /// top runs smoothly into the roundings, and nothing came of it.
+    #[test]
+    fn a_rounded_body_is_hollowed_with_a_side_off() {
+        let up = Some([0.0, 0.0, 1.0]);
+        let (a, b, h) = (80.0 * MM, 50.0 * MM, 20.0 * MM);
+        let body = Shape::face(&rect(0.0, 0.0, a, b), &[])
+            .and_then(|f| f.extrude([0.0, 0.0, h]))
+            .unwrap();
+        // What rounding every edge of a box by `r` leaves.
+        let pi = std::f64::consts::PI;
+        let rounded = |a: f64, b: f64, h: f64, r: f64| {
+            let (x, y, z) = (a - 2.0 * r, b - 2.0 * r, h - 2.0 * r);
+            x * y * z
+                + 2.0 * r * (x * y + y * z + z * x)
+                + pi * r * r * (x + y + z)
+                + 4.0 / 3.0 * pi * r.powi(3)
+        };
+        for (r, wall) in [(3.0, 2.0), (3.0, 1.0), (1.0, 2.0), (2.0, 2.0), (5.0, 0.5)] {
+            let (r, wall) = (r * MM, wall * MM);
+            let soft = body.fillet(r, &[]).expect("rounded");
+            let cup = if r > wall {
+                soft.shell(wall, &[], up)
+            } else {
+                soft.shell_of(&body, wall, &[], up)
+            };
+            let cup = cup.unwrap_or_else(|| panic!("no cup of {r} {wall}"));
+            assert!(cup.is_valid());
+            let inside = (r - wall).max(0.0);
+            let room = rounded(a - 2.0 * wall, b - 2.0 * wall, h - 2.0 * wall, inside);
+            // Let out through the flat of the room's own top.
+            let way = (a - 2.0 * r.max(wall)) * (b - 2.0 * r.max(wall)) * wall;
+            let want = rounded(a, b, h, r) - room - way;
+            let is = cup.volume();
+            assert!((is - want).abs() < want * 1e-4, "{r} {wall}: {is} {want}");
         }
     }
 

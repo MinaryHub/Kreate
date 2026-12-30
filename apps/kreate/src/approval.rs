@@ -521,8 +521,14 @@ impl App {
             let data = match o.data {
                 ObjectData::Empty => false,
                 ObjectData::Mesh(mesh) => differs(K::Mesh, doc.mesh_uid(mesh)),
-                ObjectData::Camera(camera) => differs(K::Camera, doc.camera_uid(camera)),
-                ObjectData::Light(light) => differs(K::Light, doc.light_uid(light)),
+                ObjectData::Camera(camera) => {
+                    let keys = doc.camera(camera).and_then(|c| c.action);
+                    differs(K::Camera, doc.camera_uid(camera)) || keys.is_some_and(keyed)
+                }
+                ObjectData::Light(light) => {
+                    let keys = doc.light(light).and_then(|l| l.action);
+                    differs(K::Light, doc.light_uid(light)) || keys.is_some_and(keyed)
+                }
                 ObjectData::Armature(bones) => differs(K::Armature, doc.armature_uid(bones)),
             };
             let slots = o.mesh().map_or(&[][..], |mesh| doc.mesh_slots(mesh));
@@ -850,8 +856,8 @@ impl App {
             }
             "export" => {
                 let path = params["path"].as_str().unwrap_or_default();
-                let (path, metres) = (Path::new(path), self.doc.design.length_unit.metres());
-                let made = self.make_export(path, false, metres);
+                let path = Path::new(path);
+                let made = self.make_asked_export(path, params);
                 let files = made.as_ref().map_or(Vec::new(), |made| made.files(path));
                 self.only_as_told(&files, call, written)?;
                 self.write_export(path, made)?;

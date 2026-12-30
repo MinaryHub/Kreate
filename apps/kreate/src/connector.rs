@@ -397,6 +397,7 @@ impl App {
             "operators" => Ok(kreate::oplist::asked(&self.registry, params)),
             "sketch" => self.sketch_json(text("object").as_deref()),
             "drawing" => self.drawing_json(text("object").as_deref()),
+            "sheet" => self.sheet_json(params),
             "measure" => {
                 let names: Vec<String> = params
                     .get("objects")
@@ -526,7 +527,9 @@ impl App {
             }
             "export" => {
                 let path = text("path").ok_or("`path` is required")?;
-                self.export_to(std::path::Path::new(&path))
+                let path = std::path::Path::new(&path);
+                let made = self.make_asked_export(path, params);
+                self.write_export(path, made)
                     .map(|m| json!({ "message": m }))
             }
             "twin_patch" => {
@@ -1152,7 +1155,18 @@ impl App {
             "end": p.end,
             "fps": p.fps,
             "playing": self.playing.is_some(),
+            // What is played over and over, where a part of it is.
+            "preview_range": p.preview.map(|(from, to)| [from, to]),
             "animated": animated,
+            // As sound.set takes them.
+            "sounds": self.doc.sounds.iter().map(|s| json!({
+                "name": s.name,
+                "start": s.start,
+                "skip": s.skip,
+                "length": s.length,
+                "volume": s.volume,
+                "mute": s.mute,
+            })).collect::<Vec<_>>(),
         })
     }
 
@@ -1722,6 +1736,55 @@ impl App {
     /// and dimensions as the file holds them, how held each connected piece
     /// is, and the regions it closes with a point inside each — what
     /// feature.extrude's seeds take.
+    /// A drawing sheet: what is on it, and a picture of it as it comes out
+    /// on paper.
+    fn sheet_json(&mut self, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let text = |key: &str| params.get(key).and_then(|v| v.as_str());
+        let number = |key: &str| params.get(key).and_then(|v| v.as_u64());
+        let name = text("sheet").unwrap_or_default();
+        let at = kreate_ops::ops::sheet::asked(&self.doc, name).map_err(|e| e.to_string())?;
+        let sheet = self.doc.design.sheets[at].clone();
+        let page = self.sheet_pages(std::slice::from_ref(&sheet)).remove(0);
+        let mut told = kreate::sheets::told(&self.doc, &sheet, &page);
+        if params.get("picture").and_then(|v| v.as_bool()) != Some(false) {
+            let view = number("view").unwrap_or(0) as u32;
+            let size = number("size").unwrap_or(1600).clamp(256, 4096) as u32;
+            let (width, height, png) = kreate::sheets::as_picture(&page, view, size)?;
+            told["width"] = json!(width);
+            told["height"] = json!(height);
+            told["png_base64"] = json!(kreate::bridge::base64(&png));
+        }
+        Ok(told)
+    }
+
+    /// What an `export` call comes to, with nothing of it written yet: the
+    /// scene, or the one drawing sheet it names.
+    pub(super) fn make_asked_export(
+        &mut self,
+        path: &std::path::Path,
+        params: &serde_json::Value,
+    ) -> Result<crate::Exported, String> {
+        let Some(sheet) = params.get("sheet").and_then(|v| v.as_str()) else {
+            let metres = self.doc.design.length_unit.metres();
+            return self.make_export(path, false, metres);
+        };
+        let pdf = match kreate::formats::ending_of(path).as_str() {
+            "pdf" => true,
+            "dxf" => false,
+            other => {
+                return Err(format!(
+                    "a drawing sheet is a .pdf or a .dxf, not a .{other}"
+                ))
+            }
+        };
+        Ok(crate::Exported {
+            bytes: self.sheets_as(sheet, pdf)?,
+            beside: Vec::new(),
+            notes: Vec::new(),
+        })
+    }
+
     pub(super) fn drawing_json(&self, name: Option<&str>) -> Result<serde_json::Value, String> {
         use serde_json::json;
         let doc = &self.doc;
@@ -1836,10 +1899,18 @@ impl App {
                 "centroid": m.centroid.to_array(),
             });
             if m.closed {
-                let own = given.unwrap_or_else(|| doc.density_of(*id));
+                // By what each piece of it is made of, where that is known.
+                let by_stuff = doc.weight_of(*id, &mesh, &world).mass;
+                let mass = match given {
+                    Some(density) => m.volume.abs() * density,
+                    None => by_stuff.unwrap_or(m.volume.abs() * doc.density_of(*id)),
+                };
                 v["volume_m3"] = json!(m.volume.abs());
-                v["density_kg_m3"] = json!(own);
-                v["mass_kg"] = json!(m.volume.abs() * own);
+                v["density_kg_m3"] = json!(mass / m.volume.abs().max(f64::MIN_POSITIVE));
+                v["mass_kg"] = json!(mass);
+                if given.is_none() && by_stuff.is_none() {
+                    v["note"] = json!("nothing says what it is made of, so the mass is only by the scene's density: give it a physical material (material.apply_physical) or set scene.density_set");
+                }
             } else {
                 v["note"] = json!("the surface is open, so it holds no volume and has no mass");
             }
@@ -2035,6 +2106,7 @@ impl App {
                 let r = o.angles();
                 let kind = match o.data {
                     ObjectData::Empty if o.drawing.is_some() => "drawing",
+                    ObjectData::Empty if o.reference.is_some() => "reference",
                     ObjectData::Empty => "empty",
                     ObjectData::Mesh(_) if o.curve.is_some() => "curve",
                     ObjectData::Mesh(_) => "mesh",
@@ -2184,7 +2256,8 @@ impl App {
                 // mate: what an assistant changes a design through, rather
                 // than making its shape again.
                 if !o.features.is_empty() {
-                    v["features"] = features_json(doc, id, &o.name);
+                    let status = self.modifiers.body_status(o.uid).unwrap_or_default();
+                    v["features"] = features_json(doc, id, &o.name, status);
                 }
                 if let Some(d) = o.drawing.as_deref() {
                     let free = d.freedom();
@@ -2194,6 +2267,20 @@ impl App {
                         "free": free,
                         "fully_defined": free == 0,
                         "detail": "get_drawing for its entities, constraints and dimensions",
+                    });
+                }
+                if let Some(r) = o.reference.as_deref() {
+                    // As reference.set takes it.
+                    v["reference"] = json!({
+                        "film": r.is_film(),
+                        "pixels": r.size,
+                        "height": r.height,
+                        "opacity": r.opacity,
+                        "depth": r.depth.tag(),
+                        "in_camera": r.in_camera,
+                        "start": r.start,
+                        "skip": r.skip,
+                        "speed": r.speed,
                     });
                 }
                 if let Some(m) = &o.mate {
@@ -2302,7 +2389,29 @@ impl App {
                 "length": m.length(),
                 "angle": m.angle(),
             })).collect::<Vec<_>>(),
+            // The makes of the design, and which of them it is now: see
+            // design.config_use.
+            "configurations": doc.design.configurations.iter().map(|c| json!({
+                "name": c.name,
+                "values": c.values.iter().cloned().collect::<std::collections::BTreeMap<_, _>>(),
+                "features_left_out": c.left_out.len(),
+            })).collect::<Vec<_>>(),
+            "configuration": doc.design.configuration
+                .and_then(|at| doc.design.configurations.get(at))
+                .map(|c| &c.name),
             "rollback": doc.design.rollback,
+            // A building's floors, and the lines it is set out by.
+            "storeys": doc.design.storeys.iter().map(|s| json!({
+                "name": s.name,
+                "level": s.level,
+                "height": s.height,
+            })).collect::<Vec<_>>(),
+            "grid": doc.design.grid.iter().map(|g| json!({
+                "name": g.name,
+                "axis": (["x", "y"][(g.axis as usize).min(1)]),
+                "at": g.at,
+            })).collect::<Vec<_>>(),
+            "drawing_sheets": doc.design.sheets.iter().map(|s| &s.name).collect::<Vec<_>>(),
             "images": doc
                 .images()
                 .map(|(iid, i)| json!({ "name": i.name, "uid": doc.image_uid(iid).map(|u| u.raw()), "width": i.width(), "height": i.height() }))
@@ -2658,10 +2767,41 @@ pub(super) fn scene_changes(
     json!({ "added": added, "removed": removed, "changed": changed })
 }
 
+/// Why a feature did not come out as asked, for an assistant.
+fn feature_warning(why: &'static str) -> &'static str {
+    match why {
+        "feature-failed-sketch" => "makes nothing: its sketch is gone",
+        "feature-failed-region" => {
+            "makes nothing: its sketch no longer has the region it was made from"
+        }
+        "feature-failed-edges" => {
+            "rounds nothing: the edges it was put on are no longer where they were"
+        }
+        "feature-failed-source" => {
+            "repeats nothing: the feature before it is suppressed or made nothing"
+        }
+        "feature-failed-goal" => {
+            "makes nothing: the face or the plane it goes up to is gone, or is not in front of it"
+        }
+        "feature-failed-split" => {
+            "cuts nothing: the plane it cuts along is gone, or misses the body"
+        }
+        kreate_scene::feature::NOT_EXACT => {
+            "the exact CAD kernel could not make this, so the whole body is of flat faces, in a STEP file too: try a smaller radius or thickness, or another order of the features"
+        }
+        other => other,
+    }
+}
+
 /// A body's features in their order, each with what `feature.set` edits —
 /// its `amount` means a different thing for each kind, said in
 /// `amount_is` — and a ready line to change it.
-fn features_json(doc: &Document, id: kreate_scene::ObjectId, body: &str) -> serde_json::Value {
+fn features_json(
+    doc: &Document,
+    id: kreate_scene::ObjectId,
+    body: &str,
+    status: &[kreate_scene::feature::FeatureStatus],
+) -> serde_json::Value {
     use kreate_scene::feature::Shape;
     use serde_json::json;
     let Some(o) = doc.object(id) else {
@@ -2685,8 +2825,24 @@ fn features_json(doc: &Document, id: kreate_scene::ObjectId, body: &str) -> serd
                 Shape::SheetMetal { height, .. } => (Some(*height), "flange height in metres"),
                 Shape::Hole { depth, .. } => (Some(*depth), "depth in metres"),
                 Shape::Rib { thickness, .. } => (Some(*thickness), "rib thickness in metres"),
-                Shape::Mirror { .. } | Shape::Loft { .. } | Shape::ImportedBrep { .. } => {
-                    (None, "nothing: not edited by amount")
+                Shape::Mirror { .. }
+                | Shape::Split { .. }
+                | Shape::Loft { .. }
+                | Shape::ImportedBrep { .. } => (None, "nothing: not edited by amount"),
+            };
+            // Where an extrude ends, or what a split cuts along.
+            let goal = |goal: &kreate_scene::feature::Goal| {
+                use kreate_scene::feature::Goal;
+                match goal {
+                    Goal::Face(_) => json!("a face"),
+                    Goal::Plane(uid) => {
+                        let plane = doc.object_by_uid(*uid).and_then(|id| doc.object(id));
+                        json!({ "plane": plane.map(|o| o.name.clone()) })
+                    }
+                    Goal::Across { axis, at } => json!({
+                        "axis": (["x", "y", "z"][(*axis as usize).min(2)]),
+                        "offset": at,
+                    }),
                 }
             };
             let mut v = json!({
@@ -2703,6 +2859,9 @@ fn features_json(doc: &Document, id: kreate_scene::ObjectId, body: &str) -> serd
                 "amount": amount,
                 "amount_is": amount_is,
             });
+            if let Some(why) = status.get(i).copied().flatten() {
+                v["warning"] = json!(feature_warning(why));
+            }
             match &f.shape {
                 Shape::Extrude { symmetric, more, .. } => {
                     v["symmetric"] = json!(symmetric);
@@ -2713,16 +2872,29 @@ fn features_json(doc: &Document, id: kreate_scene::ObjectId, body: &str) -> serd
                         v["taper_is"] = json!("as before 0.30, when this was made: positive narrows it along the sketch's normal, but for an outline with ellipses or splines");
                     }
                     v["through"] = json!(more.through);
+                    if let Some(to) = &more.to {
+                        v["up_to"] = goal(to);
+                    }
                 }
-                Shape::Round { chamfer, edges, distance2, .. } => {
+                Shape::Split { by, other } => {
+                    v["along"] = goal(by);
+                    v["keeps"] = json!(if *other { "front" } else { "back" });
+                }
+                Shape::Round { chamfer, edges, distance2, radius2, .. } => {
                     v["chamfer"] = json!(chamfer);
                     v["edges"] = json!(edges.len());
                     if *distance2 > 0.0 {
                         v["distance2"] = json!(distance2);
                     }
+                    if *radius2 > 0.0 {
+                        v["radius2"] = json!(radius2);
+                    }
                 }
-                Shape::Shell { open, .. } => {
+                Shape::Shell { open, open_faces, .. } => {
                     v["open_side"] = json!(kreate_scene::feature::SHELL_SIDES.get(*open as usize));
+                    if !open_faces.is_empty() {
+                        v["open_faces"] = json!(open_faces.len());
+                    }
                 }
                 Shape::Draft { pull, neutral, .. } => {
                     v["pull"] = json!(pull);
@@ -2748,13 +2920,25 @@ fn features_json(doc: &Document, id: kreate_scene::ObjectId, body: &str) -> serd
                     v["diameter"] = json!(diameter);
                     v["through"] = json!(through);
                 }
-                Shape::SheetMetal { thickness, radius, angle, flat, .. } => {
+                Shape::SheetMetal { thickness, radius, angle, flat, own, .. } => {
                     v["thickness"] = json!(thickness);
                     v["bend_radius"] = json!(radius);
                     v["bend_angle"] = json!(angle);
                     v["flat"] = json!(flat);
+                    if !own.is_empty() {
+                        v["own_flanges"] = own
+                            .iter()
+                            .map(|f| json!({ "height": f.height, "angle": f.angle }))
+                            .collect();
+                    }
                 }
                 _ => {}
+            }
+            // Which features a pattern, a ring or a mirror repeats, by index.
+            if let Some(of) = f.repeats().filter(|of| !of.is_empty()) {
+                let places = o.features.iter().enumerate();
+                let named = places.filter(|(_, f)| of.contains(&f.order));
+                v["repeats"] = named.map(|(i, _)| json!(i)).collect();
             }
             // Held to an expression: changing the amount by hand would be
             // undone by the next evaluation; change the parameter instead.
@@ -2797,6 +2981,10 @@ fn bound_json(doc: &Document, b: &kreate_scene::design::Bound) -> serde_json::Va
         Bound::DrawingDimension { drawing, dim } => {
             json!({ "drawing_dimension": { "drawing": name(*drawing), "dimension": dim } })
         }
+        Bound::Element {
+            object,
+            name: parameter,
+        } => json!({ "element": { "object": name(*object), "parameter": parameter } }),
     }
 }
 

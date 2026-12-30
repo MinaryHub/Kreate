@@ -497,6 +497,76 @@ gp_Dir face_mid_normal(const TopoDS_Face& f, gp_Pnt& out_center) {
     return gp_Dir(n);
 }
 
+// The walls OCCT makes of `body` by moving its faces in by `wall`, `open` taken
+// off; null when it cannot.
+TopoDS_Shape moved_in(const TopoDS_Shape& body, const TopTools_ListOfShape& open, double wall) {
+    try {
+        // The tolerance is a share of the wall: OCCT also reads off the two
+        // which edges are smooth ones, whose faces it moves as one, and with a
+        // set tolerance those of a thin wall were nearly all of them.
+        BRepOffsetAPI_MakeThickSolid mk;
+        mk.MakeThickSolidByJoin(body, open, -wall, wall * 1e-3);
+        return mk.IsDone() ? mk.Shape() : TopoDS_Shape();
+    } catch (...) {
+        return TopoDS_Shape();
+    }
+}
+
+// `body` less the room inside it: that of `from`, its faces moved in by `wall`,
+// let out through each of the flat faces `open` of `body`. Null when that room
+// cannot be made, or an open face is not flat or has no room behind it.
+TopoDS_Shape around_room(
+    const TopoDS_Shape& body,
+    const TopoDS_Shape& from,
+    const TopTools_ListOfShape& open,
+    double wall
+) {
+    TopoDS_Shape room = moved_in(from, TopTools_ListOfShape(), wall);
+    if (room.IsNull()) return room;
+    // What is made is the room, or only the skin of it.
+    if (room.ShapeType() == TopAbs_SHELL) {
+        room = BRepBuilderAPI_MakeSolid(TopoDS::Shell(room)).Solid();
+    }
+    if (!BRepCheck_Analyzer(room).IsValid()) return TopoDS_Shape();
+    BRepLib::OrientClosedSolid(TopoDS::Solid(room));
+    TopoDS_Shape out = body;
+    TopTools_IndexedMapOfShape sides;
+    TopExp::MapShapes(room, TopAbs_FACE, sides);
+    for (TopTools_ListIteratorOfListOfShape it(open); it.More(); it.Next()) {
+        BRepAdaptor_Surface flat(TopoDS::Face(it.Value()));
+        if (flat.GetType() != GeomAbs_Plane) return TopoDS_Shape();
+        gp_Pnt middle;
+        gp_Dir n = face_mid_normal(TopoDS::Face(it.Value()), middle);
+        // The room's side behind it: level with it, a wall in.
+        bool through = false;
+        for (int i = 1; i <= sides.Extent(); i++) {
+            const TopoDS_Face& side = TopoDS::Face(sides(i));
+            if (BRepAdaptor_Surface(side).GetType() != GeomAbs_Plane) continue;
+            gp_Pnt at;
+            gp_Dir m = face_mid_normal(side, at);
+            double in = gp_Vec(at, middle).Dot(gp_Vec(n));
+            if (m.Dot(n) < 1.0 - 1e-9 || std::abs(in - wall) > wall * 1e-3) continue;
+            // …and of this face, not of another as high.
+            TopoDS_Vertex corner;
+            for (TopExp_Explorer v(side, TopAbs_VERTEX); v.More() && corner.IsNull(); v.Next()) {
+                corner = TopoDS::Vertex(v.Current());
+            }
+            if (corner.IsNull()) continue;
+            gp_Pnt over = BRep_Tool::Pnt(corner).Translated(gp_Vec(n) * wall);
+            BRepExtrema_DistShapeShape off(BRepBuilderAPI_MakeVertex(over).Shape(), it.Value());
+            if (!off.IsDone() || off.Value() > wall * 1e-2) continue;
+            BRepPrimAPI_MakePrism way(side, gp_Vec(n) * (wall * 1.5));
+            BRepAlgoAPI_Cut cut(out, way.Shape());
+            if (!cut.IsDone()) return TopoDS_Shape();
+            out = cut.Shape();
+            through = true;
+        }
+        if (!through) return TopoDS_Shape();
+    }
+    BRepAlgoAPI_Cut walls(out, room);
+    return walls.IsDone() ? walls.Shape() : TopoDS_Shape();
+}
+
 // The edges of `compound` as lines, arcs and, for any other curve, points no
 // further than `fine` from it.
 void emit_hlr_compound(
@@ -720,6 +790,57 @@ KShape* kocc_fillet(const KShape* s, double radius, const double* edge_pts, size
     }
 }
 
+// Whether `b` is further along than `a`: along X, or level there along Y, or
+// along Z.
+static bool further(const gp_Pnt& a, const gp_Pnt& b) {
+    const double LEVEL = 1e-3;
+    if (std::fabs(b.X() - a.X()) > LEVEL) return b.X() > a.X();
+    if (std::fabs(b.Y() - a.Y()) > LEVEL) return b.Y() > a.Y();
+    return b.Z() >= a.Z();
+}
+
+// Rounds selected edges (or all edges when `n_pts == 0`) with a radius that
+// goes evenly from `r1` at one end of each run of them to `r2` at the other:
+// `r1` is where it is least far along (see `further`). A run that closes has
+// no ends, and nothing is made.
+KShape* kocc_fillet_between(const KShape* s, double r1, double r2, const double* edge_pts, size_t n_pts) {
+    try {
+        if (!s || r1 <= 0.0 || r2 <= 0.0) return nullptr;
+        InMillimetres mm(s->shape);
+        Edges edges(mm.body);
+        std::vector<int> picked = edges_at(edges, s->shape, edge_pts, n_pts);
+        if (picked.empty()) return nullptr;
+        BRepFilletAPI_MakeFillet mf(mm.body);
+        for (int i : picked) {
+            const TopoDS_Edge& e = edges.edge(i);
+            // Smoothly on from one that is in already.
+            if (mf.Contour(e) > 0) continue;
+            mf.Add(e);
+            int run = mf.Contour(e);
+            if (run <= 0 || mf.Closed(run)) return nullptr;
+            TopoDS_Vertex first = mf.FirstVertex(run), last = mf.LastVertex(run);
+            bool on = further(BRep_Tool::Pnt(first), BRep_Tool::Pnt(last));
+            double a = (on ? r1 : r2) * InMillimetres::SIZE, b = (on ? r2 : r1) * InMillimetres::SIZE;
+            if (mf.NbEdges(run) == 1) {
+                mf.SetRadius(a, b, run, 1);
+                continue;
+            }
+            // Through more than one: what it is by then where each meets the
+            // next.
+            TopTools_IndexedMapOfShape ends;
+            for (int k = 1; k <= mf.NbEdges(run); k++) TopExp::MapShapes(mf.Edge(run, k), TopAbs_VERTEX, ends);
+            for (int k = 1; k <= ends.Extent(); k++) {
+                const TopoDS_Vertex& v = TopoDS::Vertex(ends(k));
+                mf.SetRadius(a + (b - a) * mf.RelativeAbscissa(run, v), run, v);
+            }
+        }
+        mf.Build();
+        return mf.IsDone() ? InMillimetres::metres(mf.Shape()) : nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 // Cuts selected edges (or all edges when `n_pts == 0`) back by `d1` along the
 // first of the two faces beside each, and by `d2` along the second.
 KShape* kocc_chamfer_two(
@@ -754,14 +875,17 @@ KShape* kocc_chamfer(const KShape* s, double dist, const double* edge_pts, size_
     return kocc_chamfer_two(s, dist, dist, edge_pts, n_pts);
 }
 
-// Hollows a solid inward by `thickness` (> 0). Removes either the faces closest
-// to `open_pts[0..3*n_pts]` or, when `n_pts == 0` and `has_dir != 0`, the extreme
-// face facing `(dx, dy, dz)`.
+// Hollows a solid inward by `thickness` (> 0). Removes either the faces of the
+// places `open`, as `kocc_face_signatures` lists them, or, when `n_open == 0`
+// and `has_dir != 0`, the extreme face facing `(dx, dy, dz)`. `core`, when given, is the body its room is made
+// from in its place: the same body before its edges were rounded by less than a
+// wall, which are sharp again inside.
 KShape* kocc_shell(
     const KShape* s,
+    const KShape* core,
     double thickness,
-    const double* open_pts,
-    size_t n_pts,
+    const uint32_t* open,
+    size_t n_open,
     int has_dir,
     double dx,
     double dy,
@@ -775,14 +899,12 @@ KShape* kocc_shell(
         TopExp::MapShapes(mm.body, TopAbs_FACE, faces);
         if (faces.Extent() == 0) return nullptr;
         TopTools_ListOfShape to_remove;
-        if (n_pts > 0 && open_pts) {
-            std::vector<int> picked;
-            for (size_t i = 0; i < n_pts; i++) {
-                int idx = closest_face_index(faces, InMillimetres::point(open_pts + 3 * i));
-                if (idx > 0 && std::find(picked.begin(), picked.end(), idx) == picked.end()) {
-                    picked.push_back(idx);
-                    to_remove.Append(faces(idx));
-                }
+        if (n_open > 0 && open) {
+            std::vector<uint32_t> picked(open, open + n_open);
+            std::sort(picked.begin(), picked.end());
+            picked.erase(std::unique(picked.begin(), picked.end()), picked.end());
+            for (uint32_t i : picked) {
+                if ((int)i < faces.Extent()) to_remove.Append(faces((int)i + 1));
             }
         } else if (has_dir) {
             gp_Vec want(dx, dy, dz);
@@ -804,31 +926,26 @@ KShape* kocc_shell(
             }
             if (best_idx > 0) to_remove.Append(faces(best_idx));
         }
-        // The tolerance is a share of the wall: OCCT also reads off the two
-        // which edges are smooth ones, whose faces it moves as one, and with a
-        // set tolerance those of a thin wall were nearly all of them.
-        BRepOffsetAPI_MakeThickSolid mk;
-        mk.MakeThickSolidByJoin(mm.body, to_remove, -wall, wall * 1e-3);
-        if (!mk.IsDone()) return nullptr;
-        TopoDS_Shape made = mk.Shape();
-        if (made.IsNull()) return nullptr;
-        if (to_remove.IsEmpty()) {
-            // With no face taken off, what was made is the room inside, or
-            // only the skin of it: the walls are what is around that.
-            if (made.ShapeType() == TopAbs_SHELL) {
-                made = BRepBuilderAPI_MakeSolid(TopoDS::Shell(made)).Solid();
-            }
-            if (!BRepCheck_Analyzer(made).IsValid()) return nullptr;
-            BRepAlgoAPI_Cut walls(mm.body, made);
-            if (!walls.IsDone()) return nullptr;
-            made = walls.Shape();
-        }
+        const double whole = volume_of(mm.body);
         // Walls are something, and less than the whole. Where the moved faces
         // no longer meet, the body can come back as it was, or empty, and the
         // checker has nothing to say against either.
-        double left = volume_of(made), whole = volume_of(InMillimetres(s->shape).body);
-        if (!(left > 0.0 && left < whole * (1.0 - 1e-6))) return nullptr;
-        return InMillimetres::metres(made);
+        auto walls = [&](const TopoDS_Shape& made) {
+            if (made.IsNull()) return false;
+            double left = volume_of(made);
+            return left > 0.0 && left < whole * (1.0 - 1e-6) && BRepCheck_Analyzer(made).IsValid();
+        };
+        if (!core && !to_remove.IsEmpty()) {
+            TopoDS_Shape made = moved_in(mm.body, to_remove, wall);
+            if (walls(made)) return InMillimetres::metres(made);
+        }
+        // Where an open face runs smoothly into those beside it, as it does
+        // when its own edges are rounded, their offsets never meet the edge it
+        // leaves. The room is made whole then, let out through the open faces,
+        // and taken away.
+        TopoDS_Shape from = core ? InMillimetres(core->shape).body : mm.body;
+        TopoDS_Shape made = around_room(mm.body, from, to_remove, wall);
+        return walls(made) ? InMillimetres::metres(made) : nullptr;
     } catch (...) {
         return nullptr;
     }
@@ -1069,6 +1186,68 @@ KTopoSig* kocc_face_signatures(const KShape* s) {
         }
         KTopoSig* sig = (KTopoSig*)std::malloc(sizeof(KTopoSig));
         sig->count = (size_t)faces.Extent();
+        sig->data = (double*)std::malloc(sizeof(double) * (out.size() + 1));
+        std::memcpy(sig->data, out.data(), sizeof(double) * out.size());
+        return sig;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+// The face of a body that is nearest to a point, by its place among them as
+// `kocc_face_signatures` lists them, from nought; below nought for none.
+int kocc_face_at(const KShape* s, double x, double y, double z) {
+    try {
+        if (!s) return -1;
+        TopTools_IndexedMapOfShape faces;
+        TopExp::MapShapes(s->shape, TopAbs_FACE, faces);
+        int at = closest_face_index(faces, gp_Pnt(x, y, z));
+        return at > 0 ? at - 1 : -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
+// The faces of a body that go round an axis at one distance or evenly nearer:
+// drums and cones, 15 doubles for each: a point of the axis and its way; how
+// far along it from there the face starts and ends; how far from it the face is
+// at each; how much of a turn it goes round, in radians; whether the body is
+// outside it, as it is about a hole; and the way its middle lies from the axis.
+KTopoSig* kocc_barrels(const KShape* s) {
+    try {
+        if (!s) return nullptr;
+        std::vector<double> out;
+        for (TopExp_Explorer it(s->shape, TopAbs_FACE); it.More(); it.Next()) {
+            const TopoDS_Face& f = TopoDS::Face(it.Current());
+            BRepAdaptor_Surface surf(f);
+            GeomAbs_SurfaceType kind = surf.GetType();
+            if (kind != GeomAbs_Cylinder && kind != GeomAbs_Cone) continue;
+            double u0, u1, v0, v1;
+            BRepTools::UVBounds(f, u0, u1, v0, v1);
+            gp_Ax3 at = kind == GeomAbs_Cylinder ? surf.Cylinder().Position() : surf.Cone().Position();
+            double lo = v0, hi = v1, a, b;
+            if (kind == GeomAbs_Cylinder) {
+                a = b = surf.Cylinder().Radius();
+            } else {
+                double half = surf.Cone().SemiAngle();
+                double r = surf.Cone().RefRadius();
+                a = std::abs(r + v0 * std::sin(half));
+                b = std::abs(r + v1 * std::sin(half));
+                lo = v0 * std::cos(half);
+                hi = v1 * std::cos(half);
+            }
+            bool hole = (f.Orientation() == TopAbs_REVERSED) == (bool)at.Direct();
+            const gp_Pnt& p = at.Location();
+            const gp_Dir& d = at.Direction();
+            // The way its middle lies from the axis.
+            double um = (u0 + u1) * 0.5;
+            gp_XYZ m = at.XDirection().XYZ() * std::cos(um) + at.YDirection().XYZ() * std::sin(um);
+            for (double x : {p.X(), p.Y(), p.Z(), d.X(), d.Y(), d.Z(), lo, hi, a, b, u1 - u0,
+                             hole ? 1.0 : 0.0, m.X(), m.Y(), m.Z()})
+                out.push_back(x);
+        }
+        KTopoSig* sig = (KTopoSig*)std::malloc(sizeof(KTopoSig));
+        sig->count = out.size() / 15;
         sig->data = (double*)std::malloc(sizeof(double) * (out.size() + 1));
         std::memcpy(sig->data, out.data(), sizeof(double) * out.size());
         return sig;
@@ -1559,6 +1738,14 @@ int kocc_to_brep(const KShape* s, char** out_data, size_t* out_len) {
     }
 }
 
+// Several solids in one shape written as the one part they are, and not as an
+// assembly of so many: for as long as this lives.
+struct OnePart {
+    int before = Interface_Static::IVal("write.step.assembly");
+    OnePart() { Interface_Static::SetIVal("write.step.assembly", 0); }
+    ~OnePart() { Interface_Static::SetIVal("write.step.assembly", before); }
+};
+
 // The shape as the text of a STEP AP214 file, its lengths in millimetres.
 int kocc_step_text(const KShape* s, char** out_data, size_t* out_len) {
     try {
@@ -1567,6 +1754,7 @@ int kocc_step_text(const KShape* s, char** out_data, size_t* out_len) {
         Interface_Static::SetCVal("write.step.schema", "AP214IS");
         Interface_Static::SetCVal("write.step.unit", "MM");
         Interface_Static::SetCVal("xstep.cascade.unit", "M");
+        OnePart whole;
         STEPControl_Writer w;
         if (w.Transfer(s->shape, STEPControl_AsIs) != IFSelect_RetDone) return 0;
         std::ostringstream oss;

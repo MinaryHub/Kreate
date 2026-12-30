@@ -6,8 +6,9 @@
 //! finishes each; the file is complete when [`Video::finish`] writes its
 //! index. A render stopped part way still finishes what it has.
 
+use std::collections::VecDeque;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use openh264::encoder::{
@@ -16,9 +17,72 @@ use openh264::encoder::{
 use openh264::formats::{RgbaSliceU8, YUVBuffer};
 use openh264::OpenH264API;
 
+use crate::sounds::{Reel, FILM_RATE};
+
 /// The units the file counts time in: a common multiple of the usual rates,
 /// so 24, 25, 30 and 60 frames a second are whole ticks.
 const TIMESCALE: u32 = 6000;
+
+/// Bits a second of the sound, for the two channels.
+const SOUND_BITS: u32 = 192_000;
+
+/// What is heard along the video, as AAC.
+struct Track {
+    reel: Reel,
+    encoder: ruaac::AacEncoder,
+    /// Two channels of one packet, the left before the right.
+    pcm: Vec<f32>,
+    /// Those made and not written yet, the encoder being ahead of itself.
+    made: VecDeque<Vec<u8>>,
+    /// How many packets are only the encoder getting under way. They are left
+    /// out, so that what is heard is at its frame in a player that does not
+    /// know of them.
+    lead: usize,
+    written: u64,
+}
+
+impl Track {
+    fn new(reel: Reel) -> Result<Self, String> {
+        let options = ruaac::EncoderOptions::new(FILM_RATE, 2).bitrate(SOUND_BITS);
+        let encoder = ruaac::AacEncoder::new(&options)
+            .map_err(|e| format!("the sound encoder would not start: {e}"))?;
+        let packet = encoder.frame_length();
+        Ok(Self {
+            reel,
+            pcm: vec![0.0; 2 * packet],
+            made: VecDeque::new(),
+            lead: encoder.priming().div_ceil(packet),
+            written: 0,
+            encoder,
+        })
+    }
+
+    /// How many numbers of a channel are in a packet.
+    fn packet(&self) -> usize {
+        self.pcm.len() / 2
+    }
+
+    /// The next packet.
+    fn next(&mut self) -> Result<Vec<u8>, String> {
+        loop {
+            if let Some(packet) = self.made.pop_front() {
+                if self.lead == 0 {
+                    return Ok(packet);
+                }
+                self.lead -= 1;
+                continue;
+            }
+            let packet = self.packet();
+            let (left, right) = self.pcm.split_at_mut(packet);
+            self.reel.fill(left, right);
+            let mut packet = Vec::new();
+            let made = self.encoder.encode(&self.pcm, &mut packet);
+            if made.map_err(|e| format!("the sound would not encode: {e}"))? {
+                self.made.push_back(packet);
+            }
+        }
+    }
+}
 
 /// An MP4 being written.
 pub struct Video {
@@ -34,6 +98,7 @@ pub struct Video {
     /// Ticks a frame lasts.
     duration: u32,
     frames: u64,
+    sound: Option<Track>,
 }
 
 impl Video {
@@ -84,7 +149,14 @@ impl Video {
             height,
             duration: (TIMESCALE as f64 / fps).round().max(1.0) as u32,
             frames: 0,
+            sound: None,
         })
+    }
+
+    /// Gives it what is heard along it. Before its first frame.
+    pub fn hear(&mut self, reel: Reel) -> Result<(), String> {
+        self.sound = Some(Track::new(reel)?);
+        Ok(())
     }
 
     /// Where the video is written.
@@ -180,11 +252,40 @@ impl Video {
             )
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
         self.frames += 1;
+        self.sound_up_to_here()
+    }
+
+    /// Writes what is heard until the end of the last frame, beside it in the
+    /// file: a player reads the two together.
+    fn sound_up_to_here(&mut self) -> Result<(), String> {
+        let (Some(sound), Some(writer)) = (&mut self.sound, &mut self.writer) else {
+            return Ok(());
+        };
+        let here = self.frames * u64::from(self.duration) * u64::from(FILM_RATE);
+        let here = here / u64::from(TIMESCALE);
+        let packet = sound.packet() as u64;
+        while sound.written * packet < here {
+            let sample = mp4::Mp4Sample {
+                start_time: sound.written * packet,
+                duration: packet as u32,
+                rendering_offset: 0,
+                is_sync: true,
+                bytes: bytes::Bytes::from(sound.next()?),
+            };
+            writer
+                .write_sample(2, &sample)
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+            sound.written += 1;
+        }
         Ok(())
     }
 
     fn open(&self, sps: Vec<u8>, pps: Vec<u8>) -> Result<mp4::Mp4Writer<BufWriter<File>>, String> {
-        let file = File::create(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let mut how = File::options();
+        how.read(true).write(true).create(true).truncate(true);
+        let file = how
+            .open(&self.path)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
         let config = mp4::Mp4Config {
             major_brand: str::parse("isom").expect("a four-character code"),
             minor_version: 512,
@@ -209,6 +310,21 @@ impl Video {
                 }),
             })
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        if self.sound.is_some() {
+            writer
+                .add_track(&mp4::TrackConfig {
+                    track_type: mp4::TrackType::Audio,
+                    timescale: FILM_RATE,
+                    language: "und".to_string(),
+                    media_conf: mp4::MediaConfig::AacConfig(mp4::AacConfig {
+                        bitrate: SOUND_BITS,
+                        profile: mp4::AudioObjectType::AacLowComplexity,
+                        freq_index: mp4::SampleFreqIndex::Freq48000,
+                        chan_conf: mp4::ChannelConfig::Stereo,
+                    }),
+                })
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        }
         Ok(writer)
     }
 
@@ -221,8 +337,50 @@ impl Video {
         writer
             .write_end()
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        if self.sound.is_some() {
+            let mut file = writer.into_writer();
+            file.flush()
+                .and_then(|()| mend_sound_header(file.get_mut()))
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        }
         Ok(self.frames)
     }
+}
+
+/// Puts right what the container's writer gets wrong of the sound's header:
+/// its last part says that it is nothing long, and is a byte long, and the
+/// byte is not the one an MP4 has. Some players look no further.
+fn mend_sound_header(file: &mut (impl Read + Write + Seek)) -> std::io::Result<()> {
+    // The parts of the file, one after the other, until its index.
+    let mut at = 0;
+    loop {
+        file.seek(SeekFrom::Start(at))?;
+        let mut head = [0; 16];
+        file.read_exact(&mut head[..8])?;
+        let short = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let long = match short {
+            1 => {
+                file.read_exact(&mut head[8..])?;
+                u64::from_be_bytes(std::array::from_fn(|i| head[8 + i]))
+            }
+            short => u64::from(short),
+        };
+        if &head[4..8] == b"moov" {
+            break;
+        }
+        at += long.max(8);
+    }
+    file.seek(SeekFrom::Start(at))?;
+    let mut index = Vec::new();
+    file.read_to_end(&mut index)?;
+    // After the two bytes that say what the sound is: AAC, at 48 000, stereo.
+    const WRONG: [u8; 7] = [0x05, 0x02, 0x11, 0x90, 0x06, 0x00, 0x00];
+    if let Some(found) = index.windows(WRONG.len()).position(|w| w == WRONG) {
+        file.seek(SeekFrom::Start(at + found as u64 + 5))?;
+        file.write_all(&[0x01, 0x02])?;
+        file.flush()?;
+    }
+    Ok(())
 }
 
 /// A NAL unit without the Annex B start code the encoder puts before it.
@@ -265,6 +423,61 @@ mod tests {
         assert_eq!(track.width(), w as u16);
         assert!((reader.duration().as_secs_f64() - 0.5).abs() < 0.05);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_is_heard_is_in_it_at_its_frame() {
+        use kreate_scene::sound::Sound;
+        // A tone that begins half a second into the scene, one second in.
+        let rate = 48_000u32;
+        let tone = |i: u32| (f64::from(i) / 48_000.0 * 440.0 * std::f64::consts::TAU).sin();
+        let samples = (0..rate).flat_map(|i| ((tone(i) * 16_000.0) as i16).to_le_bytes());
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + rate * 2).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend([16, 0, 0, 0, 1, 0, 1, 0]);
+        wav.extend(rate.to_le_bytes());
+        wav.extend((rate * 2).to_le_bytes());
+        wav.extend([2, 0, 16, 0]);
+        wav.extend(b"data");
+        wav.extend((rate * 2).to_le_bytes());
+        wav.extend(samples);
+        let mut doc = kreate_scene::Document::new();
+        doc.sounds.push(Sound {
+            data: std::sync::Arc::new(wav),
+            ending: "wav".into(),
+            start: 13.0,
+            ..Sound::default()
+        });
+        let tracks = crate::sounds::tracks_of(&doc).expect("it can be read");
+        let dir = std::env::temp_dir().join(format!("kreate-video-heard-{}", std::process::id()));
+        let path = dir.join("heard.mp4");
+        let mut video = Video::new(&path, 64, 48, 24.0, 0).expect("starts");
+        video.hear(Reel::new(tracks, 1.0, 24.0)).expect("is heard");
+        let rgba = vec![128u8; 64 * 48 * 4];
+        for _ in 0..48 {
+            video.push(&rgba, 64, 48).expect("encodes");
+        }
+        assert_eq!(video.finish().expect("finishes"), 48);
+        let film = std::fs::read(&path).unwrap();
+        // Read again by another's decoder.
+        let heard = kreate_voice::sound::open(std::sync::Arc::new(film), "mp4").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(heard.rate, rate);
+        let seconds = heard.samples.len() as f64 / 48_000.0;
+        assert!((seconds - 2.0).abs() < 0.03, "{seconds}");
+        let loud = |from: usize| {
+            let part = &heard.samples[from..from + 480];
+            part.iter().map(|s| s[0].unsigned_abs()).max().unwrap()
+        };
+        assert!(loud(22_000) < 700, "{}", loud(22_000));
+        assert!((15_000..17_000).contains(&loud(24_300)), "{}", loud(24_300));
+        assert!(loud(73_500) < 700, "{}", loud(73_500));
+        for i in 30_000..60_000u32 {
+            let should = tone(i - 24_000) * 16_000.0;
+            let is = f64::from(heard.samples[i as usize][1]);
+            assert!((should - is).abs() < 700.0, "{i}: {is} is not {should}");
+        }
     }
 
     #[test]

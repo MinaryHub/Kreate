@@ -167,6 +167,10 @@ pub enum Command {
     /// Ask for an image file and stamp it through the sculpt brush. A command
     /// for the reason `PickMaterialImage` is: the brush only names the image.
     PickBrushImage,
+    /// Ask for a picture or a film and stand it in the scene to work from.
+    AddReference,
+    /// Ask for a sound file and lay it on the timeline at the clock's frame.
+    AddSound,
     /// Ask for one of the files the Make Motion window makes a movement out
     /// of, by the window's own number for it.
     PickMotionFile {
@@ -399,9 +403,10 @@ pub enum Command {
     ExportFormat {
         index: usize,
     },
-    /// File ▸ Export Drawing ▸ Drawing Sheet: the sheet its dialog
-    /// describes, as a PDF (`pdf`) or a DXF.
+    /// A drawing sheet by its identity, or all of them a page each for 0, as
+    /// a PDF (`pdf`) or a DXF.
     ExportSheet {
+        sheet: u32,
         pdf: bool,
     },
     /// From the asset browser: list this source (by its place in the menu).

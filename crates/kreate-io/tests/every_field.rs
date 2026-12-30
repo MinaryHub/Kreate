@@ -7,7 +7,7 @@
 //! were lost on every save.
 
 use kreate_io::container::{self, Manifest};
-use kreate_math::{DAffine3, DQuat, DTransform, DVec3, SceneRgb};
+use kreate_math::{DAffine3, DQuat, DTransform, DVec2, DVec3, SceneRgb};
 use kreate_mesh::primitives;
 use kreate_scene::document::{
     Collection, EngineeringProps, Linkage, Mate, Material, Object, ObjectData,
@@ -19,6 +19,22 @@ use std::io::Cursor;
 fn round_trip(doc: &Document) -> Document {
     let bytes = container::write(doc, &Manifest::default(), &[]).expect("writes");
     container::read(Cursor::new(bytes)).expect("opens").document
+}
+
+/// A film to work from, with nothing left as it comes.
+fn a_film() -> kreate_scene::reference::Reference {
+    kreate_scene::reference::Reference {
+        data: std::sync::Arc::new((0..=255).rev().collect()),
+        ending: "mp4".into(),
+        size: [640, 360],
+        height: 1.75,
+        opacity: 0.4,
+        depth: kreate_scene::reference::Depth::Behind,
+        in_camera: true,
+        start: 12.5,
+        skip: 0.25,
+        speed: 0.5,
+    }
 }
 
 fn turned() -> DTransform {
@@ -80,7 +96,10 @@ fn every_field_of_an_object_is_saved() {
         sketch_lines: vec![[0, 1]],
         drawing: Some(Box::new(kreate_scene::drawing::Drawing::new())),
         features: vec![kreate_scene::feature::Feature {
-            shape: kreate_scene::feature::Shape::Mirror { axis: 1 },
+            shape: kreate_scene::feature::Shape::Mirror {
+                axis: 1,
+                of: vec![2, 3],
+            },
             sketch: other,
             seeds: vec![[0.25, 0.5]],
             operation: kreate_scene::feature::Operation::Cut,
@@ -122,6 +141,7 @@ fn every_field_of_an_object_is_saved() {
                 name: "Hand".into(),
                 transform: turned(),
                 selected: true,
+                euler: Some(DVec3::new(0.5, -7.5, 0.25)),
             }],
             active: Some("Hand".into()),
             ik: vec![armature::IkConstraint {
@@ -129,6 +149,7 @@ fn every_field_of_an_object_is_saved() {
                 target: "Goal".into(),
                 chain: 3,
                 enabled: false,
+                influence: 0.375,
                 pole: "Elbow".into(),
             }],
             constraints: vec![armature::BoneConstraint {
@@ -241,6 +262,7 @@ fn every_field_of_an_object_is_saved() {
             mount_points: vec!["base".into()],
             extra: [("a".to_string(), "b".to_string())].into(),
         },
+        reference: Some(Box::new(a_film())),
     };
     let id = doc.add_object(object);
     let before = doc.object(id).expect("added").clone();
@@ -258,6 +280,134 @@ fn every_field_of_an_object_is_saved() {
     // two documents' ids agree and the whole of it can be compared.
     assert_eq!(after, &before);
     assert_eq!(after.angles().z, 3.0 * std::f64::consts::PI);
+}
+
+/// A sheet with a view of each kind, and one of everything written on it.
+fn every_kind_of_sheet(of: Uid) -> kreate_scene::sheet::Sheet {
+    use kreate_scene::drawing::Tolerance;
+    use kreate_scene::sheet::*;
+    let tied = Anchor {
+        at: DVec3::X,
+        of: Some(of),
+        local: DVec3::Y,
+        share: DVec3::splat(0.25),
+        hold: Hold::Centre,
+    };
+    let on = DVec2::new(12.0, -8.5);
+    let mut s = Sheet {
+        id: 4,
+        name: "Assembly".into(),
+        paper: Paper::A1,
+        landscape: false,
+        projection: Projection::First,
+        scale: Some(0.02),
+        block: TitleBlock {
+            title: "Pump".into(),
+            number: "P-1".into(),
+            revision: "B".into(),
+            material: "Steel".into(),
+            author: "Someone".into(),
+            date: "2026-12-29".into(),
+            general: "ISO 2768-mK".into(),
+        },
+        objects: vec![of, Uid::from_raw(6)],
+        list: false,
+        ..Sheet::default()
+    };
+    s.add_view(Look::Cut {
+        side: Side::Top,
+        at: Some(1.2),
+        letter: String::new(),
+    });
+    s.add_view(Look::Cut {
+        side: Side::Right,
+        at: None,
+        letter: "A".into(),
+    });
+    let front = s.views[0].id;
+    s.add_view(Look::Detail {
+        of: front,
+        centre: DVec2::new(0.25, 0.75),
+        radius: 0.125,
+        letter: "B".into(),
+    });
+    for kind in TableKind::ALL {
+        s.add_view(Look::Table(kind));
+    }
+    let v = s.view_mut(front).expect("just made");
+    v.at = Some(DVec2::new(100.0, 120.5));
+    v.scale = Some(2.0);
+    v.hidden = false;
+    v.sizes = false;
+    v.caption = "From the gate".into();
+    for (k, tolerance) in [
+        None,
+        Some(Tolerance::Symmetric(1e-4)),
+        Some(Tolerance::Fit("H7".into())),
+        Some(Tolerance::Deviation {
+            upper: 2e-4,
+            lower: -1e-4,
+        }),
+        Some(Tolerance::Limits {
+            upper: 0.0102,
+            lower: 0.01,
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.add_item(
+            front,
+            on,
+            Item::Size {
+                kind: SizeKind::ALL[k],
+                points: vec![tied.clone(), Anchor::free(DVec3::Z)],
+                offset: on,
+                text: "<> TYP".into(),
+                tolerance,
+            },
+        );
+    }
+    for to in [None, Some(tied.clone())] {
+        s.add_item(
+            0,
+            on,
+            Item::Note {
+                text: "Break sharp edges".into(),
+                to: to.clone(),
+            },
+        );
+        s.add_item(
+            front,
+            on,
+            Item::Frame {
+                what: Characteristic::Position,
+                tolerance: 1e-4,
+                round: true,
+                condition: Condition::Most,
+                datums: vec!["A".into(), "B".into()],
+                to,
+            },
+        );
+    }
+    s.add_item(
+        front,
+        on,
+        Item::Finish {
+            ra: 3.2,
+            how: Finishing::Machined,
+            to: tied.clone(),
+        },
+    );
+    s.add_item(
+        front,
+        on,
+        Item::Datum {
+            letter: "A".into(),
+            to: tied,
+        },
+    );
+    s
 }
 
 #[test]
@@ -283,13 +433,22 @@ fn every_design_setting_is_saved() {
             expression: "40".into(),
             value: 40.0,
         }],
-        bindings: vec![design::Binding {
-            target: design::Bound::FeatureAmount {
-                body: uid,
-                order: 2,
+        bindings: vec![
+            design::Binding {
+                target: design::Bound::FeatureAmount {
+                    body: uid,
+                    order: 2,
+                },
+                expression: "width / 2".into(),
             },
-            expression: "width / 2".into(),
-        }],
+            design::Binding {
+                target: design::Bound::Element {
+                    object: uid,
+                    name: "length".into(),
+                },
+                expression: "width * 3".into(),
+            },
+        ],
         rollback: Some(3),
         assembly_mates: vec![kreate_scene::assembly::AssemblyMate {
             body_a: uid,
@@ -305,8 +464,181 @@ fn every_design_setting_is_saved() {
             factor: 0.5,
             offsets: [(uid, DVec3::Z)].into(),
         },
+        sheets: vec![every_kind_of_sheet(uid)],
+        storeys: vec![design::Storey {
+            name: "1F".into(),
+            level: 0.3,
+            height: 3.0,
+        }],
+        grid: vec![design::GridLine {
+            name: "A".into(),
+            axis: 1,
+            at: 4.5,
+        }],
+        configurations: vec![design::Configuration {
+            name: "Short".into(),
+            values: vec![("width".into(), "30".into())],
+            left_out: vec![(uid, 2)],
+        }],
+        configuration: Some(0),
     };
     assert_eq!(round_trip(&doc).design, doc.design);
+}
+
+#[test]
+fn every_kind_of_feature_is_saved() {
+    use kreate_scene::feature::{ExtrudeMore, Feature, Goal, Operation, OwnFlange, Shape};
+    let face = kreate_scene::topo::FaceRef {
+        feature_order: 1,
+        normal: [0.0, 0.0, 1.0],
+        center: [0.1, 0.2, 0.3],
+        area: 0.5,
+        surface_kind: 0,
+    };
+    let edge = kreate_scene::topo::EdgeRef {
+        feature_order: 1,
+        start: [0.0; 3],
+        mid: [0.5, 0.0, 0.0],
+        end: [1.0, 0.0, 0.0],
+        length: 1.0,
+        curve_kind: 0,
+        stood: None,
+    };
+    let more = ExtrudeMore {
+        second: 0.1,
+        offset: 0.2,
+        taper: 0.3,
+        through: true,
+        to: Some(Goal::Face(face)),
+        old_lean: false,
+    };
+    let (a, b) = (Uid::from_raw(7), Uid::from_raw(8));
+    let shapes = vec![
+        Shape::Extrude {
+            distance: 0.4,
+            symmetric: true,
+            more,
+        },
+        Shape::Extrude {
+            distance: 0.4,
+            symmetric: false,
+            more: ExtrudeMore {
+                to: Some(Goal::Plane(a)),
+                ..Default::default()
+            },
+        },
+        Shape::Revolve {
+            axis: [1, 2],
+            angle: 1.5,
+        },
+        Shape::Round {
+            radius: 0.01,
+            chamfer: false,
+            distance2: 0.0,
+            edges: vec![[0.5, 0.0, 0.0]],
+            edge_refs: vec![edge],
+            radius2: 0.03,
+        },
+        Shape::Round {
+            radius: 0.01,
+            chamfer: true,
+            distance2: 0.02,
+            edges: Vec::new(),
+            edge_refs: Vec::new(),
+            radius2: 0.0,
+        },
+        Shape::Shell {
+            thickness: 0.002,
+            open: 5,
+            open_faces: vec![face],
+        },
+        Shape::Draft {
+            angle: 0.1,
+            pull: [0.0, 1.0, 0.0],
+            neutral: [0.0, 0.0, 0.5],
+        },
+        Shape::Rib {
+            thickness: 0.003,
+            depth: 0.02,
+            flip: true,
+        },
+        Shape::ImportedBrep {
+            brep: b"DBRep_DrawableShape".to_vec(),
+        },
+        Shape::Pattern {
+            count: 3,
+            step: [0.1, 0.0, 0.0],
+            count2: 2,
+            step2: [0.0, 0.1, 0.0],
+            of: vec![1, 2],
+        },
+        Shape::Circular {
+            count: 6,
+            axis: 1,
+            angle: 3.0,
+            around: Some(a),
+            of: vec![4],
+        },
+        Shape::Mirror {
+            axis: 2,
+            of: vec![4, 5],
+        },
+        Shape::Split {
+            by: Goal::Plane(b),
+            other: true,
+        },
+        Shape::Split {
+            by: Goal::Across { axis: 1, at: 0.02 },
+            other: false,
+        },
+        Shape::Sweep {
+            path: a,
+            scale_end: 0.5,
+            caps: true,
+        },
+        Shape::Loft {
+            sections: vec![a, b],
+        },
+        Shape::SheetMetal {
+            thickness: 0.002,
+            radius: 0.003,
+            k_factor: 0.4,
+            angle: 1.2,
+            height: 0.03,
+            edges: vec![[0.1, 0.2]],
+            flat: true,
+            own: vec![OwnFlange {
+                at: [0.3, 0.4],
+                height: 0.05,
+                angle: -1.0,
+            }],
+        },
+        Shape::Hole {
+            kind: 2,
+            size: 3,
+            diameter: 0.004,
+            depth: 0.02,
+            through: true,
+        },
+    ];
+    let features: Vec<Feature> = (1..)
+        .zip(shapes)
+        .map(|(order, shape)| Feature {
+            shape,
+            sketch: a,
+            seeds: vec![[0.25, 0.5]],
+            operation: Operation::Join,
+            order,
+            suppressed: false,
+            name: String::new(),
+        })
+        .collect();
+    let mut doc = Document::new();
+    let id = doc.add_object(Object::new("Body", ObjectData::Empty));
+    doc.object_mut(id).unwrap().features = features.clone();
+    let back = round_trip(&doc);
+    let (_, body) = back.objects().next().expect("the body");
+    assert_eq!(body.features, features);
 }
 
 #[test]
@@ -372,6 +704,10 @@ fn every_material_setting_is_saved() {
 fn every_setting_of_a_camera_a_light_and_a_sky_is_saved() {
     let mut doc = Document::new();
     let plain = Camera::default();
+    let zoom = doc.add_action(kreate_scene::animation::Action::for_kind(
+        "Zoom",
+        kreate_scene::DatablockKind::Camera,
+    ));
     let camera = doc.add_camera(Camera {
         name: "Every".into(),
         linkage: Linkage::Local,
@@ -393,6 +729,7 @@ fn every_setting_of_a_camera_a_light_and_a_sky_is_saved() {
         exposure_compensation: -1.5,
         shift_x: 0.125,
         shift_y: -0.25,
+        action: Some(zoom),
     });
     let action = doc.add_action(kreate_scene::animation::Action::for_kind(
         "Dim",
@@ -465,6 +802,56 @@ fn the_colour_of_a_light_turned_down_to_nothing_is_saved() {
 }
 
 #[test]
+fn every_part_of_a_skeleton_and_of_a_key_is_saved() {
+    use kreate_scene::animation::{Action, Easing, Interpolation, Keyframe};
+    let mut doc = Document::new();
+    let mut a = armature::Armature::new("Rig");
+    a.bones = vec![armature::Bone {
+        name: "Hand".into(),
+        parent: None,
+        head: DVec3::new(0.0, 0.5, 1.0),
+        tail: DVec3::new(0.0, 0.5, 2.0),
+        roll: 0.25,
+        connected: false,
+        deform: false,
+        select_head: true,
+        select_tail: true,
+        shape: armature::BoneShape::Arrows,
+        shape_size: 1.75,
+        group: "Arms".into(),
+    }];
+    a.in_front = true;
+    a.display = armature::BoneDisplay::Stick;
+    a.groups = vec![armature::BoneGroup {
+        name: "Arms".into(),
+        color: [0.25, 0.5, 0.75],
+        visible: false,
+    }];
+    a.poses = vec![armature::LibraryPose {
+        name: "Fist".into(),
+        bones: vec![("Hand".into(), turned())],
+    }];
+    let a = doc.add_armature(a);
+    let mut keyed = Action::new("Wave");
+    let curve = keyed.curve_mut("location", 0);
+    curve.keys = vec![Keyframe {
+        frame: 3.0,
+        value: 0.5,
+        interpolation: Interpolation::Elastic,
+        selected: true,
+        slope: Some(0.25),
+        slope_in: Some(-0.25),
+        reach: Some(0.5),
+        reach_in: Some(0.75),
+        easing: Easing::InOut,
+    }];
+    let keyed = doc.add_action(keyed);
+    let back = round_trip(&doc);
+    assert_eq!(back.armatures().next().unwrap().1, doc.armature(a).unwrap());
+    assert_eq!(back.actions().next().unwrap().1, doc.action(keyed).unwrap());
+}
+
+#[test]
 fn every_scene_setting_is_saved() {
     let mut doc = Document::new();
     let camera = doc.add_camera(Camera::default());
@@ -487,7 +874,26 @@ fn every_scene_setting_is_saved() {
         start: 3,
         end: 77,
         fps: 30.0,
+        preview: Some((20, 40)),
     };
+    doc.sounds = vec![
+        kreate_scene::sound::Sound {
+            name: "Voice take 3".into(),
+            data: std::sync::Arc::new((0..=255).collect()),
+            ending: "mp3".into(),
+            start: 12.5,
+            skip: 0.25,
+            length: Some(3.5),
+            volume: 1.5,
+            mute: true,
+        },
+        kreate_scene::sound::Sound {
+            name: "../../Steps".into(),
+            data: std::sync::Arc::new(vec![1, 2, 3]),
+            ending: "../wav".into(),
+            ..Default::default()
+        },
+    ];
     doc.markers = vec![kreate_scene::animation::Marker {
         frame: 9,
         name: "Cut".into(),
@@ -499,10 +905,41 @@ fn every_scene_setting_is_saved() {
         objects: vec![camera],
         hide: true,
     });
+    // What is worked from: a film and a picture, and the film a second time.
+    let stood = a_film();
+    let again = kreate_scene::reference::Reference {
+        depth: kreate_scene::reference::Depth::InFront,
+        ..stood.clone()
+    };
+    let picture = kreate_scene::reference::Reference {
+        data: std::sync::Arc::new(vec![7, 8, 9]),
+        ending: "../png".into(),
+        size: [3, 5],
+        ..Default::default()
+    };
+    for (name, reference) in [("Walk", stood), ("Again", again), ("Front", picture)] {
+        let mut o = Object::new(name, ObjectData::Empty);
+        o.reference = Some(Box::new(reference));
+        doc.add_object(o);
+    }
     let back = round_trip(&doc);
+    let references = |doc: &Document| {
+        let mut all: Vec<_> = doc
+            .objects()
+            .filter_map(|(_, o)| Some((o.name.clone(), o.reference.clone()?)))
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    };
+    assert_eq!(references(&back), references(&doc));
+    assert_eq!(references(&back).len(), 3);
+    // One file, kept once, in memory as in the .kreate.
+    let shared = references(&back);
+    assert!(std::sync::Arc::ptr_eq(&shared[0].1.data, &shared[2].1.data));
     assert_eq!(back.render, doc.render);
     assert_eq!(back.playback, doc.playback);
     assert_eq!(format!("{:?}", back.markers), format!("{:?}", doc.markers));
+    assert_eq!(back.sounds, doc.sounds);
     assert_eq!(back.scene_camera, doc.scene_camera);
     assert_eq!(
         format!("{:?}", back.collections().map(|c| c.1).collect::<Vec<_>>()),

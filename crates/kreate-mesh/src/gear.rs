@@ -23,6 +23,7 @@ use std::f64::consts::{PI, TAU};
 
 use kreate_math::{DQuat, DVec2, DVec3, Vec3};
 
+use crate::recipe::{Recipe, Section, Step};
 use crate::MeshData;
 
 /// ISO 54 series I modules, in millimetres: the ones to prefer.
@@ -360,6 +361,21 @@ pub fn gear(p: &GearParams, turn: f64) -> MeshData {
     )
 }
 
+/// [`gear`] as it is cut; `None` for a helical one, whose teeth wind.
+pub fn gear_recipe(p: &GearParams, turn: f64) -> Option<Recipe> {
+    let bore = (p.bore * 0.5).clamp(0.0, bore_limit(p) * 0.5);
+    let bore = match bore > 0.0 {
+        true => circle(bore, 48),
+        false => Vec::new(),
+    };
+    straight(p, Section::with(gear_outline(p, turn), bore))
+}
+
+fn straight(p: &GearParams, of: Section) -> Option<Recipe> {
+    let (from, to) = (0.0, p.width.max(1e-6));
+    (p.helix.abs() < 1e-9).then(|| Recipe::of(vec![Step::Prism { of, from, to }]))
+}
+
 // --- internal gears -----------------------------------------------------------
 
 /// An internal gear's circles: its tip circle inside, its root outside.
@@ -402,6 +418,13 @@ pub fn internal_gear(p: &GearParams, rim: f64, turn: f64) -> MeshData {
         |q, _| q,
         |q, t| turned(q, twist * t),
     )
+}
+
+/// [`internal_gear`] as it is cut; `None` for a helical one.
+pub fn internal_gear_recipe(p: &GearParams, rim: f64, turn: f64) -> Option<Recipe> {
+    let outside = internal_info(p).root * 0.5 + rim.max(p.module);
+    let of = Section::with(circle(outside, 96), internal_outline(p, turn));
+    straight(p, of)
 }
 
 // --- racks --------------------------------------------------------------------
@@ -449,6 +472,11 @@ pub fn rack(p: &GearParams, body: f64) -> MeshData {
         |q, t| q + DVec2::new(lean * t, 0.0),
         |q, _| q,
     )
+}
+
+/// [`rack`] as it is cut; `None` for a helical one.
+pub fn rack_recipe(p: &GearParams, body: f64) -> Option<Recipe> {
+    straight(p, Section::whole(rack_outline(p, body)))
 }
 
 /// How far round a pinion set on a rack is turned, a gap of it facing down

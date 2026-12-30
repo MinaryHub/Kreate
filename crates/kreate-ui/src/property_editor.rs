@@ -91,7 +91,7 @@ impl UnitDisplay {
 }
 
 /// Labels for one parameter, translated where a translation exists.
-fn labels(catalog: &Catalog, op_id: &str, desc: &PropertyDesc) -> (String, String) {
+pub fn labels(catalog: &Catalog, op_id: &str, desc: &PropertyDesc) -> (String, String) {
     let name = catalog.format(&desc.name_key(op_id), TextKind::Ui, &[]);
     // The key coming back means there is no translation; then the label
     // every parameter of this name shares, and failing that the field name
@@ -542,7 +542,7 @@ fn field_context_menu_items(
 }
 
 /// A keyframe diamond, painted: hollow, dim or lit.
-fn key_diamond(ui: &mut Ui, mark: KeyMark) -> egui::Response {
+pub fn key_diamond(ui: &mut Ui, mark: KeyMark) -> egui::Response {
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let theme = crate::theme::from_ui(ui);

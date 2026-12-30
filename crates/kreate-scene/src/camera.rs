@@ -192,6 +192,8 @@ pub struct Camera {
     /// normalised sensor fractions (`-1.0..=1.0`).
     pub shift_x: f64,
     pub shift_y: f64,
+    /// The action it plays: a zoom, a focus pulled from one face to another.
+    pub action: Option<crate::document::ActionId>,
 }
 
 /// The aperture the exposure assumes when depth of field is off.
@@ -234,6 +236,7 @@ impl Default for Camera {
             exposure_compensation: 0.0,
             shift_x: 0.0,
             shift_y: 0.0,
+            action: None,
         }
     }
 }

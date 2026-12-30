@@ -43,6 +43,8 @@ kreate.ops.object.add_roof(name="Roof", kind="hip", covering="slates", width=8.5
 
 The slab lies a little under the room's own floor: two surfaces at one height show through each other in spots.
 
+Storeys, a grid, walls along a plan, and floor plans on paper: guide("building").
+
 ## Furnishing
 Look for models first (guide("assets")): search_assets and add_asset with a location and a height. Built by hand, keep each piece under one parent with its name, stand it on the floor with on_floor=True, against a wall with object.align, and keep 0.6 m to walk past and 0.9 m in front of doors. check_overlaps before showing it.
 

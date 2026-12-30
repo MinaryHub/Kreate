@@ -2095,9 +2095,9 @@ fn a_lamp_is_drawn_where_it_is() {
 #[test]
 fn shot_workspaces() {
     let doc = doc_with_cube();
-    for (index, label) in [(1usize, "modeling"), (2, "uv-editing")] {
+    for (name, label) in [("Modeling", "modeling"), ("UV Editing", "uv-editing")] {
         let Some(shot) = composite_with(&doc, "en", true, |state| {
-            state.switch_workspace(index);
+            state.open_workspace(name);
         }) else {
             eprintln!("no GPU; skipping");
             return;
@@ -2112,7 +2112,7 @@ fn shot_scripting() {
     use kreate_ui::console::{ConsoleLine, LineKind};
     let doc = doc_with_cube();
     let Some(shot) = composite_with(&doc, "en", false, |state| {
-        state.switch_workspace(5);
+        state.open_workspace("Scripting");
         state.console_log = vec![
             ConsoleLine {
                 text: "kreate.ops.object.add_primitive(shape=1)".into(),
@@ -2145,7 +2145,7 @@ fn shot_claude() {
     let doc = doc_with_cube();
     for (label, locale) in [("claude", "en"), ("claude-ko", "ko-KR")] {
         let Some(shot) = composite_with(&doc, locale, false, |state| {
-            state.switch_workspace(5);
+            state.open_workspace("Scripting");
             state.chat_models = ["", "opus", "sonnet", "haiku"].map(String::from).to_vec();
             state.chat_model = 1;
             state.chat_efforts = ["", "low", "medium", "high", "xhigh", "max"]
@@ -2208,7 +2208,7 @@ fn shot_claude_asks() {
     for (label, chat) in [("claude-asks", true), ("claude-asks-banner", false)] {
         let Some(shot) = composite_with(&doc, "en", false, |state| {
             if chat {
-                state.switch_workspace(5);
+                state.open_workspace("Scripting");
             }
             state.chat_approve = true;
             state.ai_pending = Some(AiPending {
@@ -2248,7 +2248,7 @@ fn shot_claude_sign_in() {
         ),
     ] {
         let Some(shot) = composite_with(&doc, "ko-KR", false, |state| {
-            state.switch_workspace(5);
+            state.open_workspace("Scripting");
             state.chat_account = account.clone();
         }) else {
             eprintln!("no GPU; skipping");
@@ -2265,7 +2265,9 @@ fn shot_sculpt() {
     let doc = doc_with_cube();
     FORCED_MODE.with(|m| m.set(Some(kreate_ops::operator::Mode::Sculpt)));
     let shot = composite_with(&doc, "ko-KR", false, |_| {});
-    let narrow = composite_with(&doc, "ko-KR", false, |state| state.switch_workspace(5));
+    let narrow = composite_with(&doc, "ko-KR", false, |state| {
+        state.open_workspace("Scripting")
+    });
     FORCED_MODE.with(|m| m.set(None));
     let (Some(shot), Some(narrow)) = (shot, narrow) else {
         eprintln!("no GPU; skipping");
@@ -2380,7 +2382,7 @@ fn shot_shading() {
         let material = doc.add_material(material);
         doc.set_mesh_slot(mesh, 0, Some(material));
         let Some(shot) = composite_with(&doc, locale, false, |state| {
-            state.switch_workspace(3);
+            state.open_workspace("Shading");
         }) else {
             eprintln!("no GPU; skipping");
             return;
@@ -2468,7 +2470,7 @@ fn shot_timeline() {
                         camera: false,
                     },
                 ],
-                active_camera: false,
+                ..Default::default()
             };
         }) else {
             eprintln!("no GPU; skipping");
@@ -2508,7 +2510,7 @@ fn shot_dope_sheet() {
         doc.selection.add(cube);
         doc.playback.frame = 24.0;
         let Some(shot) = composite_with(&doc, locale, false, |state| {
-            state.switch_workspace(4);
+            state.open_workspace("Animation");
         }) else {
             eprintln!("no GPU; skipping");
             return;
@@ -2694,7 +2696,7 @@ fn shot_pose_keys() {
         doc.selection.clear();
         doc.selection.add(rig);
         let Some(shot) = composite_with(&doc, locale, false, |state| {
-            state.switch_workspace(4);
+            state.open_workspace("Animation");
         }) else {
             eprintln!("no GPU; skipping");
             return;
@@ -2802,7 +2804,7 @@ fn shot_animation_workspace() {
         doc.selection.add(rig);
         doc.playback.frame = 12.0;
         let Some(shot) = composite_with(&doc, "ko-KR", false, |state| {
-            state.switch_workspace(4);
+            state.open_workspace("Animation");
             let _ = graph;
         }) else {
             eprintln!("no GPU; skipping");

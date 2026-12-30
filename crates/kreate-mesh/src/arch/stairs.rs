@@ -133,6 +133,201 @@ pub fn stairs(s: &Stairs) -> MeshData {
     p.finish()
 }
 
+/// A stair as it is drawn from above, in its own space.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StairPlan {
+    /// The front edge of each step, and the height of its tread.
+    pub steps: Vec<([Vec2; 2], f32)>,
+    /// Its flights and its landings, closed, a flight's foot first; and from
+    /// where to where each goes up.
+    pub flights: Vec<(Vec<Vec2>, [f32; 2])>,
+    /// Where one walks, from its foot to its head.
+    pub walk: Vec<Vec3>,
+}
+
+impl StairPlan {
+    /// All of its ground: a turned one's two flights and its landing, a
+    /// spiral's circle, as closed outlines.
+    pub fn footprint(&self) -> Vec<Vec<Vec2>> {
+        self.flights.iter().map(|(o, _)| o.clone()).collect()
+    }
+}
+
+/// What is drawn of a stair on a plan.
+pub fn stair_plan(s: &Stairs) -> StairPlan {
+    let mut plan = StairPlan::default();
+    let sizes = s.width.min(s.height).min(s.length);
+    if !exceeds(sizes, 0.0) || !(s.width + s.height + s.length).is_finite() {
+        return plan;
+    }
+    let n = s.steps.clamp(1, 200);
+    let make = Make::new(s, n);
+    let (w, g, r) = (make.w, make.g, make.r);
+    // A flight at the origin, put in its place: its steps, its outline, the
+    // way up its middle.
+    let mut flight = |place: &dyn Fn(Vec3) -> Vec3, risers: u32, treads: u32, z0: f32| {
+        let at = |x: f32, y: f32| place(v(x, y, 0.0)).truncate();
+        for i in 0..risers {
+            let y = g * i as f32;
+            plan.steps
+                .push(([at(-w, y), at(w, y)], z0 + r * (i + 1) as f32));
+        }
+        let end = g * treads as f32;
+        plan.flights.push((
+            vec![at(-w, 0.0), at(w, 0.0), at(w, end), at(-w, end)],
+            [z0, z0 + r * risers as f32],
+        ));
+        let (a, b) = (at(0.0, 0.0), at(0.0, end));
+        plan.walk.push(a.extend(z0));
+        plan.walk.push(b.extend(z0 + r * risers as f32));
+    };
+    match s.shape {
+        StairShape::L | StairShape::U if n >= 4 => {
+            let back = s.shape == StairShape::U;
+            let (first, y1, start, turn) = make.second_flight(back);
+            let level = r * first as f32;
+            flight(&|q| q, first, first - 1, 0.0);
+            let place = |q: Vec3| turned_about(q, Vec3::ZERO, turn) + start;
+            flight(&place, n - first, n - first, level);
+            let ((x0, x1), y2) = make.landing_plan(back, y1);
+            plan.flights.push((
+                vec![v2(x0, y1), v2(x1, y1), v2(x1, y2), v2(x0, y2)],
+                [level, level],
+            ));
+            // Over the middle of the landing.
+            let middle = y1 + w;
+            let top = plan.walk.split_off(1);
+            let mut turn = vec![v(0.0, middle, level)];
+            if back {
+                turn.push(v(start.x, middle, level));
+            }
+            plan.walk.extend(turn);
+            plan.walk.extend(top.into_iter().skip(2));
+        }
+        StairShape::Spiral => {
+            let (pole, outer, at) = make.round_the_pole();
+            for i in 0..n {
+                let ends = [at(pole * 0.8, i as f32), at(outer, i as f32)];
+                plan.steps
+                    .push((ends.map(|p| p.truncate()), r * (i + 1) as f32));
+            }
+            let points = (n * 2).max(8);
+            let turn = |k: u32| n as f32 * k as f32 / points as f32;
+            let mut outline: Vec<Vec2> = (0..=points)
+                .map(|k| at(outer, turn(k)).truncate())
+                .collect();
+            outline.extend(
+                (0..=points)
+                    .rev()
+                    .map(|k| at(pole * 0.8, turn(k)).truncate()),
+            );
+            plan.flights.push((outline, [0.0, s.height]));
+            let on = pole + s.width * 0.667;
+            plan.walk = (0..=points)
+                .map(|k| at(on, turn(k)).with_z(r * turn(k)))
+                .collect();
+        }
+        _ => flight(&|q| q, n, n, 0.0),
+    }
+    plan
+}
+
+/// The opening a floor needs over a stair, seen from above in the stair's
+/// own space: the ground of its steps from `above` up, in as few pieces as
+/// have its corners. Read off the mesh, so one stretched or edited by hand
+/// has the opening it shows.
+pub fn stairwell(mesh: &MeshData, above: f32) -> Vec<Vec<Vec2>> {
+    let points = mesh.positions();
+    // What is trodden on: level, and wider than a rail.
+    let mut treads: Vec<Vec<Vec2>> = Vec::new();
+    for face in mesh.faces() {
+        let ring: Vec<Vec3> = face.iter().map(|c| points[*c as usize]).collect();
+        let n: Vec3 = (1..ring.len().saturating_sub(1))
+            .map(|i| (ring[i] - ring[0]).cross(ring[i + 1] - ring[0]))
+            .sum();
+        let area = n.length() * 0.5;
+        if n.z < n.length() * 0.999 || !exceeds(area, 0.01) || ring[0].z < above - 1e-4 {
+            continue;
+        }
+        let around: f32 = (0..ring.len())
+            .map(|i| ring[i].distance(ring[(i + 1) % ring.len()]))
+            .sum();
+        if area > around * 0.04 {
+            treads.push(ring.iter().map(|p| p.truncate()).collect());
+        }
+    }
+    if treads.is_empty() {
+        return Vec::new();
+    }
+    let square = |p: &Vec<Vec2>| {
+        p.len() == 4
+            && (0..4).all(|i| {
+                let d = p[(i + 1) % 4] - p[i];
+                d.x.abs().min(d.y.abs()) < 1e-3 + d.length() * 1e-3
+            })
+    };
+    let boxed = |p: &Vec<Vec2>| {
+        p.iter()
+            .fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), q| {
+                (lo.min(*q), hi.max(*q))
+            })
+    };
+    if !treads.iter().all(square) {
+        // Round a pole: all about it.
+        let all: Vec<Vec2> = treads.iter().flatten().copied().collect();
+        return vec![hull(all)];
+    }
+    let mut boxes: Vec<(Vec2, Vec2)> = treads.iter().map(boxed).collect();
+    let area = |(lo, hi): (Vec2, Vec2)| (hi - lo).max(Vec2::ZERO).element_product();
+    // Two are one when there is next to nothing in their box beside them:
+    // steps in a row first, and then two flights side by side.
+    for spare in [0.01, 0.12] {
+        while let Some((i, j, both)) = (0..boxes.len())
+            .flat_map(|i| (i + 1..boxes.len()).map(move |j| (i, j)))
+            .find_map(|(i, j)| {
+                let (a, b) = (boxes[i], boxes[j]);
+                let both = (a.0.min(b.0), a.1.max(b.1));
+                let shared = area((a.0.max(b.0), a.1.min(b.1)));
+                let more = area(both) - (area(a) + area(b) - shared);
+                (more <= area(both) * spare).then_some((i, j, both))
+            })
+        {
+            boxes[i] = both;
+            boxes.swap_remove(j);
+        }
+    }
+    boxes
+        .into_iter()
+        .map(|(a, b)| vec![a, v2(b.x, a.y), b, v2(a.x, b.y)])
+        .collect()
+}
+
+/// The convex outline round points, anticlockwise.
+fn hull(mut p: Vec<Vec2>) -> Vec<Vec2> {
+    p.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    p.dedup_by(|a, b| a.distance(*b) < 1e-4);
+    let mut out: Vec<Vec2> = Vec::new();
+    for pass in 0..2 {
+        let start = out.len();
+        let each: Box<dyn Iterator<Item = &Vec2>> = match pass {
+            0 => Box::new(p.iter()),
+            _ => Box::new(p.iter().rev()),
+        };
+        for q in each {
+            while out.len() >= start + 2 {
+                let (a, b) = (out[out.len() - 2], out[out.len() - 1]);
+                if (b - a).perp_dot(*q - b) > 1e-7 {
+                    break;
+                }
+                out.pop();
+            }
+            out.push(*q);
+        }
+        out.pop();
+    }
+    out
+}
+
 struct Make<'a> {
     s: &'a Stairs,
     n: u32,
@@ -359,21 +554,46 @@ impl<'a> Make<'a> {
         }
     }
 
-    /// Two flights and the landing between them.
-    fn turning(&self, p: &mut Pieces, back: bool) {
-        let (w, g, wide) = (self.w, self.g, self.s.width);
+    /// How many steps a turning stair's first flight has, how far it runs,
+    /// and where the second one starts and how it is turned there.
+    fn second_flight(&self, back: bool) -> (u32, f32, Vec3, f32) {
         let hand = if self.s.turn_right { 1.0 } else { -1.0 };
         let first = self.n.div_ceil(2);
-        let second = self.n - first;
-        let level = self.r * first as f32;
-        let y1 = g * (first - 1) as f32;
-        self.flight(p, 0.0, first, false);
+        let y1 = self.g * (first - 1) as f32;
+        let turn = if back {
+            std::f32::consts::PI
+        } else {
+            std::f32::consts::FRAC_PI_2
+        };
+        let start = if back {
+            v(hand * (self.s.width + WELL), y1, 0.0)
+        } else {
+            v(hand * self.w, y1 + self.w, 0.0)
+        };
+        (first, y1, start, -hand * turn)
+    }
 
-        // The landing: as wide as both flights where the second comes back.
+    /// The landing: as wide as both flights where the second comes back.
+    /// From side to side, and how far it goes.
+    fn landing_plan(&self, back: bool, y1: f32) -> ((f32, f32), f32) {
+        let (w, wide) = (self.w, self.s.width);
+        let hand = if self.s.turn_right { 1.0 } else { -1.0 };
         let far = if back { w + WELL + wide } else { w };
         let (a, b) = (-hand * w, hand * far);
-        let (x0, x1) = (a.min(b), a.max(b));
-        let y2 = y1 + wide;
+        ((a.min(b), a.max(b)), y1 + wide)
+    }
+
+    /// Two flights and the landing between them.
+    fn turning(&self, p: &mut Pieces, back: bool) {
+        let (w, g) = (self.w, self.g);
+        let hand = if self.s.turn_right { 1.0 } else { -1.0 };
+        let (first, y1, start, turn) = self.second_flight(back);
+        let second = self.n - first;
+        let level = self.r * first as f32;
+        self.flight(p, 0.0, first, false);
+
+        let ((x0, x1), y2) = self.landing_plan(back, y1);
+        let b = if hand > 0.0 { x1 } else { x0 };
         self.landing(p, (x0, x1), (y1, y2), level);
         if self.s.solid || self.s.stringers != Stringers::Sides {
             let front = y1 - self.board - self.nose;
@@ -387,17 +607,7 @@ impl<'a> Make<'a> {
 
         // The second flight, made where the first is and then put in its
         // place.
-        let turn = if back {
-            std::f32::consts::PI
-        } else {
-            std::f32::consts::FRAC_PI_2
-        };
-        let start = if back {
-            v(hand * (wide + WELL), y1, 0.0)
-        } else {
-            v(hand * w, y1 + w, 0.0)
-        };
-        let place = |q: Vec3| turned_about(q, Vec3::ZERO, -hand * turn) + start;
+        let place = |q: Vec3| turned_about(q, Vec3::ZERO, turn) + start;
         let mark = p.mark();
         self.flight(p, level, second, true);
         p.place(mark, place);
@@ -409,7 +619,7 @@ impl<'a> Make<'a> {
             let end = second as f32 - 0.5;
             // How high the floor is, wherever along the stair a post stands.
             let foot = |q: Vec3| {
-                let here = turned_about(q - start, Vec3::ZERO, hand * turn);
+                let here = turned_about(q - start, Vec3::ZERO, -turn);
                 if q.y < y1 - 1e-3 && q.x.abs() <= w {
                     self.tread_at(0.0, first, q.y)
                 } else if here.y > -self.nose - self.board && here.x.abs() <= w {
@@ -477,24 +687,33 @@ impl<'a> Make<'a> {
         }
     }
 
+    /// How far round a step of a spiral goes: as deep as asked two thirds of
+    /// the way out, where one walks.
+    fn wedge(&self) -> f32 {
+        let wide = self.s.width;
+        (self.g / (0.06f32.max(wide * 0.06) + wide * 0.667)).min(1.0)
+    }
+
+    /// The pole's radius and the treads', and the place some steps along at a
+    /// radius: from the −X side of a pole on the right, clockwise.
+    fn round_the_pole(&self) -> (f32, f32, impl Fn(f32, f32) -> Vec3) {
+        let hand = if self.s.turn_right { 1.0 } else { -1.0 };
+        let wide = self.s.width;
+        let pole = 0.06f32.max(wide * 0.06);
+        let step = self.wedge();
+        let centre = v(hand * (pole + wide * 0.5), 0.0, 0.0);
+        (pole, pole + wide, move |radius: f32, turn: f32| {
+            let (sin, cos) = (step * turn).sin_cos();
+            centre + v(-hand * cos, sin, 0.0) * radius
+        })
+    }
+
     /// Wedges round a pole: at its foot it runs along +Y with its middle over
     /// the origin, as the others do.
     fn spiral(&self, p: &mut Pieces) {
-        let hand = if self.s.turn_right { 1.0 } else { -1.0 };
-        let (wide, r, t) = (self.s.width, self.r, self.tread);
-        let pole = 0.06f32.max(wide * 0.06);
-        let outer = pole + wide;
-        // Its steps are as deep as asked two thirds of the way out, where
-        // one walks.
-        let step = (self.g / (pole + wide * 0.667)).min(1.0);
-        let centre = v(hand * (pole + wide * 0.5), 0.0, 0.0);
-        // `turn` steps along, at a radius: from the −X side of a pole on the
-        // right, clockwise.
-        let at = |radius: f32, turn: f32| {
-            let angle = step * turn;
-            let (sin, cos) = angle.sin_cos();
-            centre + v(-hand * cos, sin, 0.0) * radius
-        };
+        let (r, t) = (self.r, self.tread);
+        let (pole, outer, at) = self.round_the_pole();
+        let (step, centre) = (self.wedge(), at(0.0, 0.0));
         let nose = self.nose / outer / step;
         for i in 0..self.n {
             let top = r * (i + 1) as f32;
@@ -576,6 +795,90 @@ mod tests {
         StairShape::U,
         StairShape::Spiral,
     ];
+
+    /// The stair on a plan is where the stair is: its ground is that of the
+    /// treads and landings, and one walks up all of it.
+    #[test]
+    fn a_plan_of_a_stair_has_its_ground() {
+        for shape in SHAPES {
+            for turn_right in [true, false] {
+                let s = Stairs {
+                    shape,
+                    turn_right,
+                    nosing: 0.0,
+                    rails: [false, false],
+                    ..Default::default()
+                };
+                let plan = stair_plan(&s);
+                let at = format!("{shape:?} {turn_right}");
+                assert_eq!(plan.steps.len(), 15, "{at}");
+                let (lo, hi) = plan
+                    .flights
+                    .iter()
+                    .flat_map(|(o, _)| o)
+                    .fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), p| {
+                        (lo.min(*p), hi.max(*p))
+                    });
+                let b = stairs(&s).bounds();
+                // The mesh has its boards' thickness more; a spiral's pole
+                // stands on a plate.
+                assert!(
+                    (lo - b.min.truncate()).abs().max_element() < 0.04,
+                    "{at}: {lo} {b:?}"
+                );
+                assert!(
+                    (hi - b.max.truncate()).abs().max_element() < 0.04,
+                    "{at}: {hi} {b:?}"
+                );
+                let (first, last) = (plan.walk[0], plan.walk[plan.walk.len() - 1]);
+                assert!(
+                    first.z.abs() < 1e-6 && (last.z - s.height).abs() < 1e-4,
+                    "{at}"
+                );
+                assert!(
+                    plan.walk.windows(2).all(|w| w[1].z >= w[0].z - 1e-6),
+                    "{at}"
+                );
+                // In steps of the stair's own, with no leap to elsewhere.
+                let leap = |w: &[Vec3]| w[0].truncate().distance(w[1].truncate());
+                let most = plan.walk.windows(2).map(leap).fold(0.0, f32::max);
+                assert!(most <= s.length + 1e-3, "{at}: {most}");
+            }
+        }
+    }
+
+    /// The hole in the floor over a stair is one rectangle for a straight one
+    /// and for one that turns back, two for one round a corner, and leaves
+    /// the floor over its first steps.
+    #[test]
+    fn a_floor_is_opened_over_a_stair() {
+        let at = |shape| Stairs {
+            shape,
+            nosing: 0.0,
+            ..Default::default()
+        };
+        let wells = |shape, above| stairwell(&stairs(&at(shape)), above);
+        let box_of = |p: &[Vec2]| {
+            p.iter()
+                .fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), q| {
+                    (lo.min(*q), hi.max(*q))
+                })
+        };
+        let straight = wells(StairShape::Straight, 0.0);
+        assert_eq!(straight.len(), 1, "{straight:?}");
+        let (lo, hi) = box_of(&straight[0]);
+        assert!((lo - v2(-0.5, 0.0)).abs().max_element() < 0.02, "{lo}");
+        assert!((hi - v2(0.5, 3.6)).abs().max_element() < 0.02, "{hi}");
+        // Those lower than 0.6 m, three steps of 18 cm, are under the floor.
+        let part = wells(StairShape::Straight, 0.6);
+        assert!((box_of(&part[0]).0.y - 0.72).abs() < 0.02, "{part:?}");
+        assert_eq!(wells(StairShape::U, 0.0).len(), 1);
+        assert_eq!(wells(StairShape::L, 0.0).len(), 2);
+        let round = wells(StairShape::Spiral, 0.5);
+        assert!(round.len() == 1 && round[0].len() > 12, "{round:?}");
+        assert!(super::super::signed_area(&round[0]) > 2.0);
+        assert!(wells(StairShape::Straight, 9.0).is_empty());
+    }
 
     #[test]
     fn a_stair_of_any_kind_is_solid_and_climbs_as_high_as_asked() {

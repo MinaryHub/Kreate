@@ -81,7 +81,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
-            libxrandr-dev libxi-dev libgl1-mesa-dev libudev-dev libdbus-1-dev patchelf
+            libxrandr-dev libxi-dev libgl1-mesa-dev libudev-dev libdbus-1-dev libasound2-dev patchelf
 
       # OpenCASCADE Technology (LGPL-2.1) for the exact B-rep CAD kernel (`--features occt`).
       # Linked dynamically so the shared libraries stay replaceable files beside the binary.
@@ -269,7 +269,7 @@ jobs:
               ldd "dist/${{ matrix.exe }}" | awk '$3 ~ /^\// { print $1, $3 }' | while read -r soname path; do
                 case "$soname" in
                   linux-vdso*|ld-linux*|libc.so*|libm.so*|libdl.so*|librt.so*|libpthread.so*|libresolv.so*|libgcc_s.so*|libstdc++.so*|libgomp.so*|libatomic.so*|\
-                  libX*.so*|libxcb*.so*|libwayland*.so*|libGL*.so*|libEGL*.so*|libvulkan*.so*|libdrm*.so*|libgbm*.so*|libudev*.so*|libdbus*.so*|libxkbcommon*.so*|\
+                  libX*.so*|libxcb*.so*|libwayland*.so*|libGL*.so*|libEGL*.so*|libvulkan*.so*|libdrm*.so*|libgbm*.so*|libudev*.so*|libdbus*.so*|libxkbcommon*.so*|libasound*.so*|\
                   libfontconfig*.so*|libfreetype*.so*|libexpat*.so*|libz.so*|libbz2*.so*|liblzma*.so*|libzstd*.so*|libglib*.so*|libgobject*.so*|libgio*.so*|\
                   libsystemd*.so*|libcap*.so*|libgcrypt*.so*|libgpg-error*.so*|liblz4*.so*|libbsd*.so*|libmd*.so*|libuuid*.so*|libpcre*.so*|libffi*.so*|libmount*.so*|libblkid*.so*|libselinux*.so*)
                     continue ;;

@@ -99,6 +99,8 @@ fn shaders() -> Vec<(&'static str, std::borrow::Cow<'static, str>)> {
         ("fxaa", kreate_render::fxaa::source().into()),
         ("ao", kreate_render::ao::source().into()),
         ("outline", kreate_render::outline::source().into()),
+        ("ghosts", kreate_render::ghosts::source().into()),
+        ("references", kreate_render::references::source().into()),
         ("volume", kreate_render::volume::source().into()),
         ("accum", kreate_render::accum::source().into()),
         ("temporal", kreate_render::accum::temporal_source().into()),

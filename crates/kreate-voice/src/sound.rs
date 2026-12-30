@@ -1,12 +1,13 @@
 //! Sound files, as one row of numbers.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::TrackType;
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 
 /// How many numbers a second the network hears.
 pub const RATE: u32 = 16_000;
@@ -24,12 +25,73 @@ pub fn read(path: &Path) -> Result<Vec<f32>, String> {
 
 fn decode(path: &Path) -> Result<(Vec<f32>, u32), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("cannot read it: {e}"))?;
-    let stream = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
     let ending = path.extension().unwrap_or_default().to_string_lossy();
-    hint.with_extension(&ending);
+    let mut sound: Vec<f32> = Vec::new();
+    let rate = hear(Box::new(file), &ending, crate::LONGEST, &mut |all| {
+        sound.push(all.iter().sum::<f32>() / all.len() as f32);
+    })?;
+    Ok((sound, rate))
+}
+
+/// A sound file's two channels, as they were recorded.
+pub struct Recording {
+    /// How many pairs a second.
+    pub rate: u32,
+    pub samples: Vec<[i16; 2]>,
+}
+
+/// The longest that is read whole: half an hour, some 350 megabytes.
+const LONGEST_WHOLE: f64 = 30.0 * 60.0;
+
+/// The bytes of a file that is shared.
+struct Bytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Bytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// All there is to hear in the bytes of a file whose name ended in `ending`,
+/// left and right. A single channel is on both, and more than two are laid
+/// over the first two.
+pub fn open(data: Arc<Vec<u8>>, ending: &str) -> Result<Recording, String> {
+    let mut samples = Vec::new();
+    let source = Box::new(std::io::Cursor::new(Bytes(data)));
+    let whole = |v: f32| (v.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+    let rate = hear(source, ending, LONGEST_WHOLE, &mut |all| {
+        samples.push(match all {
+            [one] => [whole(*one); 2],
+            [left, right] => [whole(*left), whole(*right)],
+            // Left, right, the middle, the deep one, and those behind.
+            [left, right, middle, rest @ ..] => {
+                let middle = middle * 0.7;
+                let side = |k: usize| {
+                    let behind = rest.iter().skip(1 + k).step_by(2);
+                    middle + 0.7 * behind.sum::<f32>()
+                };
+                [whole(left + side(0)), whole(right + side(1))]
+            }
+            [] => [0; 2],
+        });
+    })?;
+    Ok(Recording { rate, samples })
+}
+
+/// Reads a sound file through, giving `each` what all of its channels are at
+/// one moment after the other, and returns how many of them there are to a
+/// second.
+fn hear(
+    source: Box<dyn MediaSource>,
+    ending: &str,
+    longest: f64,
+    each: &mut dyn FnMut(&[f32]),
+) -> Result<u32, String> {
+    let stream = MediaSourceStream::new(source, Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension(ending);
     let unknown = |e: Error| -> String {
-        format!("it is no sound file that can be read ({e}): save it as .wav, .mp3, .flac or .ogg")
+        format!("it is no sound file that can be read ({e}): save it as .wav, .mp3, .flac, .ogg or .m4a")
     };
     let mut format = symphonia::default::get_probe()
         .probe(&hint, stream, Default::default(), Default::default())
@@ -45,7 +107,7 @@ fn decode(path: &Path) -> Result<(Vec<f32>, u32), String> {
             &AudioDecoderOptions::default(),
         )
         .map_err(unknown)?;
-    let (mut sound, mut rate): (Vec<f32>, u32) = (Vec::new(), 0);
+    let (mut count, mut rate) = (0u64, 0u32);
     let mut heard: Vec<f32> = Vec::new();
     // A file that breaks off is as long as what can be read of it.
     while let Ok(Some(packet)) = format.next_packet() {
@@ -60,19 +122,21 @@ fn decode(path: &Path) -> Result<(Vec<f32>, u32), String> {
         let channels = buffer.num_planes().max(1);
         rate = buffer.spec().rate();
         buffer.copy_to_vec_interleaved(&mut heard);
-        let one = |all: &[f32]| all.iter().sum::<f32>() / channels as f32;
-        sound.extend(heard.chunks_exact(channels).map(one));
-        if rate > 0 && sound.len() as f64 / f64::from(rate) > crate::LONGEST {
+        for all in heard.chunks_exact(channels) {
+            each(all);
+            count += 1;
+        }
+        if rate > 0 && count as f64 / f64::from(rate) > longest {
             return Err(format!(
                 "it is over {:.0} minutes long: cut it into parts",
-                crate::LONGEST / 60.0
+                longest / 60.0
             ));
         }
     }
-    if sound.is_empty() || rate == 0 {
+    if count == 0 || rate == 0 {
         return Err("there is no sound in it".into());
     }
-    Ok((sound, rate))
+    Ok(rate)
 }
 
 /// The same sound with `to` numbers a second for `from`: each new one out of
@@ -158,6 +222,21 @@ mod tests {
         for (i, heard) in heard.iter().enumerate().take(7_900).skip(100) {
             assert!((heard - should[i] * 0.5).abs() < 2e-3, "{i}");
         }
+    }
+
+    #[test]
+    fn a_recording_is_opened_with_its_two_sides() {
+        let (left, right) = (tone(440.0, 44_100, 0.5), tone(220.0, 44_100, 0.5));
+        let two = open(Arc::new(wav(&[&left, &right], 44_100)), "wav").unwrap();
+        assert_eq!((two.rate, two.samples.len()), (44_100, 22_050));
+        let near = |a: i16, b: f32| (f32::from(a) / 32_767.0 - b).abs() < 1e-3;
+        for (i, one) in two.samples.iter().enumerate() {
+            assert!(near(one[0], left[i]) && near(one[1], right[i]), "{i}");
+        }
+        // One channel is heard on both sides.
+        let one = open(Arc::new(wav(&[&left], 44_100)), "").unwrap();
+        assert!(one.samples.iter().all(|s| s[0] == s[1]));
+        assert!(near(one.samples[25][0], left[25]));
     }
 
     #[test]

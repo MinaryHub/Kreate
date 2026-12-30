@@ -67,6 +67,8 @@ struct MediaRig {
     registry: OperatorRegistry,
     keymap: kreate_input::Keymap,
     loaded_env: Option<StudioPreset>,
+    /// What is done with the pointer and the keys, and in which pass.
+    events: Vec<(usize, egui::Event)>,
 }
 
 impl MediaRig {
@@ -147,6 +149,7 @@ impl MediaRig {
             registry,
             keymap,
             loaded_env: None,
+            events: Vec::new(),
         })
     }
 
@@ -222,8 +225,8 @@ impl MediaRig {
                 keys.dedup();
                 keys
             },
-            markers: Vec::new(),
-            active_camera: false,
+            preview: spec.doc.playback.preview,
+            ..Default::default()
         };
         let through = spec.through.map(|name| {
             let camera = kreate::stills::camera_of(spec.doc, Some(name));
@@ -272,10 +275,24 @@ impl MediaRig {
         // Warm up egui layout, compute exact viewport size, and check if a
         // Material Preview orb was requested so we can render it before the
         // final UI pass.
-        let passes = if spec.scroll > 0.0 { 24 } else { 4 };
+        let events = std::mem::take(&mut self.events);
+        let last = events.iter().map(|e| e.0 + 4).max().unwrap_or(4);
+        let passes = if spec.scroll > 0.0 { 24 } else { last };
+        let mut sheet_cache = kreate_scene::modifier::ModifierCache::new();
         for pass in 0..passes {
             let mut input = raw_input.clone();
             input.time = Some(pass as f64 * 0.25);
+            let now = events.iter().filter(|e| e.0 == pass);
+            input.events.extend(now.map(|e| e.1.clone()));
+            if state.sheets.open {
+                let playback = spec.doc.playback;
+                let time = kreate_math::SceneTime::new(playback.frame, playback.fps);
+                let eval = kreate_scene::modifier::EvalCtx::at(time.unwrap_or_default());
+                let labels = kreate::sheets::labels(&state.catalog);
+                state
+                    .sheets
+                    .refresh(spec.doc, &mut sheet_cache, &eval, &labels, &ctx, true);
+            }
             // The wheel turned over the panel, and the pointer gone again.
             if spec.scroll > 0.0 && pass == 3 {
                 let over = egui::pos2(self.w as f32 * 0.9, self.h as f32 * 0.8);
@@ -454,6 +471,10 @@ impl MediaRig {
                 } else {
                     mesh
                 };
+                let mut cut = vec![(id, mesh)];
+                let plane = kreate::evaluate::Plane::of(spec.doc);
+                kreate::evaluate::Cuts::default().cut(spec.doc, &mut cut, plane, &[]);
+                let (_, mesh) = cut.pop()?;
                 evaluated_meshes.push((id, Arc::clone(&mesh)));
                 let tint = spec
                     .doc
@@ -598,6 +619,19 @@ impl MediaRig {
             &marker_lines,
             &marker_points,
         );
+        let ghosts = state.onion.on.then(|| {
+            let frames = state.onion.frames(spec.doc, &state.timeline.keys);
+            let of = kreate::onion::subjects(spec.doc);
+            Arc::new(kreate::onion::ghosts(spec.doc, &of, &frames))
+        });
+        self.viewport.set_ghosts(&self.gpu.device, ghosts.as_ref());
+        let seen = kreate::footage::Seen {
+            camera: &camera,
+            through,
+        };
+        let references = kreate::footage::Footage::default().settle(spec.doc, seen);
+        self.viewport
+            .set_references(&self.gpu.device, &self.gpu.queue, references);
 
         // Accumulate temporal supersampling or path-traced samples cleanly.
         // The traced one is cleaned at the end, on a thread of its own.
@@ -1508,6 +1542,11 @@ impl Written {
             let apart = kreate_ops::script::take_apart(&self.r, line)
                 .unwrap_or_else(|e| panic!("{line}: {e}"));
             let ctx = Context { mode };
+            // A line that names its object acts on that one, as in the app.
+            let named = kreate_ops::script::objects_called(&self.doc, &apart.objects);
+            if let Some(last) = named.unwrap_or_default().last() {
+                self.choose(*last);
+            }
             self.h
                 .run_line(&self.r, &mut self.doc, None, &ctx, &apart)
                 .unwrap_or_else(|e| panic!("{line}: {e}"));
@@ -1820,7 +1859,7 @@ fn generate_screenshots() {
             },
             &shots_dir.join("02-rendered.png"),
             |state| {
-                state.switch_workspace(3); // Shading workspace (Viewport + Shader Graph + Properties)
+                state.open_workspace("Shading"); // Shading workspace (Viewport + Shader Graph + Properties)
                 let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
                 for area in areas {
                     state.set_properties_tab(area, kreate::shell::PropertiesTab::Material);
@@ -1855,7 +1894,7 @@ scroll: 0.0,
             &shots_dir.join("03-ai-assistant.png"),
             |state| {
                 use kreate_ui::chat::{ChatAccount, ChatMessage, ChatRole};
-                state.switch_workspace(5); // Scripting workspace: Viewport + AI Chat + Live Script Console
+                state.open_workspace("Scripting"); // Scripting workspace: Viewport + AI Chat + Live Script Console
                 state.chat_provider = 3; // EXAONE (alongside Claude, Gemini, ChatGPT, Ollama)
                 state.chat_leaves = false;
                 state.chat_models = vec![
@@ -1935,7 +1974,7 @@ scroll: 0.0,
             },
             &shots_dir.join("04-edit-mode.png"),
             |state| {
-                state.switch_workspace(2); // UV Editing workspace
+                state.open_workspace("UV Editing"); // UV Editing workspace
                 let areas: Vec<_> = state.screen().areas().iter().map(|(a, _)| *a).collect();
                 for area in areas {
                     state.set_uv_checker(area, true);
@@ -2006,6 +2045,7 @@ scroll: 0.0,
                         aux_vec: ext_row.aux_vec,
                         aux_vec2: ext_row.aux_vec2,
                         expression: "width / 6".into(),
+                        form: None,
                         row: ext_row,
                     });
                 }
@@ -2015,7 +2055,30 @@ scroll: 0.0,
 
     // 07-drawing-print.png — 3D Print Bed Check & Engineering Drawing Sheet (Multi-Page PDF + GD&T)
     {
-        let (mut doc, h, _, _) = build_mechanical_scene(&r, 0.14);
+        let (mut doc, mut h, _, _) = build_mechanical_scene(&r, 0.14);
+        run_op(
+            &r,
+            &mut h,
+            &mut doc,
+            Mode::Object,
+            "sheet.new",
+            &[
+                ("name", V::Text("Gearbox".into())),
+                ("paper", V::Enum(1)),
+                ("landscape", V::Bool(true)),
+                ("projection", V::Enum(1)),
+                (
+                    "views",
+                    V::Text("front, top, right, iso, section front".into()),
+                ),
+                ("list", V::Enum(1)),
+                ("title", V::Text("Helical Gearbox 3:2".into())),
+                ("number", V::Text("KR-2026-042".into())),
+                ("material", V::Text("6061-T6 / C360 Brass".into())),
+                ("author", V::Text("MinaryHub".into())),
+                ("date", V::Text("2026-12-29".into())),
+            ],
+        );
         // Select Baseplate so Mesh Check + Print Bed fit readout shows 200 x 124 x 10 mm!
         let plate_id = doc
             .objects()
@@ -2050,26 +2113,7 @@ scroll: 0.0,
                 state.print_bed_preset = 1; // 256 x 256 x 256 mm
                 state.show_print_bed = true;
                 state.mesh_check = Some((plate_id, [0; 8])); // Watertight / clean!
-                state.sheet.open = true;
-                state.sheet.paper = 1; // A3
-                state.sheet.landscape = true;
-                state.sheet.third_angle = true;
-                state.sheet.iso = true;
-                state.sheet.section = true;
-                state.sheet.multi_page = true;
-                state.sheet.detail_enabled = true;
-                state.sheet.detail_scale = 2.0;
-                state.sheet.gdt_rows = vec![kreate::shell::SheetGdtRow {
-                    symbol: 2, // Perpendicularity (ISO 1101)
-                    tolerance_mm: 0.05,
-                    material_condition: 1, // (M)
-                    datum: "A".into(),
-                }];
-                state.sheet.title = "Helical Gearbox 3:2".into();
-                state.sheet.number = "KR-2026-042".into();
-                state.sheet.material = "6061-T6 / C360 Brass".into();
-                state.sheet.author = "MinaryHub".into();
-                state.sheet.date = "2026-12-29".into();
+                state.sheets.open = true;
             },
         );
     }
@@ -2118,7 +2162,7 @@ fn walk_shot(w: &Written) -> ShotSpec<'_> {
 }
 
 fn arrange_walk(state: &mut kreate::shell::ShellState, w: &Written) {
-    state.switch_workspace(4); // Animation workspace (Dope Sheet + Timeline)
+    state.open_workspace("Animation"); // Animation workspace (Dope Sheet + Timeline)
     show_tab(state, kreate::shell::PropertiesTab::Bone);
     state.tools.transform_gizmo = 2; // the rotate gizmo on the active bone
     let skeleton = w.skeleton_of("Jina");
@@ -2156,6 +2200,419 @@ fn villa_shot(w: &Written) -> ShotSpec<'_> {
 fn arrange_villa(state: &mut kreate::shell::ShellState) {
     show_tab(state, kreate::shell::PropertiesTab::Object);
     state.view_status.overlays.grid = false;
+}
+
+/// The Drawing Sheets window as it is worked in, to look at: into
+/// `target/sheet-window/`.
+#[test]
+#[ignore]
+fn generate_sheet_window() {
+    let mut hd = MediaRig::new(1600, 1000).expect("GPU adapter available");
+    let mut w = Written::new();
+    w.run(Mode::Object, include_str!("media/bracket.py"));
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sheet-window");
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = ShotSpec {
+        centre: DVec3::new(0.0, 0.0, 0.01),
+        radius: 0.09,
+        ..shot(&w, "bracket.kreate")
+    };
+    let click = |pass: usize, x: f32, y: f32| {
+        let at = egui::pos2(x, y);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [
+            (pass, egui::Event::PointerMoved(at)),
+            (pass + 1, button(true)),
+            (pass + 2, button(false)),
+        ]
+    };
+    for (name, tool, clicks, over) in [
+        ("sheet", kreate::sheets::Tool::Select, vec![], None),
+        (
+            "size",
+            kreate::sheets::Tool::Size,
+            vec![(520.0, 361.0)],
+            Some((600.0, 300.0)),
+        ),
+        (
+            "between",
+            kreate::sheets::Tool::Size,
+            vec![(520.0, 361.0), (450.0, 368.0)],
+            Some((480.0, 250.0)),
+        ),
+        (
+            "section",
+            kreate::sheets::Tool::Section,
+            vec![(380.0, 361.0)],
+            Some((250.0, 400.0)),
+        ),
+        (
+            "detail",
+            kreate::sheets::Tool::Detail,
+            vec![(520.0, 620.0)],
+            Some((540.0, 640.0)),
+        ),
+        (
+            "note",
+            kreate::sheets::Tool::Note,
+            vec![(738.0, 594.0)],
+            Some((900.0, 560.0)),
+        ),
+        (
+            "view",
+            kreate::sheets::Tool::Select,
+            vec![(470.0, 600.0)],
+            None,
+        ),
+    ] {
+        for (n, (x, y)) in clicks.iter().enumerate() {
+            hd.events.extend(click(4 + n * 4, *x, *y));
+        }
+        if let Some((x, y)) = over {
+            let moved = egui::Event::PointerMoved(egui::pos2(x, y));
+            hd.events.push((5 + clicks.len() * 4, moved));
+        }
+        hd.render_to_png(&spec, &dir.join(format!("{name}.png")), |state| {
+            state.sheets.open = true;
+            state.sheets.turn_to(1);
+            state.sheets.tool = tool;
+        });
+    }
+}
+
+/// Pictures of a building worked on in plan, written to
+/// `target/building-window`: its storeys and grid in the Scene tab, a wall
+/// being drawn, and the Architecture menu.
+#[test]
+#[ignore]
+fn generate_building_window() {
+    let mut hd = MediaRig::new(1600, 1000).expect("GPU adapter available");
+    let mut w = Written::new();
+    w.run(Mode::Object, include_str!("media/house.py"));
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/building-window");
+    std::fs::create_dir_all(&dir).unwrap();
+    let preview = kreate::building::WallPreview {
+        points: vec![
+            glam::DVec2::new(6.3, -2.1),
+            glam::DVec2::new(8.3, -2.1),
+            glam::DVec2::new(8.3, 1.2),
+        ],
+        guides: vec![[glam::DVec2::new(6.3, -2.1), glam::DVec2::new(8.3, -2.1)]],
+        level: 0.0,
+        thickness: 0.2,
+        typed: "3.3".into(),
+    };
+    let menu = [
+        (4, egui::Event::PointerMoved(egui::pos2(440.0, 44.0))),
+        (
+            5,
+            egui::Event::PointerButton {
+                pos: egui::pos2(440.0, 44.0),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ),
+        (
+            6,
+            egui::Event::PointerButton {
+                pos: egui::pos2(440.0, 44.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ),
+    ];
+    for plan in [true, false] {
+        if plan {
+            let cut =
+                "kreate.ops.scene.section_set(enabled=True, axis=\"z\", offset=1.2, cap=True)";
+            w.run(Mode::Object, cut);
+        } else {
+            w.run(Mode::Object, "kreate.ops.scene.section_set(enabled=False)");
+            hd.events.extend(menu.clone());
+        }
+        let spec = ShotSpec {
+            centre: DVec3::new(2.4, 0.0, if plan { 1.0 } else { 3.0 }),
+            radius: if plan { 5.2 } else { 6.5 },
+            rotation: match plan {
+                true => DQuat::IDENTITY,
+                false => DQuat::from_rotation_z(-0.5) * DQuat::from_rotation_x(1.1),
+            },
+            ortho: plan,
+            ..shot(&w, "house.kreate")
+        };
+        let name = if plan { "plan.png" } else { "menu.png" };
+        hd.render_to_png(&spec, &dir.join(name), |state| {
+            show_tab(state, kreate::shell::PropertiesTab::Scene);
+            state.building.show = true;
+            state.building.storey = Some("1F".into());
+            state.building.in_plan = plan;
+            state.building.walls = plan.then(|| preview.clone());
+        });
+    }
+    // A window whose size follows the design's parameters.
+    w.run(
+        Mode::Object,
+        "kreate.ops.object.add_wall(name=\"Front\", length=4, height=2.7, location=(0, -8, 0))
+         kreate.ops.object.add_window(name=\"Bay\", in_wall=True, location=(0, -8, 0))
+         kreate.ops.design.parameter_set(name=\"glazing\", expression=\"1.4\")
+         kreate.ops.design.bind(kind=\"element\", object=\"Bay\", parameter=\"width\", expression=\"glazing\")
+         kreate.ops.design.bind(kind=\"element\", object=\"Bay\", parameter=\"height\", expression=\"glazing * 0.8\")",
+    );
+    w.choose(w.called("Bay"));
+    let spec = ShotSpec {
+        centre: DVec3::new(0.0, -8.0, 1.4),
+        radius: 2.4,
+        rotation: DQuat::from_rotation_z(0.5) * DQuat::from_rotation_x(1.3),
+        scroll: 560.0,
+        ..shot(&w, "house.kreate")
+    };
+    hd.render_to_png(&spec, &dir.join("driven.png"), |state| {
+        show_tab(state, kreate::shell::PropertiesTab::Object);
+    });
+}
+
+/// Pictures of what an animator works with, written to
+/// `target/animator-window`: a walk with ghosts, a sound under its keys and
+/// shapes on its bones; the armature's panels; the graph editor; a camera's
+/// keys and the scene's sounds.
+#[test]
+#[ignore]
+fn generate_animator_window() {
+    let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/animator-window");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Four words of a kind: a tone that comes and goes.
+    let rate = 16_000u32;
+    let count = rate * 5 / 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend((36 + count * 2).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend([16, 0, 0, 0, 1, 0, 1, 0]);
+    wav.extend(rate.to_le_bytes());
+    wav.extend((rate * 2).to_le_bytes());
+    wav.extend([2, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend((count * 2).to_le_bytes());
+    for i in 0..count {
+        let t = f64::from(i) / f64::from(rate);
+        let word = (t * 1.7 * std::f64::consts::PI).sin().abs().powi(3);
+        let shake = 0.7 + 0.3 * (t * 23.0).sin();
+        let wave = (t * 180.0 * std::f64::consts::TAU).sin() * word * shake;
+        wav.extend(((wave * 26_000.0) as i16).to_le_bytes());
+    }
+    let voice = dir.join("Voice.wav");
+    std::fs::write(&voice, wav).unwrap();
+
+    let mut w = build_walk_scene();
+    let skeleton = w.skeleton_of("Jina");
+    let voice = voice.to_string_lossy().replace('\\', "/");
+    w.run(
+        Mode::Pose,
+        &format!(
+            "kreate.ops.sound.add(path=\"{voice}\", frame=5)
+             kreate.ops.armature.bone_shape(bones=\"Hips\", shape=\"arrows\", size=4)
+             kreate.ops.armature.bone_shape(bones=\"Chest, Neck\", shape=\"circle\", size=1.6)
+             kreate.ops.armature.bone_shape(bones=\"Hand.*\", shape=\"cube\", size=1.2)
+             kreate.ops.armature.bone_shape(bones=\"Foot.*\", shape=\"square\", size=1.4)
+             kreate.ops.armature.group_add(name=\"Spine\", bones=\"Hips, Chest, Neck\")
+             kreate.ops.armature.group_add(name=\"Left\", bones=\"*.L\")
+             kreate.ops.armature.group_add(name=\"Right\", bones=\"*.R\")
+             kreate.ops.pose.library_add(name=\"Contact\")
+             kreate.ops.pose.library_add(name=\"Passing\")
+             kreate.ops.scene.set_preview_range(on=True, start=13, end=60)"
+        ),
+    );
+    let rig = w.doc.object_mut(skeleton).expect("the skeleton");
+    rig.pose.entry("ForeArm.L").selected = true;
+    rig.pose.active = Some("ForeArm.L".into());
+    w.choose(skeleton);
+    w.go_to(28.0);
+    let mut sounds = kreate::sounds::Sounds::default();
+    let mut heard = sounds.follow(&w.doc, &mut Vec::new());
+    while sounds.reading() {
+        std::thread::yield_now();
+        heard = sounds.follow(&w.doc, &mut Vec::new());
+    }
+    let animate = |state: &mut kreate::shell::ShellState| {
+        arrange_walk(state, &w);
+        state.posing = true;
+        state.timeline.sounds = heard.clone();
+        state.timeline.tween = true;
+        state.onion.on = true;
+    };
+    use kreate::shell::PropertiesTab;
+    for (name, tab) in [
+        ("bone.png", PropertiesTab::Bone),
+        ("armature.png", PropertiesTab::Data),
+        ("scene.png", PropertiesTab::Scene),
+    ] {
+        hd.render_to_png(&walk_shot(&w), &dir.join(name), |state| {
+            animate(state);
+            show_tab(state, tab);
+        });
+    }
+    hd.render_to_png(&walk_shot(&w), &dir.join("graph.png"), |state| {
+        animate(state);
+        state.onion.on = false;
+        let index = state.workspaces.iter().position(|w| w.name == "Animation");
+        state.workspaces.switch_to(index.expect("the workspace"));
+        let areas = state.screen().areas();
+        let sheet = areas
+            .iter()
+            .find(|a| a.1 == kreate_ui::EditorId::DOPE_SHEET);
+        let sheet = sheet.expect("a dope sheet").0;
+        let screen = state.screen_mut();
+        screen.set_editor(sheet, kreate_ui::EditorId::GRAPH);
+    });
+
+    // A camera that moves in and changes its lens.
+    w.run(
+        Mode::Object,
+        "kreate.ops.object.add_camera(name=\"Shot\", location=(0.6, -3, 1.4), rotation=(85deg, 0, 10deg))
+         kreate.ops.anim.keyframe_insert_property(datablock=\"camera\", property=\"focal_length_mm\", frame=1)
+         kreate.ops.camera.set_properties(focal_length_mm=85)
+         kreate.ops.anim.keyframe_insert_property(datablock=\"camera\", property=\"focal_length_mm\", frame=28)",
+    );
+    let spec = ShotSpec {
+        mode: Mode::Object,
+        ..walk_shot(&w)
+    };
+    hd.render_to_png(&spec, &dir.join("camera.png"), |state| {
+        state.open_workspace("Animation");
+        show_tab(state, PropertiesTab::Data);
+    });
+}
+
+/// A walk drawn as sticks, a second and a half of it: what is filmed to key
+/// along.
+fn filmed_walk(path: &Path) {
+    use glam::DVec2;
+    const SIZE: (usize, usize) = (360, 640);
+    let mut film = kreate::video::Video::new(path, 360, 640, 24.0, 90).expect("a film");
+    for i in 0..36 {
+        let step = f64::from(i) / 24.0 * std::f64::consts::TAU;
+        let (swing, lift) = (step.sin(), (2.0 * step).cos());
+        let hip = DVec2::new(180.0, 330.0 + 6.0 * lift);
+        let neck = hip + DVec2::new(8.0, -170.0);
+        let limb = |from: DVec2, long: f64, turn: f64, bend: f64| {
+            let to = |turn: f64| DVec2::new(turn.sin(), turn.cos()) * long;
+            let joint = from + to(turn);
+            [(from, joint), (joint, joint + to(turn + bend))]
+        };
+        let mut lines = vec![(hip, neck)];
+        for side in [1.0, -1.0] {
+            let back = (-side * swing).max(0.0);
+            lines.extend(limb(hip, 125.0, 0.5 * side * swing, -0.7 * back));
+            lines.extend(limb(neck, 80.0, -0.6 * side * swing, 0.4));
+        }
+        let mut rgba = Vec::with_capacity(4 * SIZE.0 * SIZE.1);
+        for y in 0..SIZE.1 {
+            for x in 0..SIZE.0 {
+                let p = DVec2::new(x as f64, y as f64);
+                let near = |(a, b): &(DVec2, DVec2)| {
+                    let along =
+                        ((p - *a).dot(*b - *a) / (*b - *a).length_squared()).clamp(0.0, 1.0);
+                    p.distance(a.lerp(*b, along)) < 9.0
+                };
+                let head = p.distance(neck - DVec2::new(-4.0, 44.0)) < 34.0;
+                let floor = y > 585;
+                rgba.extend(match (head || lines.iter().any(near), floor) {
+                    (true, _) => [38, 44, 60, 255],
+                    (_, true) => [170, 150, 120, 255],
+                    _ => [225, 228, 232, 255],
+                });
+            }
+        }
+        film.push(&rgba, 360, 640).expect("a picture");
+    }
+    film.finish().expect("the film");
+}
+
+/// `target/reference-window`: a walk beside the film it is keyed along, and
+/// the film behind what the camera takes.
+#[test]
+#[ignore]
+fn generate_reference_window() {
+    let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/reference-window");
+    std::fs::create_dir_all(&dir).unwrap();
+    let film = dir.join("Walk Film.mp4");
+    filmed_walk(&film);
+    let film = film.to_string_lossy().replace('\\', "/");
+    let mut w = build_walk_scene();
+    w.run(
+        Mode::Object,
+        &format!(
+            "kreate.ops.reference.add(path=\"{film}\", height=1.8, location=(-0.5, 0.9, 0))
+             kreate.ops.object.set_transform(rotation=(0, 0, 55deg))"
+        ),
+    );
+    w.go_to(10.0);
+    let spec = ShotSpec {
+        mode: Mode::Object,
+        ..walk_shot(&w)
+    };
+    let beside = |state: &mut kreate::shell::ShellState| {
+        state.open_workspace("Animation");
+        show_tab(state, kreate::shell::PropertiesTab::Data);
+    };
+    hd.render_to_png(&spec, &dir.join("beside.png"), beside);
+    w.run(
+        Mode::Object,
+        "kreate.ops.reference.set(in_camera=True, opacity=0.6)
+         kreate.ops.object.add_camera(name=\"Shot\", location=(5, 0, 0.9), rotation=(90deg, 0, 90deg))
+         kreate.ops.object.select(name=\"Walk Film\")",
+    );
+    let spec = ShotSpec {
+        mode: Mode::Object,
+        through: Some("Shot"),
+        ..walk_shot(&w)
+    };
+    hd.render_to_png(&spec, &dir.join("camera.png"), beside);
+}
+
+/// Pictures of the CAD and Architecture workspaces, written to
+/// `target/workspaces`.
+#[test]
+#[ignore]
+fn generate_workspaces() {
+    let mut hd = MediaRig::new(1600, 1000).expect("GPU adapter available");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/workspaces");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut w = Written::new();
+    w.run(Mode::Object, include_str!("media/bracket.py"));
+    let part = w.called("Bracket");
+    w.choose(part);
+    let spec = ShotSpec {
+        shading: ShadingMode::Material,
+        centre: DVec3::new(0.0, 0.0, 0.008),
+        radius: 0.055,
+        ..shot(&w, "bracket.kreate")
+    };
+    hd.render_to_png(&spec, &dir.join("cad.png"), |state| {
+        state.open_workspace("CAD");
+        state.features = kreate::sketching::feature_rows(&w.doc, &state.catalog, &|_| Vec::new());
+        show_tab(state, kreate::shell::PropertiesTab::Data);
+    });
+    let mut w = Written::new();
+    w.run(Mode::Object, include_str!("media/house.py"));
+    let spec = ShotSpec {
+        centre: DVec3::new(2.4, 0.0, 3.0),
+        radius: 6.5,
+        rotation: DQuat::from_rotation_z(-0.5) * DQuat::from_rotation_x(1.1),
+        ..shot(&w, "house.kreate")
+    };
+    hd.render_to_png(&spec, &dir.join("architecture.png"), |state| {
+        state.open_workspace("Architecture");
+        show_tab(state, kreate::shell::PropertiesTab::Data);
+    });
 }
 
 /// 05-sculpt.png: brush strokes on a Scanned Person, both sides at once.

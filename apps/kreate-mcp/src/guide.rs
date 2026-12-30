@@ -15,8 +15,8 @@ work on the document it has open; every change is a step the user sees and can u
 
 In few calls:
 1. get_scene: what is there. get_context: what the user means by \"this\" or \"here\".
-2. guide(topic) before the first script of a kind: script, modelling, cad, architecture, \
-materials, lighting, sculpting, rigging, animation, motion, hair, robots, assets. \
+2. guide(topic) before the first script of a kind: script, modelling, cad, parts, drawings, \
+architecture, building, materials, lighting, sculpting, rigging, animation, posing, motion, hair, robots, assets. \
 list_operators(search=\"round edges\") before an operator not used yet: ask, do not guess.
 3. run_script for a whole step of the work at once: names, loops, functions, units (20mm, \
 45deg), questions such as bbox(\"Table\").max.z. With look=[\"user\"], \
@@ -50,7 +50,7 @@ macro_rules! topic {
     };
 }
 
-pub const TOPICS: [Topic; 13] = [
+pub const TOPICS: [Topic; 17] = [
     topic!(
         "script",
         "the language of run_script: values, units, what a line acts on, questions about the \
@@ -67,9 +67,24 @@ pub const TOPICS: [Topic; 13] = [
          holes, parameters, assemblies"
     ),
     topic!(
+        "parts",
+        "bought parts to their standards (screws, pins, bearings, shafts, gears, profiles), \
+         versions of a part, splitting, sheet metal"
+    ),
+    topic!(
+        "drawings",
+        "drawing sheets on paper: views, sections and details of the parts, sizes, tolerances, \
+         notes, a title block and a parts list, as PDF or DXF"
+    ),
+    topic!(
         "architecture",
         "rooms, walls, doors, windows, stairs, roofs, furniture on the floor, plans, sunlight at \
          a place and an hour"
+    ),
+    topic!(
+        "building",
+        "a building of several storeys: levels, a grid, walls along a plan that meet, stairs \
+         through floors; its floor plans, elevations and sections on paper"
     ),
     topic!(
         "materials",
@@ -91,6 +106,11 @@ pub const TOPICS: [Topic; 13] = [
     topic!(
         "animation",
         "keys, things that follow others, paths, a walk, rigid bodies, cloth, fluids"
+    ),
+    topic!(
+        "posing",
+        "an animator's tools: poses kept and mixed, breakdowns, tails that swing after, timing, \
+         sound, a film to work from"
     ),
     topic!(
         "motion",

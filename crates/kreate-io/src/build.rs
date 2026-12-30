@@ -1212,12 +1212,8 @@ fn add_key(
     use kreate_scene::animation::{Keyframe, SAME_FRAME};
     match curve.keys.last() {
         Some(last) if frame - last.frame >= SAME_FRAME => curve.keys.push(Keyframe {
-            frame,
-            value,
-            interpolation,
             selected: true,
-            slope: None,
-            slope_in: None,
+            ..Keyframe::new(frame, value, interpolation)
         }),
         _ => curve.insert(frame, value, interpolation),
     }
@@ -2503,6 +2499,17 @@ fn export_animations(
                 what: format!(
                     "{}: a material's animation has no place in glTF and was not written",
                     m.name
+                ),
+            });
+        }
+    }
+    for (_, c) in doc.cameras() {
+        if c.action.is_some() {
+            notes.push(LossyNote::Unsupported {
+                what: format!(
+                    "{}: a camera lens's animation has no place in glTF and was not written; \
+                     where the camera goes was",
+                    c.name
                 ),
             });
         }

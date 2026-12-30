@@ -28,6 +28,13 @@ pub fn section<R>(
     section_inner(ui, title, default_open, None, body).0
 }
 
+/// Opens a section, as clicking its header does: for a menu entry that is to
+/// show what is in it. Asked of the `Ui` the section is drawn in.
+pub fn open_section(ui: &Ui, title: &str) {
+    let id = ui.make_persistent_id(("panel", title));
+    ui.data_mut(|d| d.insert_persisted(id, true));
+}
+
 /// A section with a close button at the end of its header — for something
 /// the panel shows because it is switched on, which the button switches
 /// off. Returns the body's value when open, and whether the button was

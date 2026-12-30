@@ -12,7 +12,9 @@
 //! The curves arrive already sampled, because evaluating one is the scene's
 //! business and this crate does not see the scene.
 
-use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Ui};
+use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+
+use crate::keying::{KeyText, Way};
 
 /// One key on a curve.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,11 +25,28 @@ pub struct GraphKey {
     /// The slope the curve leaves it with, hand-set or auto — what its handle
     /// shows.
     pub slope: f64,
-    /// Frames to the key before and after, for how long its handles are drawn:
-    /// a third of the way to each neighbour, which is where the curve's own
-    /// Bézier handles sit.
+    /// The slope it arrives with, which is the same one unless the two sides
+    /// were bent apart.
+    pub slope_in: f64,
+    /// Frames to the key before and after, which its handles go towards.
     pub before: f64,
     pub after: f64,
+    /// How far each handle goes, as a share of the way to that neighbour: a
+    /// third, unless somebody drew it longer or shorter.
+    pub reach_in: f64,
+    pub reach: f64,
+}
+
+/// How far a handle goes that nobody has lengthened.
+pub const REACH: f64 = 1.0 / 3.0;
+
+/// Which of a key's handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// Back towards the key before.
+    In,
+    /// On towards the next.
+    Out,
 }
 
 /// One curve.
@@ -49,6 +68,11 @@ pub struct GraphView {
     pub frame: f64,
     pub start: i32,
     pub end: i32,
+    /// While bones are posed, whether only the selected ones' curves are
+    /// shown; `None` when there are no bones to choose between.
+    pub only_selected: Option<bool>,
+    /// How the first of the selected keys travels.
+    pub way: Option<Way>,
 }
 
 /// What was asked for.
@@ -66,7 +90,20 @@ pub enum GraphEdit {
         value: f64,
     },
     Delete,
-    Interpolation(u32),
+    Interpolation(Way),
+    /// Stretched in time about the clock's frame, and in size about a value.
+    Scale {
+        time: f64,
+        size: f64,
+        about: f64,
+    },
+    Copy,
+    /// What the system's clipboard held, when that is where it comes from.
+    Paste {
+        text: Option<String>,
+        mirrored: bool,
+    },
+    OnlySelected(bool),
     HandleType(u32),
     /// `anim.keys_extrapolation`'s order: constant, linear, cyclic.
     Extrapolation(u32),
@@ -76,17 +113,25 @@ pub enum GraphEdit {
         target: String,
         frame: f64,
         slope: f64,
+        /// The one side that is bent, the other left as it is; `None` for
+        /// both as one.
+        side: Option<Side>,
+        /// How long it is drawn now, as a share of the way to the next key:
+        /// `None` when that has not changed.
+        reach: Option<f64>,
     },
     SetFrame(f64),
 }
 
 /// The panel's strings.
+#[derive(Default)]
 pub struct GraphText {
     pub empty: String,
-    pub interpolation: String,
+    pub keys: KeyText,
     pub constant: String,
     pub linear: String,
-    pub bezier: String,
+    /// What dragging a handle does, under the handles' menu.
+    pub handles_tip: String,
     pub handles: String,
     pub auto: String,
     pub flat: String,
@@ -105,10 +150,17 @@ enum Drag {
     Grab {
         from: [f64; 2],
     },
+    /// Stretching the selection from this place on the screen: in time, or
+    /// in size about a value.
+    Scale {
+        from: Pos2,
+        about: Option<f64>,
+    },
     /// A handle of one key, on one curve.
     Handle {
         curve: usize,
         key: usize,
+        side: Side,
     },
     Box {
         from: Pos2,
@@ -220,10 +272,10 @@ pub fn nice_step(units_per_point: f64, min_gap: f64) -> f64 {
 
 /// The ends of a key's two handles, in graph units.
 pub fn handles(key: &GraphKey) -> ([f64; 2], [f64; 2]) {
-    let back = key.before / 3.0;
-    let ahead = key.after / 3.0;
+    let back = key.before * key.reach_in;
+    let ahead = key.after * key.reach;
     (
-        [key.frame - back, key.value - key.slope * back],
+        [key.frame - back, key.value - key.slope_in * back],
         [key.frame + ahead, key.value + key.slope * ahead],
     )
 }
@@ -243,13 +295,13 @@ pub fn key_at(view: &GraphView, layout: &Layout, p: Pos2) -> Option<(usize, usiz
 }
 
 /// The handle end under a point, of a selected key.
-pub fn handle_at(view: &GraphView, layout: &Layout, p: Pos2) -> Option<(usize, usize)> {
+pub fn handle_at(view: &GraphView, layout: &Layout, p: Pos2) -> Option<(usize, usize, Side)> {
     for (c, curve) in view.curves.iter().enumerate() {
         for (k, key) in curve.keys.iter().enumerate().filter(|(_, k)| k.selected) {
             let (a, b) = handles(key);
-            for end in [a, b] {
+            for (end, side) in [(a, Side::In), (b, Side::Out)] {
                 if layout.to_screen(end[0], end[1]).distance(p) <= KEY_HIT {
-                    return Some((c, k));
+                    return Some((c, k, side));
                 }
             }
         }
@@ -257,7 +309,18 @@ pub fn handle_at(view: &GraphView, layout: &Layout, p: Pos2) -> Option<(usize, u
     None
 }
 
-/// Draws the graph editor. Returns what was asked for.
+/// The value in the middle of the selected keys, which stays as they are
+/// stretched in size: `None` with none selected.
+fn middle_value(view: &GraphView) -> Option<f64> {
+    let keys = view.curves.iter().flat_map(|c| &c.keys);
+    let values = keys.filter(|k| k.selected).map(|k| k.value);
+    let ends = values.fold(None, |ends: Option<(f64, f64)>, v| match ends {
+        Some((low, high)) => Some((low.min(v), high.max(v))),
+        None => Some((v, v)),
+    });
+    ends.map(|(low, high)| 0.5 * (low + high))
+}
+
 /// How wide the channel list is.
 const CHANNELS: f32 = 170.0;
 
@@ -285,6 +348,15 @@ pub fn graph_editor(
         let list = Rect::from_min_max(full.min, Pos2::new(full.min.x + list_width, full.max.y));
         let theme = crate::theme::from_ui(ui);
         ui.painter().rect_filled(list, 0.0, theme.base);
+        if let Some(on) = view.only_selected {
+            let head = Rect::from_min_size(
+                list.min + Vec2::new(4.0, 1.0),
+                Vec2::new(list.width() - 8.0, RULER - 2.0),
+            );
+            if crate::keying::only_selected_switch(ui, head, &text.keys, on) {
+                out.push(GraphEdit::OnlySelected(!on));
+            }
+        }
         ui.scope_builder(
             egui::UiBuilder::new().max_rect(list.shrink2(egui::vec2(4.0, 2.0))),
             |ui| {
@@ -522,6 +594,40 @@ fn graph_plot(
         }
         _ => [0.0, 0.0],
     };
+    // A stretch in progress: in time about the clock, or in size.
+    let clock = layout.to_screen(view.frame, 0.0).x;
+    let (time, size, about) = match (&state.drag, pointer) {
+        (Drag::Scale { from, about: None }, Some(p)) => {
+            (crate::keying::stretch(clock, from.x, p.x), 1.0, 0.0)
+        }
+        (
+            Drag::Scale {
+                from,
+                about: Some(about),
+            },
+            Some(p),
+        ) => {
+            let middle = layout.to_screen(0.0, *about).y;
+            // Up is larger, as the values are, from the middle itself.
+            let size = match (from.y - middle).abs() < 16.0 {
+                true => crate::keying::stretch(-from.y, -from.y, -p.y),
+                false => crate::keying::stretch(middle, from.y, p.y),
+            };
+            (1.0, size, *about)
+        }
+        _ => (1.0, 1.0, 0.0),
+    };
+    let moved = |frame: f64, value: f64| {
+        let frame = match time == 1.0 {
+            true => frame + offset[0],
+            false => (view.frame + (frame - view.frame) * time).round(),
+        };
+        let value = match size == 1.0 {
+            true => value + offset[1],
+            false => about + (value - about) * size,
+        };
+        (frame, value)
+    };
 
     // --- curves, keys and handles -----------------------------------------------------
     let plot_painter = ui.painter().with_clip_rect(layout.plot);
@@ -536,7 +642,7 @@ fn graph_plot(
         }
         for (k, key) in curve.keys.iter().enumerate() {
             let (frame, value) = if key.selected {
-                (key.frame + offset[0], key.value + offset[1])
+                moved(key.frame, key.value)
             } else {
                 (key.frame, key.value)
             };
@@ -545,15 +651,28 @@ fn graph_plot(
                 let mut shown = *key;
                 shown.frame = frame;
                 shown.value = value;
-                if let (Drag::Handle { curve: hc, key: hk }, Some(p)) = (&state.drag, pointer) {
-                    if (*hc, *hk) == (c, k) {
-                        shown.slope = dragged_slope(key, layout.to_graph(p));
+                let held = match state.drag {
+                    Drag::Handle { curve, key, side } if (curve, key) == (c, k) => Some(side),
+                    _ => None,
+                };
+                if let (Some(side), Some(p)) = (held, pointer) {
+                    let to = layout.to_graph(p);
+                    let one = ui.input(|i| i.modifiers.alt);
+                    let slope = dragged_slope(key, to);
+                    let reach = dragged_reach(key, side, to);
+                    if side == Side::Out || !one {
+                        shown.slope = slope;
+                        shown.reach = reach.unwrap_or(shown.reach);
+                    }
+                    if side == Side::In || !one {
+                        shown.slope_in = slope;
+                        shown.reach_in = reach.unwrap_or(shown.reach_in);
                     }
                 }
                 let (a, b) = handles(&shown);
                 let (a, b) = (layout.to_screen(a[0], a[1]), layout.to_screen(b[0], b[1]));
-                plot_painter.line_segment([a, b], Stroke::new(1.0, theme.text_dim));
                 for end in [a, b] {
+                    plot_painter.line_segment([at, end], Stroke::new(1.0, theme.text_dim));
                     plot_painter.circle_filled(end, 3.0, theme.text_dim);
                 }
             }
@@ -588,12 +707,37 @@ fn graph_plot(
         );
     }
 
+    if let (Drag::Scale { about, .. }, Some(p)) = (&state.drag, pointer) {
+        // i18n-exempt: how many times as long, or as high
+        let label = match about {
+            None => format!("X \u{d7}{time:.2}"),
+            Some(_) => format!("Y \u{d7}{size:.2}"),
+        };
+        painter.text(
+            p + Vec2::new(14.0, -14.0),
+            egui::Align2::LEFT_BOTTOM,
+            label,
+            egui::FontId::proportional(12.0),
+            theme.text,
+        );
+    }
+
     // --- the pointer -------------------------------------------------------------------
     let shift = ui.input(|i| i.modifiers.shift);
     let press = ui.input(|i| i.pointer.primary_pressed()) && response.hovered();
     let release = ui.input(|i| i.pointer.primary_released());
 
-    if let Drag::Grab { .. } = state.drag {
+    if let Drag::Grab { .. } | Drag::Scale { .. } = state.drag {
+        // As over the view: an axis is chosen while it goes on.
+        if let Drag::Scale { about, .. } = &mut state.drag {
+            let pressed = |k: Key| ui.input(|i| crate::text::physical_key_pressed(i, k));
+            if pressed(Key::Y) {
+                *about = middle_value(view);
+            }
+            if pressed(Key::X) {
+                *about = None;
+            }
+        }
         let cancel = ui.input(|i| i.key_pressed(Key::Escape) || i.pointer.secondary_pressed());
         let confirm = ui.input(|i| i.pointer.primary_pressed() || i.key_pressed(Key::Enter));
         if cancel {
@@ -605,16 +749,19 @@ fn graph_plot(
                     value: offset[1],
                 });
             }
+            if (time, size) != (1.0, 1.0) {
+                out.push(GraphEdit::Scale { time, size, about });
+            }
             state.drag = Drag::None;
         }
     } else if press && state.menu.is_none() {
         if let Some(p) = pointer {
             if p.y < layout.plot.min.y && p.x >= layout.plot.min.x {
                 state.drag = Drag::Scrub;
-            } else if let Some((c, k)) =
+            } else if let Some((curve, key, side)) =
                 handle_at(view, &layout, p).filter(|_| key_at(view, &layout, p).is_none())
             {
-                state.drag = Drag::Handle { curve: c, key: k };
+                state.drag = Drag::Handle { curve, key, side };
             } else if let Some((c, k)) = key_at(view, &layout, p) {
                 let key = &view.curves[c].keys[k];
                 if !key.selected || shift {
@@ -647,17 +794,25 @@ fn graph_plot(
                 frames: offset[0],
                 value: offset[1],
             }),
-            Drag::Handle { curve, key } => {
+            Drag::Handle { curve, key, side } => {
                 if let (Some(p), Some(k)) = (
                     pointer,
                     view.curves.get(curve).and_then(|c| c.keys.get(key)),
                 ) {
-                    let slope = dragged_slope(k, layout.to_graph(p));
-                    if (slope - k.slope).abs() > 1e-12 {
+                    let to = layout.to_graph(p);
+                    let slope = dragged_slope(k, to);
+                    let reach = dragged_reach(k, side, to);
+                    let was = match side {
+                        Side::In => k.slope_in,
+                        Side::Out => k.slope,
+                    };
+                    if (slope - was).abs() > 1e-12 || reach.is_some() {
                         out.push(GraphEdit::SetSlope {
                             target: view.curves[curve].target.clone(),
                             frame: k.frame,
                             slope,
+                            side: ui.input(|i| i.modifiers.alt).then_some(side),
+                            reach,
                         });
                     }
                 }
@@ -679,6 +834,7 @@ fn graph_plot(
                 }
             }
             Drag::Grab { from } => state.drag = Drag::Grab { from },
+            Drag::Scale { from, about } => state.drag = Drag::Scale { from, about },
             _ => {}
         }
     }
@@ -704,6 +860,21 @@ fn graph_plot(
                 };
             }
         }
+        if pressed(Key::S) && !ctrl {
+            if let Some(from) = pointer {
+                state.drag = Drag::Scale { from, about: None };
+            }
+        }
+        let (copy, paste) = crate::keying::copied_or_pasted(ui);
+        if copy {
+            out.push(GraphEdit::Copy);
+        }
+        if let Some((what, mirrored)) = paste {
+            out.push(GraphEdit::Paste {
+                text: Some(what),
+                mirrored,
+            });
+        }
         if pressed(Key::T) {
             state.menu = pointer.map(Menu::Interpolation);
         }
@@ -722,14 +893,15 @@ fn graph_plot(
         }
     }
 
+    if response.secondary_clicked() && state.drag == Drag::None {
+        state.menu = pointer.map(Menu::Interpolation);
+    }
+
     // --- menus -------------------------------------------------------------------------
     if let Some(menu) = state.menu {
+        let words = &text.keys;
         let (at, title, entries): (Pos2, &str, Vec<&str>) = match menu {
-            Menu::Interpolation(at) => (
-                at,
-                &text.interpolation,
-                vec![&text.constant, &text.linear, &text.bezier],
-            ),
+            Menu::Interpolation(at) => (at, "", Vec::new()),
             Menu::Handles(at) => (at, &text.handles, vec![&text.auto, &text.flat]),
             Menu::Extrapolation(at) => (
                 at,
@@ -749,17 +921,58 @@ fn graph_plot(
                     .inner_margin(egui::Margin::symmetric(6, 6))
                     .show(ui, |ui| {
                         crate::context_menu::style_menu_popup(ui, false);
+                        if let Menu::Interpolation(_) = menu {
+                            let paste = |mirrored| GraphEdit::Paste {
+                                text: None,
+                                mirrored,
+                            };
+                            for (label, key, edit) in [
+                                (&words.copy, "Ctrl+C", GraphEdit::Copy),
+                                (&words.paste, "Ctrl+V", paste(false)),
+                                (&words.paste_mirrored, "Ctrl+Shift+V", paste(true)),
+                                (&words.delete, "X", GraphEdit::Delete),
+                            ] {
+                                if crate::context_menu::menu_row(ui, label, key, true, true)
+                                    .clicked()
+                                {
+                                    out.push(edit);
+                                    close = true;
+                                }
+                            }
+                            if crate::context_menu::menu_row(ui, &words.scale, "S", true, true)
+                                .clicked()
+                            {
+                                state.drag = Drag::Scale {
+                                    from: at,
+                                    about: None,
+                                };
+                                close = true;
+                            }
+                            crate::context_menu::menu_separator(ui);
+                            if let Some(way) = crate::keying::way_rows(ui, words, view.way) {
+                                out.push(GraphEdit::Interpolation(way));
+                                close = true;
+                            }
+                            return;
+                        }
                         crate::context_menu::menu_section_header(ui, title);
                         crate::context_menu::menu_separator(ui);
                         for (i, label) in entries.iter().enumerate() {
                             if crate::context_menu::menu_row(ui, label, "", true, true).clicked() {
                                 out.push(match menu {
-                                    Menu::Interpolation(_) => GraphEdit::Interpolation(i as u32),
-                                    Menu::Handles(_) => GraphEdit::HandleType(i as u32),
                                     Menu::Extrapolation(_) => GraphEdit::Extrapolation(i as u32),
+                                    _ => GraphEdit::HandleType(i as u32),
                                 });
                                 close = true;
                             }
+                        }
+                        if let Menu::Handles(_) = menu {
+                            ui.set_max_width(228.0);
+                            ui.label(
+                                egui::RichText::new(&text.handles_tip)
+                                    .size(11.0)
+                                    .color(theme.text_dim),
+                            );
                         }
                     });
             });
@@ -786,6 +999,23 @@ fn dragged_slope(key: &GraphKey, to: [f64; 2]) -> f64 {
     (to[1] - key.value) / run
 }
 
+/// How long the handle on that side is when it is dragged to `to`, as a share
+/// of the way to the key beside it. `None` where it is as long as it was, as
+/// far as a hand can tell, and for the handles that go beyond the last key.
+fn dragged_reach(key: &GraphKey, side: Side, to: [f64; 2]) -> Option<f64> {
+    let (way, was) = match side {
+        Side::In => (key.before, key.reach_in),
+        Side::Out => (key.after, key.reach),
+    };
+    let share = ((to[0] - key.frame).abs() / way.max(1e-9)).clamp(0.02, 1.0);
+    // Back to a third is back to what it is by itself.
+    let share = match (share - REACH).abs() < 0.03 {
+        true => REACH,
+        false => share,
+    };
+    ((share - was).abs() > 0.03).then_some(share)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,8 +1026,11 @@ mod tests {
             value,
             selected: false,
             slope: 0.0,
+            slope_in: 0.0,
             before: 9.0,
             after: 9.0,
+            reach_in: REACH,
+            reach: REACH,
         }
     }
 
@@ -813,6 +1046,8 @@ mod tests {
             frame: 1.0,
             start: 1,
             end: 20,
+            only_selected: None,
+            way: None,
         }
     }
 
@@ -864,6 +1099,7 @@ mod tests {
     fn a_handle_sits_a_third_of_the_way_to_each_neighbour_along_the_slope() {
         let k = GraphKey {
             slope: 0.5,
+            slope_in: 0.5,
             before: 3.0,
             after: 9.0,
             ..key(10.0, 4.0)
@@ -906,18 +1142,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let text = GraphText {
-                empty: String::new(),
-                interpolation: String::new(),
-                constant: "C".into(),
-                linear: "L".into(),
-                bezier: "B".into(),
-                handles: String::new(),
-                auto: "A".into(),
-                flat: "F".into(),
-                extrapolation: String::new(),
-                cyclic: "Y".into(),
-            };
+            let text = GraphText::default();
             let mut out = Vec::new();
             let (state, view) = (&mut self.state, &self.view);
             let _ = self
@@ -983,9 +1208,83 @@ mod tests {
                 target,
                 frame,
                 slope,
+                side: None,
+                reach: None,
             }] => {
                 assert_eq!((target.as_str(), *frame), ("7/location/0", 10.0));
                 assert!((slope - 1.0).abs() < 0.05, "{slope}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_handle_drawn_out_is_longer_and_goes_back_to_a_third() {
+        let mut v = view();
+        v.curves[0].keys[1].selected = true;
+        let mut rig = Rig::new(v);
+        let l = rig.layout();
+        let (back, _) = handles(&rig.view.curves[0].keys[1]);
+        // Two thirds of the way back to the key before, and level with it.
+        let to = l.to_screen(4.0, 4.0);
+        let edits = rig.drag(l.to_screen(back[0], back[1]), to);
+        match edits.as_slice() {
+            [GraphEdit::SetSlope {
+                slope,
+                reach: Some(reach),
+                ..
+            }] => {
+                assert!(slope.abs() < 0.05, "{slope}");
+                assert!((reach - 2.0 / 3.0).abs() < 0.02, "{reach}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let long = GraphKey {
+            reach_in: 0.8,
+            ..key(10.0, 4.0)
+        };
+        assert_eq!(dragged_reach(&long, Side::In, [7.1, 4.0]), Some(REACH));
+        assert_eq!(dragged_reach(&long, Side::In, [2.8, 4.0]), None);
+    }
+
+    #[test]
+    fn s_stretches_in_time_and_y_makes_it_size() {
+        let mut v = view();
+        v.curves[0].keys.iter_mut().for_each(|k| k.selected = true);
+        v.frame = 1.0;
+        let mut rig = Rig::new(v);
+        let l = rig.layout();
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let press = |k| vec![key(k, true), key(k, false)];
+        // Time, about the clock on frame 1: from 10 frames away to 15.
+        rig.frame(vec![egui::Event::PointerMoved(l.to_screen(11.0, 2.0))]);
+        rig.frame(press(Key::S));
+        let to = l.to_screen(16.0, 2.0);
+        let edits = rig.drag(to, to);
+        match edits.as_slice() {
+            [GraphEdit::Scale { time, size, .. }] => {
+                assert!((time - 1.5).abs() < 0.02, "{time}");
+                assert_eq!(*size, 1.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Size, about the middle of 0 to 4: from 1 above it to 2.
+        rig.frame(vec![egui::Event::PointerMoved(l.to_screen(11.0, 3.0))]);
+        rig.frame(press(Key::S));
+        rig.frame(press(Key::Y));
+        let to = l.to_screen(11.0, 4.0);
+        let edits = rig.drag(to, to);
+        match edits.as_slice() {
+            [GraphEdit::Scale { time, size, about }] => {
+                assert_eq!(*time, 1.0);
+                assert!((size - 2.0).abs() < 0.02, "{size}");
+                assert_eq!(*about, 2.0);
             }
             other => panic!("{other:?}"),
         }

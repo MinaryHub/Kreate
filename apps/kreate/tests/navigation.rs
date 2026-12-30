@@ -303,6 +303,18 @@ const APP_ACTIONS: &[&str] = &[
     "app.sketch_free",
     "app.sketch_slice",
     "app.place_text",
+    "app.add_reference",
+    "app.add_sound",
+    // What is pointed at in the scene, before an operator is told of it.
+    "app.draw_walls",
+    "app.sketch_axis",
+    "app.sketch_on_face",
+    "app.feature_pick",
+    "app.extrude_to",
+    "app.shell_faces",
+    "app.split_body",
+    "app.split_face",
+    "app.edge_flange",
     "app.path3d",
     "app.finish_sketch",
     // F / Shift+F: the brush's size and strength, which live in the
@@ -345,6 +357,7 @@ const APP_ACTIONS: &[&str] = &[
     "view.toggle_statistics",
     "view.toggle_dimensions",
     "view.toggle_motion_path",
+    "view.toggle_onion_skin",
     "view.toggle_cursor",
     // Design tools, the application's until they hand an operator its points.
     "view.measure",

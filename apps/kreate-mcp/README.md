@@ -51,13 +51,13 @@ same answer. The five it nearly always needs are marked with a star.
 |---|---|
 | `get_scene` * | What is in the document: objects with their sizes, places, materials, modifiers, features, bones, keys; past 120 objects a row for each |
 | `get_context` | What the user means by "this" and "here": the mode, the selection, the view, the last step |
-| `guide` * | How a kind of work is done, with scripts that run as they stand: `script`, `modelling`, `cad`, `architecture`, `materials`, `lighting`, `sculpting`, `rigging`, `animation`, `motion`, `robots`, `assets` |
+| `guide` * | How a kind of work is done, with scripts that run as they stand: `script`, `modelling`, `cad`, `parts`, `drawings`, `architecture`, `building`, `materials`, `lighting`, `sculpting`, `rigging`, `animation`, `posing`, `motion`, `hair`, `robots`, `assets` |
 | `list_operators` * | Finds operators by words, in English or Korean, and gives the exact call of each |
 | `run_script` * | Runs a script: operator calls, each a step to undo, in a small Python with names, loops, functions, units and questions about the scene. `look` adds pictures, `fix` mends the last script, `dry_run` tries it |
 | `capture_viewport` * | Pictures from any side, through a camera, of some objects only, or at several frames |
 | `render_image` | A finished, path-traced picture to a file |
 | `undo`, `redo`, `get_history` | Steps through the history |
-| `timeline` | The clock, and what moves |
+| `timeline` | The clock, what moves, and the sounds |
 | `environment` | The studio that lights the preview |
 
 **Measuring and checking**
@@ -67,6 +67,7 @@ same answer. The five it nearly always needs are marked with a star.
 | `measure` | Volume, mass, area, bounds, and the distance between two things |
 | `check_overlaps` | What runs into what, how deep, and what only touches |
 | `get_mesh`, `get_drawing`, `get_sketch` | Vertices and faces; a drawing's lines, constraints and regions |
+| `get_sheet` | A drawing sheet as it comes out on paper: its picture, its views and what is written there |
 | `analyze_mesh`, `check_proportions`, `compare_silhouette` | Faults of a sculpted mesh; a figure's proportions; its outline against a picture |
 | `check_rig` | Bends every bone and says where the skin tears |
 

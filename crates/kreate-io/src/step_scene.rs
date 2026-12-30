@@ -203,7 +203,8 @@ impl<'a> Forms<'a> {
             None => {
                 let solid = match source {
                     Some(source) => self.solids.of(mesh, source, stretch),
-                    None => exact::placed_solid(doc, id, stretch),
+                    None => exact::placed_solid(doc, id, stretch)
+                        .or_else(|| self.solids.modified(doc, id, mesh, stretch)),
                 };
                 let text = solid.and_then(|s| kreate_occt::step_text(&s));
                 (text.map_or(Said::Faces, Said::Kernel), stretch)
@@ -323,11 +324,95 @@ impl Solids {
         if !alike(solid.surface, surface(mesh, source.place.inverse())?) {
             return None;
         }
-        let m = place * source.place;
-        let m = similar(m).unwrap_or(m).to_cols_array_2d();
-        let row = |r: usize| [m[0][r], m[1][r], m[2][r], m[3][r]];
-        solid.shape.transformed([row(0), row(1), row(2)])
+        placed(&solid.shape, place * source.place)
     }
+
+    /// The solid of an object whose modifiers join others to it and cut them
+    /// out of it: a part with holes drilled in it, a shaft with its keyway. As
+    /// `mesh` shows it, put where `place` puts that. `None` where it has other
+    /// modifiers too, or one of the objects is no solid.
+    fn modified(
+        &mut self,
+        doc: &Document,
+        id: ObjectId,
+        mesh: &MeshData,
+        place: DAffine3,
+    ) -> Option<kreate_occt::Shape> {
+        if !exact::enabled() {
+            return None;
+        }
+        let solid = self.with_modifiers(doc, id, 0)?;
+        // What is drawn as a thread and said as a plain shank or a drilled hole
+        // is a little of a part; more than that is something gone wrong.
+        let (own, shown) = (solid.volume(), volume(mesh));
+        let near = (own - shown).abs() <= 0.15 * shown.abs() && own > 0.0;
+        (near && solid.is_valid()).then_some(())?;
+        placed(&solid, place)
+    }
+
+    /// The same in the object's own space, `deep` objects from the first.
+    fn with_modifiers(
+        &mut self,
+        doc: &Document,
+        id: ObjectId,
+        deep: u32,
+    ) -> Option<kreate_occt::Shape> {
+        use kreate_scene::modifier::ModifierKind;
+        if deep > 8 {
+            return None;
+        }
+        let object = doc.object(id)?;
+        let mut out = match object.features.is_empty() {
+            false => placed(&*exact::own_solid(doc, id)?, DAffine3::IDENTITY)?,
+            true => {
+                let mesh = doc.mesh(object.mesh()?)?;
+                let source = mesh.cad_source()?;
+                let file = &source.solid.file;
+                let read = self.read.entry(file.as_ptr() as usize);
+                let solid = read.or_insert_with(|| Solid::read(file)).as_ref()?;
+                placed(&solid.shape, source.place)?
+            }
+        };
+        let own = doc.world_transform(id).inverse();
+        for modifier in object.modifiers.iter().filter(|m| m.enabled) {
+            let ModifierKind::Boolean(with) = &modifier.kind else {
+                return None;
+            };
+            let other = doc.object_by_uid(with.operand)?;
+            let solid = self.with_modifiers(doc, other, deep + 1)?;
+            let solid = placed(&solid, own * doc.world_transform(other))?;
+            use kreate_mesh::modifiers::BooleanOp;
+            let op = match with.op {
+                BooleanOp::Union => kreate_occt::Boolean::Join,
+                BooleanOp::Difference => kreate_occt::Boolean::Cut,
+                BooleanOp::Intersect => kreate_occt::Boolean::Common,
+            };
+            out = out.boolean(&solid, op)?;
+        }
+        Some(out)
+    }
+}
+
+fn placed(shape: &kreate_occt::Shape, place: DAffine3) -> Option<kreate_occt::Shape> {
+    let m = similar(place).unwrap_or(place).to_cols_array_2d();
+    let row = |r: usize| [m[0][r], m[1][r], m[2][r], m[3][r]];
+    shape.transformed([row(0), row(1), row(2)])
+}
+
+fn volume(mesh: &MeshData) -> f64 {
+    kreate_mesh::measure::mass_properties(mesh, |p| p).volume
+}
+
+/// Keeps a solid beside the mesh that is the triangles of it, as that of a
+/// part of a CAD file is. False where the kernel cannot say it.
+pub fn keep(mesh: &mut MeshData, solid: &kreate_occt::Shape) -> bool {
+    let file = kreate_occt::step_text(solid).and_then(|text| part::pack(&text));
+    let Some(file) = file else {
+        return false;
+    };
+    let faces = Arc::new([]);
+    mesh.set_cad_source(kreate_mesh::CadSolid { file, faces }, DAffine3::IDENTITY);
+    true
 }
 
 /// The solid a mesh was cut from, in the mesh's own space and as the CAD

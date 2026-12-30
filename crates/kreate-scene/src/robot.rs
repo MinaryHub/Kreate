@@ -748,6 +748,7 @@ impl Document {
                 name: f.name.clone(),
                 transform: bone_motion(f.joint.kind, f.position),
                 selected: false,
+                euler: None,
             });
             let held = DVec3::ZERO;
             let limit = |min: DVec3, max: DVec3| ConstraintKind::LimitRotation { min, max };
@@ -881,6 +882,7 @@ impl Document {
                 target,
                 chain: chain + 1,
                 enabled: false,
+                influence: 1.0,
                 pole: String::new(),
             });
         }

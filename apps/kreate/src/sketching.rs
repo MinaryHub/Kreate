@@ -1813,6 +1813,7 @@ pub fn feature_rows(
                     step,
                     count2,
                     step2,
+                    ..
                 } => {
                     aux_u32 = *count2;
                     aux_vec = *step;
@@ -1826,10 +1827,11 @@ pub fn feature_rows(
                     aux_f64 = *angle;
                     (false, f64::from(*count), false)
                 }
-                kreate_scene::feature::Shape::Mirror { axis } => {
+                kreate_scene::feature::Shape::Mirror { axis, .. } => {
                     aux_u32 = *axis;
                     (false, 0.0, false)
                 }
+                kreate_scene::feature::Shape::Split { other, .. } => (false, 0.0, *other),
                 kreate_scene::feature::Shape::Loft { .. } => (false, 0.0, false),
                 kreate_scene::feature::Shape::Sweep {
                     scale_end, caps, ..
@@ -1871,6 +1873,7 @@ pub fn feature_rows(
                 "pattern" => "feature-pattern",
                 "circular" => "feature-circular",
                 "mirror" => "feature-mirror",
+                "split" => "feature-split",
                 "sweep" => "feature-sweep",
                 "loft" => "feature-loft",
                 "sheet_metal" => "feature-sheet-metal",
@@ -1897,6 +1900,7 @@ pub fn feature_rows(
                 },
                 feature_order: f.order,
                 failed: failed.get(i).copied().flatten().map(|key| catalog.get(key)),
+                made: failed.get(i).copied().flatten() == Some(kreate_scene::feature::NOT_EXACT),
                 rolled_out: doc.design.rollback.is_some_and(|r| f.order > r),
                 body: o.name.clone(),
                 index: i as u32,
@@ -1966,6 +1970,7 @@ pub fn feature_rows(
             expression: None,
             feature_order: 0,
             failed: None,
+            made: true,
             rolled_out: false,
         });
     }

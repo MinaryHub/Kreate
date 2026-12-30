@@ -35,6 +35,7 @@
 use kreate_math::{DQuat, DTransform, DVec3};
 use kreate_reflect::{AnimatableDesc, DatablockKind, PropertyKind, PropertyPath, Uid};
 
+use crate::armature::RigPart;
 use crate::document::Linkage;
 
 /// How the curve travels from a key to the next.
@@ -46,10 +47,40 @@ pub enum Interpolation {
     /// Eases in and out with auto-clamped handles.
     #[default]
     Bezier,
+    /// The easings, gentlest first: the way there is a set shape whatever the
+    /// keys about it are, and [`Keyframe::easing`] says which end it is at.
+    Sine,
+    Quad,
+    Cubic,
+    Quart,
+    Quint,
+    Expo,
+    Circ,
+    /// Goes past where it is bound and comes back.
+    Back,
+    /// Lands, and bounces, as a dropped ball does.
+    Bounce,
+    /// Swings about where it is bound, like a plucked spring.
+    Elastic,
 }
 
 impl Interpolation {
-    pub const ALL: [Interpolation; 3] = [Self::Constant, Self::Linear, Self::Bezier];
+    /// In the order the menus and the operators number them.
+    pub const ALL: [Interpolation; 13] = [
+        Self::Constant,
+        Self::Linear,
+        Self::Bezier,
+        Self::Sine,
+        Self::Quad,
+        Self::Cubic,
+        Self::Quart,
+        Self::Quint,
+        Self::Expo,
+        Self::Circ,
+        Self::Back,
+        Self::Bounce,
+        Self::Elastic,
+    ];
 
     /// A stable name for files and scripts.
     pub fn tag(self) -> &'static str {
@@ -57,11 +88,133 @@ impl Interpolation {
             Self::Constant => "constant",
             Self::Linear => "linear",
             Self::Bezier => "bezier",
+            Self::Sine => "sine",
+            Self::Quad => "quad",
+            Self::Cubic => "cubic",
+            Self::Quart => "quart",
+            Self::Quint => "quint",
+            Self::Expo => "expo",
+            Self::Circ => "circ",
+            Self::Back => "back",
+            Self::Bounce => "bounce",
+            Self::Elastic => "elastic",
         }
     }
 
     pub fn from_tag(tag: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|i| i.tag() == tag)
+    }
+
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|i| *i == self).unwrap_or(0) as u32
+    }
+
+    /// Whether it is one of the set shapes, which have an [`Easing`].
+    pub fn is_easing(self) -> bool {
+        !matches!(self, Self::Constant | Self::Linear | Self::Bezier)
+    }
+
+    /// How far along the way it is at `t` of the time, both 0 to 1 — past
+    /// them for a [`Interpolation::Back`] or an [`Interpolation::Elastic`].
+    pub fn along(self, easing: Easing, t: f64) -> f64 {
+        let easing = match easing {
+            // What goes past, bounces or swings does it where it arrives; the
+            // rest gather speed.
+            Easing::Auto => match self {
+                Self::Back | Self::Bounce | Self::Elastic => Easing::Out,
+                _ => Easing::In,
+            },
+            easing => easing,
+        };
+        match easing {
+            Easing::Out => 1.0 - self.gathering(1.0 - t),
+            Easing::InOut if t < 0.5 => self.gathering(2.0 * t) * 0.5,
+            Easing::InOut => 1.0 - self.gathering(2.0 - 2.0 * t) * 0.5,
+            _ => self.gathering(t),
+        }
+    }
+
+    /// The shape at the start of its way: 0 at 0 and 1 at 1.
+    fn gathering(self, t: f64) -> f64 {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        if t <= 0.0 {
+            return 0.0;
+        }
+        if t >= 1.0 {
+            return 1.0;
+        }
+        // What two to the minus ten leaves at the start, so that there is
+        // no step there.
+        let rise = |t: f64| (2f64.powf(10.0 * (t - 1.0)) - 1.0 / 1024.0) / (1.0 - 1.0 / 1024.0);
+        match self {
+            Self::Constant => 0.0,
+            Self::Linear | Self::Bezier => t,
+            Self::Sine => 1.0 - (t * FRAC_PI_2).cos(),
+            Self::Quad => t * t,
+            Self::Cubic => t.powi(3),
+            Self::Quart => t.powi(4),
+            Self::Quint => t.powi(5),
+            Self::Expo => rise(t),
+            Self::Circ => 1.0 - (1.0 - t * t).sqrt(),
+            Self::Back => {
+                // A tenth past.
+                const PAST: f64 = 1.701_58;
+                t * t * ((PAST + 1.0) * t - PAST)
+            }
+            Self::Bounce => {
+                // Four arcs of one parabola, each a landing: said from the
+                // end, where it lands.
+                let s = 1.0 - t;
+                let (steep, wide) = (7.5625, 2.75);
+                let arc = |from: f64, floor: f64| steep * (s - from / wide).powi(2) + floor;
+                1.0 - if s < 1.0 / wide {
+                    arc(0.0, 0.0)
+                } else if s < 2.0 / wide {
+                    arc(1.5, 0.75)
+                } else if s < 2.5 / wide {
+                    arc(2.25, 0.9375)
+                } else {
+                    arc(2.625, 0.984_375)
+                }
+            }
+            Self::Elastic => {
+                const PERIOD: f64 = 0.3;
+                -rise(t) * ((t - 1.0 - PERIOD / 4.0) * TAU / PERIOD).sin()
+            }
+        }
+    }
+}
+
+/// Which end of its way an easing is at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Easing {
+    /// Where it looks right: at the end for what goes past, bounces or
+    /// swings, and at the start for the rest.
+    #[default]
+    Auto,
+    In,
+    Out,
+    InOut,
+}
+
+impl Easing {
+    pub const ALL: [Easing; 4] = [Self::Auto, Self::In, Self::Out, Self::InOut];
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::In => "in",
+            Self::Out => "out",
+            Self::InOut => "in_out",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.tag() == tag)
+    }
+
+    pub fn index(self) -> u32 {
+        Self::ALL.iter().position(|e| *e == self).unwrap_or(0) as u32
     }
 }
 
@@ -81,17 +234,43 @@ pub struct Keyframe {
     /// A slope set by hand, in value per frame, for a Bézier key — the graph
     /// editor's handle. `None` is auto-clamped: derived from the neighbours.
     ///
-    /// A slope and not a pair of handle points: the handles stay a third of
-    /// the way to each neighbour, as auto handles are, so the curve is still a
-    /// cubic in the frame and one number says everything a person dragging a
-    /// handle changes. Blender's handles can also be lengthened; that is the
-    /// weighted-tangent feature, and it is not this one.
+    /// A slope and not a pair of handle points: how far a handle reaches is
+    /// said apart, by [`Keyframe::reach`], and most never say it.
     pub slope: Option<f64>,
     /// Optional incoming (left) Bézier handle slope in value per frame. When
     /// `None`, the left handle mirrors `slope` (aligned tangent); when `Some`,
     /// the key has broken/independent left and right tangents (e.g. a crisp
     /// bounce off the floor).
     pub slope_in: Option<f64>,
+    /// How far its handle towards the next key reaches, as a share of the way
+    /// there, 0 to 1: the longer, the longer the curve holds the key's own
+    /// slope. `None` is [`REACH`], which an auto handle has.
+    pub reach: Option<f64>,
+    /// The same for its handle back towards the key before.
+    pub reach_in: Option<f64>,
+    /// Which end an easing is at; nothing to a key of another kind.
+    pub easing: Easing,
+}
+
+/// How far a handle reaches that nobody lengthened: a third of the way, where
+/// a cubic is one in the frame too.
+pub const REACH: f64 = 1.0 / 3.0;
+
+impl Keyframe {
+    /// A key with nothing set by hand.
+    pub fn new(frame: f64, value: f64, interpolation: Interpolation) -> Self {
+        Self {
+            frame,
+            value,
+            interpolation,
+            selected: false,
+            slope: None,
+            slope_in: None,
+            reach: None,
+            reach_in: None,
+            easing: Easing::Auto,
+        }
+    }
 }
 
 /// Two keys closer than this are the same key: a key inserted where one
@@ -162,12 +341,8 @@ impl FCurve {
         // A key just put down is selected, so the next move or delete in the
         // dope sheet acts on what was just keyed.
         let key = Keyframe {
-            frame,
-            value,
-            interpolation,
             selected: true,
-            slope: None,
-            slope_in: None,
+            ..Keyframe::new(frame, value, interpolation)
         };
         match self
             .keys
@@ -178,9 +353,16 @@ impl FCurve {
             // new value is not a request to forget how the curve bends there.
             Some(at) => {
                 self.keys[at] = Keyframe {
-                    slope: self.keys[at].slope,
-                    slope_in: self.keys[at].slope_in,
-                    ..key
+                    frame: key.frame,
+                    value,
+                    selected: true,
+                    // Neither is keying again a request to forget an easing;
+                    // one that asks for another kind has it.
+                    interpolation: match interpolation {
+                        Interpolation::Bezier => self.keys[at].interpolation,
+                        other => other,
+                    },
+                    ..self.keys[at]
                 }
             }
             None => {
@@ -188,6 +370,21 @@ impl FCurve {
                 self.keys.insert(at, key);
             }
         }
+    }
+
+    /// Puts `key` where it says, with its handles and its easing, in place of
+    /// one that is there: a key that comes from another curve.
+    pub fn put(&mut self, key: Keyframe) {
+        self.keys
+            .retain(|k| (k.frame - key.frame).abs() >= SAME_FRAME);
+        let at = self.keys.partition_point(|k| k.frame < key.frame);
+        self.keys.insert(at, key);
+    }
+
+    /// The key at `frame`, if there is one.
+    pub fn key_at(&self, frame: f64) -> Option<&Keyframe> {
+        let mut keys = self.keys.iter();
+        keys.find(|k| (k.frame - frame).abs() < SAME_FRAME)
     }
 
     /// Takes away the key at `frame`, if there is one.
@@ -259,6 +456,13 @@ impl FCurve {
                     self.slope_out(at)
                 }
             }
+            // As it goes at that end, read off the shape itself.
+            eased => {
+                const BIT: f64 = 1e-4;
+                let (from, to) = if start { (0.0, BIT) } else { (1.0 - BIT, 1.0) };
+                let along = |t: f64| eased.along(a.easing, t);
+                (b.value - a.value) * (along(to) - along(from)) / BIT / (b.frame - a.frame)
+            }
         }
     }
 
@@ -279,6 +483,35 @@ impl FCurve {
         Some(match a.interpolation {
             Interpolation::Constant => a.value,
             Interpolation::Linear => a.value + (b.value - a.value) * t,
+            Interpolation::Bezier if a.reach.is_some() || b.reach_in.is_some() => {
+                let reach = |r: Option<f64>| r.unwrap_or(REACH).clamp(0.0, 1.0);
+                let (out, back) = (reach(a.reach), reach(b.reach_in));
+                // Where along the cubic this frame is: it only ever goes on,
+                // with both handles between the two keys, so halving finds it.
+                let bezier = |s: f64, p: [f64; 4]| {
+                    let r = 1.0 - s;
+                    r * r * r * p[0]
+                        + 3.0 * r * r * s * p[1]
+                        + 3.0 * r * s * s * p[2]
+                        + s * s * s * p[3]
+                };
+                let (mut low, mut high) = (0.0, 1.0);
+                for _ in 0..48 {
+                    let mid = 0.5 * (low + high);
+                    if bezier(mid, [0.0, out, 1.0 - back, 1.0]) < t {
+                        low = mid;
+                    } else {
+                        high = mid;
+                    }
+                }
+                let values = [
+                    a.value,
+                    a.value + self.slope_out(i) * out * span,
+                    b.value - self.slope_in(next) * back * span,
+                    b.value,
+                ];
+                bezier(0.5 * (low + high), values)
+            }
             Interpolation::Bezier => {
                 // Hermite with independent outgoing (right) and incoming (left)
                 // handle slopes, falling back to auto-clamped slopes.
@@ -290,6 +523,7 @@ impl FCurve {
                     + (-2.0 * t3 + 3.0 * t2) * b.value
                     + (t3 - t2) * m1
             }
+            eased => a.value + (b.value - a.value) * eased.along(a.easing, t),
         })
     }
 
@@ -479,15 +713,47 @@ impl Action {
         changed
     }
 
-    /// Sets the hand-set slope of the selected keys: `None` for auto.
+    /// Sets the hand-set slope of the selected keys, on both sides: `None`
+    /// for auto, which is as long as a handle is by itself too.
     pub fn set_selected_slope(&mut self, slope: Option<f64>) -> bool {
         let mut changed = false;
         for curve in &mut self.curves {
             for key in curve.keys.iter_mut().filter(|k| k.selected) {
-                changed |= key.slope != slope;
-                key.slope = slope;
+                let before = *key;
+                (key.slope, key.slope_in) = (slope, None);
+                if slope.is_none() {
+                    (key.reach, key.reach_in) = (None, None);
+                }
+                changed |= *key != before;
             }
         }
+        changed
+    }
+
+    /// Takes away the curves of what held `bone` there, which is no more; of
+    /// its constraints after that one, each is now one nearer the first.
+    pub fn forget_rig(&mut self, bone: &str, part: RigPart) -> bool {
+        let mut changed = false;
+        self.curves.retain_mut(|curve| {
+            let Some((of, property)) = parse_bone_path(&curve.path.property) else {
+                return true;
+            };
+            let Some((there, what)) = parse_rig(property).filter(|_| of == bone) else {
+                return true;
+            };
+            if there == part {
+                changed = true;
+                return false;
+            }
+            if let (RigPart::Constraint(gone), RigPart::Constraint(k)) = (part, there) {
+                if k > gone {
+                    let path = rig_path(bone, RigPart::Constraint(k - 1), what);
+                    curve.path.property = path.into();
+                    changed = true;
+                }
+            }
+            true
+        });
         changed
     }
 
@@ -517,6 +783,63 @@ impl Action {
             moved = true;
         }
         moved
+    }
+
+    /// Stretches the selected keys about the point `about`, a frame and a
+    /// value: their distance in frames from it by `time`, in value by `size`.
+    /// Handles go with them. `whole` puts each on a whole frame.
+    ///
+    /// Returns whether any moved; nothing does for a stretch in time that is
+    /// not more than nothing, which would turn the keys about.
+    pub fn scale_selected(&mut self, about: (f64, f64), time: f64, size: f64, whole: bool) -> bool {
+        if time.is_nan() || time <= 1e-9 || !time.is_finite() || !size.is_finite() {
+            return false;
+        }
+        let mut moved = false;
+        for curve in &mut self.curves {
+            let (mut going, staying): (Vec<Keyframe>, Vec<Keyframe>) =
+                curve.keys.iter().partition(|k| k.selected);
+            if going.is_empty() {
+                continue;
+            }
+            for key in &mut going {
+                let mut frame = about.0 + (key.frame - about.0) * time;
+                if whole && time != 1.0 {
+                    frame = frame.round();
+                }
+                let value = about.1 + (key.value - about.1) * size;
+                moved |= frame != key.frame || value != key.value;
+                (key.frame, key.value) = (frame, value);
+                let steeper = size / time;
+                key.slope = key.slope.map(|s| s * steeper);
+                key.slope_in = key.slope_in.map(|s| s * steeper);
+            }
+            // Squeezed onto one frame, the later one is what it comes to.
+            let mut kept: Vec<Keyframe> = Vec::with_capacity(going.len());
+            for key in going {
+                match kept.last_mut() {
+                    Some(last) if key.frame - last.frame < SAME_FRAME => *last = key,
+                    _ => kept.push(key),
+                }
+            }
+            let mut keys: Vec<Keyframe> = staying
+                .into_iter()
+                .filter(|k| !kept.iter().any(|g| (g.frame - k.frame).abs() < SAME_FRAME))
+                .collect();
+            keys.extend(kept);
+            keys.sort_by(|a, b| a.frame.total_cmp(&b.frame));
+            curve.keys = keys;
+        }
+        moved
+    }
+
+    /// The selected keys' first frame and last.
+    pub fn selected_frames(&self) -> Option<(f64, f64)> {
+        let keys = self.curves.iter().flat_map(|c| &c.keys);
+        keys.filter(|k| k.selected).fold(None, |range, k| {
+            let (a, b): (f64, f64) = range.unwrap_or((k.frame, k.frame));
+            Some((a.min(k.frame), b.max(k.frame)))
+        })
     }
 
     /// Takes away the selected keys, and any curve left with none.
@@ -564,7 +887,6 @@ impl Action {
         duplicated
     }
 
-    /// Sets how the selected keys travel to the next.
     /// Sets how the curves with a selected key carry on past their ends.
     pub fn set_selected_extrapolation(&mut self, extrapolation: Extrapolation) -> bool {
         let mut changed = false;
@@ -640,12 +962,19 @@ impl Action {
         changed
     }
 
-    pub fn set_selected_interpolation(&mut self, interpolation: Interpolation) -> bool {
+    /// Sets how the selected keys travel to the next, and which end an easing
+    /// is at.
+    pub fn set_selected_interpolation(
+        &mut self,
+        interpolation: Interpolation,
+        easing: Easing,
+    ) -> bool {
         let mut changed = false;
         for curve in &mut self.curves {
             for key in curve.keys.iter_mut().filter(|k| k.selected) {
-                changed |= key.interpolation != interpolation;
+                changed |= key.interpolation != interpolation || key.easing != easing;
                 key.interpolation = interpolation;
+                key.easing = easing;
             }
         }
         changed
@@ -675,6 +1004,9 @@ pub struct Playback {
     pub start: i32,
     pub end: i32,
     pub fps: f64,
+    /// A shorter stretch to play over and over while working on it: Blender's
+    /// preview range. The scene's own range is what a render still takes.
+    pub preview: Option<(i32, i32)>,
 }
 
 /// A named frame on the timeline, and the camera the scene cuts to there.
@@ -698,15 +1030,28 @@ impl Default for Playback {
             start: 1,
             end: 250,
             fps: 24.0,
+            preview: None,
         }
     }
 }
 
 impl Playback {
+    /// The frames that are played: the preview range where one is set, and
+    /// the scene's where none is.
+    pub fn range(&self) -> (i32, i32) {
+        let (start, end) = self.preview.unwrap_or((self.start, self.end));
+        (start, end.max(start))
+    }
+
     /// The frame after `dt` seconds of playing, looping at the end.
     pub fn advanced(&self, dt: f64) -> f64 {
-        let (start, end) = (self.start as f64, self.end.max(self.start) as f64);
+        let (start, end) = self.range();
+        let (start, end) = (start as f64, end as f64);
         let next = self.frame + dt * self.fps;
+        // Coming in from outside the range, it is played from its start.
+        if next < start {
+            return start;
+        }
         if next > end + 1.0 - 1e-9 {
             start + (next - start).rem_euclid(end + 1.0 - start)
         } else {
@@ -800,13 +1145,103 @@ pub const LIGHT_ANIMATABLE: &[AnimatableDesc] = &[
     },
 ];
 
+/// The properties of a camera a curve can drive.
+pub const CAMERA_ANIMATABLE: &[AnimatableDesc] = &[
+    AnimatableDesc {
+        name: "focal_length_mm",
+        kind: PropertyKind::Float,
+        components: 1,
+        doc: "The lens, in millimetres: a longer one brings what it sees nearer.",
+    },
+    AnimatableDesc {
+        name: "focus_distance",
+        kind: PropertyKind::Float,
+        components: 1,
+        doc: "How far away it is sharp, in metres.",
+    },
+    AnimatableDesc {
+        name: "f_stop",
+        kind: PropertyKind::Float,
+        components: 1,
+        doc: "The aperture's number: the smaller, the less is sharp.",
+    },
+    AnimatableDesc {
+        name: "exposure_compensation",
+        kind: PropertyKind::Float,
+        components: 1,
+        doc: "Brightness in stops, on top of what was metered.",
+    },
+    AnimatableDesc {
+        name: "ortho_scale",
+        kind: PropertyKind::Float,
+        components: 1,
+        doc: "The width of an orthographic view, in metres.",
+    },
+    AnimatableDesc {
+        name: "shift_x",
+        kind: PropertyKind::Float,
+        components: 1,
+        doc: "The lens moved sideways, as a share of the sensor.",
+    },
+    AnimatableDesc {
+        name: "shift_y",
+        kind: PropertyKind::Float,
+        components: 1,
+        doc: "The lens moved up, as a share of the sensor.",
+    },
+];
+
+/// The kinds of datablocks that play an action.
+pub const ANIMATED: &[DatablockKind] = &[
+    DatablockKind::Object,
+    DatablockKind::Material,
+    DatablockKind::Light,
+    DatablockKind::Camera,
+];
+
 /// What a kind of datablock can have animated.
 pub fn animatable(kind: DatablockKind) -> &'static [AnimatableDesc] {
     match kind {
         DatablockKind::Object => OBJECT_ANIMATABLE,
         DatablockKind::Material => MATERIAL_ANIMATABLE,
         DatablockKind::Light => LIGHT_ANIMATABLE,
+        DatablockKind::Camera => CAMERA_ANIMATABLE,
         _ => &[],
+    }
+}
+
+/// A camera's animatable value. A pinhole has no aperture to read.
+pub fn read_camera(c: &crate::camera::Camera, property: &str) -> Option<Vec<f64>> {
+    Some(vec![match property {
+        "focal_length_mm" => c.focal_length_mm,
+        "focus_distance" => c.focus_distance,
+        "f_stop" => c.f_stop?,
+        "exposure_compensation" => c.exposure_compensation,
+        "ortho_scale" => c.ortho_scale,
+        "shift_x" => c.shift_x,
+        "shift_y" => c.shift_y,
+        _ => return None,
+    }])
+}
+
+/// Plays `action` onto a camera at `frame`.
+pub fn apply_to_camera(action: &Action, frame: f64, c: &mut crate::camera::Camera) {
+    for curve in &action.curves {
+        let Some(v) = curve.evaluate(frame) else {
+            continue;
+        };
+        // An easing may go past its keys: a lens of no length, or a focus
+        // behind the camera, is not one it may go to.
+        match curve.path.property.as_ref() {
+            "focal_length_mm" => c.focal_length_mm = v.max(1.0),
+            "focus_distance" => c.focus_distance = v.max(0.001),
+            "f_stop" => c.f_stop = Some(v.max(0.1)),
+            "exposure_compensation" => c.exposure_compensation = v,
+            "ortho_scale" => c.ortho_scale = v.max(0.001),
+            "shift_x" => c.shift_x = v,
+            "shift_y" => c.shift_y = v,
+            _ => {}
+        }
     }
 }
 
@@ -895,12 +1330,55 @@ pub const BONE_ANIMATABLE: &[AnimatableDesc] = &[
         doc: "How it is turned from rest, as W, X, Y, Z.",
     },
     AnimatableDesc {
+        name: "rotation_euler",
+        kind: PropertyKind::Vec3,
+        components: 3,
+        doc: "How it is turned from rest, as angles about X, then Y, then Z, in radians.",
+    },
+    AnimatableDesc {
         name: "scale",
         kind: PropertyKind::Vec3,
         components: 3,
         doc: "Its size along its own axes.",
     },
 ];
+
+/// What of a bone's inverse kinematics and of each of its constraints a curve
+/// can drive.
+pub const RIG_ANIMATABLE: &[AnimatableDesc] = &[
+    AnimatableDesc {
+        name: "influence",
+        kind: PropertyKind::Float,
+        components: 1,
+        doc: "How much of it the bone takes, 0 to 1.",
+    },
+    AnimatableDesc {
+        name: "enabled",
+        kind: PropertyKind::Float,
+        components: 1,
+        doc: "Whether it is on: 0 or 1.",
+    },
+];
+
+/// The path a curve on what holds a bone has: `pose.bones["Hand"].ik.influence`
+/// or `pose.bones["Hand"].constraints[0].influence`, the number being which of
+/// the bone's own constraints it is.
+pub fn rig_path(bone: &str, part: RigPart, property: &str) -> String {
+    match part {
+        RigPart::Ik => bone_path(bone, &format!("ik.{property}")),
+        RigPart::Constraint(k) => bone_path(bone, &format!("constraints[{k}].{property}")),
+    }
+}
+
+/// What a bone's own property names of its IK or its constraints: the second
+/// half of what [`parse_bone_path`] gives, taken apart.
+pub fn parse_rig(property: &str) -> Option<(RigPart, &str)> {
+    if let Some(what) = property.strip_prefix("ik.") {
+        return Some((RigPart::Ik, what));
+    }
+    let (k, what) = property.strip_prefix("constraints[")?.split_once("].")?;
+    Some((RigPart::Constraint(k.parse().ok()?), what))
+}
 
 /// The path a curve on a bone's pose has: Blender's, so it reads as the same
 /// thing to anyone who has seen one — `pose.bones["Upper"].location`.
@@ -957,7 +1435,10 @@ pub fn parse_bone_path(path: &str) -> Option<(&str, &str)> {
 pub fn describe(kind: DatablockKind, property: &str) -> Option<&'static AnimatableDesc> {
     if kind == DatablockKind::Object {
         if let Some((_, p)) = parse_bone_path(property) {
-            return BONE_ANIMATABLE.iter().find(|d| d.name == p);
+            return match parse_rig(p) {
+                Some((_, what)) => RIG_ANIMATABLE.iter().find(|d| d.name == what),
+                None => BONE_ANIMATABLE.iter().find(|d| d.name == p),
+            };
         }
         if parse_shape_path(property).is_some() {
             return SHAPE_ANIMATABLE.first();
@@ -971,6 +1452,7 @@ pub fn read_bone(t: &DTransform, property: &str) -> Option<Vec<f64>> {
     Some(match property {
         "location" => t.translation.to_array().to_vec(),
         "rotation_quaternion" => vec![t.rotation.w, t.rotation.x, t.rotation.y, t.rotation.z],
+        "rotation_euler" => to_euler(t.rotation).to_array().to_vec(),
         "scale" => t.scale.to_array().to_vec(),
         _ => return None,
     })
@@ -980,8 +1462,12 @@ pub fn read_bone(t: &DTransform, property: &str) -> Option<Vec<f64>> {
 /// keys is left as it is; a quaternion is normalised after its four curves
 /// are read, since four numbers each moving in a line are not a rotation
 /// between the keys.
+///
+/// A bone with curves of both kinds for its turn plays those of the kind it is
+/// keyed in, and with curves of one kind those.
 pub fn apply_to_pose(action: &Action, frame: f64, pose: &mut crate::armature::Pose) {
     let mut turned: Vec<(String, [f64; 4])> = Vec::new();
+    let mut angled: Vec<(String, DVec3)> = Vec::new();
     for curve in &action.curves {
         let Some((bone, property)) = parse_bone_path(&curve.path.property) else {
             continue;
@@ -1004,9 +1490,35 @@ pub fn apply_to_pose(action: &Action, frame: f64, pose: &mut crate::armature::Po
                 };
                 turned[at].1[i] = value;
             }
-            _ => {}
+            "rotation_euler" if i < 3 => {
+                let at = match angled.iter().position(|(b, _)| b == bone) {
+                    Some(at) => at,
+                    None => {
+                        let angles = pose.entry(bone).angles();
+                        angled.push((bone.to_string(), angles));
+                        angled.len() - 1
+                    }
+                };
+                angled[at].1[i] = value;
+            }
+            _ => {
+                if let Some((part, what)) = parse_rig(property) {
+                    pose.set_rig_value(bone, part, what, value);
+                }
+            }
         }
     }
+    angled.retain(|(bone, angles)| {
+        let own = pose.is_euler(bone);
+        let plays = own || !turned.iter().any(|(b, _)| b == bone);
+        if plays {
+            let bone = pose.entry(bone);
+            bone.transform.rotation = from_euler(*angles);
+            bone.euler = own.then_some(*angles);
+        }
+        plays
+    });
+    turned.retain(|(bone, _)| !angled.iter().any(|(b, _)| b == bone));
     for (bone, [w, x, y, z]) in turned {
         let q = DQuat::from_xyzw(x, y, z, w);
         if q.length_squared() > 1e-24 {
@@ -1282,53 +1794,237 @@ mod tests {
             start: 1,
             end: 250,
             fps: 24.0,
+            preview: None,
         };
         // One frame on: 250, still inside.
         assert!((p.advanced(1.0 / 24.0) - 250.0).abs() < 1e-9);
         // Two on: past the end, back to the start.
         assert!((p.advanced(2.0 / 24.0) - 1.0).abs() < 1e-9);
+        // With a stretch to work on, that alone goes round.
+        let p = Playback {
+            preview: Some((40, 60)),
+            ..p
+        };
+        assert_eq!(p.range(), (40, 60));
+        let at = |frame: f64| Playback { frame, ..p }.advanced(1.0 / 24.0);
+        assert!((at(60.0) - 40.0).abs() < 1e-9);
+        assert!((at(41.0) - 42.0).abs() < 1e-9);
+        assert_eq!(at(1.0), 40.0);
     }
 
     #[test]
     fn a_file_with_keys_out_of_order_is_put_right() {
         let mut c = curve(&[]);
+        let key = |frame, value| Keyframe::new(frame, value, Interpolation::Linear);
         c.keys = vec![
-            Keyframe {
-                frame: 5.0,
-                value: 1.0,
-                interpolation: Interpolation::Linear,
-                selected: false,
-                slope: None,
-                slope_in: None,
-            },
-            Keyframe {
-                frame: 1.0,
-                value: 0.0,
-                interpolation: Interpolation::Linear,
-                selected: false,
-                slope: None,
-                slope_in: None,
-            },
-            Keyframe {
-                frame: 5.0,
-                value: 9.0,
-                interpolation: Interpolation::Linear,
-                selected: false,
-                slope: None,
-                slope_in: None,
-            },
-            Keyframe {
-                frame: f64::NAN,
-                value: 0.0,
-                interpolation: Interpolation::Linear,
-                selected: false,
-                slope: None,
-                slope_in: None,
-            },
+            key(5.0, 1.0),
+            key(1.0, 0.0),
+            key(5.0, 9.0),
+            key(f64::NAN, 0.0),
         ];
         c.normalise();
         let frames: Vec<f64> = c.keys.iter().map(|k| k.frame).collect();
         assert_eq!(frames, vec![1.0, 5.0]);
+    }
+
+    /// Every easing begins at its one key and ends at the other, goes the way
+    /// it is told, and only what is meant to goes past.
+    #[test]
+    fn easings_go_from_key_to_key() {
+        for kind in Interpolation::ALL {
+            assert_eq!(Interpolation::from_tag(kind.tag()), Some(kind));
+            for easing in Easing::ALL {
+                assert_eq!(Easing::from_tag(easing.tag()), Some(easing));
+                let mut c = curve(&[(1.0, 2.0, kind), (21.0, 6.0, kind)]);
+                c.keys[0].easing = easing;
+                let at = |f: f64| c.evaluate(f).unwrap();
+                let near = |f: f64, v: f64| (at(f) - v).abs() < 1e-9;
+                assert!(near(1.0, 2.0) && near(21.0, 6.0), "{kind:?} {easing:?}");
+                if kind == Interpolation::Constant {
+                    continue;
+                }
+                // Up to its key without a step.
+                assert!((at(20.999_999) - 6.0).abs() < 1e-2, "{kind:?} {easing:?}");
+                assert!((at(1.000_001) - 2.0).abs() < 1e-2, "{kind:?} {easing:?}");
+                let past = (0..=200).map(|i| at(1.0 + i as f64 * 0.1));
+                let past = past.fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(v), b.max(v)));
+                let goes = matches!(kind, Interpolation::Back | Interpolation::Elastic);
+                let out = past.0 < 2.0 - 1e-3 || past.1 > 6.0 + 1e-3;
+                assert_eq!(out, goes, "{kind:?} {easing:?}: {past:?}");
+                if easing == Easing::InOut {
+                    assert!(near(11.0, 4.0), "{kind:?}: the middle is the middle");
+                }
+            }
+            if kind.is_easing() {
+                // Gathering speed is slow at first, and the other way round.
+                assert!(kind.along(Easing::In, 0.5) < 0.5, "{kind:?}");
+                assert!(kind.along(Easing::Out, 0.5) > 0.5, "{kind:?}");
+            }
+        }
+    }
+
+    /// Handles of the usual reach said out loud change nothing; a longer one
+    /// holds the key's slope for longer, and the curve still passes both keys
+    /// and says one value a frame.
+    #[test]
+    fn a_longer_handle_holds_the_slope_longer() {
+        let mut c = curve(&[
+            (0.0, 0.0, Interpolation::Bezier),
+            (10.0, 1.0, Interpolation::Bezier),
+        ]);
+        let plain: Vec<f64> = (0..=20)
+            .map(|i| c.evaluate(i as f64 / 2.0).unwrap())
+            .collect();
+        c.keys[0].reach = Some(REACH);
+        for (i, v) in plain.iter().enumerate() {
+            assert!((c.evaluate(i as f64 / 2.0).unwrap() - v).abs() < 1e-9);
+        }
+        c.keys[0].reach = Some(0.9);
+        assert!(c.evaluate(3.0).unwrap() < plain[6] - 0.05);
+        assert_eq!(c.evaluate(0.0), Some(0.0));
+        assert_eq!(c.evaluate(10.0), Some(1.0));
+        c.keys[1].reach_in = Some(1.0);
+        let mut last = -1e-9;
+        for i in 0..=200 {
+            let v = c.evaluate(i as f64 / 20.0).unwrap();
+            assert!(v >= last - 1e-9, "{i}: went back to {v} from {last}");
+            last = v;
+        }
+        // A key put down again where one is keeps what was set by hand.
+        c.insert(0.0, 0.5, Interpolation::Bezier);
+        assert_eq!((c.keys[0].reach, c.keys[0].value), (Some(0.9), 0.5));
+    }
+
+    #[test]
+    fn keys_are_stretched_about_a_frame_and_a_value() {
+        let mut a = two_curve_action();
+        a.select_range(Some("location"), 10.0, 20.0, true);
+        a.curves[0].keys[1].slope = Some(0.5);
+        assert_eq!(a.selected_frames(), Some((10.0, 20.0)));
+        assert!(a.scale_selected((10.0, 0.0), 2.0, 3.0, true));
+        let keys: Vec<(f64, f64)> = a.curves[0]
+            .keys
+            .iter()
+            .map(|k| (k.frame, k.value))
+            .collect();
+        assert_eq!(keys, vec![(1.0, 0.0), (10.0, 15.0), (30.0, 6.0)]);
+        assert_eq!(a.curves[0].keys[1].slope, Some(0.75));
+        // What was not selected is as it was.
+        assert_eq!(a.curves[1].key_at(20.0).map(|k| k.value), Some(2.0));
+        // Squeezed together, two keys come to one; about nothing, nothing.
+        assert!(a.scale_selected((10.0, 0.0), 0.01, 1.0, true));
+        assert_eq!(a.curves[0].keys.len(), 2);
+        assert!(!a.scale_selected((10.0, 0.0), 0.0, 1.0, true));
+        assert!(!a.scale_selected((10.0, 0.0), 1.0, 1.0, true));
+    }
+
+    #[test]
+    fn a_cameras_curves_set_its_lens() {
+        let mut doc = crate::Document::new();
+        let mut a = Action::for_kind("Zoom", DatablockKind::Camera);
+        a.curve_mut("focal_length_mm", 0)
+            .insert(1.0, 35.0, Interpolation::Linear);
+        a.curve_mut("focal_length_mm", 0)
+            .insert(11.0, 85.0, Interpolation::Linear);
+        a.curve_mut("f_stop", 0)
+            .insert(1.0, 2.0, Interpolation::Linear);
+        let a = doc.add_action(a);
+        let camera = doc.add_camera(crate::Camera {
+            action: Some(a),
+            ..crate::Camera::new("Cam")
+        });
+        assert!(doc.animate(6.0) > 0);
+        let c = doc.camera(camera).unwrap();
+        assert_eq!((c.focal_length_mm, c.f_stop), (60.0, Some(2.0)));
+        assert_eq!(doc.animate(6.0), 0, "the same frame again moves nothing");
+        for d in CAMERA_ANIMATABLE {
+            assert!(read_camera(doc.camera(camera).unwrap(), d.name).is_some());
+        }
+    }
+
+    #[test]
+    fn what_holds_a_bone_is_switched_by_its_curves() {
+        use crate::armature::{BoneConstraint, ConstraintKind, IkConstraint, Pose};
+        let hold = |bone: &str| BoneConstraint {
+            bone: bone.into(),
+            kind: ConstraintKind::ChildOf,
+            target: "Rail".into(),
+            target_object: None,
+            influence: 1.0,
+            enabled: true,
+        };
+        let mut pose = Pose {
+            constraints: vec![hold("Foot"), hold("Hand"), hold("Hand")],
+            ik: vec![IkConstraint {
+                bone: "Hand".into(),
+                target: "Goal".into(),
+                chain: 2,
+                enabled: true,
+                influence: 1.0,
+                pole: String::new(),
+            }],
+            ..Pose::default()
+        };
+        assert_eq!(pose.own_index(2), Some(1));
+        let second = rig_path("Hand", RigPart::Constraint(1), "influence");
+        assert_eq!(second, "pose.bones[\"Hand\"].constraints[1].influence");
+        let ik = rig_path("Hand", RigPart::Ik, "influence");
+        let on = rig_path("Hand", RigPart::Constraint(0), "enabled");
+        for path in [&second, &ik, &on] {
+            assert!(describe(DatablockKind::Object, path).is_some(), "{path}");
+        }
+        let mut a = Action::new("Grip");
+        for (path, from, to) in [(&second, 0.0, 1.0), (&ik, 1.0, 0.0), (&on, 1.0, 0.0)] {
+            a.curve_mut(path, 0)
+                .insert(1.0, from, Interpolation::Linear);
+            a.curve_mut(path, 0).insert(11.0, to, Interpolation::Linear);
+        }
+        apply_to_pose(&a, 4.0, &mut pose);
+        assert!((pose.constraints[2].influence - 0.3).abs() < 1e-9);
+        assert!((pose.ik[0].influence - 0.7).abs() < 1e-9);
+        assert!(pose.constraints[1].enabled);
+        apply_to_pose(&a, 9.0, &mut pose);
+        assert!(!pose.constraints[1].enabled);
+        assert_eq!(
+            pose.constraints[0],
+            hold("Foot"),
+            "another bone's is its own"
+        );
+        assert!(pose.bones.is_empty(), "nothing about the bones' own pose");
+    }
+
+    /// A bone keyed as angles turns by them, past a half turn and on; one
+    /// keyed as a quaternion does not mind angles left over.
+    #[test]
+    fn a_bone_keyed_as_angles_turns_by_them() {
+        use crate::armature::Pose;
+        let path = bone_path("Arm", "rotation_euler");
+        let mut a = Action::new("Spin");
+        a.curve_mut(&path, 1)
+            .insert(1.0, 0.0, Interpolation::Linear);
+        a.curve_mut(&path, 1)
+            .insert(11.0, 720f64.to_radians(), Interpolation::Linear);
+        let mut pose = Pose::default();
+        pose.entry("Arm").euler = Some(DVec3::ZERO);
+        apply_to_pose(&a, 6.0, &mut pose);
+        let bone = pose.get("Arm").unwrap();
+        assert!((bone.angles().y - 360f64.to_radians()).abs() < 1e-9);
+        apply_to_pose(&a, 3.5, &mut pose);
+        let turn = pose.get("Arm").unwrap().transform.rotation;
+        assert!(turn.dot(DQuat::from_rotation_y(180f64.to_radians())).abs() > 1.0 - 1e-9);
+        // Turned by hand since, it says that turn's angles.
+        pose.entry("Arm").transform.rotation = DQuat::from_rotation_y(3.3);
+        assert!((pose.get("Arm").unwrap().angles().y - 3.3).abs() < 1e-9);
+        // Both kinds there: the bone's own plays.
+        let quaternion = bone_path("Arm", "rotation_quaternion");
+        a.curve_mut(&quaternion, 0)
+            .insert(1.0, 1.0, Interpolation::Linear);
+        apply_to_pose(&a, 3.5, &mut pose);
+        assert!((pose.get("Arm").unwrap().transform.rotation.w).abs() < 1e-9);
+        pose.entry("Arm").euler = None;
+        apply_to_pose(&a, 3.5, &mut pose);
+        let turn = pose.get("Arm").unwrap().transform.rotation;
+        assert!(turn.w.abs() > 0.5, "{turn:?}");
     }
 
     fn two_curve_action() -> Action {
@@ -1396,7 +2092,7 @@ mod tests {
     fn interpolation_changes_only_the_selected_keys() {
         let mut a = two_curve_action();
         a.select_range(None, 1.0, 1.0, true);
-        assert!(a.set_selected_interpolation(Interpolation::Constant));
+        assert!(a.set_selected_interpolation(Interpolation::Constant, Easing::Auto));
         for curve in &a.curves {
             assert_eq!(curve.keys[0].interpolation, Interpolation::Constant);
             assert_eq!(curve.keys[1].interpolation, Interpolation::Linear);

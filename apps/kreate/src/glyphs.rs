@@ -253,6 +253,10 @@ fn armature_glyph(
         }
     }
     for (i, (bone, frame)) in armature.bones.iter().zip(&frames).enumerate() {
+        // Edit mode has all there is: its groups are made there.
+        if how != Bones::Edit && !armature.is_shown(i) {
+            continue;
+        }
         let tint = if how == Bones::Edit {
             if armature.bone_selected(i) {
                 accent
@@ -267,6 +271,9 @@ fn armature_glyph(
             [1.0, 1.0, 1.0, 1.0]
         } else if o.pose.is_selected(&bone.name) {
             accent
+        } else if let Some(group) = armature.group_of(i) {
+            let [r, g, b] = group.color;
+            [r, g, b, 1.0]
         } else {
             dim
         };
@@ -276,6 +283,19 @@ fn armature_glyph(
             l.on_top = armature.in_front;
             l
         };
+        let outline = bone.outline();
+        if how != Bones::Edit && !outline.is_empty() {
+            for run in &outline {
+                for pair in run.windows(2) {
+                    let [from, to] = [pair[0], pair[1]].map(|p| frame.transform_point3(p));
+                    lines.push(OverlayLine {
+                        width_px: 2.0,
+                        ..bone_line(from, to)
+                    });
+                }
+            }
+            continue;
+        }
         match armature.display {
             kreate_scene::armature::BoneDisplay::Stick => {
                 let mut l = bone_line(head, tail);
@@ -497,6 +517,42 @@ mod armature_tests {
             lines.iter().all(|l| l.a.x.abs() < 1.0),
             "edit mode drew the pose"
         );
+    }
+
+    #[test]
+    fn a_bone_wears_its_shape_and_its_groups_colour_where_it_is_posed() {
+        use kreate_scene::armature::{BoneGroup, BoneShape};
+        let mut arm = kreate_scene::armature::Armature::new("Rig");
+        arm.bones[0].shape = BoneShape::Circle;
+        arm.bones[0].shape_size = 2.0;
+        arm.bones[0].group = "Spine".into();
+        arm.groups.push(BoneGroup {
+            name: "Spine".into(),
+            color: [0.1, 0.8, 0.3],
+            visible: true,
+        });
+        let mut doc = Document::new();
+        let a = doc.add_armature(arm);
+        let rig = doc.add_object(kreate_scene::document::Object::new(
+            "Rig",
+            ObjectData::Armature(a),
+        ));
+        doc.object_mut(rig).unwrap().transform.translation = DVec3::X * 3.0;
+        let (lines, _) = markers_posing(&doc, Some(rig));
+        assert_eq!(lines.len(), 32);
+        for l in &lines {
+            // A ring a metre round the head of a bone a metre long.
+            assert!(((l.a - DVec3::X * 3.0).length() - 1.0).abs() < 1e-9);
+            assert_eq!(l.color, [0.1, 0.8, 0.3, 1.0]);
+        }
+        // While it is built it is a bone still.
+        let (lines, _) = markers_with(&doc, Some((rig, Bones::Edit)));
+        assert_eq!(lines.len(), 12);
+        doc.armature_mut(a).unwrap().groups[0].visible = false;
+        assert!(markers_posing(&doc, Some(rig)).0.is_empty());
+        assert!(markers_for(&doc).0.is_empty());
+        let (lines, _) = markers_with(&doc, Some((rig, Bones::Edit)));
+        assert_eq!(lines.len(), 12);
     }
 
     #[test]

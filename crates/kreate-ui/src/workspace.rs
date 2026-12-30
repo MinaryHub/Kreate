@@ -8,12 +8,11 @@
 //! # Why a shipped set rather than an empty one
 //!
 //! A tool that starts with one layout and a "new workspace" button teaches
-//! nobody what workspaces are for. The three here are the arrangements the
-//! editors that exist can actually express, and each answers a question the user
-//! already has: where do I model, where do I see the scene, where do I edit UVs.
-//! More arrive with the editors that need them — a shading workspace wants a
-//! shader editor — and adding empty ones now would be furniture for rooms that
-//! have not been built.
+//! nobody what workspaces are for. Those here are the arrangements the editors
+//! that exist can actually express, and each answers a question the user
+//! already has: where do I model, where do I design a part or a house, where do
+//! I edit UVs. More arrive with the editors that need them, and adding empty
+//! ones would be furniture for rooms that have not been built.
 //!
 //! # Why an index rather than a name
 //!
@@ -42,6 +41,11 @@ pub struct Workspaces {
     active: usize,
 }
 
+/// The machine designer's workspace, by name: its tools come with it.
+pub const CAD: &str = "CAD";
+/// The architect's.
+pub const ARCHITECTURE: &str = "Architecture";
+
 impl Default for Workspaces {
     fn default() -> Self {
         Self {
@@ -53,6 +57,14 @@ impl Default for Workspaces {
                 Workspace {
                     name: "Modeling".into(),
                     screen: modeling_screen(),
+                },
+                Workspace {
+                    name: CAD.into(),
+                    screen: cad_screen(),
+                },
+                Workspace {
+                    name: ARCHITECTURE.into(),
+                    screen: architecture_screen(),
                 },
                 Workspace {
                     name: "UV Editing".into(),
@@ -102,6 +114,37 @@ fn modeling_screen() -> Screen {
     screen
         .split(viewport, Axis::Vertical, 0.78, EditorId::PROPERTIES)
         .expect("the screen has one area to split");
+    screen
+}
+
+/// The parts down the left, as every CAD tool has its browser, the model in
+/// the middle and what the chosen one is made with on the right.
+fn cad_screen() -> Screen {
+    let mut screen = Screen::single(EditorId::OUTLINER);
+    let browser = screen.areas()[0].0;
+    let viewport = screen
+        .split(browser, Axis::Vertical, 0.17, EditorId::VIEWPORT)
+        .expect("the screen has one area to split");
+    screen
+        .split(viewport, Axis::Vertical, 0.74, EditorId::PROPERTIES)
+        .expect("the viewport was just created");
+    screen
+}
+
+/// The building with its storeys' parts beside it, the chosen one's sizes
+/// under them, and what a room is furnished with at hand below.
+fn architecture_screen() -> Screen {
+    let mut screen = Screen::single(EditorId::VIEWPORT);
+    let viewport = screen.areas()[0].0;
+    let outliner = screen
+        .split(viewport, Axis::Vertical, 0.76, EditorId::OUTLINER)
+        .expect("the screen has one area to split");
+    let properties = screen
+        .split(outliner, Axis::Horizontal, 0.26, EditorId::PROPERTIES)
+        .expect("the outliner was just created");
+    screen
+        .split(properties, Axis::Horizontal, 0.64, EditorId::ASSETS)
+        .expect("the properties were just created");
     screen
 }
 
@@ -309,6 +352,8 @@ pub fn default_screen_for_name(name: &str) -> Option<Screen> {
     match name {
         "Layout" => Some(layout_screen()),
         "Modeling" => Some(modeling_screen()),
+        CAD => Some(cad_screen()),
+        ARCHITECTURE => Some(architecture_screen()),
         "UV Editing" => Some(uv_screen()),
         "Shading" => Some(shading_screen()),
         "Animation" => Some(animation_screen()),
@@ -322,13 +367,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_shipped_set_is_six_distinct_arrangements() {
+    fn the_shipped_set_is_eight_distinct_arrangements() {
         // Each has to answer a different question, or it is a tab that costs
-        // the user a decision and gives nothing back. Layout, Modeling, UV
-        // Editing, Shading — with the node graph — Animation — with every
-        // key — and Scripting.
+        // the user a decision and gives nothing back. Layout, Modeling, CAD,
+        // Architecture, UV Editing, Shading — with the node graph —
+        // Animation — with every key — and Scripting.
         let w = Workspaces::default();
-        assert_eq!(w.len(), 6);
+        assert_eq!(w.len(), 8);
+        for space in w.iter() {
+            let again = default_screen_for_name(&space.name).expect("one to go back to");
+            assert_eq!(again, space.screen, "{}", space.name);
+        }
         assert_eq!(w.active_index(), 0);
         assert_eq!(w.active().name, "Layout");
 
@@ -398,8 +447,8 @@ mod tests {
         let source = w.screen().to_nodes();
 
         let index = w.duplicate_active("Mine");
-        assert_eq!(index, 6);
-        assert_eq!(w.active_index(), 6, "the copy is not active");
+        assert_eq!(index, 8);
+        assert_eq!(w.active_index(), 8, "the copy is not active");
         assert_eq!(w.active().name, "Mine");
         assert_eq!(w.screen().to_nodes(), source, "the copy is not a copy");
 
@@ -419,14 +468,14 @@ mod tests {
         // Every position relative to the active one, because each moves the
         // index differently and an index past the end is a panic in the middle
         // of a frame.
-        for active in 0..6 {
-            for removed in 0..6 {
+        for active in 0..8 {
+            for removed in 0..8 {
                 let mut w = Workspaces::default();
                 assert!(w.switch_to(active));
                 let was_active = w.active().name.clone();
                 assert!(w.remove(removed), "active={active} removed={removed}");
 
-                assert_eq!(w.len(), 5);
+                assert_eq!(w.len(), 7);
                 assert!(
                     w.active_index() < w.len(),
                     "active={active} removed={removed} left index {} of {}",

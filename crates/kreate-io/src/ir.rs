@@ -70,6 +70,35 @@ pub enum LossyNote {
     Welded { mesh: String, merged: usize },
 }
 
+impl std::fmt::Display for LossyNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DroppedDegenerateFace { mesh, face } => {
+                write!(f, "{mesh}: face {face} has no area and was left out")
+            }
+            Self::OutOfRangeIndex { mesh, face } => {
+                write!(
+                    f,
+                    "{mesh}: face {face} names a point that is not there and was left out"
+                )
+            }
+            Self::AssumedAxisConvention { assumed } => {
+                write!(
+                    f,
+                    "the file does not say which way is up; taken as {assumed}"
+                )
+            }
+            Self::AssumedUnitScale { assumed } => {
+                write!(f, "the file does not say its unit; taken as {assumed}")
+            }
+            Self::Unsupported { what } => f.write_str(what),
+            Self::Welded { mesh, merged } => {
+                write!(f, "{mesh}: {merged} points in the same place became one")
+            }
+        }
+    }
+}
+
 /// Where the data came from, and what had to be assumed to read it.
 ///
 /// Attached to imported objects so that re-exporting can restore the source
