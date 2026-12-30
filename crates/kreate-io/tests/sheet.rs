@@ -302,6 +302,126 @@ fn a_section_is_cut_hatched_and_marked() {
     );
 }
 
+/// No view lies over another or over the title block, and all are on the
+/// paper.
+fn apart(page: &Page) {
+    let (w, h) = (page.width_mm, page.height_mm);
+    let mut all: Vec<_> = page
+        .views
+        .iter()
+        .map(|v| (format!("{:?}", v.look), v.lo, v.hi))
+        .collect();
+    let title = DVec2::new(w - 190.0, 10.0);
+    all.push(("the title".into(), title, title + DVec2::new(180.0, 36.0)));
+    for (i, (name, lo, hi)) in all.iter().enumerate() {
+        assert!(lo.x > 19.9 && lo.y > 9.9, "{name} from {lo}");
+        assert!(hi.x < w - 9.9 && hi.y < h - 9.9, "{name} to {hi}");
+        for (other, a, b) in &all[i + 1..] {
+            let over = hi.min(*b) - lo.max(*a);
+            assert!(over.min_element() <= 0.0, "{name} over {other}");
+        }
+    }
+}
+
+/// A section has the scale of the other views and does not make them small:
+/// it goes where there is room, in line with the view from its side, or takes
+/// that one's place when it is not there.
+#[test]
+fn a_section_goes_where_there_is_room_for_it() {
+    let bar = block(240.0, 60.0, 40.0);
+    let parts = [Part::from((&bar, DAffine3::IDENTITY))];
+    let cut = |side| Look::Cut {
+        side,
+        at: None,
+        letter: "A".into(),
+    };
+    let middle = |v: &Placed| (v.lo + v.hi) * 0.5;
+
+    // Upright on A4 a column of its own beside the others would have halved
+    // them all.
+    let mut sheet = Sheet::with(&[Look::From(Side::Front), Look::From(Side::Top)]);
+    (sheet.paper, sheet.landscape) = (Paper::A4, false);
+    let without = compose(&sheet, &Job::new(&parts));
+    sheet.add_view(cut(Side::Front));
+    let page = compose(&sheet, &Job::new(&parts));
+    apart(&page);
+    inside(&page);
+    assert_eq!(page.scale, without.scale);
+    assert!(page.views.iter().all(|v| v.scale == page.scale));
+    let (front, section) = (middle(&page.views[0]), middle(&page.views[2]));
+    assert!((front.x - section.x).abs() < 1e-6, "{front} and {section}");
+
+    // In the place of the front view, under the top one.
+    let sheet = Sheet::with(&[
+        Look::From(Side::Top),
+        cut(Side::Front),
+        Look::From(Side::Iso),
+    ]);
+    let page = compose(&sheet, &Job::new(&parts));
+    apart(&page);
+    let (top, section) = (&page.views[0], &page.views[1]);
+    assert_eq!(section.scale, top.scale);
+    assert!((middle(top).x - middle(section).x).abs() < 1e-6);
+    assert!(section.hi.y < top.lo.y);
+}
+
+/// The tables on a sheet of a building go into the paper that its views
+/// leave, which are drawn as large as without them.
+#[test]
+fn tables_leave_a_building_as_large_as_it_was() {
+    let house = block(10_000.0, 8_000.0, 5_000.0);
+    let parts = [Part::from((&house, at(0.0, 0.0, 2_500.0)))];
+    let building = Building::default();
+    let table = |kind, rows: usize| Table {
+        kind,
+        heads: ["MARK", "TYPE", "WIDTH (m)", "HEIGHT (m)", "OPENING", "QTY"]
+            .map(|w| Head {
+                words: w.into(),
+                number: false,
+            })
+            .to_vec(),
+        rows: vec![
+            TableRow {
+                cells: ["W1", "Casement, 2 sashes", "1.2", "1.4", "1.2 x 1.4", "4"]
+                    .map(String::from)
+                    .to_vec(),
+                ..Default::default()
+            };
+            rows
+        ],
+    };
+    let tables = [table(TableKind::Doors, 3), table(TableKind::Windows, 6)];
+    let mut job = Job::new(&parts);
+    (job.building, job.tables) = (Some(&building), &tables);
+    let plan = Look::Cut {
+        side: Side::Top,
+        at: Some(1.2),
+        letter: String::new(),
+    };
+    let views = [plan, Look::From(Side::Front), Look::From(Side::Right)];
+    let mut sheet = Sheet::with(&views);
+    sheet.paper = Paper::A2;
+    let without = compose(&sheet, &job);
+    for kind in [TableKind::Doors, TableKind::Windows] {
+        sheet.add_view(Look::Table(kind));
+    }
+    let page = compose(&sheet, &job);
+    apart(&page);
+    inside(&page);
+    assert_eq!(page.scale, without.scale);
+    // Nor on paper where there is less room are they off it.
+    sheet.paper = Paper::A3;
+    let page = compose(&sheet, &job);
+    apart(&page);
+    inside(&page);
+    assert!(page.scale >= 1.0 / 200.0, "{}", scale_label(page.scale));
+    // At a scale that was asked for they are found room at that one.
+    sheet.scale = Some(1.0 / 200.0);
+    let page = compose(&sheet, &job);
+    apart(&page);
+    assert_eq!(page.scale, 1.0 / 200.0);
+}
+
 /// A detail is a round piece of its view, larger, with its letter on both.
 #[test]
 fn a_detail_is_drawn_larger() {

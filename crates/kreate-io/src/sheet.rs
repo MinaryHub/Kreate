@@ -37,6 +37,7 @@ pub use kreate_scene::sheet::{
 };
 
 mod building;
+mod fit;
 mod pen;
 mod pick;
 mod rounds;
@@ -780,6 +781,17 @@ impl Laid<'_> {
         }
     }
 
+    /// Its table written again with letters `height` tall, in no more than
+    /// `room`.
+    fn table_at(&self, job: &Job, height: f64, room: DVec2) -> Option<table::Laying> {
+        let was = self.table.as_ref()?;
+        let kind = self.view.look.table()?;
+        let said = job.tables.iter().find(|t| t.kind == kind)?;
+        let mut table = table::Laying::of(said, &job.labels, height, room);
+        table.title.clone_from(&was.title);
+        Some(table)
+    }
+
     fn is_cut(&self) -> bool {
         matches!(self.view.look, Look::Cut { .. })
     }
@@ -867,6 +879,7 @@ pub fn compose_again(sheet: &Sheet, job: &Job, seen: &mut Seen) -> Page {
                 .lines(false)
                 .map(|(a, b)| (placed[i].to_paper(a), placed[i].to_paper(b)))
                 .chain(signs[i].iter().copied())
+                .chain(ground.lines.iter().copied())
                 .collect(),
         };
         for (j, o) in placed.iter().enumerate() {
@@ -972,17 +985,31 @@ fn lay_out<'a>(
         // Row by row, in as many columns as let it be drawn the largest; of
         // those that do as few as there are.
         let most = laid.iter().filter(|l| l.circle.is_none()).count().max(1);
-        let mut best = (0.0, 1);
+        let mut best = (0.0, false, 1);
         for across in 1..=most {
-            let scale = arrange(&mut laid, sheet, frame, list, f64::INFINITY, Some(across));
-            if scale > best.0 * (1.0 + 1e-9) {
-                best = (scale, across);
+            let (scale, fits) = arrange(&mut laid, sheet, frame, list, f64::INFINITY, Some(across));
+            if (fits, scale * (1.0 - 1e-9)) > (best.1, best.0) {
+                best = (scale, fits, across);
             }
         }
-        let scale = arrange(&mut laid, sheet, frame, list, f64::INFINITY, Some(best.1));
+        let rows = arrange(&mut laid, sheet, frame, list, f64::INFINITY, Some(best.2));
+        let scale = fit::fit(&mut laid, sheet, job, frame, list, rows).unwrap_or(rows.0);
         return (laid, scale);
     }
-    let mut scale = arrange(&mut laid, sheet, frame, list, f64::INFINITY, None);
+    let in_rows = rows_and_columns(&mut laid, sheet, frame, list);
+    let scale = fit::fit(&mut laid, sheet, job, frame, list, in_rows).unwrap_or(in_rows.0);
+    (laid, scale)
+}
+
+/// The views of a part in rows and columns about the front one: the scale
+/// they have there, and whether there is room for them.
+fn rows_and_columns(
+    laid: &mut [Laid],
+    sheet: &Sheet,
+    frame: (DVec2, DVec2),
+    list: &PartsList,
+) -> (f64, bool) {
+    let first = arrange(laid, sheet, frame, list, f64::INFINITY, None);
     // A detail no larger than what it is of tells nothing: the views give it
     // room.
     let cramped = |laid: &[Laid]| {
@@ -993,24 +1020,18 @@ fn lay_out<'a>(
             _ => false,
         })
     };
-    let first = scale;
+    let mut now = first;
     for _ in 0..3 {
-        if sheet.scale.is_some() || !cramped(&laid) {
-            return (laid, scale);
+        if sheet.scale.is_some() || !cramped(laid) {
+            return now;
         }
-        scale = arrange(
-            &mut laid,
-            sheet,
-            frame,
-            list,
-            standard_scale(scale * 0.99),
-            None,
-        );
+        let less = standard_scale(now.0 * 0.99);
+        now = arrange(laid, sheet, frame, list, less, None);
     }
-    if cramped(&laid) {
-        scale = arrange(&mut laid, sheet, frame, list, first, None);
+    if cramped(laid) {
+        now = arrange(laid, sheet, frame, list, first.0, None);
     }
-    (laid, scale)
+    now
 }
 
 /// A sheet of tables alone: one under another as they were asked for, in as
@@ -1027,14 +1048,10 @@ fn stack(laid: &mut [Laid], job: &Job, height: f64, frame: (DVec2, DVec2)) {
         let (mut left, mut y, mut wide) = (lo.x, hi.y, 0.0f64);
         let mut over = false;
         for l in laid.iter_mut() {
-            let kind = l.view.look.table();
-            let said = job.tables.iter().find(|t| Some(t.kind) == kind);
             let room = DVec2::new(hi.x - lo.x, hi.y - title);
-            if let (Some(said), Some(table)) = (said, &mut l.table) {
-                let name = std::mem::take(&mut table.title);
-                *table = table::Laying::of(said, &job.labels, h, room);
-                table.title = name;
+            if let Some(table) = l.table_at(job, h, room) {
                 l.hi = table.size * 1e-3;
+                l.table = Some(table);
             }
             let size = l.size() * 1e3;
             let foot = |right: f64| match right > frame.1.x - TITLE_W - 4.0 {
@@ -1110,9 +1127,29 @@ fn building_order(laid: &[Laid]) -> Vec<usize> {
     order
 }
 
+/// The cell of each view that has one about the front: as it is seen from
+/// there, or, when that is not on the sheet, cut there.
+fn cells_about(laid: &[Laid], projection: Projection) -> Vec<Option<(i32, i32)>> {
+    let mut cells: Vec<Option<(i32, i32)>> = vec![None; laid.len()];
+    for cut in [false, true] {
+        for (i, l) in laid.iter().enumerate() {
+            let side = match l.view.look {
+                Look::From(side) if !cut => side,
+                Look::Cut { side, .. } if cut => side,
+                _ => continue,
+            };
+            let c = cell(projection, side);
+            if c.is_some() && !cells.contains(&c) {
+                cells[i] = c;
+            }
+        }
+    }
+    cells
+}
+
 /// Puts the views where they go at the largest scale they fit at, up to
-/// `most`, and says which that is. A building's go row by row, so many
-/// `across`.
+/// `most`, and says which that is and whether they do. A building's go row by
+/// row, so many `across`.
 fn arrange(
     laid: &mut [Laid],
     sheet: &Sheet,
@@ -1120,18 +1157,13 @@ fn arrange(
     list: &PartsList,
     most: f64,
     across: Option<usize>,
-) -> f64 {
+) -> (f64, bool) {
     // Each view's cell. Those about the front have theirs; what else there is
     // takes the corners they leave, or columns of its own.
-    let mut cells: Vec<Option<(i32, i32)>> = vec![None; laid.len()];
-    for i in 0..laid.len() {
-        if let (Look::From(side), None) = (&laid[i].view.look, across) {
-            let c = cell(sheet.projection, *side);
-            if c.is_some() && !cells.contains(&c) {
-                cells[i] = c;
-            }
-        }
-    }
+    let mut cells = match across {
+        None => cells_about(laid, sheet.projection),
+        Some(_) => vec![None; laid.len()],
+    };
     if let Some(n) = across {
         for (k, i) in building_order(laid).into_iter().enumerate() {
             cells[i] = Some(((k % n) as i32, (k / n) as i32));
@@ -1158,8 +1190,9 @@ fn arrange(
         let mut free = free.into_iter();
         let mut more = 0;
         for i in others {
-            // What is as large as it is wants the room for it.
-            sized[i] = laid[i].table.is_some();
+            // What is as large as it is wants the room for it, and so does a
+            // section, which is as large as what it is cut through.
+            sized[i] = laid[i].table.is_some() || laid[i].is_cut();
             cells[i] = Some(free.next().unwrap_or_else(|| {
                 sized[i] = true;
                 let at = (hi.0 + 1 + more / deep, lo.1 + more % deep);
@@ -1232,6 +1265,7 @@ fn arrange(
             }
             at
         });
+    let there_is_room = fits(scale);
     let (mut col, mut row) = grid(scale);
     // What is over goes between them, up to a point, and then about them.
     for (g, room) in [(&mut col, x1 - x0), (&mut row, y1 - y0)] {
@@ -1311,20 +1345,29 @@ fn arrange(
         });
         l.at = (lo + hi) * 0.5 + DVec2::new(room.left - room.right, room.below - room.above) * 0.5;
     }
-    // Where somebody put them. The views about the front go with it.
+    let about = match across {
+        None => cells_about(laid, sheet.projection),
+        Some(_) => vec![None; laid.len()],
+    };
+    by_hand(laid, &about);
+    (scale, there_is_room)
+}
+
+/// Puts the views that somebody put somewhere there. Those with a cell
+/// `about` the front one go with it.
+fn by_hand(laid: &mut [Laid], about: &[Option<(i32, i32)>]) {
     let front = laid
         .iter()
-        .find(|l| l.view.look == Look::From(Side::Front) && across.is_none())
-        .and_then(|l| Some(l.view.at? - l.at));
-    for l in laid.iter_mut() {
-        let about = matches!(l.view.look, Look::From(s) if s != Side::Iso);
+        .zip(about)
+        .find(|(l, cell)| **cell == Some((0, 0)) && l.view.look == Look::From(Side::Front))
+        .and_then(|(l, _)| Some(l.view.at? - l.at));
+    for (l, cell) in laid.iter_mut().zip(about) {
         match (l.view.at, front) {
             (Some(at), _) => l.at = at,
-            (None, Some(by)) if about => l.at += by,
+            (None, Some(by)) if cell.is_some() => l.at += by,
             _ => {}
         }
     }
-    scale
 }
 
 /// Where a cut is along the axis its side looks along.
@@ -1632,6 +1675,32 @@ fn draw_lines(
     signs
 }
 
+/// Which view the line of a section is drawn on, if it has a letter to be
+/// found by: one that sees the cut from its edge.
+fn line_on(laid: &[Laid], l: &Laid, building: bool) -> Option<usize> {
+    let Look::Cut { letter, .. } = &l.view.look else {
+        return None;
+    };
+    let axis = l.side.axis().filter(|_| !letter.trim().is_empty())?;
+    let on = match axis {
+        0 => [Side::Front, Side::Top, Side::Back, Side::Bottom],
+        1 => [Side::Top, Side::Right, Side::Left, Side::Bottom],
+        _ => [Side::Front, Side::Right, Side::Left, Side::Back],
+    };
+    let whole = |s: &Side| {
+        laid.iter()
+            .position(|o| o.side == *s && !o.is_cut() && o.circle.is_none())
+    };
+    // On a building's plan, when it has one.
+    let plan = laid.iter().position(|o| {
+        let plain = matches!(&o.view.look, Look::Cut { letter, .. }
+            if letter.trim().is_empty());
+        let whole = o.side == Side::Top && o.circle.is_none();
+        building && axis != 2 && plain && whole
+    });
+    plan.or_else(|| on.iter().find_map(whole))
+}
+
 /// Where the cuts go and what the details are of, marked with their letters
 /// on the other views.
 fn marks(
@@ -1643,7 +1712,7 @@ fn marks(
     building: bool,
 ) {
     let half = DVec2::splat(TEXT * 0.6);
-    let mut letter_at = |pen: &mut Pen, letter: &str, at: DVec2| {
+    let letter_at = |pen: &mut Pen, ground: &mut Ground, letter: &str, at: DVec2| {
         let base = at - DVec2::new(0.0, TEXT * 0.5);
         pen.text(layers.text, base, TEXT, letter.trim(), TextAlign::Center);
         ground.take(at - half, at + half);
@@ -1654,24 +1723,7 @@ fn marks(
                 let (Some(axis), Some(at)) = (l.side.axis(), l.cut) else {
                     continue;
                 };
-                // On the view that sees the cut from its edge.
-                let on = match axis {
-                    0 => [Side::Front, Side::Top, Side::Back, Side::Bottom],
-                    1 => [Side::Top, Side::Right, Side::Left, Side::Bottom],
-                    _ => [Side::Front, Side::Right, Side::Left, Side::Back],
-                };
-                let whole = |s: &Side| {
-                    laid.iter()
-                        .position(|o| o.side == *s && !o.is_cut() && o.circle.is_none())
-                };
-                // On a building's plan, when it has one.
-                let plan = laid.iter().position(|o| {
-                    let plain = matches!(&o.view.look, Look::Cut { letter, .. }
-                        if letter.trim().is_empty());
-                    let whole = o.side == Side::Top && o.circle.is_none();
-                    building && axis != 2 && plain && whole
-                });
-                let Some(o) = plan.or_else(|| on.iter().find_map(whole)) else {
+                let Some(o) = line_on(laid, l, building) else {
                     continue;
                 };
                 let (side, seen) = (laid[o].side, &placed[o]);
@@ -1689,13 +1741,19 @@ fn marks(
                 // Through a building's plan the line would be over its sizes.
                 if !building {
                     pen.chain(layers.centre, a, b);
+                    ground.lines.push((a, b));
                 }
                 let inward = (b - a).normalize_or_zero();
                 for (e, inward) in [(a, inward), (b, -inward)] {
+                    let tip = e + look * 7.0;
+                    ground.take(
+                        e.min(tip).min(e + inward * 5.0) - DVec2::splat(0.5),
+                        e.max(tip).max(e + inward * 5.0) + DVec2::splat(0.5),
+                    );
                     pen.line(layers.cut, e, e + inward * 5.0);
                     pen.line(layers.dim, e, e + look * 7.0);
                     pen.arrow(layers.dim, e + look * 7.0, look);
-                    letter_at(pen, letter, e + look * 9.5);
+                    letter_at(pen, ground, letter, e + look * 9.5);
                 }
             }
             Look::Detail { of, letter, .. } => {
@@ -1706,7 +1764,7 @@ fn marks(
                 let (c, r) = (o.to_paper(c), r * 1e3 * o.scale);
                 pen.circle(layers.dim, c, r);
                 let out = DVec2::from_angle(std::f64::consts::FRAC_PI_4);
-                letter_at(pen, letter, c + out * (r + 3.0));
+                letter_at(pen, ground, letter, c + out * (r + 3.0));
             }
             _ => {}
         }
@@ -1767,13 +1825,24 @@ fn caption(
         (true, true) => format!("({})", scale_label(l.scale)),
         (true, false) => return,
     };
-    let base = DVec2::new(
+    let mut base = DVec2::new(
         (at.lo.x + at.hi.x) * 0.5,
         at.lo.y - l.out.below - TEXT - 3.0,
     );
-    pen.text(layers.text, base, TEXT, &text, TextAlign::Center);
     let wide = DVec2::X * pen::width(&text, TEXT) * 0.5;
-    ground.take(base - wide, base + wide + DVec2::new(0.0, TEXT));
+    let about = |base: DVec2| (base - wide, base + wide + DVec2::Y * TEXT);
+    // Under the letter of a section, when one is where it would be.
+    let lies_over = |base: DVec2| {
+        let (lo, hi) = about(base);
+        ground.cost(lo, hi) >= 100.0
+    };
+    let down = (0..=4).map(|k| base - DVec2::Y * 2.0 * f64::from(k));
+    if let Some(free) = down.into_iter().find(|b| !lies_over(*b)) {
+        base = free;
+    }
+    pen.text(layers.text, base, TEXT, &text, TextAlign::Center);
+    let (lo, hi) = about(base);
+    ground.take(lo, hi);
 }
 
 /// How far out a part's number is in its circle, in millimetres of paper.

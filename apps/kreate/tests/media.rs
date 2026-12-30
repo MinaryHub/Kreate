@@ -2773,6 +2773,7 @@ fn generate_designs() {
     );
     let mesh = mesh.expect("the part's mesh");
     assert!(mesh.num_faces() > 0, "nothing to check");
+    let extent = kreate_mesh::measure::extent(&mesh, |p| p);
     let found = kreate_mesh::check::check(&mesh, |p| p, 0.001, true);
     let counts = [
         found.open_edges.len(),
@@ -2797,6 +2798,7 @@ fn generate_designs() {
         state.print_bed_preset = 1; // 256 x 256 x 256 mm
         state.show_print_bed = true;
         state.mesh_check = Some((part, counts));
+        state.extent = extent;
     });
 
     let mut w = Written::new();
@@ -2945,7 +2947,6 @@ fn generate_reference() {
     };
     hd.render_to_png(&spec, &shots_dir().join("17-reference.png"), |state| {
         state.open_workspace("Animation");
-        state.view_status.overlays.grid = false;
         show_tab(state, kreate::shell::PropertiesTab::Data);
     });
 }

@@ -205,6 +205,11 @@ impl Laying {
         }
     }
 
+    /// How tall its letters are.
+    pub fn height(&self) -> f64 {
+        self.h
+    }
+
     fn row(&self) -> f64 {
         self.h * 2.4
     }

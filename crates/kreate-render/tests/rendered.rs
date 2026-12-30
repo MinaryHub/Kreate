@@ -2160,6 +2160,112 @@ fn a_mirror_floor_reflects_what_stands_on_it() {
     assert!(top < 8, "{top} pixels changed in the far rows");
 }
 
+/// A brushed metal block on a matte floor shows the floor in its side, evenly:
+/// every pixel of the side looks down at the same floor, so none of them may
+/// miss it while its neighbour does. A rod before it, of the floor's colour,
+/// changes nothing of that, though a part of the floor the side looks at is
+/// then hidden behind the rod.
+#[test]
+fn brushed_metal_reflects_a_floor_without_stripes() {
+    let gpu = gpu_or_skip!(gpu());
+    const WIDE: u32 = 256;
+    let shot = |reflections: bool, rod: bool| {
+        let mut viewport = Viewport::new(&gpu.device, FORMAT, WIDE, WIDE);
+        viewport.shading = ShadingMode::Rendered;
+        viewport.show_reflections = reflections;
+        viewport.show_bloom = false;
+        viewport.ambient_occlusion = false;
+        viewport.contact_shadows = false;
+        viewport.show_grid = false;
+        viewport.show_ground_shadow = false;
+        viewport.show_wireframe = false;
+        viewport.set_display(&gpu.queue, FRAMED);
+        let upload = |mesh: &kreate_mesh::MeshData| {
+            let mesh = RenderMeshCpu::extract(mesh);
+            kreate_render::GpuMesh::upload(
+                &gpu.device,
+                &gpu.queue,
+                &viewport.layouts,
+                &mesh,
+                glam::Vec4::ONE,
+            )
+        };
+        let block = upload(&kreate_mesh::primitives::cube(2.0));
+        let floor = upload(&kreate_mesh::primitives::grid(40.0, 2, 2));
+        let bar = upload(&kreate_mesh::primitives::cylinder(0.15, 8.0, 48));
+        let compile = |base: f32, metallic: f32, roughness: f32| {
+            let base = kreate_math::SceneRgb::new(base, base, base);
+            let graph =
+                kreate_scene::shader::ShaderGraph::standard("test", base, metallic, roughness);
+            kreate_shader::compile(&graph).expect("compiles")
+        };
+        let compiled = [compile(0.2, 0.0, 0.9), compile(0.95, 1.0, 0.3)];
+        let sources = compiled
+            .each_ref()
+            .map(|c| kreate_render::viewport::MaterialSource {
+                wgsl: &c.wgsl,
+                constants: &c.constants,
+                pictures: &[],
+                meanwhile: None,
+            });
+        viewport.set_materials(&gpu.device, &gpu.queue, &sources);
+        let camera = Camera {
+            pivot: glam::DVec3::new(0.0, 0.0, 0.6),
+            distance: 9.0,
+            rotation: glam::DQuat::from_rotation_x(0.9),
+            ..Camera::default()
+        };
+        let mut draws = vec![
+            Draw::new(&floor, glam::DAffine3::IDENTITY),
+            Draw::new(
+                &block,
+                glam::DAffine3::from_translation(glam::DVec3::new(0.0, 0.0, 1.0)),
+            )
+            .with_material(1),
+        ];
+        if rod {
+            let lying = glam::DAffine3::from_rotation_translation(
+                glam::DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2),
+                glam::DVec3::new(0.0, -1.7, 0.15),
+            );
+            draws.push(Draw::new(&bar, lying));
+        }
+        // Light from all sides, so there is no shadow to be reflected, and
+        // what misses the floor shows the light instead.
+        viewport.set_world([4000.0; 3]);
+        viewport.set_lights(&gpu.device, &gpu.queue, camera.eye(), &[]);
+        // As a view at rest is: the mean of its frames.
+        let mut out = Vec::new();
+        for _ in 0..kreate_render::accum::SAMPLES {
+            viewport.prepare(&gpu.device, &gpu.queue, &camera, &mut draws);
+            out = read_frame(&gpu, &mut viewport, &draws);
+        }
+        // The middle of the block's side, up to where what it looks at is off
+        // the picture.
+        let side = |x: usize, y: usize| out[y * WIDE as usize + x][1];
+        let row = |z: f64| {
+            let p = glam::DVec3::new(0.0, -1.0, z) - camera.eye();
+            let clip = camera.view_projection(1.0) * p.as_vec3().extend(1.0);
+            ((0.5 - clip.y / clip.w * 0.5) * WIDE as f32) as usize
+        };
+        let (top, foot) = (row(1.2), row(0.1));
+        assert!(foot > top + 16, "the side is seen, from {top} to {foot}");
+        let pixels = (top..foot).flat_map(|y| (108..148).map(move |x| (x, y)));
+        let light: Vec<f32> = pixels.map(|(x, y)| side(x, y)).collect();
+        let mean = light.iter().sum::<f32>() / light.len() as f32;
+        let off = light.iter().map(|l| (l - mean).abs()).fold(0.0, f32::max);
+        (mean, off)
+    };
+    let (sky, _) = shot(false, false);
+    let (open, uneven) = shot(true, false);
+    let (past, past_uneven) = shot(true, true);
+    eprintln!("{sky} without, {open} within {uneven} with, {past} within {past_uneven} past a rod");
+    assert!(open < sky - 0.1, "the floor is in it: {open} from {sky}");
+    assert!(uneven < 0.02, "stripes of {uneven}");
+    assert!((past - open).abs() < 0.02, "{past} is not {open}");
+    assert!(past_uneven < 0.02, "stripes of {past_uneven}");
+}
+
 /// The cube on a floor under a sun, rasterised or path traced over `frames`
 /// frames, through `lens` when it has one.
 fn traced_shot(

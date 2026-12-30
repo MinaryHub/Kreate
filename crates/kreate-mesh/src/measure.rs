@@ -97,6 +97,18 @@ pub fn mass_properties(mesh: &MeshData, to_space: impl Fn(DVec3) -> DVec3) -> Ma
     }
 }
 
+/// The box about `mesh` with its points placed by `to_space`, from its least
+/// corner to its greatest; `None` when there are none.
+pub fn extent(mesh: &MeshData, to_space: impl Fn(DVec3) -> DVec3) -> Option<[DVec3; 2]> {
+    mesh.positions()
+        .iter()
+        .map(|p| to_space(p.as_dvec3()))
+        .fold(None, |so_far, p| {
+            let [lo, hi] = so_far.unwrap_or([p, p]);
+            Some([lo.min(p), hi.max(p)])
+        })
+}
+
 /// `a b^T`.
 fn outer(a: DVec3, b: DVec3) -> kreate_math::DMat3 {
     kreate_math::DMat3::from_cols(a * b.x, a * b.y, a * b.z)

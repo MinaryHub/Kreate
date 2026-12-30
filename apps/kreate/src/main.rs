@@ -1346,10 +1346,10 @@ struct App {
     /// A joint being played through its travel: the joint, when it began,
     /// and where it was, to put it back.
     joint_anim: Option<(ObjectId, std::time::Instant, kreate_math::DTransform)>,
-    /// The active object's mass properties, and the evaluated mesh and
-    /// placement they were measured for: measured again only when either
-    /// changes.
-    mass_cache: Option<(usize, [f64; 12], kreate_mesh::measure::MassProperties)>,
+    /// The active object's mass properties and the box about it, and the
+    /// evaluated mesh and placement they were measured for: measured again
+    /// only when either changes.
+    mass_cache: Option<Measured>,
     /// Its weight in kilograms, for the same, and for what each of its
     /// material slots weighs.
     weight_cache: Option<Weighed>,
@@ -5490,21 +5490,24 @@ impl App {
             self.mass_cache = None;
             self.weight_cache = None;
             self.ui.mass = None;
+            self.ui.extent = None;
             self.ui.weight = None;
             return;
         };
         let to_world = self.doc.world_transform(id);
         let key = (Arc::as_ptr(&mesh) as usize, to_world.to_cols_array());
-        let props = match &self.mass_cache {
-            Some((ptr, cols, props)) if (*ptr, *cols) == key => *props,
+        let (props, extent) = match &self.mass_cache {
+            Some((of, props, extent)) if *of == key => (*props, *extent),
             _ => {
-                let props =
-                    kreate_mesh::measure::mass_properties(&mesh, |p| to_world.transform_point3(p));
-                self.mass_cache = Some((key.0, key.1, props));
-                props
+                let place = |p| to_world.transform_point3(p);
+                let props = kreate_mesh::measure::mass_properties(&mesh, place);
+                let extent = kreate_mesh::measure::extent(&mesh, place);
+                self.mass_cache = Some((key, props, extent));
+                (props, extent)
             }
         };
         self.ui.mass = (mesh.num_faces() > 0).then_some(props);
+        self.ui.extent = extent;
         // What it weighs, by what it is made of: all of one thing, or piece
         // by piece, which is only gone through when something of it changes.
         let of: Vec<Option<f64>> = {
@@ -21641,6 +21644,13 @@ impl std::fmt::Display for Laps {
     }
 }
 
+/// A mesh and its placement, its measures there and the box about it.
+type Measured = (
+    (usize, [f64; 12]),
+    kreate_mesh::measure::MassProperties,
+    Option<[DVec3; 2]>,
+);
+
 /// A mesh and its placement, the density of each of its material slots, and
 /// what it weighs with them.
 type Weighed = ((usize, [f64; 12]), Vec<Option<f64>>, Option<f64>);
@@ -24924,6 +24934,32 @@ kreate.ops.object.add_primitive(size=2.0)" }),
         let mass = app.ui.mass.expect("a mesh is active");
         assert!((mass.volume - 4.0).abs() < 1e-9, "{}", mass.volume);
         assert!(mass.closed);
+        let [lo, hi] = app.ui.extent.expect("and has a size");
+        let size = DVec3::new(2.0, 2.0, 1.0);
+        assert!((hi - lo).abs_diff_eq(size, 1e-6), "{lo} to {hi}");
+    }
+
+    /// A part made of features has nothing in its own mesh: what is told of
+    /// it for a printer's bed is the size of what they make.
+    #[test]
+    fn a_part_of_features_has_a_size() {
+        let mut app = app();
+        app.run_script(
+            "kreate.ops.sketch.new()\n\
+             kreate.ops.sketch.rectangle(a=(0, 0, 0), b=(0.12, 0.05, 0))\n\
+             kreate.ops.feature.extrude(seeds=[0.05, 0.03], distance=0.02)",
+        );
+        let body = app.doc.objects().find(|(_, o)| !o.features.is_empty());
+        let id = body.expect("a body").0;
+        app.doc.selection.active = Some(id);
+        let own = app.doc.object(id).and_then(|o| o.mesh());
+        let own = app.doc.mesh(own.expect("a body")).expect("its mesh");
+        assert_eq!(own.num_faces(), 0, "its own mesh is not what is seen");
+        app.evaluate_scene();
+        app.publish_mass();
+        let [lo, hi] = app.ui.extent.expect("a size");
+        let size = DVec3::new(0.12, 0.05, 0.02);
+        assert!((hi - lo).abs_diff_eq(size, 1e-6), "{lo} to {hi}");
     }
 
     /// A work plane on a face: the cursor turns to it, a new shape is set

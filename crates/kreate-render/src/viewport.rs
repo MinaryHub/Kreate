@@ -4094,8 +4094,12 @@ impl Viewport {
             }),
         );
 
+        let parallel = match camera.projection {
+            Projection::Perspective => None,
+            Projection::Orthographic => Some(camera.forward()),
+        };
         self.references
-            .prepare(queue, overlay_view_proj, camera.eye());
+            .prepare(queue, overlay_view_proj, camera.eye(), parallel);
         self.ghosts
             .prepare(device, queue, overlay_view_proj, camera.eye(), self.size);
 
@@ -6216,25 +6220,11 @@ impl Viewport {
         // is a copy that drifts.
         let preview = &self.preview_bind;
 
-        // The grid first, under every other overlay. It is a floor, and where
-        // the floor lies in front of a model — anything below zero, seen from
-        // above — drawing it after the wireframe painted its lines across the
-        // model's edges, and writing its depth there hid the edges and markers
-        // drawn later along every grid line: edges broken into dots. Hidden
-        // by the surfaces, never hiding an overlay.
         // The rendered view is the picture as it will be rendered: no floor
         // grid, and no lamps or cameras drawn as lines (below).
         let rendered = self.mode() == ShadingMode::Rendered;
-        // The shadow on the floor, under the grid's lines.
-        if self.ground.is_some() {
-            pass.set_pipeline(&self.ground_pipeline);
-            pass.set_bind_group(0, &self.ground_bind, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        if self.show_grid && !rendered {
-            pass.set_pipeline(&self.grid);
-            pass.set_bind_group(0, &self.grid_bind, &[]);
-            pass.draw(0..3, 0..1);
+        if rendered || !self.references.any() {
+            self.draw_floor(pass);
         }
 
         // Only the meshes being edited show their elements. Every other
@@ -6532,15 +6522,47 @@ impl Viewport {
         self.references.set(device, queue, references);
     }
 
+    /// The shadow on the floor and, over it, the floor's lines.
+    ///
+    /// Under every other overlay: it is a floor, and where it lies in front of
+    /// a model — anything below zero, seen from above — drawing it after the
+    /// wireframe painted its lines across the model's edges, and writing its
+    /// depth there hid the edges and markers drawn later along every grid
+    /// line: edges broken into dots. Hidden by the surfaces, never hiding an
+    /// overlay.
+    fn draw_floor(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.ground.is_some() {
+            pass.set_pipeline(&self.ground_pipeline);
+            pass.set_bind_group(0, &self.ground_bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if self.show_grid && self.mode() != ShadingMode::Rendered {
+            pass.set_pipeline(&self.grid);
+            pass.set_bind_group(0, &self.grid_bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+
     /// What is worked from and the ghosts, over the surfaces and under the
     /// overlays. The rendered view is the picture as it will be, and has none.
     fn draw_ghosts(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
-        if self.mode() != ShadingMode::Rendered {
-            self.references
-                .draw(&self.device, encoder, target, &self.depth, self.render_size);
-            self.ghosts
-                .draw(&self.device, encoder, target, &self.depth, self.render_size);
+        if self.mode() == ShadingMode::Rendered {
+            return;
         }
+        if self.references.any() {
+            // The floor goes between them: its lines are behind a picture that
+            // stands on it, and in front of what is under it.
+            let pictures = |encoder: &mut wgpu::CommandEncoder, after: bool| {
+                let (depth, size) = (&self.depth, self.render_size);
+                self.references
+                    .draw(&self.device, encoder, target, depth, size, after);
+            };
+            pictures(encoder, false);
+            self.draw_floor(&mut self.begin_pass(encoder, target, false));
+            pictures(encoder, true);
+        }
+        self.ghosts
+            .draw(&self.device, encoder, target, &self.depth, self.render_size);
     }
 
     /// The selection outline, over the surfaces and under the overlays.

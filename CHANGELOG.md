@@ -10,6 +10,14 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+### Fixed
+
+- A drawing sheet's views stay large when a section, a detail or schedules are on it too: they go wherever the paper has room, and a section beside the view it is cut from. A house with its schedules on one sheet came out at 1:1000 and partly off the paper; it comes out at 1:100 or 1:200.
+- **Metal in the Material Preview and the Rendered view shows what is around it without stripes.** A reflection now shows only what its ray really meets, and is smoothed on brushed metal, so it comes much nearer to the path-traced picture.
+- The floor grid no longer shows through a reference picture or film that stands before it.
+- The last step's panel (F9), the tool rail and the cards in the view stay under the windows opened over them, such as Drawing Sheets.
+- The Print Bed check says how large a part made of features is and whether it fits. It said nothing of one before.
+
 ## [0.36.0] - 2026-12-30
 
 ### Added

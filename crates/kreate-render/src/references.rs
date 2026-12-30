@@ -149,8 +149,15 @@ impl References {
         }
     }
 
-    /// Puts them where the camera at `eye` sees them.
-    pub fn prepare(&self, queue: &wgpu::Queue, view_proj: [[f32; 4]; 4], eye: DVec3) {
+    /// Puts them where the camera at `eye` sees them, which looks along
+    /// `parallel` everywhere when it has no perspective.
+    pub fn prepare(
+        &self,
+        queue: &wgpu::Queue,
+        view_proj: [[f32; 4]; 4],
+        eye: DVec3,
+        parallel: Option<DVec3>,
+    ) {
         for (picture, kept) in self.shown.iter().zip(&self.kept) {
             let among = match picture.among {
                 Among::Surfaces => 0.0,
@@ -162,14 +169,21 @@ impl References {
                 corners: picture
                     .corners
                     .map(|c| (c - eye).as_vec3().extend(1.0).to_array()),
-                seen: [picture.opacity, among, 0.0, 0.0],
+                seen: [
+                    picture.opacity,
+                    among,
+                    eye.z as f32,
+                    parallel.map_or(0.0, |way| way.z as f32),
+                ],
             };
             queue.write_buffer(&kept.uniform, 0, bytemuck::bytes_of(&uniform));
         }
     }
 
     /// Draws them over the `region` of `target` that is the picture, against
-    /// its depth.
+    /// its depth: what is `after` the lines of the floor, or what is before
+    /// them.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         device: &wgpu::Device,
@@ -177,6 +191,7 @@ impl References {
         target: &wgpu::TextureView,
         scene_depth: &wgpu::TextureView,
         region: (u32, u32),
+        after: bool,
     ) {
         let Some(p) = self.pipeline.as_ref().filter(|_| self.any()) else {
             return;
@@ -210,7 +225,8 @@ impl References {
         pass.set_bind_group(1, &scene, &[]);
         for kept in &self.kept {
             pass.set_bind_group(0, &kept.bind, &[]);
-            pass.draw(0..6, 0..1);
+            // Which part it is is told by which corners are asked for.
+            pass.draw(if after { 6..12 } else { 0..6 }, 0..1);
         }
     }
 }

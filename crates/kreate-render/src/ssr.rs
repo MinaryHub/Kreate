@@ -24,11 +24,9 @@ struct Params {
     view: [[f32; 4]; 4],
     region: [f32; 2],
     reach: f32,
-    thickness: f32,
     /// Which frame of a still view's average this is, so each frame marches
     /// from a different offset and the average is smooth.
     seed: f32,
-    _pad: [f32; 3],
 }
 
 pub struct Ssr {
@@ -40,8 +38,8 @@ pub struct Ssr {
     /// Normal and roughness, specular share, the environment's reflection.
     gbuffer: [wgpu::TextureView; 3],
     reflections: wgpu::TextureView,
-    trace_bind: Option<wgpu::BindGroup>,
-    result_bind: wgpu::BindGroup,
+    /// For the trace, and for laying what it found over the picture.
+    binds: Option<[wgpu::BindGroup; 2]>,
     size: (u32, u32),
 }
 
@@ -65,6 +63,16 @@ impl Ssr {
             },
             count: None,
         };
+        let uniform = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssr trace"),
             entries: &[
@@ -73,21 +81,17 @@ impl Ssr {
                 texture(2, false),
                 texture(3, false),
                 texture(4, false),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                uniform(5),
             ],
         });
         let result_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ssr result"),
-            entries: &[texture(0, false)],
+            entries: &[
+                texture(0, true),
+                texture(2, false),
+                uniform(5),
+                texture(6, false),
+            ],
         });
         let pipeline = |label: &str,
                         layouts: &[Option<&wgpu::BindGroupLayout>],
@@ -142,7 +146,7 @@ impl Ssr {
         };
         let composite = pipeline(
             "ssr composite",
-            &[None, Some(&result_layout)],
+            &[Some(&result_layout)],
             "ssr_composite",
             Some(add),
         );
@@ -154,7 +158,6 @@ impl Ssr {
         });
         let size = (width.max(1), height.max(1));
         let (gbuffer, reflections) = Self::images(device, size);
-        let result_bind = Self::bind_result(device, &result_layout, &reflections);
         Self {
             trace,
             composite,
@@ -163,8 +166,7 @@ impl Ssr {
             params,
             gbuffer,
             reflections,
-            trace_bind: None,
-            result_bind,
+            binds: None,
             size,
         }
     }
@@ -204,29 +206,13 @@ impl Ssr {
         )
     }
 
-    fn bind_result(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-        view: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ssr result"),
-            layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(view),
-            }],
-        })
-    }
-
     /// Follows the viewport's allocation.
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         let size = (width.max(1), height.max(1));
         if size != self.size {
             self.size = size;
             (self.gbuffer, self.reflections) = Self::images(device, size);
-            self.result_bind = Self::bind_result(device, &self.result_layout, &self.reflections);
-            self.trace_bind = None;
+            self.binds = None;
         }
     }
 
@@ -251,45 +237,50 @@ impl Ssr {
     ) {
         // Rebound every frame: the depth and the picture are remade with the
         // allocation, and a bind group is cheap.
-        self.trace_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("ssr trace"),
-            layout: &self.trace_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(depth),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(picture),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&self.gbuffer[0]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.gbuffer[1]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(&self.gbuffer[2]),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: self.params.as_entire_binding(),
-                },
-            ],
-        }));
+        let bind = |label, layout, images: &[(u32, &wgpu::TextureView)]| {
+            let mut entries: Vec<_> = images
+                .iter()
+                .map(|(binding, view)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: wgpu::BindingResource::TextureView(view),
+                })
+                .collect();
+            entries.push(wgpu::BindGroupEntry {
+                binding: 5,
+                resource: self.params.as_entire_binding(),
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout,
+                entries: &entries,
+            })
+        };
+        let [surface, share, environment] = &self.gbuffer;
+        self.binds = Some([
+            bind(
+                "ssr trace",
+                &self.trace_layout,
+                &[
+                    (0, depth),
+                    (1, picture),
+                    (2, surface),
+                    (3, share),
+                    (4, environment),
+                ],
+            ),
+            bind(
+                "ssr result",
+                &self.result_layout,
+                &[(0, depth), (2, surface), (6, &self.reflections)],
+            ),
+        ]);
         let p = Params {
             projection: projection.to_cols_array_2d(),
             inverse_projection: projection.inverse().to_cols_array_2d(),
             view: view.to_cols_array_2d(),
             region: [region.0 as f32, region.1 as f32],
             reach,
-            thickness: reach * 0.05,
             seed: (seed % 64) as f32,
-            _pad: [0.0; 3],
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&p));
     }
@@ -301,7 +292,7 @@ impl Ssr {
         picture: &wgpu::TextureView,
         region: (u32, u32),
     ) {
-        let Some(trace_bind) = &self.trace_bind else {
+        let Some([trace_bind, result_bind]) = &self.binds else {
             return;
         };
         let pass = |encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: bool| {
@@ -338,7 +329,7 @@ impl Ssr {
         let mut p = pass(encoder, picture, false);
         p.set_viewport(0.0, 0.0, region.0 as f32, region.1 as f32, 0.0, 1.0);
         p.set_pipeline(&self.composite);
-        p.set_bind_group(1, &self.result_bind, &[]);
+        p.set_bind_group(0, result_bind, &[]);
         p.draw(0..3, 0..1);
     }
 }

@@ -426,15 +426,19 @@ impl Sizes {
         // How large it is, under it and on its left.
         let size = self.hi - self.lo;
         if self.overall[0] {
-            let words = job.length(size.x).into();
+            let words: Words = job.length(size.x).into();
             let level = DVec2::new((lo.x + hi.x) * 0.5, lo.y - first);
+            let wide = words.width(pen.height);
+            let level = clear_of(ground, level, DVec2::X, hi.x - lo.x, wide, pen.height);
             let b = DVec2::new(hi.x, lo.y);
             let took = pen.length(layer, SizeKind::Horizontal, lo, b, level, &words, factor);
             ground.take(took.0, took.1);
         }
         if self.overall[1] {
-            let words = job.length(size.y).into();
+            let words: Words = job.length(size.y).into();
             let level = DVec2::new(lo.x - first, (lo.y + hi.y) * 0.5);
+            let wide = words.width(pen.height);
+            let level = clear_of(ground, level, DVec2::Y, hi.y - lo.y, wide, pen.height);
             let b = DVec2::new(lo.x, hi.y);
             let took = pen.length(layer, SizeKind::Vertical, lo, b, level, &words, factor);
             ground.take(took.0, took.1);
@@ -490,6 +494,31 @@ impl Sizes {
             call(pen, layers, ground, at, c);
         }
     }
+}
+
+/// Where on a size's line its words go: in the `middle` of it, or beside what
+/// goes through them there, as the line of a section does.
+fn clear_of(
+    ground: &Ground,
+    middle: DVec2,
+    along: DVec2,
+    long: f64,
+    wide: f64,
+    height: f64,
+) -> DVec2 {
+    let across = along.perp();
+    let cost = |by: f64| {
+        let c = middle + along * by + across * height * 0.9;
+        let half = along * wide * 0.5 + across.abs() * height * 0.5;
+        ground.cost(c - half, c + half)
+    };
+    let aside = wide * 0.5 + 2.0;
+    if cost(0.0) < 1.0 || aside + wide * 0.5 > long * 0.5 - height {
+        return middle;
+    }
+    let by = [0.0, aside, -aside].into_iter();
+    let best = by.min_by(|a, b| cost(*a).total_cmp(&cost(*b)));
+    middle + along * best.unwrap_or(0.0)
 }
 
 /// So many of them, before the first line.

@@ -584,6 +584,8 @@ pub struct ShellState {
     /// The active object's volume, surface and middle, in the world, as it
     /// is evaluated. See `kreate_mesh::measure`.
     pub mass: Option<kreate_mesh::measure::MassProperties>,
+    /// The box about it, there and as it is evaluated.
+    pub extent: Option<[kreate_math::DVec3; 2]>,
     /// What it weighs in kilograms, by what each piece of it is made of;
     /// `None` when nothing says.
     pub weight: Option<f64>,
@@ -691,9 +693,6 @@ pub struct ShellState {
     pub maximized_area: Option<kreate_ui::AreaId>,
     /// Two-step confirmation armed for resetting all workspaces to defaults.
     workspace_reset_all_confirm: bool,
-    /// Cached world-space print-bed bounds for `draw_mesh_check_panel` to avoid
-    /// per-frame O(V) mesh scans.
-    mesh_check_cache: Option<(u64, u64, [f64; 3], [f64; 3])>,
 }
 
 /// Panels hosted inside the collapsible bottom shelf above the status bar.
@@ -1358,6 +1357,7 @@ impl Default for ShellState {
             check_thickness: 0.001,
             sketch_slice: false,
             mesh_check: None,
+            extent: None,
             print_bed_preset: 0,
             show_print_bed: false,
             show_touch_bar: cfg!(target_os = "android"),
@@ -1404,7 +1404,6 @@ impl Default for ShellState {
             tool_rail_open: true,
             maximized_area: None,
             workspace_reset_all_confirm: false,
-            mesh_check_cache: None,
         }
     }
 }
@@ -8793,7 +8792,7 @@ fn draw_toolbar(
     let pos = viewport.left_top() + egui::vec2(8.0, 10.0);
     if !state.tool_rail_open {
         let shown = egui::Area::new(egui::Id::new("tool-rail-tab"))
-            .order(egui::Order::Foreground)
+            .order(IN_THE_VIEW)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
                 // i18n-exempt: chevron symbol
@@ -8831,7 +8830,7 @@ fn draw_toolbar(
     };
 
     let shown = egui::Area::new(egui::Id::new("tool-rail"))
-        .order(egui::Order::Middle)
+        .order(IN_THE_VIEW)
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style())
@@ -9802,54 +9801,27 @@ fn draw_mesh_check_panel(ui: &mut Ui, state: &mut ShellState, doc: &Document, ob
                 state.catalog.get("print-bed-show"),
             );
         });
-        if let Some(mesh_id) = doc.object(object).and_then(|o| o.mesh()) {
-            if let Some(mesh) = doc.mesh(mesh_id) {
-                let doc_ver = doc.version();
-                let obj_key = object_key(object) as u64;
-                let (lo, hi) = match state.mesh_check_cache {
-                    Some((v, k, cached_lo, cached_hi)) if v == doc_ver && k == obj_key => (
-                        kreate_math::DVec3::from_array(cached_lo),
-                        kreate_math::DVec3::from_array(cached_hi),
-                    ),
-                    _ => {
-                        let to_world = doc.world_transform(object);
-                        let (mut lo, mut hi) = (
-                            kreate_math::DVec3::splat(f64::INFINITY),
-                            kreate_math::DVec3::splat(f64::NEG_INFINITY),
-                        );
-                        for p in mesh.positions() {
-                            let wp = to_world.transform_point3(p.as_dvec3());
-                            lo = lo.min(wp);
-                            hi = hi.max(wp);
-                        }
-                        state.mesh_check_cache =
-                            Some((doc_ver, obj_key, lo.to_array(), hi.to_array()));
-                        (lo, hi)
-                    }
-                };
-                if lo.x.is_finite() {
-                    let size_mm = (hi - lo) * 1000.0;
-                    let bed = PRINT_BED_PRESETS[preset_idx].1;
-                    let fits = size_mm.x <= bed[0] && size_mm.y <= bed[1] && size_mm.z <= bed[2];
-                    let key = if fits {
-                        "print-bed-fits"
-                    } else {
-                        "print-bed-exceeds"
-                    };
-                    let sx = format!("{:.1}", size_mm.x);
-                    let sy = format!("{:.1}", size_mm.y);
-                    let sz = format!("{:.1}", size_mm.z);
-                    let msg = state.catalog.format(
-                        key,
-                        kreate_i18n::TextKind::Ui,
-                        &[("x", &sx), ("y", &sy), ("z", &sz)],
-                    );
-                    if fits {
-                        ui.weak(msg);
-                    } else {
-                        ui.colored_label(kreate_ui::theme::from_ui(ui).warn_color(), msg);
-                    }
-                }
+        // The part as it is evaluated: one made of features has nothing in
+        // its own mesh.
+        if let Some([lo, hi]) = state.extent {
+            let size_mm = (hi - lo) * 1000.0;
+            let bed = PRINT_BED_PRESETS[preset_idx].1;
+            let fits = size_mm.x <= bed[0] && size_mm.y <= bed[1] && size_mm.z <= bed[2];
+            let key = if fits {
+                "print-bed-fits"
+            } else {
+                "print-bed-exceeds"
+            };
+            let [sx, sy, sz] = size_mm.to_array().map(|v| format!("{v:.1}"));
+            let msg = state.catalog.format(
+                key,
+                kreate_i18n::TextKind::Ui,
+                &[("x", &sx), ("y", &sy), ("z", &sz)],
+            );
+            if fits {
+                ui.weak(msg);
+            } else {
+                ui.colored_label(kreate_ui::theme::from_ui(ui).warn_color(), msg);
             }
         }
         let Some((_, counts)) = state.mesh_check.filter(|(o, _)| *o == object) else {
@@ -15991,6 +15963,12 @@ fn viewport_safe_right_inset(inner: egui::Rect, state: &ShellState) -> f32 {
     inset
 }
 
+/// Where the tools and the cards that lie on a view are among the layers:
+/// over the view and under every window. A window has [`egui::Order::Middle`],
+/// where what appeared last is on top — so that each step taken in the Drawing
+/// Sheets window put this panel over it.
+const IN_THE_VIEW: egui::Order = egui::Order::Background;
+
 /// The adjust-last-operation panel.
 ///
 /// Entirely generated from the operator's reflected schema: this function does
@@ -16062,7 +16040,7 @@ fn draw_adjust_float(
         viewport.min.x as i32,
         viewport.min.y as i32,
     )))
-    .order(egui::Order::Middle)
+    .order(IN_THE_VIEW)
     // Top right, under the navigation gizmo, where Fusion opens a command's
     // dialog: beside the model rather than over the corner the eye starts in.
     .pivot(egui::Align2::RIGHT_TOP)
@@ -23329,7 +23307,7 @@ fn draw_pattern_dialog(ui: &Ui, state: &mut ShellState, view: &SketchView, inner
     let mut done: Option<bool> = None;
     let right_inset = viewport_safe_right_inset(inner, state);
     let shown = egui::Area::new(egui::Id::new("pattern-dialog"))
-        .order(egui::Order::Middle)
+        .order(IN_THE_VIEW)
         .pivot(egui::Align2::RIGHT_TOP)
         .fixed_pos(inner.right_top() + egui::vec2(-right_inset, 132.0))
         .show(ui.ctx(), |ui| {
@@ -23610,7 +23588,7 @@ fn draw_solid_dialog(ui: &Ui, state: &mut ShellState, view: &SketchView, inner: 
     let mut done: Option<bool> = None;
     let right_inset = viewport_safe_right_inset(inner, state);
     let shown = egui::Area::new(egui::Id::new("solid-dialog"))
-        .order(egui::Order::Middle)
+        .order(IN_THE_VIEW)
         .pivot(egui::Align2::RIGHT_TOP)
         .fixed_pos(inner.right_top() + egui::vec2(-right_inset, 132.0))
         .show(ui.ctx(), |ui| {
@@ -24114,7 +24092,7 @@ fn draw_feature_edit(ui: &Ui, state: &mut ShellState, doc: &Document, viewport: 
     let right_inset = viewport_safe_right_inset(viewport, state);
     let panel_w = 272.0f32.min((viewport.width() - right_inset - 16.0).max(180.0));
     let shown = egui::Area::new(egui::Id::new("feature-edit"))
-        .order(egui::Order::Middle)
+        .order(IN_THE_VIEW)
         .pivot(egui::Align2::RIGHT_TOP)
         .fixed_pos(viewport.right_top() + egui::vec2(-right_inset, 132.0))
         .constrain_to(viewport)
@@ -24654,7 +24632,7 @@ fn draw_fillet_float(ui: &Ui, state: &mut ShellState, viewport: egui::Rect) {
     let mut confirmed = false;
     let mut cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let shown = egui::Area::new(egui::Id::new("fillet-float-dialog"))
-        .order(egui::Order::Middle)
+        .order(IN_THE_VIEW)
         .pivot(egui::Align2::RIGHT_TOP)
         .fixed_pos(viewport.right_top() + egui::vec2(-right_inset, 132.0))
         .constrain_to(viewport)
@@ -25937,6 +25915,62 @@ mod tests {
         assert!(frame(&mut state, &history, None, false).is_some());
         frame(&mut state, &history, Some(away), false);
         assert!(frame(&mut state, &history, None, false).is_none());
+    }
+
+    /// A window over the view stays over the last step's panel, though the
+    /// panel came after it: a step taken from the Drawing Sheets window put
+    /// the panel on top of the sheet.
+    #[test]
+    fn a_window_lies_over_the_last_steps_panel() {
+        use kreate_ops::{History, OperatorRegistry, PropertyMap};
+        let mut registry = OperatorRegistry::new();
+        kreate_ops::register_builtin(&mut registry);
+        let mut history = History::new();
+        let mut doc = kreate_scene::Document::new();
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
+        let mut state = super::ShellState::default();
+        let title = egui::Id::new("over it");
+        let mut frame = |history: &History, open: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            };
+            state.viewport_blockers.clear();
+            let _ = ctx.run_ui(input, |ui| {
+                if open {
+                    egui::Window::new("Sheets")
+                        .id(title)
+                        .fixed_rect(viewport.shrink(20.0))
+                        .show(ui.ctx(), |ui| ui.allocate_space(ui.available_size()));
+                }
+                super::draw_adjust_float(ui, &mut state, &registry, history, viewport);
+            });
+            state.viewport_blockers.last().copied()
+        };
+        for _ in 0..3 {
+            assert!(frame(&history, true).is_none(), "nothing was done yet");
+        }
+        history
+            .dispatch(
+                &registry,
+                &mut doc,
+                &kreate_ops::Context::default(),
+                "object.add_wall",
+                &PropertyMap::new(),
+            )
+            .unwrap();
+        let mut panel = egui::Rect::NOTHING;
+        for _ in 0..3 {
+            panel = frame(&history, true).expect("the step's panel");
+        }
+        let on_top = || ctx.layer_id_at(panel.center()).expect("something is there");
+        assert_eq!(on_top().id, title, "the window is under the panel");
+        // And it is there to be used once the window is shut.
+        for _ in 0..3 {
+            frame(&history, false);
+        }
+        assert_ne!(on_top(), egui::LayerId::background(), "the panel is gone");
     }
 
     /// The panel is there for a person and for their skeleton, for nothing
