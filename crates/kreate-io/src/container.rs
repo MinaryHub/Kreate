@@ -3861,22 +3861,21 @@ fn read_as_written_inner<R: Read + Seek>(
             };
         }
     }
+    use kreate_scene::sound::Sound;
     document.sounds = scene
         .sounds
         .iter()
         .enumerate()
         // One whose file is not there has nothing to be heard.
         .filter_map(|(k, r)| {
-            Some(kreate_scene::sound::Sound {
+            Some(Sound {
                 name: r.name.clone(),
                 data: std::sync::Arc::new(sounds.remove(&entry_in(SOUND_DIR, k, &r.ending))?),
                 ending: r.ending.clone(),
                 start: if r.start.is_finite() { r.start } else { 1.0 },
                 skip: r.skip.max(0.0),
                 length: r.length.filter(|l| *l > 0.0),
-                volume: r
-                    .volume
-                    .clamp(0.0, kreate_scene::sound::Sound::LOUDEST),
+                volume: r.volume.clamp(0.0, Sound::LOUDEST),
                 mute: r.mute,
             })
         })
