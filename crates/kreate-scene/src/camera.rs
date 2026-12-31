@@ -188,6 +188,10 @@ pub struct Camera {
     /// for: the triangle sets the look — how much is in focus, how much is
     /// blurred — and this sets the brightness without disturbing either.
     pub exposure_compensation: f64,
+    /// What light looks white, in kelvin: a room lit by bulbs is as orange as
+    /// they are until the camera is told of them. Zero has it go by the light
+    /// at its subject.
+    pub white_balance: f64,
     /// Horizontal and vertical architectural lens shift (tilt-shift), in
     /// normalised sensor fractions (`-1.0..=1.0`).
     pub shift_x: f64,
@@ -234,6 +238,7 @@ impl Default for Camera {
             auto_exposure: true,
             meter_picture: true,
             exposure_compensation: 0.0,
+            white_balance: f64::from(kreate_math::DAYLIGHT),
             shift_x: 0.0,
             shift_y: 0.0,
             action: None,

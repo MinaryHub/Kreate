@@ -492,6 +492,7 @@ fn object(o: &mut Fields, one: &dyn Fn(&str) -> bool) {
                 ("auto_exposure", json!(true)),
                 ("meter_picture", json!(true)),
                 ("exposure_compensation", json!(0)),
+                ("white_balance", json!(6500)),
                 ("f_stop", json!(0)),
                 ("f_stop", Value::Null),
             ],

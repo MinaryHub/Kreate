@@ -5,6 +5,7 @@
 
 pub mod accum;
 pub mod ao;
+pub mod area;
 mod aside;
 pub mod bloom;
 pub mod brdf;
@@ -17,16 +18,19 @@ pub mod deform;
 pub mod denoise;
 pub mod display;
 pub mod environment;
+pub mod fog;
 pub mod fxaa;
 pub mod ghosts;
 pub mod gpu;
 pub mod hiz;
 mod kept;
+pub mod light_pictures;
 pub mod lights;
 pub mod markers;
 pub mod optics;
 pub mod reshape;
 pub mod skin;
+pub mod sky;
 pub mod solid_textures;
 pub use markers::{MarkerShape, OverlayLine, OverlayPoint};
 pub mod lod;

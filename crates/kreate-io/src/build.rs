@@ -2787,17 +2787,25 @@ fn export_light(light: &kreate_scene::Light, notes: &mut Vec<LossyNote>) -> Impo
             ),
         });
     }
+    // A temperature's colour is as bright as white, so some of it is over
+    // one; the file's is a tint, and what is over goes to the brightness.
+    let tint = light.tint().to_array();
+    let over = match light.temperature {
+        Some(_) => tint.iter().copied().fold(f32::MIN_POSITIVE, f32::max),
+        None => 1.0,
+    };
     ImportLight {
         name: light.name.clone(),
         kind,
-        color: [light.color.r, light.color.g, light.color.b],
+        color: tint.map(|c| c / over),
         // An area light's nits become candela here, which is the one kind whose
         // unit changes on the way out — because the kind it is being written as
         // is a different kind.
         intensity: match light.kind {
             kreate_scene::LightKind::Area { .. } => light.effective_intensity(),
             _ => light.axial_candela().unwrap_or(light.effective_intensity()),
-        } as f32,
+        } as f32
+            * over,
         // No cutoff. The datablock has no artist-set distance yet (§7.8), and
         // the one the application derives from the display's black point is a
         // property of how the picture is being shown, not of the lamp.

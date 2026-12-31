@@ -9,9 +9,7 @@
 //
 // A layout that disagrees with the Rust one is silent and total: every light
 // after the first reads its fields out of its neighbour, and the result is a
-// picture that is merely wrong. Sixteen-byte alignment and sixty-four bytes are
-// what make this a valid storage-array element under every layout rule, and the
-// device test is what proves the two agree.
+// picture that is merely wrong. The device test is what proves the two agree.
 //
 // # What is not here
 //
@@ -31,12 +29,16 @@ const FLAG_DIFFUSE: u32 = 2u;
 const FLAG_SPECULAR: u32 = 4u;
 const FLAG_GEOMETRY: u32 = 8u;
 const FLAG_PROFILE: u32 = 16u;
+const FLAG_FACE: u32 = 32u;
+const FLAG_PICTURE: u32 = 64u;
+const FLAG_LINKED: u32 = 128u;
 
 /// A light as the buffer keeps it. Read one with `light_at`.
 struct LightRecord {
     /// xyz: eye-relative position in metres. w: source radius in metres.
     position: vec4<f32>,
-    /// xyz: unit direction the light points. w: angular radius in radians.
+    /// xyz: unit direction the light points. w: angular radius in radians, or
+    /// for a panel how much less it gives off aside.
     direction: vec4<f32>,
     /// rgb: candela or lux, per `falloff`. w: one over the square of the
     /// range in metres, or zero for a light that never runs out.
@@ -48,6 +50,29 @@ struct LightRecord {
     /// A measured luminaire's shape: 32 samples, four to a vector, from 0°
     /// to 180° off the axis, relative to `amount`. Read with FLAG_PROFILE.
     profile: array<vec4<f32>, 8>,
+    /// A panel's half width, and what it is: see `area.wgsl`. Its half height,
+    /// and one over its area. Or the slide in a spot: see `slide_shows`.
+    across: vec4<f32>,
+    along: vec4<f32>,
+    /// x: the classes of object it lights. y: those that throw a shadow in its
+    /// light. z: which picture is in its beam, from one on. w: which of the
+    /// mixer's channels it goes to. Read where it is asked for: a light in
+    /// hand has none of it.
+    links: vec4<u32>,
+}
+
+/// Which class of object the point being lit is on: what each pass sets
+/// before it asks for any light. See `lights::PlacedLight::lit`.
+var<private> light_class: u32 = 0u;
+
+/// Whether light `i` lights what is of that class.
+fn lights_this(i: u32) -> bool {
+    return (lights[i].links.x & (1u << light_class)) != 0u;
+}
+
+/// Whether everything there is throws a shadow in light `i`.
+fn shadowed_by_all(i: u32) -> bool {
+    return lights[i].links.y == 0xffffffffu;
 }
 
 /// A light in hand: its record but for the profile, which is two thirds of it

@@ -891,6 +891,7 @@ pub fn mark_of(light: &crate::lights::PlacedLight) -> u64 {
         .and_all(light.position.to_array().map(f64::to_bits))
         .and_all(light.direction.to_array().map(|v| u64::from(v.to_bits())))
         .and(u64::from(cone.to_bits()))
+        .and(u64::from(light.shadowed))
         .get()
 }
 

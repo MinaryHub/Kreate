@@ -38,6 +38,10 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
   faces, where the look is kept apart from what a part is made of; procedural
   shader node graphs, real-time studio HDRI reflections, and a GPU compute path
   tracer with denoising that runs the exact same node graphs as the viewport.
+- **Light** — lamps as they are bought, with their lumens and warmth, light
+  setups in one click, and a window with all of them; lamps placed by clicking
+  where the reflection goes, light linking, patterns in a beam, a physical sky,
+  fog and white balance; and after a render a light mixer and a map of lux.
 - **Rig & Animate** — armatures, IK, bone constraints, bone shapes and groups, a
   pose library, onion skin, breakdowns, Dope Sheet and Graph Editor with
   easings, sound on the timeline and in the video, reference films to work
@@ -78,6 +82,8 @@ assistant (Claude, Gemini, ChatGPT, EXAONE & Ollama) and MCP connector.
 | ![A sheet with a flange, its section, a detail, a datum and tolerances](screenshots/13-drawing-sheet.png) | ![A flange, its parameters and the table of its sizes](screenshots/14-configurations.png) |
 | **Parts to Standards** | **Parametric 2D Sketch & Solid Features** |
 | ![Frame profiles, a shaft with its key and bearing, screws, pins and rings](screenshots/18-standard-parts.png) | ![Parametric sketch and Extrude feature edit](screenshots/06-sketch-cad.png) |
+| **Materials to Drag onto a Part** | **Lamps with Real Lumens & Warmth** |
+| ![A table radio and the Materials window with the library](screenshots/19-materials.png) | ![A living room at dusk with its lamps on, and the Lights window](screenshots/20-lighting.png) |
 | **Mechanical CAD & Studio Reflections** | **3D Print Bed Check** |
 | ![Precision helical gearbox assembly](screenshots/01-mechanical.png) | ![A flange in the build volume of a printer and what the check says of it](screenshots/07-print-bed.png) |
 | **Pose Library, Onion Skin & Sound** | **Animating beside a Film** |

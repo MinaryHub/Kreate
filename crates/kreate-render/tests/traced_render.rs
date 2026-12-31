@@ -9,9 +9,11 @@
 use glam::{DAffine3, DQuat, DVec3, Vec3};
 use kreate_mesh::{primitives, MeshData};
 use kreate_render::display::Display;
-use kreate_render::lights::{Falloff, PlacedLight};
+use kreate_render::fog::Fog;
+use kreate_render::light_pictures::SlidePicture;
+use kreate_render::lights::{Face, Falloff, PlacedLight, Slide, EVERY_CLASS};
 use kreate_render::pathtrace::{serial, Gathered, PtMesh, PtPanel, PtSurface};
-use kreate_render::viewport::{MaterialSource, ShadingMode, Viewport};
+use kreate_render::viewport::{Draw, MaterialSource, ShadingMode, Viewport};
 use kreate_render::{Camera, GpuOptions, Picture, RenderMeshCpu, TextureKind};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -137,6 +139,7 @@ impl Solid {
             indices: &self.indices,
             transform,
             surface,
+            light_class: 0,
             runs: &[],
             serial: self.serial,
         }
@@ -197,6 +200,7 @@ fn view_of(gpu: &Gpu, traced_only: bool) -> Viewport {
     view.set_display(
         &gpu.queue,
         Display {
+            white: [1.0; 3],
             view: kreate_math::ViewTransform::AgX,
             exposure: -12.0,
         },
@@ -261,8 +265,19 @@ fn frame_lit(
     camera: &Camera,
     lights: &[PlacedLight],
 ) -> wgpu::Texture {
+    frame_drawn(gpu, view, camera, lights, &mut [])
+}
+
+/// A frame of a view that has `draws` to rasterise.
+fn frame_drawn(
+    gpu: &Gpu,
+    view: &mut Viewport,
+    camera: &Camera,
+    lights: &[PlacedLight],
+    draws: &mut [Draw<'_>],
+) -> wgpu::Texture {
     view.set_lights(&gpu.device, &gpu.queue, camera.eye(), lights);
-    view.prepare(&gpu.device, &gpu.queue, camera, &mut []);
+    view.prepare(&gpu.device, &gpu.queue, camera, draws);
     let (width, height) = view.target_size();
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("frame"),
@@ -281,7 +296,11 @@ fn frame_lit(
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    view.render(&mut encoder, &target.create_view(&Default::default()), &[]);
+    view.render(
+        &mut encoder,
+        &target.create_view(&Default::default()),
+        draws,
+    );
     gpu.queue.submit([encoder.finish()]);
     target
 }
@@ -914,7 +933,7 @@ fn a_picture_developed_is_the_one_traced() {
     hand_over(&gpu, &mut view, &room.meshes(to(0.0, 0.0, 0.5)));
     let gathered = trace(&gpu, &mut view, 4);
     let traced = view
-        .read_light(&gpu.device, &gpu.queue, 0.0)
+        .read_light(&gpu.device, &gpu.queue, Default::default())
         .expect("reads");
     let target = frame(&gpu, &mut view);
     let light: Vec<[f32; 4]> = gathered
@@ -930,7 +949,7 @@ fn a_picture_developed_is_the_one_traced() {
         &light,
     );
     let shown = view
-        .read_light(&gpu.device, &gpu.queue, 0.0)
+        .read_light(&gpu.device, &gpu.queue, Default::default())
         .expect("reads");
     let rgb = |v: &[[f32; 4]]| -> Vec<[f32; 3]> { v.iter().map(|p| [p[0], p[1], p[2]]).collect() };
     let (traced, shown) = (rgb(&traced), rgb(&shown));
@@ -1359,6 +1378,7 @@ fn a_traced_picture_is_shown_brighter_without_beginning_again() {
         view.set_display(
             &gpu.queue,
             Display {
+                white: [1.0; 3],
                 view: kreate_math::ViewTransform::AgX,
                 exposure,
             },
@@ -1373,7 +1393,7 @@ fn a_traced_picture_is_shown_brighter_without_beginning_again() {
     trace(&gpu, &mut view, 8);
     let light = |view: &mut Viewport| {
         frame(&gpu, view);
-        view.read_light(&gpu.device, &gpu.queue, 0.0)
+        view.read_light(&gpu.device, &gpu.queue, Default::default())
             .expect("reads")
             .iter()
             .map(|p| p[0] + p[1] + p[2])
@@ -1813,6 +1833,736 @@ fn an_area_light_keeps_to_its_spread() {
             }
         }
     });
+}
+
+// --- what a lamp lights, what shades it, what is in its beam -------------------
+
+/// The kinds of lamp there are over a floor's middle, each `up` metres over it:
+/// the light, and what a panel is made of beside.
+fn lamps_over(square: &Solid, up: f64) -> [(&'static str, PlacedLight, Option<PtMesh<'_>>); 3] {
+    let point = PlacedLight {
+        position: DVec3::new(0.0, 0.0, up),
+        amount: [9000.0; 3],
+        ..PlacedLight::default()
+    };
+    [
+        (
+            "the sun",
+            PlacedLight {
+                direction: Vec3::NEG_Z,
+                ..sun()
+            },
+            None,
+        ),
+        ("a lamp", point, None),
+        (
+            "a panel",
+            PlacedLight {
+                // Its light toward the floor's middle: how bright, by its area.
+                amount: [3000.0 * 0.04; 3],
+                face: Some(Face {
+                    across: Vec3::X * 0.1,
+                    along: Vec3::Y * 0.1,
+                    round: false,
+                    spread: std::f32::consts::PI,
+                }),
+                traced_as_geometry: true,
+                ..point
+            },
+            Some(hung(square, up, 1)),
+        ),
+    ]
+}
+
+/// A panel's surface as `light` is handed over: the first of the lights.
+fn panel_of(glow: f32) -> PtSurface {
+    area_light(
+        glow,
+        PtPanel {
+            light: Some(0),
+            ..Default::default()
+        },
+    )
+}
+
+/// A lamp lights what it is told to, and is kept off by what it is told to:
+/// one that leaves the floor alone leaves it black, one that leaves a thing
+/// over it alone has its shadow all the same, and one in whose light that
+/// throws none lights the floor as if it were not there.
+#[test]
+fn a_lamp_lights_and_is_shaded_by_what_it_is_told() {
+    let gpu = gpu_or_skip!();
+    let floor = Solid::of(&primitives::grid(12.0, 4, 4));
+    let square = Solid::of(&primitives::plane(0.2));
+    let slab = Solid::of(&primitives::cube(1.0));
+    let lid = PtMesh {
+        light_class: 1,
+        ..slab.at(
+            DAffine3::from_scale_rotation_translation(
+                DVec3::new(0.5, 0.5, 0.02),
+                DQuat::IDENTITY,
+                DVec3::new(0.0, 0.0, 1.5),
+            ),
+            2,
+        )
+    };
+    let ground = floor.at(DAffine3::IDENTITY, 0);
+    let camera = over_the_floor();
+    let of = [matt(0.3), panel_of(3000.0), matt(0.0)];
+    const FLOOR: u32 = 1;
+    const LID: u32 = 2;
+    both_ways(&gpu, |view, how| {
+        view.set_world([0.0; 3]);
+        for (what, light, panel) in lamps_over(&square, 3.0) {
+            let mut light = |lit: u32, shadowed: u32, covered: bool| {
+                let lamp = PlacedLight {
+                    lit,
+                    shadowed,
+                    ..light
+                };
+                let mut meshes = vec![ground];
+                meshes.extend(panel);
+                meshes.extend(covered.then_some(lid));
+                all(&shot(&gpu, view, &camera, &[lamp], &meshes, &of))
+            };
+            let open = light(EVERY_CLASS, EVERY_CLASS, false);
+            assert!(open > 0.0, "{how}: {what} lights nothing");
+            let under = light(EVERY_CLASS, EVERY_CLASS, true);
+            assert!(
+                under < 0.95 * open,
+                "{how}: {under} of {open} in the light of {what}"
+            );
+            for (told, lit, shadowed, covered, want) in [
+                ("not the floor", !FLOOR, EVERY_CLASS, false, 0.0),
+                ("not the lid", !LID, EVERY_CLASS, true, under),
+                ("no shade of the lid", EVERY_CLASS, !LID, true, open),
+                ("no shade of the floor", EVERY_CLASS, !FLOOR, true, under),
+            ] {
+                let got = light(lit, shadowed, covered);
+                assert!(
+                    (got - want).abs() < 0.01 * open,
+                    "{how}: {what}, {told}: {} of its light, not {}",
+                    got / open,
+                    want / open
+                );
+            }
+        }
+    });
+}
+
+/// How many texels the pictures here are across.
+const ACROSS: usize = 64;
+
+/// The texels of a picture that is white at its top left and black elsewhere.
+fn a_quarter() -> Vec<u8> {
+    (0..ACROSS * ACROSS)
+        .map(|i| i % ACROSS < ACROSS / 2 && i / ACROSS < ACROSS / 2)
+        .flat_map(|white| {
+            if white {
+                [1.0; 4]
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        })
+        .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
+        .collect()
+}
+
+/// A slide is thrown on the floor as who stands behind the lamp sees it: its
+/// left side to their left, its top away from them where the lamp looks down
+/// ahead of them.
+#[test]
+fn a_slide_is_thrown_on_the_floor() {
+    let gpu = gpu_or_skip!();
+    let floor = Solid::of(&primitives::grid(12.0, 4, 4));
+    let ground = floor.at(DAffine3::IDENTITY, 0);
+    // From straight over it: right in the picture is +X, up is +Y.
+    let camera = Camera {
+        pivot: DVec3::ZERO,
+        distance: 2.0,
+        rotation: DQuat::IDENTITY,
+        ..Camera::default()
+    };
+    let quarter = a_quarter();
+    let slide = SlidePicture {
+        width: ACROSS as u32,
+        height: ACROSS as u32,
+        pixels: &quarter,
+        keeps_shape: true,
+    };
+    let spot = |picture: Option<Slide>| PlacedLight {
+        position: DVec3::new(0.0, 0.0, 3.0),
+        amount: [9000.0; 3],
+        cone: Some((1.4, 0.0)),
+        picture,
+        ..PlacedLight::default()
+    };
+    both_ways(&gpu, |view, how| {
+        view.set_world([0.0; 3]);
+        view.set_light_pictures(&gpu.device, &gpu.queue, 7, &[slide]);
+        // The light in each quarter of the picture: left and right at the top,
+        // then below, but for what is by the middle.
+        let mut quarters = |picture: Option<Slide>| {
+            let got = shot(
+                &gpu,
+                view,
+                &camera,
+                &[spot(picture)],
+                &[ground],
+                &[matt(0.3)],
+            );
+            let mut out = [0.0f32; 4];
+            for (i, c) in got.color.iter().enumerate() {
+                let (x, y) = (i as u32 % SIZE.0, i as u32 / SIZE.0);
+                let off = (x.abs_diff(SIZE.0 / 2)).min(y.abs_diff(SIZE.1 / 2));
+                if off > 8 {
+                    let at = usize::from(x > SIZE.0 / 2) + 2 * usize::from(y > SIZE.1 / 2);
+                    out[at] += sum(c);
+                }
+            }
+            out
+        };
+        let open = quarters(None);
+        for (right, lit) in [
+            (Vec3::X, 0),
+            (Vec3::NEG_X, 3),
+            (Vec3::Y, 2),
+            (Vec3::NEG_Y, 1),
+        ] {
+            let got = quarters(Some(Slide { picture: 0, right }));
+            for i in 0..4 {
+                let part = got[i] / open[i];
+                let want = if i == lit { 1.0 } else { 0.0 };
+                assert!(
+                    (part - want).abs() < 0.03,
+                    "{how}: right is {right}: {part} of the light in quarter {i}"
+                );
+            }
+        }
+    });
+}
+
+/// What a panel shows is what it shines: the floor under one a quarter of which
+/// is white has a quarter of the light, and the camera before it sees the
+/// picture the right way round.
+#[test]
+fn a_panel_shines_the_picture_it_shows() {
+    let gpu = gpu_or_skip!();
+    let floor = Solid::of(&primitives::grid(12.0, 4, 4));
+    let square = Solid::of(&primitives::plane(2.0));
+    let ground = floor.at(DAffine3::IDENTITY, 0);
+    let quarter = a_quarter();
+    let pictures = [SlidePicture {
+        width: ACROSS as u32,
+        height: ACROSS as u32,
+        pixels: &quarter,
+        keeps_shape: false,
+    }];
+    let light = |picture: bool| PlacedLight {
+        position: DVec3::new(0.0, 0.0, 3.0),
+        amount: [3000.0 * 4.0; 3],
+        face: Some(Face {
+            across: Vec3::X,
+            along: Vec3::Y,
+            round: false,
+            spread: std::f32::consts::PI,
+        }),
+        traced_as_geometry: true,
+        picture: picture.then_some(Slide {
+            picture: 0,
+            right: Vec3::X,
+        }),
+        ..PlacedLight::default()
+    };
+    both_ways(&gpu, |view, how| {
+        view.set_world([0.0; 3]);
+        view.set_light_pictures(&gpu.device, &gpu.queue, 7, &pictures);
+        let lamp = hung(&square, 3.0, 1);
+        let of = [matt(0.3), panel_of(3000.0)];
+        let middle = Camera {
+            pivot: DVec3::ZERO,
+            distance: 0.2,
+            rotation: DQuat::IDENTITY,
+            ..Camera::default()
+        };
+        let mut lit = |picture| {
+            all(&shot(
+                &gpu,
+                view,
+                &middle,
+                &[light(picture)],
+                &[ground, lamp],
+                &of,
+            ))
+        };
+        let part = lit(true) / lit(false);
+        assert!((part - 0.25).abs() < 0.005, "{how}: {part} of the light");
+        // From under it, its own way up.
+        let below = Camera {
+            pivot: DVec3::new(0.0, 0.0, 3.0),
+            distance: 1.5,
+            rotation: DQuat::from_rotation_y(std::f64::consts::PI),
+            ..Camera::default()
+        };
+        let got = shot(&gpu, view, &below, &[light(true)], &[lamp], &of);
+        let (across, down) = (SIZE.0 as usize, SIZE.1 as usize);
+        let at = |x: usize, y: usize| got.color[y * across + x][1] / 3000.0;
+        let (left, right) = (across / 2 - 15, across / 2 + 15);
+        let (top, bottom) = (down / 2 - 15, down / 2 + 15);
+        let seen = [
+            at(left, top),
+            at(right, top),
+            at(left, bottom),
+            at(right, bottom),
+        ];
+        assert!(
+            (seen[0] - 1.0).abs() < 0.01 && seen[1..].iter().all(|v| *v < 0.01),
+            "{how}: {seen:?}"
+        );
+    });
+}
+
+// --- fog ------------------------------------------------------------------------
+
+fn haze(thickness: f32, color: f32) -> Fog {
+    Fog {
+        thickness,
+        height: 0.0,
+        base: 0.0,
+        top: 4.0,
+        color: [color; 3],
+        ahead: 0.0,
+    }
+}
+
+/// White fog in a room as bright from every side as every other is not to be
+/// seen: what it takes from a ray it gives it from beside. And black fog takes
+/// from what is in it what its thickness by the way there comes to.
+#[test]
+fn fog_takes_no_more_light_than_it_gives() {
+    let gpu = gpu_or_skip!();
+    // Under all that is seen: with no ground there is no end to it.
+    let square = Solid::of(&primitives::plane(1000.0));
+    let floor = square.at(DAffine3::IDENTITY, 0);
+    let camera = camera();
+    let glows = PtSurface {
+        emission: [1000.0; 3],
+        ..matt(0.0)
+    };
+    let mirror = PtSurface {
+        base_color: [1.0; 3],
+        metallic: 1.0,
+        roughness: 0.02,
+        ..Default::default()
+    };
+    both_ways(&gpu, |view, how| {
+        view.set_world([1000.0; 3]);
+        for (what, height) in [("as thick up to its top", 0.0), ("thinner the higher", 0.8)] {
+            view.set_fog(
+                &gpu.device,
+                Some(Fog {
+                    height,
+                    ahead: 0.5,
+                    ..haze(0.02, 1.0)
+                }),
+            );
+            let got = shot(&gpu, view, &camera, &[], &[floor], &[mirror]);
+            let mean = all(&got) / (3000.0 * got.color.len() as f32);
+            assert!((mean - 1.0).abs() < 0.01, "{how}, {what}: {mean}");
+        }
+        view.set_world([0.0; 3]);
+        let fog = Fog {
+            height: 0.8,
+            ..haze(0.4, 0.0)
+        };
+        view.set_fog(&gpu.device, Some(fog));
+        let got = shot(&gpu, view, &camera, &[], &[floor], &[glows]);
+        // The middle of the picture looks at the pivot.
+        let at = (SIZE.1 / 2 * SIZE.0 + SIZE.0 / 2) as usize;
+        let eye = camera.eye();
+        let first = got.first[at];
+        let to = DVec3::new(first[0].into(), first[1].into(), first[2].into());
+        const STEPS: i32 = 4000;
+        let deep: f64 = (0..STEPS)
+            .map(|i| {
+                let t = (f64::from(i) + 0.5) / f64::from(STEPS);
+                fog.at(eye.z + to.z * t) * to.length() / f64::from(STEPS)
+            })
+            .sum();
+        let part = got.color[at][1] / 1000.0;
+        assert!(
+            (f64::from(part) / (-deep).exp() - 1.0).abs() < 0.02,
+            "{how}: {part} gets through a fog {deep} deep"
+        );
+        view.set_fog(&gpu.device, None);
+    });
+}
+
+/// The light a lamp sends into fog is seen in it: as much as comes of adding it
+/// up along the ray by hand, for a sun, a lamp and a panel, and none of it
+/// where something is in the way.
+#[test]
+fn a_beam_is_seen_in_the_fog() {
+    let gpu = gpu_or_skip!();
+    let square = Solid::of(&primitives::plane(0.2));
+    let slab = Solid::of(&primitives::cube(1.0));
+    let far = slab.at(to(0.0, 60.0, 0.0), 0);
+    // Level, a metre and a half over the ground, past the lamp's beam.
+    let camera = Camera {
+        pivot: DVec3::new(0.0, 0.0, 1.5),
+        distance: 3.0,
+        rotation: DQuat::from_rotation_x(std::f64::consts::FRAC_PI_2),
+        fov_y: 0.05,
+        ..Camera::default()
+    };
+    let eye = camera.eye();
+    assert!((eye - DVec3::new(0.0, -3.0, 1.5)).length() < 1e-6, "{eye}");
+    // So little of it is sent on that hardly any is a second time.
+    let fog = Fog {
+        ahead: 0.4,
+        ..haze(0.1, 0.02)
+    };
+    let sends = |cosine: f64| {
+        let g = f64::from(fog.ahead);
+        (1.0 - g * g) / (4.0 * std::f64::consts::PI * (1.0 + g * g - 2.0 * g * cosine).powf(1.5))
+    };
+    const UP: f64 = 3.0;
+    // One pixel's ray, by a hundredth of a metre at a time.
+    let by_hand = |what: &str| -> f64 {
+        const STEP: f64 = 0.01;
+        let thick = f64::from(fog.thickness);
+        (0..20_000)
+            .map(|i| {
+                let t = (f64::from(i) + 0.5) * STEP;
+                let x = eye + DVec3::Y * t;
+                let (e, toward, reach) = match what {
+                    "the sun" => (f64::from(SUN), DVec3::Z, fog.top - x.z),
+                    _ => {
+                        let away = x - DVec3::new(0.0, 0.0, UP);
+                        let r = away.length();
+                        let lit = match what {
+                            "a lamp" => 9000.0,
+                            _ => 3000.0 * 0.04 * (-away.z / r).max(0.0),
+                        };
+                        (lit / (r * r), -away / r, r)
+                    }
+                };
+                let gone = thick * (t + reach);
+                e * thick * sends(DVec3::Y.dot(toward)) * (-gone).exp() * STEP
+            })
+            .sum::<f64>()
+            * f64::from(fog.color[0])
+    };
+    both_ways(&gpu, |view, how| {
+        view.set_world([0.0; 3]);
+        view.set_fog(&gpu.device, Some(fog));
+        for (what, light, panel) in lamps_over(&square, UP) {
+            let of = [matt(0.0), panel_of(3000.0), matt(0.0)];
+            let mut seen = |light: PlacedLight, covered: bool| {
+                let mut meshes = vec![far];
+                meshes.extend(panel);
+                let lid = slab.at(
+                    DAffine3::from_scale_rotation_translation(
+                        DVec3::new(400.0, 400.0, 0.02),
+                        DQuat::IDENTITY,
+                        DVec3::new(0.0, 0.0, 2.5),
+                    ),
+                    2,
+                );
+                meshes.extend(covered.then_some(lid));
+                let got = shot(&gpu, view, &camera, &[light], &meshes, &of);
+                f64::from(all(&got)) / (3.0 * got.color.len() as f64)
+            };
+            let open = seen(light, false);
+            let part = open / by_hand(what);
+            assert!((part - 1.0).abs() < 0.03, "{how}: {what}: {part} of it");
+            let covered = seen(light, true) / open;
+            assert!(covered < 0.02, "{how}: {what}: {covered} past a lid");
+            let unshaded = PlacedLight {
+                shadowed: !1,
+                ..light
+            };
+            let through = seen(unshaded, true) / open;
+            assert!(
+                (through - 1.0).abs() < 0.03,
+                "{how}: {what}: {through} past a lid that throws no shadow"
+            );
+        }
+        view.set_fog(&gpu.device, None);
+    });
+}
+
+// --- the mixer --------------------------------------------------------------------
+
+/// The mixer's channels are the picture taken apart: together they are it, each
+/// is what its lamp alone gives, and keeping them changes nothing of it.
+#[test]
+fn the_mixer_takes_the_picture_apart() {
+    let gpu = gpu_or_skip!();
+    let room = Room::new();
+    let square = Solid::of(&primitives::plane(0.2));
+    let camera = camera();
+    let [_, (_, lamp, _), (_, panel, _)] = lamps_over(&square, 2.0);
+    let lamp = PlacedLight {
+        position: DVec3::new(1.5, -2.0, 2.0),
+        channel: 1,
+        ..lamp
+    };
+    let panel = PlacedLight {
+        channel: 2,
+        amount: [60_000.0 * 0.04; 3],
+        ..panel
+    };
+    let out = |l: PlacedLight| PlacedLight {
+        amount: [0.0; 3],
+        ..l
+    };
+    both_ways(&gpu, |view, how| {
+        let mut meshes = room.meshes(to(0.0, 0.0, 0.5));
+        meshes.push(PtMesh {
+            surface: 3,
+            ..hung(&square, 2.0, 0)
+        });
+        // `on`: the world, what glows, the sun, the lamp and the panel.
+        let mut picture = |on: [bool; 5], mix: bool| {
+            view.path_trace_mix = mix;
+            view.set_world(if on[0] {
+                [300.0, 350.0, 450.0]
+            } else {
+                [0.0; 3]
+            });
+            let [grey, red, mut glows] = surfaces();
+            if !on[1] {
+                glows.emission = [0.0; 3];
+            }
+            let shines = area_light(
+                if on[4] { 60_000.0 } else { 0.0 },
+                PtPanel {
+                    light: Some(2),
+                    ..Default::default()
+                },
+            );
+            let lights: Vec<PlacedLight> = [(sun(), on[2]), (lamp, on[3]), (panel, on[4])]
+                .into_iter()
+                .map(|(l, on)| if on { l } else { out(l) })
+                .collect();
+            shot(
+                &gpu,
+                view,
+                &camera,
+                &lights,
+                &meshes,
+                &[grey, red, glows, shines],
+            )
+        };
+        let plain = picture([true; 5], false);
+        assert!(plain.lights.is_empty());
+        let mixed = picture([true; 5], true);
+        let same = apart(&plain.color, &mixed.color);
+        assert!(same < 1e-4, "{how}: {same} off for being taken apart");
+        assert_eq!(mixed.lights.len(), 5, "{how}");
+        let together: Vec<[f32; 3]> = (0..mixed.color.len())
+            .map(|i| std::array::from_fn(|c| mixed.lights.iter().map(|l| l[i][c]).sum()))
+            .collect();
+        let off = apart(&mixed.color, &together);
+        assert!(off < 1e-3, "{how}: the channels are {off} off the picture");
+        let whole = all(&mixed);
+        for k in 0..5 {
+            let mut on = [false; 5];
+            on[k] = true;
+            let alone = all(&picture(on, false));
+            let kept: f32 = mixed.lights[k].iter().map(sum).sum();
+            assert!(alone > 0.005 * whole, "{how}: channel {k} is of nothing");
+            assert!(
+                (kept / alone - 1.0).abs() < 0.03,
+                "{how}: channel {k} has {} of what its light alone gives",
+                kept / alone
+            );
+        }
+    });
+}
+
+// --- the two views -----------------------------------------------------------------
+
+/// What the rasterised view shows of a lamp is what the path tracer does: a
+/// slide's picture, a panel's, the fog they shine into, the shade in it, and
+/// the thing a lamp leaves alone.
+#[test]
+fn the_two_views_show_the_same_light() {
+    let gpu = gpu_or_skip!();
+    let (floor, block) = (primitives::grid(12.0, 4, 4), primitives::cube(1.0));
+    let square = Solid::of(&primitives::plane(1.0));
+    let camera = Camera {
+        distance: 7.0,
+        ..camera()
+    };
+    let stands = to(0.6, 0.2, 0.5);
+    let quarter = a_quarter();
+    let pictures = [true, false].map(|keeps_shape| SlidePicture {
+        width: ACROSS as u32,
+        height: ACROSS as u32,
+        pixels: &quarter,
+        keeps_shape,
+    });
+    let at = DVec3::new(-2.0, -1.0, 3.0);
+    let aim = (DVec3::new(0.3, 0.0, 0.0) - at).normalize();
+    let spot = PlacedLight {
+        position: at,
+        direction: aim.as_vec3(),
+        amount: [200_000.0; 3],
+        radius: 0.02,
+        cone: Some((1.0, 0.2)),
+        ..PlacedLight::default()
+    };
+    let slide = |picture| {
+        Some(Slide {
+            picture,
+            right: Vec3::X,
+        })
+    };
+    let panel = PlacedLight {
+        position: DVec3::new(0.0, 0.0, 3.0),
+        amount: [60_000.0; 3],
+        face: Some(Face {
+            across: Vec3::X * 0.5,
+            along: Vec3::Y * 0.5,
+            round: false,
+            spread: std::f32::consts::PI,
+        }),
+        radius: 0.56,
+        traced_as_geometry: true,
+        ..PlacedLight::default()
+    };
+    let with = |picture, light: PlacedLight| PlacedLight {
+        picture: slide(picture),
+        ..light
+    };
+    let fog = Fog {
+        ahead: 0.3,
+        ..haze(0.08, 0.5)
+    };
+    let graph = kreate_scene::shader::ShaderGraph::standard(
+        "dark",
+        kreate_math::SceneRgb::new(0.1, 0.1, 0.1),
+        0.0,
+        0.9,
+    );
+    let compiled = kreate_shader::compile(&graph).expect("compiles");
+    let mut wrong = Vec::new();
+    // How far off they may be, as parts of the light there is: a panel's
+    // picture is drawn blurred by how far off it is, and what the fog sends on
+    // to more fog is left out.
+    let (alike, blurred, once) = (0.06, 0.2, 0.25);
+    for (what, light, fog, most) in [
+        ("a spot", spot, None, alike),
+        ("a spot with a slide", with(0, spot), None, alike),
+        ("a panel", panel, None, alike),
+        ("a panel with a picture", with(1, panel), None, blurred),
+        ("the sun in fog", sun(), Some(fog), once),
+        ("a spot with a slide in fog", with(0, spot), Some(fog), once),
+        ("a panel in fog", panel, Some(fog), once),
+        (
+            "a spot that leaves the block alone",
+            PlacedLight { lit: !2, ..spot },
+            None,
+            alike,
+        ),
+        (
+            "a spot in whose light it throws no shadow",
+            PlacedLight {
+                shadowed: !2,
+                ..spot
+            },
+            Some(fog),
+            once,
+        ),
+    ] {
+        let shows = |traced: bool| {
+            let mut view = view_of(&gpu, traced);
+            view.path_trace = traced;
+            view.set_world([0.0; 3]);
+            view.set_display(
+                &gpu.queue,
+                Display {
+                    white: [1.0; 3],
+                    view: kreate_math::ViewTransform::AgX,
+                    exposure: -8.5,
+                },
+            );
+            view.contact_shadows = false;
+            view.ambient_occlusion = false;
+            view.show_reflections = false;
+            view.set_materials(
+                &gpu.device,
+                &gpu.queue,
+                &[MaterialSource {
+                    wgsl: &compiled.wgsl,
+                    constants: &compiled.constants,
+                    pictures: &[],
+                    meanwhile: None,
+                }],
+            );
+            view.set_light_pictures(&gpu.device, &gpu.queue, 7, &pictures);
+            view.set_fog(&gpu.device, fog);
+            let parts = [&floor, &block].map(RenderMeshCpu::extract);
+            let drawn = parts.each_ref().map(|cpu| {
+                kreate_render::GpuMesh::upload(
+                    &gpu.device,
+                    &gpu.queue,
+                    &view.layouts,
+                    cpu,
+                    glam::Vec4::ONE,
+                )
+            });
+            let mut draws = vec![
+                Draw::new(&drawn[0], DAffine3::IDENTITY),
+                Draw::new(&drawn[1], stands).with_light_class(1),
+            ];
+            let mut last = None;
+            if traced {
+                let solids = [&floor, &block].map(Solid::of);
+                let mut meshes = vec![
+                    solids[0].at(DAffine3::IDENTITY, 0),
+                    PtMesh {
+                        light_class: 1,
+                        ..solids[1].at(stands, 0)
+                    },
+                ];
+                if light.face.is_some() {
+                    meshes.push(hung(&square, 3.0, 1));
+                }
+                let of = [matt(0.1), panel_of(60_000.0)];
+                shot(&gpu, &mut view, &camera, &[light], &meshes, &of);
+                last = Some(frame_lit(&gpu, &mut view, &camera, &[light]));
+            } else {
+                for _ in 0..kreate_render::accum::SAMPLES {
+                    last = Some(frame_drawn(&gpu, &mut view, &camera, &[light], &mut draws));
+                }
+            }
+            let shown = pixels(&gpu, &last.expect("a frame"));
+            if let Ok(to) = std::env::var("LIGHTS_SEEN") {
+                let name = format!("{to}/{}-{traced}.png", what.replace(' ', "-"));
+                image::save_buffer(name, &shown, SIZE.0, SIZE.1, image::ColorType::Rgba8)
+                    .expect("saves");
+            }
+            shown
+        };
+        let (raster, traced) = (shows(false), shows(true));
+        let grey = |p: &[u8]| -> Vec<f32> {
+            let (texels, _) = p.as_chunks::<4>();
+            texels.iter().map(|t| f32::from(t[1])).collect()
+        };
+        let (raster, traced) = (grey(&raster), grey(&traced));
+        let bright = traced.iter().sum::<f32>() / traced.len() as f32;
+        let off = raster.iter().zip(&traced).map(|(a, b)| (a - b).abs());
+        let off = off.sum::<f32>() / raster.len() as f32;
+        let more = raster.iter().sum::<f32>() / raster.len() as f32 - bright;
+        eprintln!("{what}: {off} of 255 off ({more:+}) where the mean is {bright}");
+        if bright < 3.0 || off > most * bright {
+            wrong.push(format!("{what}: {off} off a mean of {bright}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// A scene with nothing in it is a picture of the sky, and no error.

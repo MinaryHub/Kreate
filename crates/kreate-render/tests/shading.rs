@@ -77,7 +77,12 @@ fn sample_of(point: &Point) -> Sample {
     let base = point.surface.base_color.to_array();
     Sample {
         material: [base[0], base[1], base[2], point.surface.metallic],
-        params: [point.surface.roughness, 0.0, 0.0, 0.0],
+        params: [
+            point.surface.roughness,
+            point.surface.coat,
+            point.surface.coat_roughness,
+            0.0,
+        ],
         position: [point.position.x, point.position.y, point.position.z, 0.0],
         normal: [point.normal.x, point.normal.y, point.normal.z, 0.0],
         view: [point.view.x, point.view.y, point.view.z, 0.0],
@@ -106,6 +111,9 @@ struct Shading {
     /// No backdrop: the probe shades, it draws no background.
     backdrop: [f32; 4],
     backdrop_low: [f32; 4],
+    /// Nor any fog.
+    fog: [f32; 4],
+    fog_color: [f32; 4],
 }
 
 /// Runs the composed probe over `points` against `lights`.
@@ -196,6 +204,8 @@ fn on_gpu_under(
                 flags: [0.0; 4],
                 backdrop: [0.0; 4],
                 backdrop_low: [0.0; 4],
+                fog: [0.0; 4],
+                fog_color: [0.0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM,
         });
@@ -369,6 +379,16 @@ fn on_gpu_under(
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
     let pipeline_layout = gpu
@@ -423,6 +443,7 @@ fn on_gpu_under(
             view_formats: &[],
         })
         .create_view(&wgpu::TextureViewDescriptor::default());
+    let light_pictures = kreate_render::light_pictures::LightPictures::none(&gpu.device);
     let shared_bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("shading data"),
         layout: &shared,
@@ -464,6 +485,10 @@ fn on_gpu_under(
             wgpu::BindGroupEntry {
                 binding: 8,
                 resource: wgpu::BindingResource::TextureView(&contact_depth),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::TextureView(light_pictures.view()),
             },
         ],
     });
@@ -636,6 +661,108 @@ fn the_gpu_shades_the_way_the_cpu_does() {
     );
     let brightest = got.iter().fold(0.0f32, |m, c| m.max(c[0]));
     assert!(brightest > 1.0, "nothing in the rig is bright: {brightest}");
+}
+
+/// Panels: a softbox beside the camera, a round one half behind the horizon of
+/// some of the points, one so near it is most of what they see, one behind a
+/// grid, one facing away, and one too far to be more than a point.
+fn some_panels() -> Vec<PlacedLight> {
+    use kreate_render::lights::Face;
+    let panel = |at: glam::Vec3, to: glam::Vec3, w: f32, h: f32, round: bool, spread: f32| {
+        let direction = (to - at).normalize();
+        let across = direction.any_orthonormal_vector();
+        let face = Face {
+            across: across * w,
+            along: direction.cross(across) * h,
+            round,
+            spread,
+        };
+        let nits = 900.0 * face.area();
+        PlacedLight {
+            position: at.as_dvec3(),
+            direction,
+            amount: [nits, nits * 0.8, nits * 0.6],
+            face: Some(face),
+            ..PlacedLight::default()
+        }
+    };
+    let there = glam::Vec3::new(0.0, 0.0, 4.0);
+    let open = std::f32::consts::PI;
+    vec![
+        panel(
+            glam::Vec3::new(-1.5, 0.5, 1.5),
+            there,
+            0.6,
+            0.9,
+            false,
+            open,
+        ),
+        panel(glam::Vec3::new(2.2, 0.0, 3.8), there, 0.8, 0.5, true, open),
+        PlacedLight {
+            affect_diffuse: false,
+            range: Some(6.0),
+            ..panel(glam::Vec3::new(0.2, 0.1, 2.6), there, 1.2, 1.2, false, open)
+        },
+        panel(glam::Vec3::new(0.0, -2.0, 2.0), there, 0.4, 0.2, false, 1.6),
+        panel(
+            glam::Vec3::new(0.0, 1.0, 2.0),
+            -there,
+            0.5,
+            0.5,
+            false,
+            open,
+        ),
+        PlacedLight {
+            amount: [4e6; 3],
+            affect_specular: false,
+            ..panel(
+                glam::Vec3::new(30.0, 0.0, -90.0),
+                there,
+                0.1,
+                0.1,
+                true,
+                open,
+            )
+        },
+    ]
+}
+
+#[test]
+fn the_gpu_lights_with_panels_the_way_the_cpu_does() {
+    let gpu = gpu_or_skip!(gpu());
+    let rig = some_panels();
+    let mut points = some_points();
+    points.extend(some_points().into_iter().map(|mut p| {
+        p.surface.coat = 0.8;
+        p.surface.coat_roughness = 0.1;
+        p
+    }));
+    // Each by itself, so that what is wrong with one is not lost beside another.
+    for (which, light) in rig.iter().enumerate() {
+        let packed = [GpuLight::pack(light, glam::DVec3::ZERO)];
+        let got = on_gpu(&gpu, &points, &[*light], None);
+        let mut brightest = 0.0f32;
+        for (point, lit) in points.iter().zip(&got) {
+            let want = shading::shade(point, &packed, NO_WORLD);
+            for c in 0..3 {
+                // To a thousandth of what the brightest are, or of itself: the
+                // outline is added up from what nearly cancels.
+                assert!(
+                    (lit[c] - want[c]).abs() <= 2e-3 * want[c].abs() + 2e-3,
+                    "panel {which} at {:?}, {:?}: GPU {} against CPU {}",
+                    point.position,
+                    point.surface,
+                    lit[c],
+                    want[c]
+                );
+                brightest = brightest.max(lit[c]);
+            }
+        }
+        match which {
+            4 => assert_eq!(brightest, 0.0, "it shines from its back"),
+            _ => assert!(brightest > 0.5, "panel {which} lights nothing"),
+        }
+    }
 }
 
 #[test]

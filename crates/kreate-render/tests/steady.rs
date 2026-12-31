@@ -101,6 +101,7 @@ impl Stage {
         view.set_display(
             queue,
             Display {
+                white: [1.0; 3],
                 exposure: -3.2,
                 ..Default::default()
             },

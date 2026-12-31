@@ -570,6 +570,203 @@ fn a_render_is_left_when_kreate_is_closed() {
     assert!(film.windows(4).any(|w| w == b"moov"), "it does not play");
 }
 
+/// A corner of a room, looked at from above, with a bulb, a panel, a block that
+/// glows and a dim sky.
+fn lit_corner() -> Document {
+    let mut doc = Document::new();
+    block(&mut doc, "Floor", [6.0, 6.0, 0.2], [0.0, 0.0, -0.1]);
+    block(&mut doc, "Wall", [6.0, 0.2, 3.0], [0.0, 1.5, 1.5]);
+    let glowing = block(&mut doc, "Ember", [0.5, 0.5, 0.5], [1.2, 0.6, 0.25]);
+    let ember = doc.add_material(Material {
+        name: "Ember".into(),
+        emission: kreate_math::SceneRgb::new(1.0, 0.4, 0.1),
+        emission_strength: 40.0,
+        ..Default::default()
+    });
+    doc.object_mut(glowing)
+        .expect("the ember")
+        .material_overrides = vec![Some(ember)];
+    let key = doc.add_light(Light {
+        intensity: 300.0,
+        ..Light::of_kind("Key", LightKind::Point { radius: 0.05 })
+    });
+    let at = [-1.0, -0.6, 1.6];
+    aimed(&mut doc, "Key", ObjectData::Light(key), at, [0.0, 0.0, 0.0]);
+    let panel = LightKind::Area {
+        shape: kreate_scene::light::AreaShape::Rect {
+            width: 0.8,
+            height: 0.5,
+        },
+        spread: std::f64::consts::PI,
+    };
+    let fill = doc.add_light(Light {
+        intensity: 250.0,
+        ..Light::of_kind("Fill", panel)
+    });
+    let at = [1.4, -1.0, 2.0];
+    aimed(
+        &mut doc,
+        "Fill",
+        ObjectData::Light(fill),
+        at,
+        [0.0, 0.2, 0.0],
+    );
+    let world = doc.add_world(kreate_scene::World {
+        background: kreate_scene::Background::Flat(kreate_math::SceneRgb::new(0.6, 0.8, 1.0)),
+        strength: 6.0,
+        ..kreate_scene::World::new("Dusk")
+    });
+    doc.set_active_world(Some(world));
+    camera(&mut doc, "Shot", [0.0, -3.4, 3.2], [0.0, 0.1, 0.2]);
+    doc
+}
+
+/// Its passes, with every lamp's light by itself.
+fn with_passes(stills: &mut Stills, doc: &Document, samples: u32) -> Arc<kreate::stills::Passes> {
+    let folder = Folder::new();
+    let mut order = order(doc, What::Still(folder.0.join("mixed.png")));
+    order.settings.samples = samples;
+    order.passes = true;
+    let ended = carry_out(stills, order, None, &mut watching(on));
+    assert_eq!(ended.outcome, Outcome::Done);
+    let picture = ended.picture.expect("a picture");
+    picture.passes.clone().expect("its passes")
+}
+
+/// How much light there is in all of it, before the camera's exposure.
+fn light_in<'p>(
+    pixels: impl Iterator<Item = &'p [f32]>,
+    passes: &kreate::stills::Passes,
+) -> [f64; 3] {
+    let mut sum = [0.0; 3];
+    for p in pixels {
+        for ((s, v), gain) in sum.iter_mut().zip(p).zip(passes.gain) {
+            *s += f64::from(*v / gain);
+        }
+    }
+    sum
+}
+
+/// A picture whose lamps are mixed afterwards is the picture that is made when
+/// the scene's lamps are what the mixer made of them.
+#[test]
+fn a_mixed_picture_is_the_one_a_render_would_make() {
+    use kreate::relight::{Level, Mixer, Source};
+    let Some(turn) = gpu(true) else { return };
+    let mut stills = Stills::beside(turn.gpu.clone());
+    let mut doc = lit_corner();
+    let passes = with_passes(&mut stills, &doc, 512);
+    let all = &passes.layers;
+    // Everything there is, and nothing twice.
+    assert_eq!(passes.channels[0].source, Source::World);
+    assert_eq!(passes.channels[1].source, Source::Glow);
+    let names: Vec<&str> = passes.channels[2..]
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(names, ["Key", "Fill"]);
+    let seen = light_in(all.combined.iter().map(|p| &p[..3]), &passes);
+    let mut sum = [0.0; 3];
+    for (i, light) in all.lights.iter().enumerate() {
+        let of = light_in(light.iter().map(|p| &p[..]), &passes);
+        assert!(
+            passes.channels.len() <= i || of[1] > seen[1] * 0.01,
+            "{i}: {of:?}"
+        );
+        for c in 0..3 {
+            sum[c] += of[c];
+        }
+    }
+    for c in 0..3 {
+        let off = sum[c] / seen[c] - 1.0;
+        assert!(off.abs() < 1e-3, "the lamps make {sum:?} of {seen:?}");
+    }
+
+    let (tell, told) = std::sync::mpsc::channel();
+    let mut mixer = Mixer::of(&passes, move || tell.send(()).expect("heard")).expect("a mixer");
+    told.recv().expect("it is made ready");
+    assert!(mixer.poll() && mixer.ready());
+    // The bulb twice as bright behind an orange gel, the panel off, the ember
+    // half as bright and the sky four times.
+    mixer.levels[2] = Level {
+        stops: 1.0,
+        gel: [1.0, 0.6, 0.3],
+        ..Level::default()
+    };
+    mixer.levels[3].on = false;
+    mixer.levels[1].stops = -1.0;
+    mixer.levels[0].stops = 2.0;
+    let mixed = mixer.mixed(&passes).expect("ready");
+    let mixed = light_in(mixed.iter().map(|p| &p[..3]), &passes);
+
+    let script = mixer.script(&passes).expect("something to tell the scene");
+    let mut registry = OperatorRegistry::new();
+    kreate_ops::register_builtin(&mut registry);
+    let mut params = PropertyMap::new();
+    params.set("levels", PropertyValue::Text(script.clone()));
+    let ctx = Context { mode: Mode::Object };
+    History::new()
+        .dispatch(&registry, &mut doc, &ctx, "light.mix", &params)
+        .unwrap_or_else(|e| panic!("{script}: {e:?}"));
+    let made = with_passes(&mut stills, &doc, 512);
+    let made = light_in(made.layers.combined.iter().map(|p| &p[..3]), &made);
+    for c in 0..3 {
+        let off = mixed[c] / made[c] - 1.0;
+        assert!(off.abs() < 0.03, "mixed {mixed:?}, made {made:?}");
+    }
+}
+
+/// The map of lux has what a meter on the floor would show, on a light floor
+/// and on a dark one.
+#[test]
+fn the_lux_on_a_floor_are_what_the_lamp_gives() {
+    let Some(turn) = gpu(true) else { return };
+    let mut stills = Stills::beside(turn.gpu.clone());
+    for paint in [0.8f32, 0.12] {
+        let mut doc = Document::new();
+        let floor = block(&mut doc, "Floor", [8.0, 8.0, 0.2], [0.0, 0.0, -0.1]);
+        let matt = doc.add_material(Material {
+            name: "Matt".into(),
+            base_color: kreate_math::SceneRgb::new(paint, paint * 0.7, paint * 0.5),
+            roughness: 1.0,
+            ..Default::default()
+        });
+        doc.object_mut(floor).expect("it").material_overrides = vec![Some(matt)];
+        let bulb = doc.add_light(Light {
+            intensity: 400.0,
+            ..Light::of_kind("Bulb", LightKind::Point { radius: 0.02 })
+        });
+        let over = [0.0, 0.0, 2.0];
+        aimed(
+            &mut doc,
+            "Bulb",
+            ObjectData::Light(bulb),
+            over,
+            [0.01, 0.0, 0.0],
+        );
+        // From the side of the bulb, or it would be in the way.
+        camera(&mut doc, "Shot", [0.0, -2.5, 3.5], [0.0; 3]);
+        let passes = with_passes(&mut stills, &doc, 256);
+        let map = kreate::lux::LuxMap::of(&passes).expect("a map");
+        let (w, h) = (passes.layers.width as usize, passes.layers.height as usize);
+        // 400 candela from two metres.
+        let mut under = Vec::new();
+        for y in h / 2 - 2..=h / 2 + 1 {
+            for x in w / 2 - 2..=w / 2 + 1 {
+                under.push(map.lux[y * w + x]);
+            }
+        }
+        let mean = under.iter().sum::<f32>() / under.len() as f32;
+        assert!((mean - 100.0).abs() < 6.0, "{mean} lux on {paint}");
+        assert!(
+            map.to >= 100.0 && map.from <= 20.0,
+            "{} {}",
+            map.from,
+            map.to
+        );
+    }
+}
+
 /// A device that cannot trace makes its pictures as the view draws them, a
 /// turntable's too.
 #[test]

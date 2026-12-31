@@ -3,22 +3,35 @@
 Light is physical and the camera's exposure follows it, so give each lamp what the real one gives and let the exposure be. With no lamp and no sky picture, the scene stands in the studio chosen by the environment tool, which is right for a single product.
 
 ## Lamps
+Lamps as they are bought, with their size, lumens and colour, and whole setups:
 ```
 kreate.ops.object.add_primitive(name="Subject", dimensions=(1, 1, 1), location=(0, 0, 0), on_floor=True, material="oak")
 kreate.ops.object.add_primitive(shape="plane", name="Floor", dimensions=(12, 12, 0), location=(0, 0, 0), material="concrete")
-kreate.ops.object.add_light(kind="area", name="Key", location=(-2.5, -2.5, 3), look_at="Subject", intensity=3000)
-kreate.ops.light.set_properties(object="Key", shape="rectangle", width=1.5, height=1.5)
-kreate.ops.object.add_light(kind="area", name="Fill", location=(3, -2, 1.5), look_at="Subject", intensity=600)
-kreate.ops.object.add_light(kind="spot", name="Rim", location=(1.5, 3, 3), look_at="Subject", intensity=2000, color=(1, 0.85, 0.7))
+kreate.ops.light.setup(kind="three_point", target="Subject", lux=1500)
+kreate.ops.light.add_fixture(fixture="track_spot", name="Accent", location=(2, -1, 2.8), target=(0, 0, 0.5))
+kreate.ops.light.set_power(lights="Accent", lumens=1200)
+kreate.ops.light.set_pattern(object="Accent", pattern="blinds", count=10)
+kreate.ops.light.link(lights="Accent", objects="Subject", what="light", reach="only")
 ```
-- intensity by kind: point and spot in candela (a 60 W bulb 70, a spot 500 to 5,000); area in nits (a soft panel 1,000 to 10,000; a bigger one gives more light and softer shadows); sun in lux (100,000 at noon, 10,000 low or hazy). 0 takes a usual value.
-- An area light shines only the way it faces and blocks no other light. spread=60deg keeps it together like a softbox's grid (180deg is every way it faces). A rendered picture shows its panel when the camera looks at its front: visible_to_camera=False hides it and keeps its light. affect_specular=False takes it out of reflections.
-- Three-point light: a key from the side and above, a fill of a fifth of it from the other side, a rim from behind.
-- Sun and clear sky of a real place and time (a sky that was chosen stays):
+- setup kinds: three_point, product, rembrandt, butterfly, split, high_key, low_key, car, light_tent, warm_and_cold. The next one takes the place of the last.
+- fixtures: bulb_60w, candle, globe_pendant, led_strip, downlight, gu10, track_spot, wall_washer, led_panel_60, led_panel_120, tube_t8, high_bay, street_led, softbox_90, strip_box, beauty_dish, fresnel, sun_noon, sun_golden, overcast, moon and more: one that is not there is answered with all of them.
+- light.fill_room(target="Room", fixture="led_panel_60", lux=500) hangs as many as a room needs: 500 lux for an office, 300 a classroom, 100 a corridor.
+- light.aim(mode="reflection", at=(..), normal=(..), eye=pos("Shot")) moves the active lamp until its reflection is at that place; mode light, rim or shadow (with shadow=(..)) the same.
+- Your own: object.add_light(kind="area", name="Key", location=(..), look_at="Subject", intensity=3000), then light.set_properties(object="Key", width=1.5, height=1.5, temperature=4000). Point and spot are in candela, area in nits (a soft panel 1,000 to 10,000), sun in lux (100,000 at noon). temperature is in kelvin: 2700 a warm bulb, 4000 an office, 6500 daylight; 0 leaves the colour alone.
+- An area light shines only the way it faces. spread=60deg keeps it together like a softbox's grid. visible_to_camera=False hides its panel and keeps its light; affect_specular=False takes it out of reflections.
+- light.link with reach="only" has a lamp light those objects alone; what="shadow", reach="all_but" keeps an object's shadow out of its light; reach="all" undoes it.
+- A spot throws a pattern: blinds, window, leaves, stripes, dots and others. light.set_picture(object="Accent", uid="Slide") has it throw an image, and a panel show one.
+- light.mix(levels="Key = 1.5; Fill = 0.4 #ffd0a0; World = 0") sets many at once, by how many times as bright.
+
+## Sun, sky and fog
 ```
 kreate.ops.light.sun_position(latitude=37.57deg, longitude=126.98deg, month=10, day=3, hour=16, utc_offset=9)
+kreate.ops.world.set_sky(elevation=-4deg, azimuth=250deg, haze=2, clouds=0.3, sun=True)
+kreate.ops.world.set_fog(on=True, visibility=60)
 ```
-- A sky of one colour: world.set_properties(color=(0.72, 0.82, 1), strength=7000), strength in nits: thousands beside a sun, a few indoors. A real sky: search_assets(kind="hdri") and add_asset; world.set_properties(rotation=90deg) turns it.
+- The first is the sun and the clear sky of a real place and time; a sky that was chosen stays. The second is a sky without a place, as bright as the real one: indoor lamps are lost beside it by day and tell at dusk.
+- One colour: world.set_properties(color=(0.72, 0.82, 1), strength=7000), in nits: thousands beside a sun, a few indoors. A photographed sky: search_assets(kind="hdri") and add_asset; world.set_properties(rotation=90deg) turns it.
+- Fog lets beams and shafts of light be seen: 100 m is a room's haze, 50 m thick fog; on=False clears it.
 
 ## Camera
 ```
@@ -27,7 +40,7 @@ kreate.ops.scene.camera_set(camera="Shot")
 kreate.ops.camera.set_properties(object="Shot", f_stop=4, focus_distance=dist(pos("Shot"), center("Subject")))
 ```
 - fit=True moves it back or forth until all of the subject (and what hangs from it) is in a 16:9 picture; look_at="*" takes in everything there is, look_at=["Table", "Chair*"] those. 85 mm for products and portraits, 35 to 50 for scenes, 20 to 24 inside rooms, from 1.5 m up.
-- f_stop=0 keeps everything sharp. exposure_compensation=1 is one stop brighter; auto_exposure=False uses f_stop, shutter and iso as on a real camera. orthographic=True, ortho_scale=3 for a drawing's view.
+- f_stop=0 keeps everything sharp. exposure_compensation=1 is one stop brighter; white_balance=3000 makes a room lit by 3000 K lamps white rather than orange (6500 leaves it, 0 goes by the light there is); auto_exposure=False uses f_stop, shutter and iso as on a real camera. orthographic=True, ortho_scale=3 for a drawing's view.
 
 ## Looking and rendering
 - run_script(look=["camera"]) or capture_viewport(views=["camera"]) shows the shot in a second or two; look at that until it is right.

@@ -19,6 +19,7 @@ pub mod edit_session;
 pub mod engineering;
 pub mod expression;
 pub mod feature;
+pub mod fixtures;
 pub mod geonodes;
 pub mod image;
 pub mod light;
@@ -56,6 +57,9 @@ pub use image::{ColorSpace, Image, PixelFormat, Source, Tile, TILE};
 /// because a property path has to be holdable by the interface, which cannot
 /// see a document. Anything that has a document in hand gets it from here.
 pub use kreate_reflect::{DatablockKind, PropertyPath, Uid};
-pub use light::{AreaShape, Background, Intensity, Light, LightKind, LightProfile, World};
+pub use light::{
+    AreaShape, Background, Fog, Intensity, Light, LightKind, LightLinks, LightProfile, Reach, Sky,
+    World,
+};
 pub use modifier::{apply_stack, ModifierCache, ModifierInstance, ModifierKind};
 pub use undo::{DocMut, EditError, UndoPayload};

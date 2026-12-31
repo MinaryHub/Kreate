@@ -25,7 +25,7 @@ use super::{Means, PtMaterials, PtShape, PtSurface, PtTrials};
 /// lamps, glowing things and a sky. Each is a constant of the shader's
 /// (`PT_COAT` and so on), and what is not asked for is left out of it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Uses(u16);
+pub struct Uses(u32);
 
 impl Uses {
     pub const NONE: Uses = Uses(0);
@@ -47,10 +47,19 @@ impl Uses {
     /// The floor under a product shot.
     pub const FLOOR: Uses = Uses(1 << 9);
     pub const SHADOW_CATCHER: Uses = Uses(1 << 10);
-    pub const ALL: Uses = Uses((1 << 11) - 1);
+    /// A lamp that lights some things and not others, or in whose light some
+    /// throw no shadow.
+    pub const LINKS: Uses = Uses(1 << 11);
+    /// A picture in a lamp's beam or on its panel.
+    pub const PICTURES: Uses = Uses(1 << 12);
+    /// Fog in the air, for the light to be seen in.
+    pub const FOG: Uses = Uses(1 << 13);
+    /// Each lamp's light kept apart: see [`super::PathTracer::channels`].
+    pub const MIXER: Uses = Uses(1 << 14);
+    pub const ALL: Uses = Uses((1 << 15) - 1);
 
     /// Each, and what the shader calls it.
-    const NAMES: [(Uses, &'static str); 11] = [
+    const NAMES: [(Uses, &'static str); 15] = [
         (Uses::GLASS, "PT_GLASS"),
         (Uses::CAUSTICS, "PT_CAUSTICS"),
         (Uses::COAT, "PT_COAT"),
@@ -62,6 +71,10 @@ impl Uses {
         (Uses::SMOKE, "PT_SMOKE"),
         (Uses::FLOOR, "PT_FLOOR"),
         (Uses::SHADOW_CATCHER, "PT_SHADOW_CATCHER"),
+        (Uses::LINKS, "PT_LINKS"),
+        (Uses::PICTURES, "PT_PICTURES"),
+        (Uses::FOG, "PT_FOG"),
+        (Uses::MIXER, "PT_MIXER"),
     ];
 
     /// These, and `other` as well when `on`.

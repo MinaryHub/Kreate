@@ -355,6 +355,7 @@ fn the_screen_pass_is_the_same_transform_as_the_buffer_one() {
     // different hat.
     let gpu = gpu_or_skip!(gpu());
     let display = Display {
+        white: [1.0; 3],
         view: ViewTransform::AgX,
         exposure: 0.0,
     };
@@ -410,6 +411,7 @@ fn the_screen_pass_covers_every_pixel() {
         &pixels,
         width as u32,
         Display {
+            white: [1.0; 3],
             view: ViewTransform::AgX,
             exposure: 0.0,
         },
@@ -434,6 +436,7 @@ fn the_screen_pass_reads_the_exposure_too() {
         &pixels,
         1,
         Display {
+            white: [1.0; 3],
             view: ViewTransform::AgX,
             exposure: 0.0,
         },
@@ -443,6 +446,7 @@ fn the_screen_pass_reads_the_exposure_too() {
         &pixels,
         1,
         Display {
+            white: [1.0; 3],
             view: ViewTransform::AgX,
             exposure: 2.0,
         },
@@ -473,6 +477,7 @@ fn agx_on_the_gpu_is_agx_on_the_cpu() {
     compare(
         &gpu,
         Display {
+            white: [1.0; 3],
             view: ViewTransform::AgX,
             exposure: 0.0,
         },
@@ -488,6 +493,7 @@ fn the_punchy_look_on_the_gpu_is_the_punchy_look_on_the_cpu() {
         compare(
             &gpu,
             Display {
+                white: [1.0; 3],
                 view: ViewTransform::AgXPunchy,
                 exposure,
             },
@@ -505,6 +511,7 @@ fn they_agree_at_every_exposure() {
         compare(
             &gpu,
             Display {
+                white: [1.0; 3],
                 view: ViewTransform::AgX,
                 exposure,
             },
@@ -522,6 +529,7 @@ fn they_agree_on_the_standard_transform_too() {
         compare(
             &gpu,
             Display {
+                white: [1.0; 3],
                 view: ViewTransform::Standard,
                 exposure,
             },
@@ -540,6 +548,7 @@ fn the_two_view_transforms_are_not_the_same_pass() {
         &gpu,
         &color,
         Display {
+            white: [1.0; 3],
             view: ViewTransform::AgX,
             exposure: 0.0,
         },
@@ -548,6 +557,7 @@ fn the_two_view_transforms_are_not_the_same_pass() {
         &gpu,
         &color,
         Display {
+            white: [1.0; 3],
             view: ViewTransform::Standard,
             exposure: 0.0,
         },
@@ -567,6 +577,7 @@ fn no_colour_can_round_to_a_different_pixel() {
     // is the same byte from either implementation.
     let gpu = gpu_or_skip!(gpu());
     let display = Display {
+        white: [1.0; 3],
         view: ViewTransform::AgX,
         exposure: 0.0,
     };
@@ -609,6 +620,7 @@ fn alpha_is_carried_through_untouched() {
         &gpu,
         &colors,
         Display {
+            white: [1.0; 3],
             view: ViewTransform::AgX,
             exposure: 2.0,
         },
@@ -633,6 +645,7 @@ fn a_count_that_is_not_a_whole_workgroup_writes_exactly_that_many() {
         &gpu,
         &colors,
         Display {
+            white: [1.0; 3],
             view: ViewTransform::Standard,
             exposure: 0.0,
         },

@@ -223,6 +223,8 @@ pub struct Object {
     /// How it looks where that is not what it is made of: Fusion's
     /// appearances over its physical materials. See [`Looks`].
     pub looks: Looks,
+    /// Which objects its light and its shadows get to, when it is a light.
+    pub light_links: crate::light::LightLinks,
     /// This object's identity, for as long as the document exists and across
     /// saves.
     ///
@@ -340,6 +342,7 @@ impl Object {
             // Empty: the mesh's slots answer unless something overrides one.
             material_overrides: MaterialOverrides::new(),
             looks: Looks::default(),
+            light_links: Default::default(),
             uid: Uid::NONE,
             modifiers: Vec::new(),
             geometry_nodes: None,
@@ -1729,12 +1732,10 @@ impl Document {
         gone
     }
 
-    /// The images that a material or a world shows.
+    /// The images that a material, a world or a light shows.
     pub fn images_in_use(&self) -> std::collections::HashSet<ImageId> {
-        let skies = self.worlds.values().filter_map(|w| match w.background {
-            crate::light::Background::Image(image) => Some(image),
-            _ => None,
-        });
+        let skies = self.worlds.values().filter_map(|w| w.image());
+        let skies = skies.chain(self.lights.values().filter_map(|l| l.picture));
         let shown = self.materials.values().flat_map(|m| m.images());
         shown.chain(skies).collect()
     }

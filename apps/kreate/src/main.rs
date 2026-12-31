@@ -18,6 +18,7 @@
 
 // The shell lives in this package's library target so tests can drive it.
 use kreate::docfile::{self, DocumentFile};
+use kreate::lamps::Lamps;
 use kreate::{dragpreview, gpu_sync, scenelights, shell};
 
 use std::sync::Arc;
@@ -48,6 +49,7 @@ use winit::window::{Window, WindowId};
 #[cfg(target_os = "android")]
 use kreate::android::{arboard, rfd};
 
+mod aiming;
 mod approval;
 mod cloth_card;
 mod collab;
@@ -1342,6 +1344,8 @@ struct App {
     feature_pick: Option<kreate::featurepick::Tool>,
     /// What the Materials window lights in the view.
     dressing: dressing::Dressing,
+    /// The Lights window's clicks in the view.
+    aiming: aiming::Aiming,
     /// A construction plane being made from faces: an offset plane (0) or
     /// a midplane (1), and the faces picked so far, each its middle and
     /// normal.
@@ -1669,6 +1673,7 @@ impl App {
             fillet_tool: None,
             feature_pick: None,
             dressing: Default::default(),
+            aiming: Default::default(),
             joint_tool: None,
             joint_anim: None,
             mass_cache: None,
@@ -11197,7 +11202,9 @@ impl App {
                     if let Some(last) = &self.last_render {
                         let picture = &last.picture;
                         let size = [picture.width as usize, picture.height as usize];
-                        let image = egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba);
+                        let graded = self.graded_render(picture.rgba.len());
+                        let bytes = graded.as_ref().map_or(&picture.rgba, |g| g.as_ref());
+                        let image = egui::ColorImage::from_rgba_unmultiplied(size, bytes);
                         self.egui_ctx.copy_image(image);
                         self.status("copied rendered image to clipboard");
                     }
@@ -11219,6 +11226,7 @@ impl App {
                 Command::SaveMaterialImage { map } => self.save_material_image(map),
                 Command::ReloadMaterialImage { map } => self.reload_material_image(map),
                 Command::PickLightProfile => self.pick_light_profile(),
+                Command::PickLightPicture => self.pick_light_picture(),
                 Command::ClearLightProfile => {
                     let mut params = PropertyMap::new();
                     params.set(
@@ -12721,6 +12729,28 @@ impl App {
         self.run_op("light.set_profile", params);
     }
 
+    /// The picture a lamp throws or shows: a slide, a film still, a sky.
+    fn pick_light_picture(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Image", kreate_io::image_import::EXTENSIONS)
+            .set_title("Light Picture")
+            .pick_file()
+        else {
+            return;
+        };
+        let image = match kreate_io::load_image_file(&path, kreate_scene::ColorSpace::Srgb) {
+            Ok(image) => image,
+            Err(e) => return self.status(&format!("cannot read {}: {e}", path.display())),
+        };
+        let id = self.doc.add_image(image);
+        let Some(uid) = self.doc.image_uid(id) else {
+            return self.status("the image has no identity");
+        };
+        let mut params = PropertyMap::new();
+        params.set("uid", PropertyValue::Text(uid.raw().to_string()));
+        self.run_op("light.set_picture", params);
+    }
+
     fn pick_material_image(&mut self, map: u32) {
         let Some(slot) = kreate_scene::MaterialMap::ALL.get(map as usize).copied() else {
             return;
@@ -13178,6 +13208,8 @@ impl App {
         // So were the materials the Materials window has pictures of.
         self.ui.materials.forget_document();
         self.dressing = Default::default();
+        self.ui.lights.forget_document();
+        self.aiming = Default::default();
         // So was a bake, whose result landed on the new one as a step. A
         // render is of a copy, and goes on.
         if let Some(job) = self.bake_job.take() {
@@ -17001,6 +17033,7 @@ impl App {
         self.save_workspaces();
         self.drain_ui_commands();
         self.follow_materials();
+        self.follow_aiming();
         self.watch_chat_box();
         // The asset browser's requests go out from here too, not only when a
         // job wakes the loop: the first list and the first pictures are
@@ -17330,6 +17363,16 @@ impl App {
                 v.viewport.set_solid_images(device, queue, &pictures);
             }
         }
+        // The scene's lamps, each with the distance it is worth computing to,
+        // which is what the tile pass culls against: what they light and what
+        // they leave alone is told by the draws.
+        self.ui.lights.solo.keep_to(&self.doc);
+        let lamps = match gfx.viewport.shading {
+            kreate_render::ShadingMode::Rendered => {
+                Lamps::culled(&self.doc, &self.ui.lights.solo, self.camera.pivot)
+            }
+            _ => Lamps::default(),
+        };
         // A boolean's cutter is drawn as edges, or it would cover the very
         // cut it makes. See `boolean_cutters`.
         let cutters = kreate_scene::modifier::boolean_cutters(&self.doc);
@@ -17387,6 +17430,7 @@ impl App {
                         // glTF exporter since it was written and never reached
                         // the screen; this is the other end of it.
                         .with_materials(&slot_materials[at])
+                        .with_light_class(lamps.class_of(*id))
                         .with_colors(&slot_colors[at])
                         .with_layers(&slot_layers[at])
                         .with_clips(&slot_clips[at])
@@ -17544,6 +17588,10 @@ impl App {
             }
             _ => None,
         };
+        let lamps = match &preview {
+            Some(preview) => Lamps::of_preview(preview),
+            None => lamps,
+        };
         // The room's backdrop behind the part, in the views it lights and
         // the renders made from them.
         let backdrop = preview.as_ref().and_then(|p| p.backdrop);
@@ -17616,7 +17664,10 @@ impl App {
                     self.environment = None;
                     self.environment_stale = true;
                 }
-                let world = scenelights::world_radiance(&self.doc);
+                let world = match self.ui.lights.solo.shows_world() {
+                    true => scenelights::world_radiance(&self.doc),
+                    false => [0.0; 3],
+                };
                 gfx.viewport.set_world(world);
                 for v in gfx.extra.values_mut() {
                     v.viewport.set_world(world);
@@ -17625,23 +17676,22 @@ impl App {
             // The environment, rebuilt only when it is a different one. Six
             // faces and their mips is not a per-frame cost, and the key is what
             // tells "the same sky again" from "a sky that finished loading".
-            let want = kreate::environment::key_of(&self.doc);
+            // A sky under a hand, or in a film, is worked out small as it goes.
+            let moving = self.playing.is_some()
+                || self.egui_ctx.input(|i| i.pointer.any_down()) && !self.capturing;
+            let want = kreate::environment::key_after(&self.doc, self.environment, moving);
             let stale = std::mem::take(&mut self.environment_stale);
             if preview.is_none() && (want != self.environment || fresh || stale) {
                 let (device, queue) = (&gfx.gpu.device, &gfx.gpu.queue);
                 let viewports = std::iter::once(&mut gfx.viewport)
                     .chain(gfx.extra.values_mut().map(|v| &mut v.viewport));
-                match kreate::environment::background_image(&self.doc) {
-                    Some(image) => {
-                        let pixels = kreate::environment::pixels_of(image);
+                let picture = want
+                    .as_ref()
+                    .and_then(|key| kreate::environment::picture_of(&self.doc, key));
+                match picture {
+                    Some((width, height, pixels)) => {
                         for v in viewports {
-                            v.set_environment(
-                                device,
-                                queue,
-                                image.width(),
-                                image.height(),
-                                &pixels,
-                            );
+                            v.set_environment(device, queue, width, height, &pixels);
                         }
                     }
                     None => {
@@ -17655,12 +17705,10 @@ impl App {
             // And its two dials, every frame: they cost a uniform write, and a
             // slider whose effect waits for something else to change is a
             // slider that looks broken.
-            let (rotation, strength) = self
-                .doc
-                .active_world()
-                .and_then(|id| self.doc.world(id))
-                .map(|w| (w.rotation as f32, w.strength as f32))
-                .unwrap_or((0.0, 1.0));
+            let (rotation, mut strength) = kreate::environment::shape_of(&self.doc);
+            if !self.ui.lights.solo.shows_world() {
+                strength = 0.0;
+            }
             // The studio turns with the view in the preview; the scene's sky
             // is turned by its own dial.
             let (rotation, strength) = preview
@@ -17710,12 +17758,11 @@ impl App {
             // never traced, and does without the objects.
             if gfx.viewport.wants_path_trace_scene() {
                 if let Some(materials) = self.materials.as_ref() {
-                    let panels = scenelights::area_panels(&self.doc);
                     let whole = kreate::traced::Scene {
                         doc: &self.doc,
                         evaluated: &self.evaluated,
                         materials,
-                        panels: &panels,
+                        lamps: &lamps,
                     };
                     let held = self.path_trace_key.filter(|_| !fresh);
                     let (scene, key) = match gfx.viewport.shading {
@@ -17743,18 +17790,12 @@ impl App {
                     }
                 }
             }
-            // With the distance each lamp is worth computing to, which is
-            // what the tile pass culls against.
-            let lights = match &preview {
-                Some(preview) => preview.lights.clone(),
-                None => scenelights::culled_lights(&self.doc, self.camera.pivot),
-            };
-            gfx.viewport
-                .set_lights(&gfx.gpu.device, &gfx.gpu.queue, self.camera.eye(), &lights);
-            for v in gfx.extra.values_mut() {
-                v.viewport
-                    .set_lights(&gfx.gpu.device, &gfx.gpu.queue, v.camera.eye(), &lights);
-            }
+            let views = std::iter::once((&mut gfx.viewport, self.camera.eye())).chain(
+                gfx.extra
+                    .values_mut()
+                    .map(|v| (&mut v.viewport, v.camera.eye())),
+            );
+            lamps.hand_to(&self.doc, views, &gfx.gpu.device, &gfx.gpu.queue);
             // The bridge between §2.2's photometric lights and §2.1's display
             // transform: without it a sunlit scene saturates every pixel. By
             // the dials of the camera the shot is taken through, and by a
@@ -17779,16 +17820,23 @@ impl App {
                 false => self.since_last_frame,
             };
             let mut metered = false;
+            // A lamp seen alone is seen as bright as it is among the others.
+            let alone = self.ui.lights.solo.any() && preview.is_none();
             let mut expose = |v: &mut Viewport, eye: &mut scenelights::Adapting| {
                 v.path_trace_meter = metering.reads_picture();
                 let read = v.light_in_picture().filter(|_| v.path_trace_meter);
-                if read.is_none() {
+                if read.is_none() && !alone {
                     *eye = Default::default();
                 }
-                let shot = metering.shot(read.map(|lux| eye.to(f64::from(lux), seconds)));
+                let lux = match alone {
+                    true => eye.held(),
+                    false => read.map(|lux| eye.to(f64::from(lux), seconds)),
+                };
+                let shot = metering.shot(lux);
                 let display = kreate_render::display::Display {
                     view: self.ui.view_transform,
                     exposure: shot.exposure as f32,
+                    white: shot.white,
                 };
                 v.set_display(&gfx.gpu.queue, display);
                 metered = shot.metered;
@@ -18487,6 +18535,10 @@ impl App {
             self.stop_painting_materials();
             return;
         }
+        if self.is_aiming() && code == KeyCode::Escape && !typing {
+            self.stop_aiming();
+            return;
+        }
         if self.walls.is_some() && !typing && self.walls_key(code) {
             return;
         }
@@ -19029,6 +19081,10 @@ impl App {
                     "app.materials" => shell::materials::Tab::Physical,
                     _ => shell::materials::Tab::Appearance,
                 });
+                self.redraw.set(RedrawReason::UI);
+            }
+            "app.lights" => {
+                self.ui.lights.open = !self.ui.lights.open;
                 self.redraw.set(RedrawReason::UI);
             }
             "file.export_selected" => {
@@ -19840,6 +19896,7 @@ fn is_non_repeating_action(op_id: &str) -> bool {
             | "app.preferences"
             | "app.materials"
             | "app.appearance"
+            | "app.lights"
     )
 }
 
@@ -20040,6 +20097,9 @@ impl App {
             }
             if self.dressing_follows() {
                 self.update_dressing();
+            }
+            if self.aiming_follows() {
+                self.aim_here();
             }
             if self.ui.brush_adjust.is_some() {
                 self.update_brush_adjust();
@@ -20593,6 +20653,25 @@ impl ApplicationHandler for App {
                         _ => {}
                     }
                 }
+                // A lamp being aimed: it follows the pointer while the left
+                // button is down, right is done with it.
+                if self.is_aiming() {
+                    match (button, pressed) {
+                        (MouseButton::Left, true) if self.press_belongs_to_viewport() => {
+                            self.aim_press();
+                            return;
+                        }
+                        (MouseButton::Left, false) if self.aiming_follows() => {
+                            self.aim_release();
+                            return;
+                        }
+                        (MouseButton::Right, true) if self.press_belongs_to_viewport() => {
+                            self.stop_aiming();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 // Construction from faces: left picks a face, right gives up.
                 if self.datum_faces.is_some() && pressed {
                     match button {
@@ -20861,6 +20940,7 @@ impl ApplicationHandler for App {
                     || self.fillet_tool.is_some()
                     || self.feature_pick.is_some()
                     || self.dressing_follows()
+                    || self.aiming_follows()
                     || self.ui.brush_adjust.is_some()
                 {
                     self.hover_tool_moved = true;
@@ -26399,6 +26479,61 @@ kreate.ops.object.add_primitive(size=2.0)" }),
         third.chat = Some(kreate::claude::Chat::new(|| {}));
         third.restore_chat();
         assert!(third.ui.chat_log.is_empty());
+    }
+
+    /// A lamp being aimed goes where its reflection stands under the pointer,
+    /// follows it while the button is down, and all of that is one step.
+    #[test]
+    fn a_lamp_follows_the_pointer_that_aims_it() {
+        use kreate::shell::lights::Aim;
+        let mut app = app();
+        with_viewport(&mut app);
+        let floor = app
+            .doc
+            .add_mesh_object("Table", kreate_mesh::primitives::plane(8.0));
+        app.run_op_with(
+            "light.add_fixture",
+            &[
+                ("fixture", PropertyValue::Text("softbox_60".into())),
+                ("location", PropertyValue::Floats(vec![0.0, 0.0, 2.0])),
+            ],
+        );
+        let lamp = app.doc.selection.active.expect("a lamp");
+        assert_ne!(lamp, floor);
+        app.evaluate_scene();
+        app.update_ui_state_for_test();
+        app.ui.lights.open = true;
+        app.ui.lights.aiming = Some(Aim::Reflection);
+        let steps = app.history.cursor();
+        let ppp = app.egui_ctx.pixels_per_point() as f64;
+        let point = |app: &mut App, world: DVec3| {
+            let s = app.ui.projector.unwrap().project(world).expect("on screen");
+            app.input.cursor = Some((s.x as f64 * ppp, s.y as f64 * ppp));
+        };
+        // The way to the eye and the way to the lamp are as far from upright.
+        let mirrored = |app: &App, at: DVec3| {
+            let there = app.doc.world_transform(lamp).translation - at;
+            // By the ray and not the camera's own eye: without perspective
+            // every point is seen along the same line.
+            let mut eye = -app.cursor_ray().expect("in the view").1;
+            eye.x = -eye.x;
+            eye.y = -eye.y;
+            there.normalize().dot(eye)
+        };
+        let (first, then) = (DVec3::new(0.3, 0.2, 0.0), DVec3::new(-0.4, 0.5, 0.0));
+        point(&mut app, first);
+        app.aim_press();
+        assert!(mirrored(&app, first) > 0.9999, "{}", mirrored(&app, first));
+        assert!(app.aiming_follows());
+        point(&mut app, then);
+        app.aim_here();
+        app.drain_ui_commands();
+        assert!(mirrored(&app, then) > 0.9999, "{}", mirrored(&app, then));
+        app.aim_release();
+        assert!(!app.aiming_follows() && app.is_aiming());
+        assert_eq!(app.history.cursor(), steps + 1, "one step for all of it");
+        app.stop_aiming();
+        assert!(!app.is_aiming());
     }
 
     /// Drawing in one sketch catches another's: the pointer near an end of

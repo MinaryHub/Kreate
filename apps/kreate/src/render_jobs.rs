@@ -457,24 +457,23 @@ impl App {
         let texture =
             self.egui_ctx
                 .load_texture("render-result", image, egui::TextureOptions::LINEAR);
+        let size = (picture.width, picture.height);
+        let passes = picture.passes.clone();
+        let view = self.ui.view_transform;
         self.ui.render_result = Some(kreate::shell::RenderResultView {
-            texture,
-            size: (picture.width, picture.height),
             message: last.message.clone(),
             files: last.files.clone(),
             fps: last.fps,
-            player: None,
-            passes: picture.passes.clone(),
-            aov: kreate::shell::RenderAov::Combined,
-            exposure_offset: 0.0,
-            view_transform: self.ui.view_transform,
-            display_dirty: false,
-            compare_a: None,
-            compare_split: 0.5,
-            zoom: 1.0,
-            pan: egui::Vec2::ZERO,
+            ..kreate::shell::RenderResultView::new(texture, size, passes, view)
         });
         self.redraw.set(RedrawReason::UI);
+    }
+
+    /// The bytes of what the render window shows, where somebody changed it from
+    /// what was rendered; `size` is how many the picture has.
+    pub(super) fn graded_render(&self, size: usize) -> Option<std::sync::Arc<Vec<u8>>> {
+        let shown = self.ui.render_result.as_ref()?;
+        shown.graded.clone().filter(|g| g.len() == size)
     }
 
     /// The render window's Save As: a picture to look at, or everything there
@@ -500,7 +499,10 @@ impl App {
         let saved = if exr {
             renders::save(&path, &picture, OutputFormat::Exr)
         } else {
-            save_render_image(&path, picture.width, picture.height, &picture.rgba)
+            // As it is looked at: mixed, graded, or its map of lux.
+            let graded = self.graded_render(picture.rgba.len());
+            let bytes = graded.as_ref().map_or(&picture.rgba, |g| g.as_ref());
+            save_render_image(&path, picture.width, picture.height, bytes)
                 .map_err(|e| format!("{}: {e}", path.display()))
         };
         match saved {

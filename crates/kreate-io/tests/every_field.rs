@@ -76,6 +76,16 @@ fn every_field_of_an_object_is_saved() {
             name: "Bolt".into(),
         },
         material_overrides: std::iter::once(Some(material)).collect(),
+        light_links: kreate_scene::LightLinks {
+            lit: kreate_scene::Reach {
+                only: true,
+                objects: vec![Uid::from_raw(3), Uid::from_raw(9)],
+            },
+            shadowed: kreate_scene::Reach {
+                only: false,
+                objects: vec![Uid::from_raw(4)],
+            },
+        },
         looks: kreate_scene::looks::Looks {
             slots: vec![None, Some(material)],
             faces: vec![kreate_scene::looks::FaceSlot {
@@ -748,6 +758,7 @@ fn every_setting_of_a_camera_a_light_and_a_sky_is_saved() {
         shutter: 0.25,
         iso: 400.0,
         exposure_compensation: -1.5,
+        white_balance: 3200.0,
         shift_x: 0.125,
         shift_y: -0.25,
         action: Some(zoom),
@@ -757,6 +768,12 @@ fn every_setting_of_a_camera_a_light_and_a_sky_is_saved() {
         kreate_scene::DatablockKind::Light,
     ));
     let plain = kreate_scene::Light::default();
+    let slide = doc.add_image(kreate_scene::Image::new(
+        "Slide",
+        4,
+        4,
+        kreate_scene::PixelFormat::Rgba8,
+    ));
     let light = doc.add_light(kreate_scene::Light {
         name: "Every".into(),
         linkage: Linkage::Local,
@@ -781,14 +798,32 @@ fn every_setting_of_a_camera_a_light_and_a_sky_is_saved() {
             name: "lamp.ies".into(),
             samples: vec![1.0, 0.5, 0.0],
         }),
+        temperature: Some(3200.0),
+        picture: Some(slide),
+        group: "Key".into(),
     });
     let world = doc.add_world(kreate_scene::World {
         name: "Every".into(),
         linkage: Linkage::Local,
         uid: Uid::NONE,
-        background: kreate_scene::Background::Flat(SceneRgb::new(0.5, 0.25, 0.75)),
+        background: kreate_scene::Background::Sky(kreate_scene::Sky {
+            elevation: 0.25,
+            azimuth: 1.5,
+            haze: 2.5,
+            ozone: 0.5,
+            altitude: 1200.0,
+            clouds: 0.75,
+            ground: SceneRgb::new(0.5, 0.25, 0.75),
+        }),
         strength: 5000.0,
         rotation: 1.5,
+        fog: Some(kreate_scene::Fog {
+            visibility: 25.0,
+            height: 1.5,
+            base: -0.5,
+            color: SceneRgb::new(0.5, 0.75, 0.25),
+            ahead: -0.25,
+        }),
     });
     doc.set_active_world(Some(world));
     let back = round_trip(&doc);

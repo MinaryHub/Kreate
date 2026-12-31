@@ -454,7 +454,8 @@ impl Document {
             K::Light,
             &fresh,
             |l: &mut crate::light::Light| {
-                l.action = l.action.and_then(|a| actions.get(&a).copied())
+                l.action = l.action.and_then(|a| actions.get(&a).copied());
+                l.picture = l.picture.and_then(|i| images.get(&i).copied());
             },
         );
         let worlds = merge_arc(
@@ -852,6 +853,7 @@ impl Carry<'_> {
         }
         let mut copy = (**self.src.lights.get(id)?).clone();
         copy.action = copy.action.and_then(|a| self.action(a));
+        copy.picture = copy.picture.and_then(|i| self.image(i));
         let uid = copy.uid;
         let made = self.out.restore_light(copy, uid);
         self.lights.insert(id, made);

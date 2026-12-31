@@ -93,7 +93,7 @@ fn faced(doc: &Document, names: &str) -> Result<Vec<ObjectId>, String> {
 
 /// The box in the world round an object and all that hangs from it; none, for
 /// one with no surface anywhere.
-fn whole_box(doc: &Document, id: ObjectId) -> Option<(DVec3, DVec3)> {
+pub(super) fn whole_box(doc: &Document, id: ObjectId) -> Option<(DVec3, DVec3)> {
     let all = doc.hierarchy();
     let from = all.iter().position(|(at, _)| *at == id);
     let depth = from.map_or(0, |i| all[i].1);
@@ -106,7 +106,7 @@ fn whole_box(doc: &Document, id: ObjectId) -> Option<(DVec3, DVec3)> {
 }
 
 /// The box round two boxes.
-fn both((lo, hi): (DVec3, DVec3), (l, h): (DVec3, DVec3)) -> (DVec3, DVec3) {
+pub(super) fn both((lo, hi): (DVec3, DVec3), (l, h): (DVec3, DVec3)) -> (DVec3, DVec3) {
     (lo.min(l), hi.max(h))
 }
 

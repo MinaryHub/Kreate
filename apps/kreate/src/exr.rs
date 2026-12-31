@@ -101,6 +101,21 @@ fn build_cryptomatte_layer(
     }
 }
 
+/// What a lamp's layer is called: `Light_Key_1`, with no letter a compositor
+/// stumbles over, and its number so that no two are called the same.
+fn light_layer(passes: &Passes, i: usize) -> String {
+    use crate::relight::Source;
+    let name = match passes.channels.get(i) {
+        Some(c) if !c.name.is_empty() => c.name.as_str(),
+        Some(c) if c.source == Source::World => return "Light_World".into(),
+        Some(c) if c.source == Source::Glow => return "Light_Glow".into(),
+        _ => "Others",
+    };
+    let plain = |c: char| if c.is_ascii_alphanumeric() { c } else { '_' };
+    let name: String = name.chars().map(plain).collect();
+    format!("Light_{name}_{i}")
+}
+
 /// A render's Multi-AOV Float32 ZIP16 OpenEXR: `R/G/B/A`, `Z`, `N.X/Y/Z`,
 /// `Albedo.R/G/B`, `Diffuse.R/G/B`, `Specular.R/G/B`, `Emission.R/G/B`,
 /// plus 5-tap 2-rank `CryptoObject00` and `CryptoMaterial00` with manifests.
@@ -164,6 +179,20 @@ pub fn exr_of(passes: &Passes) -> Vec<u8> {
     })
     .collect();
 
+    // Each lamp's light by itself, by the lamp's name: they add up to the
+    // picture, for a compositor to mix.
+    let lamps: Vec<([String; 3], Vec<Vec<f32>>)> = (p.lights.iter().enumerate())
+        .filter(|(_, light)| light.len() == n && light.iter().flatten().any(|v| *v > 0.0))
+        .map(|(i, light)| {
+            let name = light_layer(passes, i);
+            let planes = (0..3)
+                .into_par_iter()
+                .map(|c| light.iter().map(|v| v[c]).collect())
+                .collect();
+            (["R", "G", "B"].map(|c| format!("{name}.{c}")), planes)
+        })
+        .collect();
+
     let mut planes: Vec<(&str, &[f32])> = ["R", "G", "B", "A"]
         .into_iter()
         .zip(four.iter().map(Vec::as_slice))
@@ -173,6 +202,10 @@ pub fn exr_of(passes: &Passes) -> Vec<u8> {
     }
     for (names, values) in &threes {
         planes.extend(names.iter().copied().zip(values.iter().map(Vec::as_slice)));
+    }
+    for (names, values) in &lamps {
+        let names = names.iter().map(String::as_str);
+        planes.extend(names.zip(values.iter().map(Vec::as_slice)));
     }
     for (names, layer) in &crypto {
         let four = [&layer.id0, &layer.cov0, &layer.id1, &layer.cov1];
@@ -197,6 +230,7 @@ pub fn exr_of(passes: &Passes) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relight::Source;
 
     #[test]
     fn phase4_multi_aov_exr_and_two_rank_cryptomatte_round_trip() {
@@ -215,6 +249,10 @@ mod tests {
             })
             .collect();
         let named = |names: [&str; 3]| names.map(str::to_string).to_vec();
+        let lamp = |source, name: &str| crate::relight::Channel {
+            source,
+            name: name.to_string(),
+        };
         let passes = Passes {
             layers: kreate_render::viewport::RenderPasses {
                 width: w,
@@ -228,9 +266,22 @@ mod tests {
                 emission: vec![[0.0, 0.0, 0.0]; n],
                 material_ids: ids.clone(),
                 mesh_ids: ids.clone(),
+                lights: vec![
+                    vec![[0.0; 3]; n],
+                    vec![[0.0; 3]; n],
+                    vec![[0.4, 0.2, 0.1]; n],
+                    vec![[0.1, 0.05, 0.025]; n],
+                ],
             },
             objects: named(["Prism", "Floor", "Elsewhere"]),
             materials: named(["Glass", "Matte", ""]),
+            channels: vec![
+                lamp(Source::World, ""),
+                lamp(Source::Glow, ""),
+                lamp(Source::Lamps(vec!["1".into()]), "Key light"),
+                lamp(Source::Lamps(vec!["2".into(), "3".into()]), ""),
+            ],
+            gain: [1.0; 3],
         };
 
         let bytes = exr_of(&passes);
@@ -247,6 +298,10 @@ mod tests {
         assert_eq!(plane("G"), vec![0.25; n]);
         assert_eq!(plane("Z"), vec![2.5; n]);
         assert_eq!(plane("Specular.R"), vec![0.2; n]);
+        assert_eq!(plane("Light_Key_light_2.G"), vec![0.2; n]);
+        assert_eq!(plane("Light_Others_3.B"), vec![0.025; n]);
+        let named_world = |(n, _): &(String, _)| n.starts_with("Light_World");
+        assert!(!read.channels.iter().any(named_world), "nothing from there");
         let prism = kreate_io::exr::cryptomatte_id("Prism");
         assert_eq!(plane("CryptoObject00.R")[0].to_bits(), prism.to_bits());
 

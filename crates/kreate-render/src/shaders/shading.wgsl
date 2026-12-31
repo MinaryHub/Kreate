@@ -60,6 +60,14 @@ struct Shading {
     /// top of the frame, w nonzero when there is a backdrop; and the bottom.
     backdrop: vec4<f32>,
     backdrop_low: vec4<f32>,
+    /// What hangs in the air: see `fog.wgsl`. x: what part of the light a metre
+    /// of it takes where it is thickest, zero for none. y: one over how much
+    /// higher it is a third as thick, zero for as thick at every height. z: the
+    /// height it lies from, from the eye. w: how far forward it scatters.
+    fog: vec4<f32>,
+    /// rgb: what part of the light it meets it sends on. w: where it ends, from
+    /// the eye.
+    fog_color: vec4<f32>,
 }
 
 /// The backdrop at a height in the frame, clip y from -1 at the bottom to 1
@@ -318,6 +326,53 @@ fn average_blocker(
 /// mirror and the background show. One texel when there is no environment.
 @group(2) @binding(10) var environment_image: texture_2d<f32>;
 
+/// The pictures in the lamps' beams, a layer each. See
+/// `kreate_render::light_pictures`. One black texel when there are none, which
+/// `links.z` says not to read.
+@group(2) @binding(12) var light_pictures: texture_2d_array<f32>;
+
+/// Light `i`'s picture at `uv`, over `wide` of it across.
+fn picture_of(i: u32, uv: vec2<f32>, wide: f32) -> vec3<f32> {
+    let level = log2(max(wide * f32(textureDimensions(light_pictures).x), 1.0));
+    return textureSampleLevel(
+        light_pictures, environment_sampler, uv, lights[i].links.z - 1u, level,
+    ).rgb;
+}
+
+/// What a spot's slide lets by toward `at`, over so many metres there: one
+/// where there is no slide.
+fn slide_lets(light: Light, at: vec3<f32>, metres: f32) -> vec3<f32> {
+    let i = light.index;
+    if (light.flags & (FLAG_PICTURE | FLAG_FACE)) != FLAG_PICTURE {
+        return vec3<f32>(1.0);
+    }
+    let away = at - light.position.xyz;
+    let ahead = dot(away, light.direction.xyz);
+    if ahead <= 1e-6 {
+        return vec3<f32>(0.0);
+    }
+    let right = lights[i].across.xyz;
+    let uv = vec2<f32>(
+        0.5 + dot(away, right) / ahead,
+        0.5 - dot(away, lights[i].along.xyz) / ahead,
+    );
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
+        return vec3<f32>(0.0);
+    }
+    return picture_of(i, uv, metres * length(right) / ahead);
+}
+
+/// What a panel's picture shows at `rel` from its middle, over `wide` of it.
+fn panel_shows(i: u32, rel: vec3<f32>, wide: f32) -> vec3<f32> {
+    let a = lights[i].across.xyz;
+    let b = lights[i].along.xyz;
+    let uv = vec2<f32>(
+        0.5 - 0.5 * dot(rel, a) / max(dot(a, a), 1e-12),
+        0.5 - 0.5 * dot(rel, b) / max(dot(b, b), 1e-12),
+    );
+    return picture_of(i, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), wide);
+}
+
 /// The environment itself along `d` — a direction already in the
 /// environment's own frame (`unrotate`) — at the picture's own sharpness.
 /// The cube's first level is a hundred and twenty-eight texels to a face:
@@ -514,38 +569,132 @@ fn ambient_from(
     prefiltered: vec3<f32>,
     coat_prefiltered: vec3<f32>,
 ) -> vec3<f32> {
+    let w = ambient_weights(s, nov);
+    return irradiance * w.scattered + prefiltered * w.mirrored + coat_prefiltered * w.varnish;
+}
+
+/// What a surface makes of light from all round: a factor for the irradiance,
+/// one for what its mirror lobe sees and one for what its varnish's does. The
+/// environment goes through these, and so does every lamp that is a panel.
+struct AmbientWeights {
+    scattered: vec3<f32>,
+    mirrored: vec3<f32>,
+    varnish: f32,
+}
+
+fn ambient_weights(s: Surface, nov: f32) -> AmbientWeights {
     let roughness = surface_lobe_roughness(s);
     let share = specular_share(surface_f0(s), nov, roughness);
     let diffuse = surface_diffuse_albedo(s) * (vec3<f32>(1.0) - share);
-    // Irradiance over `π` is the radiance a Lambertian surface reflects, which
-    // is the one place the factor belongs: the coefficients carry it in for the
-    // lookup and it comes back out here.
-    let base = prefiltered * share + diffuse * irradiance / PI_SHADING;
     // The sheen over it, lit by the irradiance; then the varnish over both:
-    // see `shading::ambient_from`.
+    // see `shading::ambient_weights`.
     let sheen_e = sheen_lookup(nov, s.sheen_roughness);
-    let sheened = base * (1.0 - sheen_weight(s) * sheen_e)
-        + clamp(s.sheen_color, vec3<f32>(0.0), vec3<f32>(1.0)) * sheen_e * irradiance / PI_SHADING;
+    let sheen_below = 1.0 - sheen_weight(s) * sheen_e;
+    let sheen = clamp(s.sheen_color, vec3<f32>(0.0), vec3<f32>(1.0)) * sheen_e;
     let coat = clamp(s.coat, 0.0, 1.0);
     let coat_share = coat_reflects(s, nov);
     let coat_tint = mix(vec3<f32>(1.0), clamp(s.coat_tint, vec3<f32>(0.0), vec3<f32>(1.0)), coat);
-    return sheened * (1.0 - coat * coat_share) * coat_tint + coat_prefiltered * (coat * coat_share);
+    let below = (1.0 - coat * coat_share) * coat_tint;
+    var w: AmbientWeights;
+    // Irradiance over `π` is the radiance a Lambertian surface reflects, which
+    // is the one place the factor belongs: the coefficients carry it in for the
+    // lookup and it comes back out here.
+    w.scattered = (diffuse * sheen_below + sheen) * below / PI_SHADING;
+    w.mirrored = share * sheen_below * below;
+    w.varnish = coat * coat_share;
+    return w;
 }
 
-/// The direction a reflection of the surroundings is looked up in: the
-/// mirror of the view, about a normal bent across a stretched highlight
-/// (Filament's way) — so a brushed metal's reflection smears along the
-/// brushing rather than sitting round. The prefiltered lookup has one width;
-/// the bend is what is left to say the lobe is long.
-fn reflection_direction(s: Surface, normal: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
+/// The normal a reflection of the surroundings is about: bent across a
+/// stretched highlight (Filament's way) — so a brushed metal's reflection
+/// smears along the brushing rather than sitting round. The prefiltered lookup
+/// has one width; the bend is what is left to say the lobe is long.
+fn reflection_normal(s: Surface, normal: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
     let st = stretch(s, normal, surface_alpha(s));
     if !st.on {
-        return reflect(-view, normal);
+        return normal;
     }
     let across_view = cross(st.across, view);
     let bent_to = cross(across_view, st.across);
-    let bent = normalize(mix(normal, bent_to, clamp(s.anisotropy, 0.0, 1.0)));
-    return reflect(-view, bent);
+    return normalize(mix(normal, bent_to, clamp(s.anisotropy, 0.0, 1.0)));
+}
+
+/// The direction it is looked up in: the mirror of the view about that.
+fn reflection_direction(s: Surface, normal: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
+    return reflect(-view, reflection_normal(s, normal, view));
+}
+
+/// What a panel does to a point, its shadows left out: its light, by how much
+/// of what the surface scatters from and mirrors is the panel. See `area.wgsl`.
+fn face_brings(
+    s: Surface,
+    w: AmbientWeights,
+    bent: vec3<f32>,
+    light: Light,
+    position: vec3<f32>,
+    normal: vec3<f32>,
+    view: vec3<f32>,
+) -> vec3<f32> {
+    let f = face_of(light, position);
+    let axis = light.direction.xyz;
+    // It shines from the one side.
+    if dot(axis, f.middle) >= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let t = min(dot(f.middle, f.middle) * light.amount.w, 1.0);
+    let window = (1.0 - t * t) * (1.0 - t * t);
+    let radiance = light.amount.rgb
+        * (lights[light.index].along.w * window * face_beam(f, axis, light.direction.w));
+    if all(radiance <= vec3<f32>(0.0)) {
+        return vec3<f32>(0.0);
+    }
+    let seen = face_seen(
+        f, normal, bent, view,
+        surface_lobe_roughness(s), clamp(s.coat, 0.0, 1.0),
+        clamp(s.coat_roughness, MIN_ROUGHNESS, 1.0),
+    );
+    var shown: array<vec3<f32>, 3>;
+    shown[0] = vec3<f32>(1.0);
+    shown[1] = vec3<f32>(1.0);
+    shown[2] = vec3<f32>(1.0);
+    if (light.flags & FLAG_PICTURE) != 0u {
+        // Its picture, blurred: what is scattered takes in all of it but close
+        // up, and what is mirrored more of it the rougher the mirror.
+        let size = length(f.across) + length(f.along);
+        let off = max(-dot(f.middle, axis), 0.0);
+        shown[0] = panel_shows(light.index, -axis * off - f.middle, clamp(off / size + 0.15, 0.0, 1.0));
+        shown[1] = panel_mirrored(light.index, f, axis, reflect(-view, bent), surface_lobe_roughness(s), size);
+        if s.coat > 0.0 {
+            shown[2] = panel_mirrored(light.index, f, axis, reflect(-view, normal), s.coat_roughness, size);
+        }
+    }
+    var out = vec3<f32>(0.0);
+    if lights_diffuse(light) {
+        out += w.scattered * (PI_SHADING * seen.scattered) * shown[0];
+    }
+    if lights_specular(light) {
+        out += w.mirrored * seen.mirrored * shown[1] + (w.varnish * seen.varnish) * shown[2];
+    }
+    return out * radiance;
+}
+
+/// A panel's picture as a mirror so rough has it, looked for along `dir`.
+fn panel_mirrored(
+    i: u32,
+    f: Face,
+    axis: vec3<f32>,
+    dir: vec3<f32>,
+    roughness: f32,
+    size: f32,
+) -> vec3<f32> {
+    let ahead = -dot(dir, axis);
+    let off = max(-dot(f.middle, axis), 0.0);
+    if ahead <= 0.02 {
+        return panel_shows(i, vec3<f32>(0.0), 1.0);
+    }
+    let far = off / ahead;
+    let wide = roughness * roughness * 2.0 * far / max(size, 1e-6);
+    return panel_shows(i, dir * far - f.middle, clamp(wide, 0.0, 1.0));
 }
 
 /// How much of the arriving light the varnish takes, at its roughness; zero
@@ -708,10 +857,51 @@ fn shade_point(
     // share is measured against: too little of it early on, which gives the
     // first few more steps than they need, and never fewer.
     var whole = luminance(total);
+    // What the panels need of the surface, worked out for the first of them.
+    var weights: AmbientWeights;
+    var bent = normal;
+    var has_weights = false;
+    // About how much of the scene a pixel has here.
+    let pixel_wide = select(0.0, march.distance / f32(max(shading.region.y, 1u)), shading.region.y > 0u);
     for (var slot = 0u; slot < here; slot = slot + 1u) {
         let i = tile_lights[base + 1u + slot];
         let light = light_at(i);
+        let linked = (light.flags & FLAG_LINKED) != 0u;
+        if linked && !lights_this(i) {
+            continue;
+        }
         let to_light = direction_to(light, position);
+        let casts = casts_shadow(light);
+        // The picture's depth does not say whose it is: what is told to throw
+        // no shadow in this light would throw one close by.
+        let marches = casts && close_by && (!linked || shadowed_by_all(i));
+        // A panel is worked out over its face: part of it can be over the
+        // horizon when its middle is not, and a mirror shows its outline.
+        if is_face(light) && !face_is_a_point(light, position) {
+            if !has_weights {
+                has_weights = true;
+                weights = ambient_weights(s, clamp(dot(normal, view), 1e-4, 1.0));
+                bent = reflection_normal(s, normal, view);
+            }
+            var brings = face_brings(s, weights, bent, light, position, normal, view)
+                * fog_between(light, position, to_light);
+            if all(brings <= vec3<f32>(0.0)) {
+                continue;
+            }
+            if casts {
+                brings *= shadow_factor(i, position, normal, to_light);
+            }
+            let bright = luminance(brings);
+            whole += bright;
+            // Not toward a middle that is behind the surface or along it: the
+            // march would find the surface itself.
+            if marches && bright > UNSEEN_SHARE * whole && dot(normal, to_light) > 0.1
+                && blocked_close_by(march, to_light, i, bright / whole) {
+                continue;
+            }
+            total += brings;
+            continue;
+        }
         // Behind the surface, out of its reach or outside its cone: nothing
         // comes of it, and that is known before its shadow is looked up,
         // which is most of the work.
@@ -719,10 +909,13 @@ fn shade_point(
             continue;
         }
         var illuminance = illuminance_at(light, position);
+        if any(illuminance > vec3<f32>(0.0)) {
+            illuminance *= slide_lets(light, position, pixel_wide);
+            illuminance *= fog_between(light, position, to_light);
+        }
         if all(illuminance <= vec3<f32>(0.0)) {
             continue;
         }
-        let casts = casts_shadow(light);
         if casts {
             let reaching = shadow_factor(i, position, normal, to_light);
             if reaching <= 0.0 {
@@ -739,13 +932,25 @@ fn shade_point(
         );
         let bright = luminance(brings);
         whole += bright;
-        if casts && close_by && bright > UNSEEN_SHARE * whole
+        if marches && bright > UNSEEN_SHARE * whole
             && blocked_close_by(march, to_light, i, bright / whole) {
             continue;
         }
         total += brings;
     }
     return total;
+}
+
+/// What the fog leaves of light `light` on its way to `position`.
+fn fog_between(light: Light, position: vec3<f32>, to_light: vec3<f32>) -> f32 {
+    if !fog_on() {
+        return 1.0;
+    }
+    var far = FOG_FAR;
+    if light.falloff != FALLOFF_PARALLEL {
+        far = length(light.position.xyz - position);
+    }
+    return exp(-fog_depth(position, to_light, far));
 }
 
 /// How many steps toward the lights a pixel takes for all it is lit by. One
@@ -767,7 +972,7 @@ fn luminance(c: vec3<f32>) -> f32 {
 struct Sample {
     /// rgb: base colour. w: metallic.
     material: vec4<f32>,
-    /// x: roughness.
+    /// x: roughness. y: the coat. z: its roughness.
     params: vec4<f32>,
     position: vec4<f32>,
     normal: vec4<f32>,
@@ -796,6 +1001,8 @@ fn probe_shading(@builtin(global_invocation_id) id: vec3<u32>) {
     s.base_color = sample.material.rgb;
     s.metallic = sample.material.w;
     s.roughness = sample.params.x;
+    s.coat = sample.params.y;
+    s.coat_roughness = sample.params.z;
 
     // Tile zero, and the fixture puts every light in it. The probe is about
     // the shading arithmetic and not about which lights reach which square of a

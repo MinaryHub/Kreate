@@ -193,6 +193,9 @@ struct ShadingGlobals {
     /// when there is a backdrop) and bottom. See `shading.wgsl`.
     backdrop: [f32; 4],
     backdrop_low: [f32; 4],
+    /// See [`crate::fog::Fog::packed`].
+    fog: [f32; 4],
+    fog_color: [f32; 4],
 }
 
 #[repr(C)]
@@ -888,6 +891,10 @@ pub struct Draw<'a> {
     /// not name. A mesh whose faces are all on one slot — which is nearly all
     /// of them — needs nothing else.
     pub material: u32,
+    /// Which class of object it is to the lamps, below
+    /// [`crate::lights::CLASSES`]: a lamp says by class what it lights and what
+    /// throws a shadow in its light. See [`crate::lights::PlacedLight::lit`].
+    pub light_class: u32,
     /// Coloured by weight: see [`Draw::weights`].
     pub weights: bool,
     /// Sculpt mode's mask and face sets shown: see [`Draw::sculpt_overlay`].
@@ -941,6 +948,7 @@ impl<'a> Draw<'a> {
             wire_only: false,
             shape_only: false,
             material: 0,
+            light_class: 0,
             materials: &[],
             colors: &[],
             layers: &[],
@@ -974,6 +982,12 @@ impl<'a> Draw<'a> {
     /// Sets which material this object is made of, for the rendered mode.
     pub fn with_material(mut self, material: u32) -> Self {
         self.material = material;
+        self
+    }
+
+    /// Sets which lamps it is for: see [`Draw::light_class`].
+    pub fn with_light_class(mut self, class: u32) -> Self {
+        self.light_class = class.min(crate::lights::CLASSES - 1);
         self
     }
 
@@ -1656,6 +1670,8 @@ struct LightingHashes {
     transmissive: u64,
     materials: Vec<u64>,
     world_shape: u64,
+    pictures: u64,
+    fog: u64,
 }
 
 /// What draws the depth of a material with holes in it.
@@ -1749,6 +1765,8 @@ pub struct Viewport {
     /// Of each light [`Viewport::set_lights`] was handed, what its map is
     /// drawn from: where it is and where it shines.
     light_marks: Vec<u64>,
+    /// What is in their beams: see [`Viewport::set_light_pictures`].
+    light_pictures: crate::light_pictures::LightPictures,
     /// [`crate::solid_textures::SolidTextures::changes`] as the mean has them.
     solid_changes: u64,
     /// Which lights reach which square of the screen.
@@ -1953,6 +1971,14 @@ pub struct Viewport {
     pub path_trace_bounces: u32,
     /// Film Transparent: leave background pixels at alpha = 0 in path-traced output.
     pub transparent_background: bool,
+    /// The path tracer keeps each lamp's light apart, for a picture that is to
+    /// be mixed when it is done: see [`crate::pathtrace::PathTracer::channels`].
+    pub path_trace_mix: bool,
+    /// What hangs in the air, and what draws it over the rasterised picture;
+    /// and how high the eye is that the lights were last handed over for.
+    fog: Option<crate::fog::Fog>,
+    fog_pass: Option<crate::fog::FogPass>,
+    lit_from: f64,
     /// Optional sub-region tile `[offset_x, offset_y, full_w, full_h]` for
     /// tiled high-resolution (4K/8K) path-traced renders.
     pub path_trace_tile: Option<[u32; 4]>,
@@ -2718,6 +2744,17 @@ impl Viewport {
                     },
                     count: None,
                 },
+                // The pictures in the lamps' beams.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT.union(wgpu::ShaderStages::COMPUTE),
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         // The path tracer reads the lights and the environment through the
@@ -3221,6 +3258,7 @@ impl Viewport {
         let screen_accum_bind_0 =
             screen_0.bind_group(device, accum_0.mean_view(), &screen_params_buf);
         let hdr_accum_bind_0 = accum_0.bind_source(device, hdr_0.view());
+        let light_pictures = crate::light_pictures::LightPictures::none(device);
         let shading_bind = shading_bind_group(
             device,
             &shading_layout,
@@ -3234,6 +3272,7 @@ impl Viewport {
             &contact_depth_0,
             &behind_0.1,
             ao_0.resolved_view(),
+            light_pictures.view(),
         );
         let ground_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ground shadow"),
@@ -3340,6 +3379,7 @@ impl Viewport {
             shadow_jobs: Vec::new(),
             ground_job: None,
             light_marks: Vec::new(),
+            light_pictures,
             solid_changes: 0,
             packed_lights: Vec::new(),
             tiles: tiles_0,
@@ -3400,6 +3440,10 @@ impl Viewport {
             path_trace_denoise: true,
             path_trace_bounces: 4,
             transparent_background: false,
+            path_trace_mix: false,
+            fog: None,
+            fog_pass: None,
+            lit_from: 0.0,
             path_trace_tile: None,
             path_trace_noise_threshold: 0.01,
             path_trace_batch: 1,
@@ -4268,7 +4312,7 @@ impl Viewport {
                     i,
                     &RenderedObject {
                         model: m.to_cols_array_2d(),
-                        normal_col0: normal.x_axis.extend(0.0).to_array(),
+                        normal_col0: normal.x_axis.extend(draw.light_class as f32).to_array(),
                         normal_col1: normal.y_axis.extend(0.0).to_array(),
                         normal_col2: normal.z_axis.extend(0.0).to_array(),
                     },
@@ -4641,8 +4685,12 @@ impl Viewport {
                 let inside = crate::lod::Frustum::of(&view.view_proj);
                 let mut seen = Mark::default();
                 let mut list = Vec::new();
+                let shadowed = self.packed_lights[index].links[1];
                 for (i, (draw, cast)) in draws.iter().zip(&casts).enumerate() {
                     let Some(cast) = cast else { continue };
+                    if shadowed & (1 << draw.light_class) == 0 {
+                        continue;
+                    }
                     // A mesh being edited may be out of its box: see `prepare`.
                     let inside = draw.editing || inside.may_hold(&placed[i].1);
                     if inside {
@@ -4698,6 +4746,7 @@ impl Viewport {
         }
         let mut mark = crate::shadow::Mark::default()
             .and(draw.mesh.stamp.get())
+            .and(u64::from(draw.light_class))
             .and_all(draw.transform.to_cols_array().map(f64::to_bits));
         if see_through > 0.0 {
             // Other texels drop out each time.
@@ -4940,6 +4989,20 @@ impl Viewport {
         self.lighting_hashes.world = Self::hash_lighting(&radiance);
     }
 
+    /// What hangs in the air, or nothing. To be called before the lights are
+    /// handed over, which is when the eye it is seen from is known.
+    pub fn set_fog(&mut self, device: &wgpu::Device, fog: Option<crate::fog::Fog>) {
+        let fog = fog.filter(|f| f.thickness > 0.0);
+        if self.fog == fog {
+            return;
+        }
+        self.fog = fog;
+        self.lighting_hashes.fog = Self::hash_lighting(&fog);
+        if fog.is_some() && self.fog_pass.is_none() {
+            self.fog_pass = Some(crate::fog::FogPass::new(device, &self.shading_layout));
+        }
+    }
+
     /// Hashes a lighting input for the mean's signature.
     fn hash_lighting(what: &dyn std::fmt::Debug) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -4995,6 +5058,7 @@ impl Viewport {
         lights: &[crate::lights::PlacedLight],
     ) {
         self.lighting_hashes.lights = Self::hash_lighting(&lights);
+        self.lit_from = eye.z;
         let before = self.lights.capacity();
         // The count is kept by `Lights` and read by the cull pass, which is
         // now the only thing that needs to know how many of the buffer is live.
@@ -5102,6 +5166,8 @@ impl Viewport {
                 Some([_, low]) => [low[0], low[1], low[2], 0.0],
                 None => [0.0; 4],
             },
+            fog: crate::fog::Fog::packed(self.fog.as_ref(), self.lit_from)[0],
+            fog_color: crate::fog::Fog::packed(self.fog.as_ref(), self.lit_from)[1],
         }
     }
 
@@ -5459,6 +5525,29 @@ impl Viewport {
         );
     }
 
+    /// The pictures in the lamps' beams, by the numbers
+    /// [`crate::lights::Slide::picture`] has. `serial` is another number when
+    /// any of them is another: they are read and put on the device only then.
+    pub fn set_light_pictures(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        serial: u64,
+        pictures: &[crate::light_pictures::SlidePicture<'_>],
+    ) {
+        if std::mem::replace(&mut self.lighting_hashes.pictures, serial) == serial {
+            return;
+        }
+        self.light_pictures = crate::light_pictures::LightPictures::new(device, queue, pictures);
+        self.rebuild_shading_bind(device);
+    }
+
+    /// The number the lamps' pictures were last given: see
+    /// [`Viewport::set_light_pictures`]. Nought is none at all.
+    pub fn light_pictures_serial(&self) -> u64 {
+        self.lighting_hashes.pictures
+    }
+
     fn rebuild_shading_bind(&mut self, device: &wgpu::Device) {
         self.shading_bind = shading_bind_group(
             device,
@@ -5473,10 +5562,12 @@ impl Viewport {
             &self.contact_depth,
             &self.behind.1,
             self.ao.resolved_view(),
+            self.light_pictures.view(),
         );
     }
 
-    /// How the picture is looked at: the view transform and the exposure.
+    /// How the picture is looked at: the view transform, the exposure and the
+    /// white balance.
     ///
     /// Writes the uniform too, so the two cannot disagree — a field the
     /// caller could set without the buffer following would show as a slider
@@ -6742,6 +6833,18 @@ impl Viewport {
         };
         // A floor under a backdrop, as the rasterised view has one.
         pt.ground = self.backdrop.is_some() && self.show_ground_shadow;
+        let every = crate::lights::EVERY_CLASS;
+        let lamps = &self.packed_lights;
+        pt.links = (lamps.iter()).any(|l| l.links[0] != every || l.links[1] != every);
+        pt.pictures = lamps.iter().any(|l| l.links[2] != 0);
+        pt.fog = self.fog.is_some();
+        pt.channels = match self.path_trace_mix {
+            true => {
+                let lamps = lamps.iter().map(|l| l.links[3] + 1).max().unwrap_or(0);
+                (crate::pathtrace::MIXER_OTHERS + lamps).min(crate::pathtrace::MIXER_CHANNELS)
+            }
+            false => 0,
+        };
         pt.settle(device, queue);
         let afresh = take_up && pt.poll(device, queue);
         if self.path_tracing() != drew || (afresh && drew) {
@@ -6939,6 +7042,7 @@ impl Viewport {
             }
             (
                 d.material,
+                d.light_class,
                 d.weights,
                 d.sculpt_overlay,
                 d.detail.draw,
@@ -7116,7 +7220,7 @@ impl Viewport {
         }
 
         let want_screen_ao = self.ambient_occlusion && !self.xray;
-        let primed = self.contact_applies() || want_screen_ao;
+        let primed = self.contact_applies() || want_screen_ao || self.fog.is_some();
         if primed {
             // Into the picture's own depth what covers what is behind it, so
             // that none of that is shaded; and then on, in a copy, the rest of
@@ -7741,6 +7845,15 @@ impl Viewport {
             if self.show_reflections {
                 self.ssr.apply(encoder, self.hdr.view(), self.render_size);
             }
+            // In front of all of it, the reflections too.
+            if let (Some(pass), Some(_)) = (&self.fog_pass, &self.fog) {
+                pass.draw(
+                    encoder,
+                    &self.shading_bind,
+                    self.hdr.view(),
+                    self.render_size,
+                );
+            }
             if self.blooming() {
                 self.bloom.apply(encoder, self.hdr.view());
             }
@@ -7894,6 +8007,7 @@ fn shading_bind_group(
     contact_depth: &wgpu::TextureView,
     behind: &wgpu::TextureView,
     screen_ao: &wgpu::TextureView,
+    light_pictures: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("shading data"),
@@ -7946,6 +8060,10 @@ fn shading_bind_group(
             wgpu::BindGroupEntry {
                 binding: 11,
                 resource: wgpu::BindingResource::TextureView(screen_ao),
+            },
+            wgpu::BindGroupEntry {
+                binding: 12,
+                resource: wgpu::BindingResource::TextureView(light_pictures),
             },
         ],
     })
@@ -8436,7 +8554,8 @@ pub struct RenderPasses {
     pub width: u32,
     pub height: u32,
     /// The picture, scene-linear, before the view transform — times the
-    /// exposure, so mid grey is near 0.18 as on screen.
+    /// exposure, so mid grey is near 0.18 as on screen, and balanced for white
+    /// as it is there. So is all the light in the other passes.
     pub combined: Vec<[f32; 4]>,
     /// The surface's normal in the world, zero where nothing was drawn.
     pub normal: Vec<[f32; 3]>,
@@ -8456,22 +8575,27 @@ pub struct RenderPasses {
     /// Which of the meshes the path tracer was handed is met first, plus one;
     /// zero where none is, and all over a picture that was not traced.
     pub mesh_ids: Vec<u32>,
+    /// The picture by where its light is from, exposure-scaled: see
+    /// [`crate::pathtrace::Gathered::lights`].
+    pub lights: Vec<Vec<[f32; 3]>>,
 }
 
 impl RenderPasses {
     /// The passes of what the path tracer gathered, for the picture made of
-    /// it: `combined`, times the `exposure` already, which is in stops.
-    /// `forward` is the camera's view direction.
+    /// it: `combined`, times the `display`'s gain already. `forward` is the
+    /// camera's view direction.
     pub fn of_traced(
         gathered: crate::pathtrace::Gathered,
         combined: Vec<[f32; 4]>,
-        exposure: f32,
+        display: crate::display::Display,
         forward: glam::Vec3,
     ) -> Self {
-        let scale = exposure.exp2();
+        let gain = display.gain();
         let forward = forward.normalize_or_zero();
         let exposed = |mut v: Vec<[f32; 3]>| {
-            v.iter_mut().flatten().for_each(|c| *c *= scale);
+            for light in &mut v {
+                *light = std::array::from_fn(|c| light[c] * gain[c]);
+            }
             v
         };
         let depth = gathered
@@ -8497,6 +8621,7 @@ impl RenderPasses {
             emission: exposed(gathered.emission),
             material_ids: gathered.material_ids,
             mesh_ids: gathered.mesh_ids,
+            lights: gathered.lights.into_iter().map(exposed).collect(),
         }
     }
 }
@@ -8634,16 +8759,16 @@ impl Viewport {
     }
 
     /// The last drawn frame's light, as an EXR's picture is: scene-linear, the
-    /// glow and the lens in it, times the display's `exposure`, which is in
-    /// stops; and how much of each pixel is covered.
+    /// glow and the lens in it, times `display`'s gain; and how much of each
+    /// pixel is covered.
     pub fn read_light(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        exposure: f32,
+        display: crate::display::Display,
     ) -> Result<Vec<[f32; 4]>, String> {
         use rayon::prelude::*;
-        let scale = exposure.exp2();
+        let gain = display.gain();
         let bytes = read_texture(
             device,
             queue,
@@ -8658,25 +8783,25 @@ impl Viewport {
             .map(|t| {
                 let half = |i: usize| half::f16::from_le_bytes([t[i * 2], t[i * 2 + 1]]).to_f32();
                 let a = half(3).clamp(0.0, 1.0);
-                [0, 1, 2, 3].map(|i| if i < 3 { half(i) * scale * a } else { a })
+                [0, 1, 2, 3].map(|i| if i < 3 { half(i) * gain[i] * a } else { a })
             })
             .collect())
     }
 
-    /// The last drawn frame's passes, for a render's EXR. `exposure` is the
-    /// display's, in stops; `forward` the camera's view direction.
+    /// The last drawn frame's passes, for a render's EXR, as `display` has
+    /// them exposed; `forward` is the camera's view direction.
     pub fn read_passes(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        exposure: f32,
+        display: crate::display::Display,
         forward: glam::Vec3,
     ) -> Result<RenderPasses, String> {
-        let combined = self.read_light(device, queue, exposure)?;
+        let combined = self.read_light(device, queue, display)?;
         if self.path_tracing() {
             let gathered = self.read_traced(device, queue, true)?;
             return Ok(RenderPasses::of_traced(
-                gathered, combined, exposure, forward,
+                gathered, combined, display, forward,
             ));
         }
         let size = self.render_size;
@@ -8735,6 +8860,7 @@ impl Viewport {
             emission: vec![[0.0; 3]; n],
             material_ids: vec![0; n],
             mesh_ids: vec![0; n],
+            lights: Vec::new(),
         })
     }
 }

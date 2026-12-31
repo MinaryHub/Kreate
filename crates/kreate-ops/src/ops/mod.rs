@@ -28,6 +28,7 @@ pub mod human;
 pub mod human_params;
 pub mod keys_copy;
 pub mod keys_set;
+pub mod lighting;
 pub mod look_at;
 pub mod marker;
 pub mod material;
@@ -151,6 +152,7 @@ pub fn register_builtin(registry: &mut crate::operator::OperatorRegistry) {
     hairstyle::register(registry);
     human::register(registry);
     keys_set::register(registry);
+    lighting::register(registry);
     look_at::register(registry);
     marker::register(registry);
     material::register(registry);

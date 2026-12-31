@@ -171,6 +171,10 @@ fn shaders() -> Vec<(&'static str, std::borrow::Cow<'static, str>)> {
             "background",
             kreate_render::shading::background_source().into(),
         ),
+        // Fragments of the shading library, checked in what it composes to.
+        ("area", kreate_render::shading::probe_source().into()),
+        ("fog", kreate_render::shading::probe_source().into()),
+        ("fog_pass", kreate_render::fog::source().into()),
     ]
 }
 

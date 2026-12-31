@@ -155,6 +155,10 @@ pub enum Command {
     /// A command for the reason `PickMaterialImage` is: `light.set_profile`
     /// sets what the file said; the file read cannot be an operator.
     PickLightProfile,
+    /// Ask for an image file and give it to the selected lamps: a spot throws
+    /// it, a panel shows it. A command for the same reason: `light.set_picture`
+    /// makes the link.
+    PickLightPicture,
     /// Take the active light's measured shape off.
     ClearLightProfile,
     /// Ask for an image file and put it in an Image Texture node of the

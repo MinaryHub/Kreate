@@ -30,7 +30,9 @@ use kreate_ui::outliner::{OutlinerRow, RowKind};
 use kreate_ui::{Command, CommandQueue};
 
 mod keys;
+pub mod lights;
 pub mod materials;
+mod mixing;
 mod references;
 mod rig;
 mod sounds;
@@ -312,6 +314,8 @@ pub struct ShellState {
     pub viewport_blockers: Vec<egui::Rect>,
     /// The Materials window.
     pub materials: materials::MaterialsWindow,
+    /// The Lights window.
+    pub lights: lights::LightsWindow,
     /// Which viewport areas have their sidebar open.
     ///
     /// Per area, like the UV editor's view: the layout permits two viewports,
@@ -1263,6 +1267,7 @@ impl Default for ShellState {
             nav_companion_rect: None,
             viewport_blockers: Vec::new(),
             materials: Default::default(),
+            lights: Default::default(),
             sidebars: std::collections::BTreeSet::new(),
             outliner: OutlinerOrder::default(),
             outliner_search: String::new(),
@@ -2608,6 +2613,10 @@ struct Labels {
     add_light_sun: String,
     add_light_spot: String,
     add_light_area: String,
+    /// The lamps off the shelf: each family with its ids and names.
+    add_fixtures: Vec<(String, Vec<(&'static str, String)>)>,
+    /// One per kind of `light.setup`.
+    light_setups: Vec<String>,
     menu_render: String,
     render_image: String,
     render_animation: String,
@@ -3036,6 +3045,8 @@ impl Labels {
             add_light_sun: t("menu-add-light-sun"),
             add_light_spot: t("menu-add-light-spot"),
             add_light_area: t("menu-add-light-area"),
+            add_fixtures: lights::shelf(catalog),
+            light_setups: lights::setups(catalog),
             menu_render: t("menu-render"),
             render_image: t("render-image"),
             render_animation: t("render-animation"),
@@ -3242,6 +3253,7 @@ pub fn draw(
         draw_object_pick(ui.ctx(), state, doc, &l);
         draw_make_motion(ui.ctx(), state, doc);
         materials::draw(ui.ctx(), state, doc, registry, rect);
+        lights::draw(ui.ctx(), state, doc, registry, rect);
         draw_welcome(
             ui,
             state,
@@ -3843,6 +3855,7 @@ pub fn draw(
     draw_object_pick(ui.ctx(), state, doc, &l);
     draw_make_motion(ui.ctx(), state, doc);
     materials::draw(ui.ctx(), state, doc, registry, viewport_rect);
+    lights::draw(ui.ctx(), state, doc, registry, viewport_rect);
     draw_rename(ui, state);
     draw_welcome(
         ui,
@@ -6083,6 +6096,8 @@ fn top_bar_menus(l: &Labels, can_undo: bool, can_redo: bool) -> Vec<TopMenu> {
                 entry("render.stop", &l.render_stop, dispatch("render.stop")),
                 Separator,
                 entry("render.view", &l.render_view, dispatch("render.view")),
+                Separator,
+                entry("app.lights", &l.m("op-app-lights"), dispatch("app.lights")),
             ],
         },
         TopMenu {
@@ -6808,7 +6823,7 @@ fn add_nodes(l: &Labels) -> Vec<MenuNode> {
             )
         })
         .collect();
-    let lights = [
+    let mut lights: Vec<MenuNode> = [
         (0u32, &l.add_light_point),
         (1, &l.add_light_sun),
         (2, &l.add_light_spot),
@@ -6826,6 +6841,33 @@ fn add_nodes(l: &Labels) -> Vec<MenuNode> {
         )
     })
     .collect();
+    lights.push(MenuNode::Separator);
+    lights.extend(l.add_fixtures.iter().map(|(family, lamps)| {
+        let lamp = |(id, name): &(&'static str, String)| {
+            let value = V::Text((*id).into());
+            let run = op("light.add_fixture", &[("fixture", value.clone())]);
+            MenuNode::Entry(
+                MenuEntry::new("light.add_fixture", name, run).variant("fixture", value),
+            )
+        };
+        MenuNode::Sub(family.clone(), lamps.iter().map(lamp).collect())
+    }));
+    lights.push(MenuNode::Separator);
+    lights.push(MenuNode::Sub(
+        l.m("op-light-setup"),
+        (l.light_setups.iter().enumerate())
+            .map(|(kind, name)| {
+                let value = V::Enum(kind as u32);
+                let run = op("light.setup", &[("kind", value.clone())]);
+                MenuNode::Entry(MenuEntry::new("light.setup", name, run).variant("kind", value))
+            })
+            .collect(),
+    ));
+    lights.push(entry(
+        "app.lights",
+        &l.m("op-app-lights"),
+        dispatch("app.lights"),
+    ));
     // Parts, not primitives, in a group of their own: ISO gears of each
     // kind, then what they run on and with — the Mechanical menu's parts.
     let mut manufacturing: Vec<MenuNode> = Vec::new();
@@ -7364,6 +7406,7 @@ fn mech_keys() -> Vec<&'static str> {
     keys.extend(FITS_KEYS);
     keys.push("arch-draw-walls");
     keys.extend(TRADE_KEYS);
+    keys.extend(["op-app-lights", "op-light-setup"]);
     keys.extend(ADD_ARCHITECTURE.iter().map(|(_, k)| *k));
     keys.extend(ARCH_MENU.iter().map(|(k, _)| *k).filter(|k| !k.is_empty()));
     for (group, entries) in MECH_MENU {
@@ -10765,12 +10808,14 @@ pub enum RenderAov {
     Albedo,
     Normal,
     Depth,
+    /// The lux that fall on what is seen: see [`crate::lux`].
+    Illuminance,
     CryptoObject,
     CryptoMaterial,
 }
 
 impl RenderAov {
-    pub const ALL: [RenderAov; 9] = [
+    pub const ALL: [RenderAov; 10] = [
         Self::Combined,
         Self::Diffuse,
         Self::Specular,
@@ -10778,6 +10823,7 @@ impl RenderAov {
         Self::Albedo,
         Self::Normal,
         Self::Depth,
+        Self::Illuminance,
         Self::CryptoObject,
         Self::CryptoMaterial,
     ];
@@ -10791,6 +10837,7 @@ impl RenderAov {
             Self::Albedo => "render-aov-albedo",
             Self::Normal => "render-aov-normal",
             Self::Depth => "render-aov-depth",
+            Self::Illuminance => "render-aov-illuminance",
             Self::CryptoObject => "render-aov-crypto-object",
             Self::CryptoMaterial => "render-aov-crypto-material",
         }
@@ -10845,9 +10892,68 @@ pub struct RenderResultView {
     /// Interactive viewer zoom (`0.25..=8.0`) and pan offset in points.
     pub zoom: f32,
     pub pan: egui::Vec2,
+    /// The light mixer, once it was opened, and whether it is.
+    pub mixer: Option<crate::relight::Mixer>,
+    pub mixing: bool,
+    /// The picture's map of lux, once it was looked at.
+    pub lux: Option<crate::lux::LuxMap>,
+    /// The bytes of what is shown, where that is not the picture as it came.
+    pub graded: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 impl RenderResultView {
+    /// The picture as it came, with its passes to look through.
+    pub fn new(
+        texture: egui::TextureHandle,
+        size: (u32, u32),
+        passes: Option<std::sync::Arc<crate::stills::Passes>>,
+        view_transform: kreate_math::ViewTransform,
+    ) -> Self {
+        Self {
+            texture,
+            size,
+            message: String::new(),
+            files: Vec::new(),
+            fps: 24.0,
+            player: None,
+            passes,
+            aov: RenderAov::Combined,
+            exposure_offset: 0.0,
+            view_transform,
+            display_dirty: false,
+            compare_a: None,
+            compare_split: 0.5,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+            mixer: None,
+            mixing: false,
+            lux: None,
+            graded: None,
+        }
+    }
+
+    /// Whether each lamp's light was kept apart in it.
+    fn can_mix(&self) -> bool {
+        self.passes
+            .as_ref()
+            .is_some_and(|p| !p.layers.lights.is_empty())
+    }
+
+    /// Opens the mixer, or shuts it; its channels are made ready the first
+    /// time.
+    fn turn_mixer(&mut self, ctx: &egui::Context) {
+        self.mixing = !self.mixing;
+        if self.mixing && self.mixer.is_none() {
+            let wake = ctx.clone();
+            self.mixer = (self.passes.as_ref())
+                .and_then(|p| crate::relight::Mixer::of(p, move || wake.request_repaint()));
+        }
+        if self.mixing && self.aov != RenderAov::Combined {
+            self.aov = RenderAov::Combined;
+            self.display_dirty = true;
+        }
+    }
+
     /// Whether the render was a video.
     fn video(&self) -> bool {
         self.files.len() == 1
@@ -10878,10 +10984,18 @@ impl RenderResultView {
         let Some(passes) = &self.passes else {
             return;
         };
+        if self.aov == RenderAov::Illuminance && self.lux.is_none() {
+            self.lux = crate::lux::LuxMap::of(passes);
+        }
+        let mixed = (self.mixer.as_ref())
+            .filter(|m| !m.untouched())
+            .and_then(|m| m.mixed(passes));
         let p = &passes.layers;
         let vt = kreate_math::DisplayTransform {
             view: self.view_transform,
             exposure: self.exposure_offset,
+            // The picture is balanced already.
+            ..Default::default()
         };
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let seen = |c: [f32; 3]| {
@@ -10900,8 +11014,9 @@ impl RenderResultView {
                 .collect()
         };
         let pixels: Vec<Color32> = match self.aov {
-            RenderAov::Combined => p
-                .combined
+            RenderAov::Combined => mixed
+                .as_ref()
+                .unwrap_or(&p.combined)
                 .par_iter()
                 .map(|&[r, g, b, a]| {
                     // Of what covers a pixel in part, the light is that part's.
@@ -10944,6 +11059,10 @@ impl RenderResultView {
                     })
                     .collect()
             }
+            RenderAov::Illuminance => match &self.lux {
+                Some(map) => (map.lux.par_iter()).map(|l| solid(map.color(*l))).collect(),
+                None => Vec::new(),
+            },
             RenderAov::CryptoObject => who(&p.mesh_ids),
             RenderAov::CryptoMaterial => who(&p.material_ids),
         };
@@ -10952,6 +11071,8 @@ impl RenderResultView {
         if pixels.is_empty() || pixels.len() != size[0] * size[1] {
             return;
         }
+        let bytes = pixels.iter().flat_map(|c| c.to_srgba_unmultiplied());
+        self.graded = Some(std::sync::Arc::new(bytes.collect()));
         let image = egui::ColorImage::new(size, pixels);
         self.texture = ctx.load_texture("render-result", image, egui::TextureOptions::LINEAR);
     }
@@ -11047,9 +11168,15 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
     let pin_a_label = catalog.get("render-viewer-pin-a");
     let clear_a_label = catalog.get("render-viewer-clear-a");
     let fit_label = catalog.get("render-viewer-fit");
+    let mixer_label = catalog.get("mixer-title");
+    let mixer_hint = catalog.get("mixer-hint");
+    let mut told = None;
     let Some(result) = &mut state.render_result else {
         return;
     };
+    if result.mixer.as_mut().is_some_and(|m| m.poll()) {
+        result.display_dirty = true;
+    }
     if result.display_dirty {
         result.rebuild_display_texture(ctx);
     }
@@ -11137,9 +11264,31 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
                         result.zoom = 1.0;
                         result.pan = egui::Vec2::ZERO;
                     }
+                    if result.can_mix() {
+                        ui.separator();
+                        let turned = ui
+                            .selectable_label(result.mixing, &mixer_label)
+                            .on_hover_text(&mixer_hint);
+                        if turned.clicked() {
+                            result.turn_mixer(ui.ctx());
+                        }
+                    }
                 });
                 if result.display_dirty {
                     result.rebuild_display_texture(ui.ctx());
+                }
+            }
+            if result.mixing {
+                if let (Some(mixer), Some(passes)) = (&mut result.mixer, &result.passes) {
+                    let done = egui::Panel::right("render-mixer")
+                        .resizable(false)
+                        .exact_size(230.0)
+                        .show(ui, |ui| mixing::draw_mixer(ui, catalog, mixer, passes))
+                        .inner;
+                    told = done.apply;
+                    if done.changed {
+                        result.rebuild_display_texture(ui.ctx());
+                    }
                 }
             }
             // Interactive zoomed & panned canvas sized from available space (aspect-preserving).
@@ -11197,6 +11346,11 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
                     egui::Stroke::new(1.5, egui::Color32::WHITE),
                 );
             }
+            if let (RenderAov::Illuminance, Some(map)) = (result.aov, &result.lux) {
+                let mean = crate::lux::written(map.mean());
+                let mean = catalog.get_args("lux-mean", &[("lux", &mean)]);
+                mixing::draw_scale(ui, rect, map, &mean);
+            }
             // Hover pixel readout: (x, y), linear HDR RGB, depth (m), and what
             // is seen there and what it is made of.
             let mut readout = String::new();
@@ -11227,6 +11381,13 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
                         "({px}, {py})  HDR: {r:.3}, {g:.3}, {b:.3}  Z: {seen}  {:.0}%",
                         result.zoom * 100.0
                     );
+                    let lux = match result.aov {
+                        RenderAov::Illuminance => result.lux.as_ref(),
+                        _ => None,
+                    };
+                    if let Some(lux) = lux.and_then(|m| m.lux.get(idx)).filter(|l| l.is_finite()) {
+                        readout = format!("{}  {readout}", crate::lux::written(*lux));
+                    }
                 }
             }
             if !readout.is_empty() {
@@ -11298,6 +11459,11 @@ fn draw_render_result(ctx: &egui::Context, state: &mut ShellState, l: &Labels) {
         });
     if let Some(win) = win {
         state.viewport_blockers.push(win.response.rect);
+    }
+    if let Some(levels) = told {
+        let mut p = PropertyMap::new();
+        p.set("levels", kreate_reflect::PropertyValue::Text(levels));
+        state.queue.run("light.mix", p);
     }
     if save_clicked {
         state.queue.push(Command::SaveRenderAs);
@@ -17684,21 +17850,25 @@ fn draw_camera_data(
         }
     });
 
-    let clip_title = state.catalog.get("cam-sec-clip");
-    kreate_ui::panel::section(ui, &clip_title, false, |ui| {
-        draw_cam_fields(ui, state, "cam-sec-clip", &|name| {
+    let exposure_title = state.catalog.get("cam-sec-exposure");
+    kreate_ui::panel::section(ui, &exposure_title, true, |ui| {
+        draw_cam_fields(ui, state, "cam-sec-exposure", &|name| {
             matches!(
                 name,
-                "shift_x"
-                    | "shift_y"
-                    | "clip_near"
-                    | "clip_far"
-                    | "auto_exposure"
+                "auto_exposure"
                     | "meter_picture"
                     | "shutter"
                     | "iso"
                     | "exposure_compensation"
+                    | "white_balance"
             )
+        });
+    });
+
+    let clip_title = state.catalog.get("cam-sec-clip");
+    kreate_ui::panel::section(ui, &clip_title, false, |ui| {
+        draw_cam_fields(ui, state, "cam-sec-clip", &|name| {
+            matches!(name, "shift_x" | "shift_y" | "clip_near" | "clip_far")
         });
     });
 }
@@ -18701,6 +18871,8 @@ fn draw_world_tab(
             send_edit(state, "world.set_properties", params, dragging);
         }
     });
+    lights::draw_sky(ui, state, doc, registry, false);
+    lights::draw_fog(ui, state, doc, registry);
     // The room a part is shown in when the scene brings no light of its own:
     // Fusion's environment library. What it lights, what its metal reflects
     // and what is behind it.
@@ -19780,6 +19952,9 @@ fn draw_light_data(
             });
         }
     });
+    if let Some(active) = doc.selection.active {
+        lights::draw_lamp(ui, state, doc, registry, active, false);
+    }
     if matches!(light.kind, kreate_scene::LightKind::Sun { .. }) {
         draw_sun_position(ui, state, doc, registry);
     }
@@ -19865,6 +20040,7 @@ fn light_animated(field: &str) -> Option<&'static str> {
         "color" => "color",
         "intensity" => "intensity",
         "exposure" => "exposure",
+        "temperature" => "temperature",
         _ => return None,
     })
 }
@@ -21983,7 +22159,7 @@ fn draw_ribbon(
 }
 
 /// Names a trade's tools have on their row, where the menu's is a sentence.
-const TRADE_KEYS: [&str; 12] = [
+const TRADE_KEYS: [&str; 13] = [
     "mode-sketch",
     "sketch-extrude",
     "sketch-revolve",
@@ -21996,6 +22172,7 @@ const TRADE_KEYS: [&str; 12] = [
     "trade-storey-copy",
     "trade-material",
     "trade-appearance",
+    "trade-lights",
 ];
 
 /// What a trade works with all day, as buttons in groups: the CAD workspace
@@ -22063,6 +22240,11 @@ fn trade_tools(l: &Labels, workspace: &str) -> Vec<Vec<MenuEntry>> {
             architecture_nodes(l)
                 .into_iter()
                 .chain(material_nodes(l))
+                .chain([entry(
+                    "app.lights",
+                    &l.m("op-app-lights"),
+                    dispatch("app.lights"),
+                )])
                 .collect(),
             &[
                 &[("arch-draw-walls", ""), ("menu-add-room", "")],
@@ -22082,6 +22264,7 @@ fn trade_tools(l: &Labels, workspace: &str) -> Vec<Vec<MenuEntry>> {
                 &[
                     ("op-app-materials", "trade-material"),
                     ("op-app-appearance", "trade-appearance"),
+                    ("op-app-lights", "trade-lights"),
                 ],
                 &[("arch-drawings", "trade-drawings")],
             ],
@@ -27908,7 +28091,7 @@ mod ribbon {
             let all: Vec<&MenuEntry> = groups.iter().flatten().collect();
             let wanted = match space.name.as_str() {
                 kreate_ui::workspace::CAD => 17,
-                kreate_ui::workspace::ARCHITECTURE => 15,
+                kreate_ui::workspace::ARCHITECTURE => 16,
                 _ => 0,
             };
             assert_eq!(all.len(), wanted, "{}: {all:?}", space.name);
@@ -27930,7 +28113,7 @@ mod ribbon {
                 assert!(ids.iter().any(said), "{} says nothing", e.id);
             }
         }
-        assert_eq!(seen, 32);
+        assert_eq!(seen, 33);
     }
 
     /// Every group of the ribbon, in every mode, shows at least one button:

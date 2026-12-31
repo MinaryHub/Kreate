@@ -214,11 +214,20 @@ pub const HIGH_CONTRAST_POWER: f32 = 1.55;
 pub const HIGH_CONTRAST_SATURATION: f32 = 1.25;
 
 /// How scene-linear light is turned into a picture.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplayTransform {
     pub view: ViewTransform,
     /// Stops. See the module docs on why this is not the light's exposure.
     pub exposure: f32,
+    /// What each channel is times besides: the white balance, see
+    /// [`crate::white_balance`].
+    pub white: [f32; 3],
+}
+
+impl Default for DisplayTransform {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 impl DisplayTransform {
@@ -226,12 +235,14 @@ impl DisplayTransform {
     pub const DEFAULT: Self = Self {
         view: ViewTransform::AgX,
         exposure: 0.0,
+        white: [1.0; 3],
     };
 
     pub const fn agx(exposure: f32) -> Self {
         Self {
             view: ViewTransform::AgX,
             exposure,
+            white: [1.0; 3],
         }
     }
 
@@ -256,9 +267,9 @@ impl DisplayTransform {
     pub fn apply(&self, color: SceneRgb) -> DisplayRgb {
         let scale = exp2(self.exposure);
         let exposed = [
-            nonneg(color.r * scale),
-            nonneg(color.g * scale),
-            nonneg(color.b * scale),
+            nonneg(color.r * scale * self.white[0]),
+            nonneg(color.g * scale * self.white[1]),
+            nonneg(color.b * scale * self.white[2]),
         ];
         let display = match self.view {
             ViewTransform::AgX => agx_look(exposed, 1.0, 1.0),
@@ -451,6 +462,7 @@ mod tests {
     fn punchy_has_more_contrast_and_colour_and_still_whitens_highlights() {
         let base = DisplayTransform::DEFAULT;
         let punchy = DisplayTransform {
+            white: [1.0; 3],
             view: ViewTransform::AgXPunchy,
             exposure: 0.0,
         };
@@ -571,6 +583,7 @@ mod tests {
         for color in awkward {
             for t in [ViewTransform::AgX, ViewTransform::Standard] {
                 let out = DisplayTransform {
+                    white: [1.0; 3],
                     view: t,
                     exposure: 3.0,
                 }
@@ -640,6 +653,7 @@ mod tests {
         // that happens to hold: clipping leaves the other channels where they
         // were.
         let clipped = DisplayTransform {
+            white: [1.0; 3],
             view: ViewTransform::Standard,
             exposure: 0.0,
         }
@@ -672,6 +686,7 @@ mod tests {
         // visible in a test so that nobody wires the wrong one in and finds out
         // from a screenshot.
         let standard = DisplayTransform {
+            white: [1.0; 3],
             view: ViewTransform::Standard,
             exposure: 0.0,
         };
@@ -710,7 +725,11 @@ mod tests {
         // little above it is not.
         for view in [ViewTransform::AgX, ViewTransform::Standard] {
             for exposure in [-12.0f32, -6.0, 0.0, 3.0] {
-                let display = DisplayTransform { view, exposure };
+                let display = DisplayTransform {
+                    view,
+                    exposure,
+                    white: [1.0; 3],
+                };
                 let byte = |v: f32| {
                     let c = display.apply(SceneRgb::new(v, v, v)).encode();
                     (c.r * 255.0).round() as u8

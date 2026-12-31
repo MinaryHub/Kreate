@@ -60,7 +60,9 @@ struct PtParams {
     // Which of the lights are suns — light from one direction — the first
     // four; `PT_NONE` for none. They are aimed at apart from the lamps.
     suns: vec4<u32>,
-    // x: the first row traced, `pt_main` counting from there.
+    // x: the first row traced, `pt_main` counting from there. y: how many
+    // channels the mixer keeps for each pixel, behind all the rest of
+    // `pt_aux`; none where nobody asked.
     turn: vec4<u32>,
 };
 
@@ -78,8 +80,9 @@ struct PtParams {
 // sheet; what it does as an area light's panel (`PT_LAMP`, zero when it is
 // none), kind of material (one past it, zero for none), alpha clip, shadow
 // catcher; dispersion strength — or of a panel how narrow it shines, see
-// `pt_lamp_beam` — and Abbe number, where the material's constants begin, and
-// whether its code may cut parts of it away.
+// `pt_lamp_beam` — and Abbe number — or of a panel which of the lights it is,
+// from one on —, where the material's constants begin, and whether its code
+// may cut parts of it away.
 const PT_SURFACE: u32 = 5u;
 const PT_AUX_STRIDE: u32 = 6u;
 // Glass rougher than this scatters what goes through it, and light through it
@@ -169,6 +172,47 @@ const PT_FLATTENED: u32 = 1u;
 const PT_THING: u32 = 2u;
 const PT_PANEL: u32 = 4u;
 @group(0) @binding(19) var<storage, read> pt_instances: array<PtInstance>;
+
+// Which class of object a placing is, for the lamps that light some of them
+// only: see `lights::PlacedLight::lit`. In the marks, over the bits above.
+fn pt_class(inst: u32) -> u32 {
+    return (pt_instances[inst].marks >> 8u) & 31u;
+}
+
+// Which classes are in the way of the light now asked after: all, but for a
+// lamp in whose light some throw no shadow.
+const PT_EVERY_CLASS: u32 = 0xffffffffu;
+var<private> pt_blockers: u32 = PT_EVERY_CLASS;
+
+// Whether light `k` is found by aiming alone: through what throws no shadow in
+// it no path gets to it, so what comes upon it by a bounce is not counted.
+fn pt_aimed_alone(k: u32) -> bool {
+    return (lights[k].flags & FLAG_SHADOW) == 0u || (PT_LINKS && !shadowed_by_all(k));
+}
+
+// --- the mixer ------------------------------------------------------------------
+//
+// What each lamp adds to the picture, kept apart, so that a finished one can
+// have a lamp turned down, off or another colour without being traced again:
+// light is a sum, and so is the picture. The first channel is what is round
+// the scene, the second what glows in it, and the lamps' come after those.
+
+const PT_CHANNELS: u32 = 8u;
+const PT_CHANNEL_WORLD: u32 = 0u;
+const PT_CHANNEL_GLOW: u32 = 1u;
+var<private> pt_mix: array<vec3<f32>, 8>;
+
+fn pt_mixes(channel: u32, light: vec3<f32>) {
+    if (PT_MIXER) {
+        let c = min(channel, PT_CHANNELS - 1u);
+        pt_mix[c] = pt_mix[c] + light;
+    }
+}
+
+// The channel light `k` goes to.
+fn pt_channel(k: u32) -> u32 {
+    return lights[k].links.w + 2u;
+}
 
 fn pt_point_through(m: array<vec4<f32>, 3>, p: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(dot(m[0].xyz, p) + m[0].w, dot(m[1].xyz, p) + m[1].w, dot(m[2].xyz, p) + m[2].w);
@@ -413,6 +457,9 @@ var<private> pt_veiled: vec2<u32>;
 // Whether a ray going `dir` stops where it reaches triangle `index` of the
 // placing `inst`, at `(u, v)`.
 fn pt_admit(inst: u32, index: u32, u: f32, v: f32, dir: vec3<f32>, any: bool) -> bool {
+    if (PT_LINKS && any && (pt_blockers & (1u << pt_class(inst))) == 0u) {
+        return false;
+    }
     let tri = pt_triangles[index];
     // A shadow ray goes on through glass, straight, and is the dimmer for it:
     // by what the glass does not let through, what each face turns back, and
@@ -685,6 +732,15 @@ fn pt_lamp_gives(lamp: u32, sight: bool, aimed: bool, diffuse: vec3<f32>) -> vec
         + select(vec3<f32>(0.0), 1.0 - diffuse, (lamp & FLAG_SPECULAR) != 0u);
 }
 
+// The picture on the panel of light `k`, where it is at `at` in the world: one
+// for a panel without.
+fn pt_panel_shows(k: u32, at: vec3<f32>) -> vec3<f32> {
+    if (lights[k].links.z == 0u) {
+        return vec3<f32>(1.0);
+    }
+    return panel_shows(k, at - pt.eye.xyz - lights[k].position.xyz, 0.0);
+}
+
 struct PtGlowAim {
     l: vec3<f32>,
     reach: f32,
@@ -697,6 +753,8 @@ struct PtGlowAim {
     picked: vec2<u32>,
     // What the light is let do, as a lamp's flags say.
     flags: u32,
+    // Which of the lights it is the panel of, from one on; zero for none.
+    lamp: u32,
 };
 
 // A point on a glowing triangle, picked for a surface at `p`: two looked at
@@ -709,6 +767,7 @@ fn pt_aim_at_glow(p: vec3<f32>, n: vec3<f32>, geometric: vec3<f32>, own: vec2<u3
     out.chance = 0.0;
     out.picked = PT_NOWHERE;
     out.flags = 0u;
+    out.lamp = 0u;
     let looked = select(1u, 2u, pt.emitter_count > 1u);
     var total = 0.0;
     var held = 0.0;
@@ -729,10 +788,11 @@ fn pt_aim_at_glow(p: vec3<f32>, n: vec3<f32>, geometric: vec3<f32>, own: vec2<u3
         let cos_l = abs(dot(normalize(cross(eb - ea, ec - ea)), l));
         var le = pt_surfaces[et.w * PT_SURFACE + 2u].rgb;
         let lamp = u32(pt_surfaces[et.w * PT_SURFACE + 3u].x);
-        // A panel lights only what its normals face.
+        let which_lamp = select(0u, u32(pt_surfaces[et.w * PT_SURFACE + 4u].y), lamp != 0u);
+        // A panel lights only what its normals face, and what it is told to.
         if (lamp != 0u) {
             let front = pt_normal_world(picked.x, pt_normals[et.x].xyz + pt_normals[et.y].xyz + pt_normals[et.z].xyz);
-            if (dot(front, -l) <= 0.0) {
+            if (dot(front, -l) <= 0.0 || (PT_LINKS && which_lamp != 0u && !lights_this(which_lamp - 1u))) {
                 le = vec3<f32>(0.0);
             }
         }
@@ -745,6 +805,9 @@ fn pt_aim_at_glow(p: vec3<f32>, n: vec3<f32>, geometric: vec3<f32>, own: vec2<u3
         }
         if (lamp != 0u) {
             le *= pt_lamp_beam(pt_surfaces[et.w * PT_SURFACE + 4u].x, cos_l);
+            if (PT_PICTURES && which_lamp != 0u) {
+                le *= pt_panel_shows(which_lamp - 1u, p + to);
+            }
         }
         let gives = pt_luminance(le) * (max(dot(n, l), 0.0) + 0.05 * max(dot(geometric, l), 0.0));
         let w = gives / chance;
@@ -754,7 +817,10 @@ fn pt_aim_at_glow(p: vec3<f32>, n: vec3<f32>, geometric: vec3<f32>, own: vec2<u3
             out.l = l;
             out.reach = sqrt(dist2);
             out.e = le;
-            out.chance = select(chance, 0.0, lamp != 0u && (lamp & FLAG_SHADOW) == 0u);
+            out.lamp = which_lamp;
+            let alone = lamp != 0u && ((lamp & FLAG_SHADOW) == 0u
+                || (PT_LINKS && which_lamp != 0u && pt_aimed_alone(which_lamp - 1u)));
+            out.chance = select(chance, 0.0, alone);
             out.picked = select(picked, PT_NOWHERE, (pt_instances[picked.x].marks & PT_PANEL) != 0u);
             out.flags = select(lamp, FLAG_SHADOW | FLAG_DIFFUSE | FLAG_SPECULAR, lamp == 0u);
         }
@@ -968,7 +1034,13 @@ fn pt_lamp_weight(k: u32, at: vec3<f32>, q: Seen, geometric: vec3<f32>) -> f32 {
     if ((light.flags & FLAG_GEOMETRY) != 0u || any(pt.suns == vec4<u32>(k))) {
         return 0.0;
     }
-    let e = pt_luminance(illuminance_at(light, at));
+    if (PT_LINKS && !lights_this(k)) {
+        return 0.0;
+    }
+    var e = pt_luminance(illuminance_at(light, at));
+    if (PT_PICTURES && e > 0.0) {
+        e *= pt_luminance(slide_lets(light, at, 0.0));
+    }
     let to = direction_to(light, at);
     if (!(e > 0.0) || dot(to, geometric) <= 0.0) {
         return 0.0;
@@ -1047,7 +1119,7 @@ fn pt_pick_lamp(at: vec3<f32>, q: Seen, geometric: vec3<f32>, u0: f32) -> PtLamp
 // chosen between by. The surface's own look at it is left out, so that a
 // bounce that finds a sun's disc can tell how often it was aimed at.
 fn pt_sun_weight(k: u32, geometric: vec3<f32>) -> f32 {
-    if (k == PT_NONE) {
+    if (k == PT_NONE || (PT_LINKS && !lights_this(k))) {
         return 0.0;
     }
     return pt_luminance(lights[k].amount.rgb) * max(-dot(lights[k].direction.xyz, geometric), 0.0);
@@ -1532,6 +1604,155 @@ fn pt_transmittance(origin: vec3<f32>, dir: vec3<f32>, reach: f32) -> f32 {
     return through;
 }
 
+// --- fog -----------------------------------------------------------------------
+//
+// The same all over or thinner with the height, so there is no marching: how
+// much of it is on a way has a closed form, `fog_depth`. What light it sends on
+// is looked for as at a surface: a place along the ray, a lamp, one shadow ray
+// between them. Which lamp, and where, is chosen together: each lamp has its own
+// place, picked so that one near the ray is looked at where it is near, and one
+// of them is kept by what it would bring from there with nothing in the way.
+
+// What the fog leaves of the light from `reach` away along `dir`.
+fn pt_fog_lets(origin: vec3<f32>, dir: vec3<f32>, reach: f32) -> f32 {
+    if (!PT_FOG) {
+        return 1.0;
+    }
+    return exp(-fog_depth(origin - pt.eye.xyz, dir, min(reach, FOG_FAR)));
+}
+
+struct PtFogLight {
+    // What the lamps send along the ray toward where it came from.
+    light: vec3<f32>,
+    // By which of them.
+    k: u32,
+};
+
+// The lamps' light that the fog on the first `far` of a ray turns along it.
+// `part` is what the fog takes on the way.
+fn pt_fog_light(origin: vec3<f32>, dir: vec3<f32>, far: f32, part: f32) -> PtFogLight {
+    var out = PtFogLight(vec3<f32>(0.0), 0u);
+    let n = pt.light_count;
+    if (n == 0u) {
+        return out;
+    }
+    let begins = origin - pt.eye.xyz;
+    let looked = min(n, PT_LAMPS_WEIGHED);
+    var start = 0.0;
+    if (n > looked) {
+        start = pt_random();
+    }
+    // Where along the ray, and which of the lamps; and where on it.
+    let u = pt_random2();
+    let on = pt_random2();
+    let on_disc = sqrt(on.x) * vec2<f32>(cos(6.2831853 * on.y), sin(6.2831853 * on.y));
+    var pick = u.y;
+    var total = 0.0;
+    var share = 0.0;
+    var brings = vec3<f32>(0.0);
+    var at = vec3<f32>(0.0);
+    var aim = vec3<f32>(0.0);
+    var gap = 0.0;
+    for (var i = 0u; i < looked; i = i + 1u) {
+        var k = i;
+        if (n > looked) {
+            k = min(u32((f32(i) + start) * f32(n) / f32(looked)), n - 1u);
+        }
+        if (PT_LINKS && !lights_this(k)) {
+            continue;
+        }
+        let light = pt_light(k);
+        var x = begins;
+        var to = -light.direction.xyz;
+        var reach = FOG_FAR;
+        var e = light.amount.rgb;
+        // How much of a metre the place counts for, the fog up to it with it.
+        var counts = part;
+        if (light.falloff == FALLOFF_PARALLEL) {
+            x = begins + dir * min(fog_free(begins, dir, -log(max(1.0 - u.x * part, 1e-7))), far);
+            if (light.direction.w > 0.0) {
+                to = pt_orthonormal(to) * pt_on_sun(pt_versine(light.direction.w), on);
+            }
+        } else {
+            var spot = light.position.xyz;
+            var near = light.position.w;
+            let face = is_face(light);
+            if (face) {
+                let round = lights[k].across.w > 1.5;
+                let o = select(on * 2.0 - 1.0, on_disc, round);
+                spot += lights[k].across.xyz * o.x + lights[k].along.xyz * o.y;
+                near = 0.0;
+            }
+            let place = fog_place(fog_angle(spot - begins, dir, far, near), u.x, far);
+            x = begins + dir * place.x;
+            counts = place.y * shading.fog.x * fog_thick(x.z) * exp(-fog_depth(begins, dir, place.x));
+            var away = x - spot;
+            if (face) {
+                let far2 = max(dot(away, away), 1e-6);
+                let c = dot(away, light.direction.xyz) * inverseSqrt(far2);
+                if (c <= 0.0) {
+                    continue;
+                }
+                e *= c / far2 * pt_lamp_beam(light.direction.w, c);
+                if (PT_PICTURES) {
+                    e *= pt_panel_shows(k, spot + pt.eye.xyz);
+                }
+            } else {
+                e = illuminance_at(light, x) * min(dot(away, away) / max(near * near, 1e-8), 1.0);
+                if (PT_PICTURES) {
+                    e *= slide_lets(light, x, 0.0);
+                }
+                // Its shadow is thrown from a point of the disc it shows.
+                let wide = pt_orthonormal(normalize(-away));
+                away -= (wide[0] * on_disc.x + wide[1] * on_disc.y) * near;
+            }
+            reach = max(length(away), 1e-6);
+            to = -away / reach;
+        }
+        let c = e * (counts * fog_sends(dot(dir, to)) * exp(-fog_depth(x, to, reach)));
+        let w = pt_luminance(c);
+        if (!(w > 0.0)) {
+            continue;
+        }
+        total += w;
+        let s = w / total;
+        if (pick < s) {
+            share = w;
+            brings = c;
+            at = x;
+            aim = to;
+            gap = reach;
+            out.k = k;
+            pick = pick / s;
+        } else {
+            pick = (pick - s) / (1.0 - s);
+        }
+        pick = min(pick, 0.99999994);
+    }
+    if (!(share > 0.0)) {
+        return out;
+    }
+    var through = vec3<f32>(1.0);
+    let place = at + pt.eye.xyz;
+    let reach = select(gap * 0.999, 1e30, gap >= FOG_FAR);
+    if ((lights[out.k].flags & FLAG_SHADOW) != 0u) {
+        if (PT_LINKS) {
+            pt_blockers = lights[out.k].links.y;
+        }
+        through = pt_shines(place, aim, reach, PT_NOWHERE, false);
+        if (PT_LINKS) {
+            pt_blockers = PT_EVERY_CLASS;
+        }
+        if (all(through <= vec3<f32>(0.0))) {
+            return out;
+        }
+        through *= pt_transmittance(place, aim, reach);
+    }
+    through *= pt_transmittance(origin, dir, length(at - begins));
+    out.light = brings * through * shading.fog_color.rgb * (total / share * f32(n) / f32(looked));
+    return out;
+}
+
 // Reproject a world-space eye-relative point to the previous frame's pixel index,
 // returning -1 if out of frame or geometrically disoccluded.
 fn pt_reproject_pixel(at: vec4<f32>, normal: vec3<f32>) -> i32 {
@@ -1852,6 +2073,8 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
     // Whether the way the path is going was drawn by smoke, which had just
     // aimed at the lamps: a sun it finds that way is one it has counted.
     var sun_done = false;
+    // And whether by fog, which looks at the area lights too.
+    var lamps_done = false;
     // The floor: whether the camera's ray has been tried against it, and,
     // once it was met, the backdrop it stands for — what a reflection off it
     // that finds nothing shows.
@@ -1891,6 +2114,9 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
         step = step + 1u;
         let hit = pt_trace(origin, dir, 1e30, false, PT_THING | PT_PANEL, skip);
         skip = PT_NOWHERE;
+        // How far the ray goes, to what it hits or to the floor.
+        var ends_at = select(1e30, hit.t, hit.t >= 0.0);
+        var on_floor = false;
         // A product shot's floor, met by the camera's ray before anything
         // else: the backdrop where it is, darkened where what stands on it
         // keeps the light off, and a faint mirror of what is above. Only the
@@ -1902,78 +2128,47 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
             // A face lying on the floor is in front of it: without the
             // margin the two took turns, sample by sample.
             if (tg > 0.0 && (hit.t < 0.0 || tg < hit.t - 1e-4 * max(1.0, tg))) {
-                let g = origin + dir * tg;
-                let back = backdrop_at(ndc.y);
-                // The lamps, by how much each gives here, and how much of
-                // that gets past what stands between.
-                var lamp_all = 0.0;
-                var lamp_seen = 0.0;
-                for (var k = 0u; k < pt.light_count; k = k + 1u) {
-                    let light = pt_light(k);
-                    if ((light.flags & FLAG_GEOMETRY) != 0u) {
-                        continue;
-                    }
-                    let rel = g - pt.eye.xyz;
-                    let to_light = direction_to(light, rel);
-                    let e = pt_luminance(illuminance_at(light, rel)) * max(to_light.z, 0.0);
-                    if (e <= 0.0) {
-                        continue;
-                    }
-                    var reach = 1e30;
-                    if (light.falloff != FALLOFF_PARALLEL) {
-                        reach = length(light.position.xyz - rel) * 0.999;
-                    }
-                    lamp_all += e;
-                    if (casts_shadow(light)) {
-                        lamp_seen += e * pt_luminance(pt_shines(g, to_light, reach, PT_NOWHERE, false));
+                on_floor = true;
+                ends_at = tg;
+            }
+        }
+        // The fog on the way there: what the lamps light of it, which the eye
+        // sees for certain and a bounce as often as it is stopped; and whether
+        // it is, and where. A picture without its background is without the
+        // fog before that too.
+        var fog_at = 1e30;
+        if (PT_FOG && fog_on() && med_depth == 0u && !leaving_below
+            && !(pt.reproject.z != 0u && bounce == 0u && sight && ends_at >= 1e30)) {
+            let begins = origin - pt.eye.xyz;
+            let far = min(ends_at, FOG_FAR);
+            let part = 1.0 - exp(-fog_depth(begins, dir, far));
+            if (part > 1e-6) {
+                let u = pt_random();
+                let stopped = u < part;
+                if (stopped) {
+                    fog_at = min(fog_free(begins, dir, -log(max(1.0 - u, 1e-7))), far);
+                }
+                if (bounce == 0u || stopped) {
+                    let class_before = light_class;
+                    light_class = 0u;
+                    let lit = pt_fog_light(origin, dir, far, part);
+                    light_class = class_before;
+                    let c = throughput * lit.light * select(1.0 / part, 1.0, bounce == 0u);
+                    radiance += c;
+                    pt_mixes(pt_channel(lit.k), c);
+                    if (first_lobe == 2u) {
+                        specular_aov += c;
                     } else {
-                        lamp_seen += e;
+                        diffuse_aov += c;
                     }
                 }
-                // The room: one direction over the sky, cosine weighted —
-                // the soft dark under and round a part.
-                let r12 = pt_random2();
-                let r1 = r12.x;
-                let phi = 6.2831853 * r12.y;
-                let rr = sqrt(r1);
-                let up = vec3<f32>(rr * cos(phi), rr * sin(phi), sqrt(max(1.0 - r1, 0.0)));
-                let sky = pt_luminance(pt_shines(g, up, 1e30, PT_NOWHERE, false));
-                var seen = sky;
-                if (lamp_all > 0.0) {
-                    seen = mix(sky, lamp_seen / lamp_all, 0.6);
-                }
-                let shade = mix(1.0, seen, 0.8);
-                let c = max(-dir.z, 0.0);
-                let f = pt.ground.z * (1.0 + 4.0 * pow(clamp(1.0 - c, 0.0, 1.0), 5.0));
-                let floor_c = throughput * back * shade * (1.0 - f);
-                radiance += floor_c;
-                diffuse_aov += floor_c;
-                // The floor is the first surface, for the denoiser: plain,
-                // facing up — unless glass was, in front of it.
-                if (!met_surface) {
-                    met_surface = true;
-                    first_at = vec4<f32>(g - pt.eye.xyz, 1.0);
-                }
-                if (!aux_captured) {
-                    aux_captured = true;
-                    first_albedo = clamp(throughput, vec3<f32>(0.0), vec3<f32>(1.0));
-                    first_normal = vec3<f32>(0.0, 0.0, 1.0);
-                }
-                first_lobe = 2u;
-                sight = false;
-                throughput *= f;
-                floor_back = back;
-                origin = g;
-                dir = reflect(dir, vec3<f32>(0.0, 0.0, 1.0));
-                last_pdf = -1.0;
-                continue;
             }
         }
         // Through the smoke first, as far as the surface it would meet:
         // local supervoxel majorant delta tracking + Henyey-Greenstein phase (g = 0.35).
         if (pt_volume_on()) {
             let span = pt_volume_span(origin, dir);
-            let end = select(span.y, min(span.y, hit.t), hit.t >= 0.0);
+            let end = min(span.y, min(ends_at, fog_at));
             var scattered = false;
             var at = origin;
             var tint = vec3<f32>(1.0);
@@ -1991,6 +2186,7 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                     if (last_pdf < 0.0 || pt_volumes.info.y == 0u) {
                         let em = throughput * here.glow / step_m;
                         radiance += em;
+                        pt_mixes(PT_CHANNEL_GLOW, em);
                         if (first_lobe == 0u) {
                             emission_aov += em;
                         } else if (first_lobe == 1u) {
@@ -2013,13 +2209,17 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                     break;
                 }
                 throughput *= tint;
+                light_class = 0u;
                 if (pt.light_count > 0u) {
                     let k = min(u32(pt_random() * f32(pt.light_count)), pt.light_count - 1u);
                     let light = pt_light(k);
-                    if ((light.flags & FLAG_GEOMETRY) == 0u) {
+                    if ((light.flags & FLAG_GEOMETRY) == 0u && (!PT_LINKS || lights_this(k))) {
                         let rel = at - pt.eye.xyz;
                         let to_light = direction_to(light, rel);
-                        let e = illuminance_at(light, rel) * f32(pt.light_count);
+                        var e = illuminance_at(light, rel) * f32(pt.light_count);
+                        if (PT_PICTURES) {
+                            e *= slide_lets(light, rel, 0.0);
+                        }
                         var reach = 1e30;
                         if (light.falloff != FALLOFF_PARALLEL) {
                             reach = length(light.position.xyz - rel) * 0.999;
@@ -2027,14 +2227,22 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                         if (pt_luminance(e) > 0.0) {
                             var lit = vec3<f32>(1.0);
                             if (casts_shadow(light)) {
+                                if (PT_LINKS) {
+                                    pt_blockers = lights[k].links.y;
+                                }
                                 lit = pt_shines(at, to_light, reach, PT_NOWHERE, false);
+                                if (PT_LINKS) {
+                                    pt_blockers = PT_EVERY_CLASS;
+                                }
                                 if (any(lit > vec3<f32>(0.0))) {
                                     lit *= pt_transmittance(at, to_light, reach);
                                 }
                             }
+                            lit *= pt_fog_lets(at, to_light, reach);
                             let phase = pt_hg_phase(dot(dir, to_light), PT_VOLUME_G);
                             let contrib = throughput * e * (lit * phase);
                             radiance += contrib;
+                            pt_mixes(pt_channel(k), contrib);
                             if (first_lobe == 2u) {
                                 specular_aov += contrib;
                             } else {
@@ -2048,6 +2256,7 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                 last_pdf = -1.0;
                 diffused = 0xffffffffu;
                 sun_done = true;
+                lamps_done = false;
                 narrowest = 0.0;
                 widens = max(widens, PT_BLUR);
                 if (bounce >= 3u) {
@@ -2060,6 +2269,120 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                 continue;
             }
         }
+        if (PT_FOG && fog_at < 1e30) {
+            // Stopped by the fog, and sent on another way.
+            if (bounce == 0u && sight) {
+                // What stands in it is there all the same.
+                if (!met_surface && ends_at < 1e30) {
+                    met_surface = true;
+                    first_at = vec4<f32>(origin + dir * ends_at - pt.eye.xyz, 1.0);
+                }
+                aux_captured = true;
+            }
+            bounce += 1u;
+            if (bounce > pt.max_bounces) {
+                break;
+            }
+            throughput *= shading.fog_color.rgb;
+            origin = origin + dir * fog_at;
+            dir = pt_hg_sample(dir, shading.fog.w);
+            last_pdf = -1.0;
+            diffused = 0xffffffffu;
+            sun_done = true;
+            lamps_done = true;
+            light_class = 0u;
+            narrowest = 0.0;
+            widens = max(widens, PT_BLUR);
+            if (first_lobe == 0u) {
+                first_lobe = 1u;
+            }
+            if (bounce >= 3u) {
+                let keep = clamp(max(max(throughput.r, throughput.g), throughput.b), 0.05, 0.95);
+                if (pt_random() > keep) {
+                    break;
+                }
+                throughput /= keep;
+            }
+            continue;
+        }
+        if (PT_FLOOR && on_floor) {
+            let tg = ends_at;
+            let g = origin + dir * tg;
+            let back = backdrop_at(ndc.y);
+            // The lamps, by how much each gives here, and how much of
+            // that gets past what stands between.
+            var lamp_all = 0.0;
+            var lamp_seen = 0.0;
+            for (var k = 0u; k < pt.light_count; k = k + 1u) {
+                let light = pt_light(k);
+                if ((light.flags & FLAG_GEOMETRY) != 0u || (PT_LINKS && !lights_this(k))) {
+                    continue;
+                }
+                let rel = g - pt.eye.xyz;
+                let to_light = direction_to(light, rel);
+                var e = pt_luminance(illuminance_at(light, rel)) * max(to_light.z, 0.0);
+                if (PT_PICTURES && e > 0.0) {
+                    e *= pt_luminance(slide_lets(light, rel, 0.0));
+                }
+                if (e <= 0.0) {
+                    continue;
+                }
+                var reach = 1e30;
+                if (light.falloff != FALLOFF_PARALLEL) {
+                    reach = length(light.position.xyz - rel) * 0.999;
+                }
+                lamp_all += e;
+                if (casts_shadow(light)) {
+                    if (PT_LINKS) {
+                        pt_blockers = lights[k].links.y;
+                    }
+                    lamp_seen += e * pt_luminance(pt_shines(g, to_light, reach, PT_NOWHERE, false));
+                    if (PT_LINKS) {
+                        pt_blockers = PT_EVERY_CLASS;
+                    }
+                } else {
+                    lamp_seen += e;
+                }
+            }
+            // The room: one direction over the sky, cosine weighted —
+            // the soft dark under and round a part.
+            let r12 = pt_random2();
+            let r1 = r12.x;
+            let phi = 6.2831853 * r12.y;
+            let rr = sqrt(r1);
+            let up = vec3<f32>(rr * cos(phi), rr * sin(phi), sqrt(max(1.0 - r1, 0.0)));
+            let sky = pt_luminance(pt_shines(g, up, 1e30, PT_NOWHERE, false));
+            var seen = sky;
+            if (lamp_all > 0.0) {
+                seen = mix(sky, lamp_seen / lamp_all, 0.6);
+            }
+            let shade = mix(1.0, seen, 0.8);
+            let c = max(-dir.z, 0.0);
+            let f = pt.ground.z * (1.0 + 4.0 * pow(clamp(1.0 - c, 0.0, 1.0), 5.0));
+            let floor_c = throughput * back * shade * (1.0 - f);
+            radiance += floor_c;
+            pt_mixes(PT_CHANNEL_WORLD, floor_c);
+            diffuse_aov += floor_c;
+            // The floor is the first surface, for the denoiser: plain,
+            // facing up — unless glass was, in front of it.
+            if (!met_surface) {
+                met_surface = true;
+                first_at = vec4<f32>(g - pt.eye.xyz, 1.0);
+            }
+            if (!aux_captured) {
+                aux_captured = true;
+                first_albedo = clamp(throughput, vec3<f32>(0.0), vec3<f32>(1.0));
+                first_normal = vec3<f32>(0.0, 0.0, 1.0);
+            }
+            first_lobe = 2u;
+            sight = false;
+            throughput *= f;
+            floor_back = back;
+            origin = g;
+            dir = reflect(dir, vec3<f32>(0.0, 0.0, 1.0));
+            last_pdf = -1.0;
+            continue;
+        }
         if (hit.t < 0.0) {
             // Transparent background: primary camera ray escaping directly to
             // sky contributes zero radiance and zero coverage alpha.
@@ -2069,8 +2392,10 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
             var sky_c = vec3<f32>(0.0);
             if (floor_back.x >= 0.0) {
                 sky_c = throughput * floor_back;
+                pt_mixes(PT_CHANNEL_WORLD, sky_c);
             } else if (shading.backdrop.w > 0.0 && bounce == 0u && sight) {
                 sky_c = throughput * backdrop_at(ndc.y);
+                pt_mixes(PT_CHANNEL_WORLD, sky_c);
             } else {
                 var weight = 1.0;
                 let as_aimed = !glassy || dot(dir, aimed_dir) > 0.99995;
@@ -2078,6 +2403,7 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                     weight = pt_power(last_pdf, pt_env_pdf(dir));
                 }
                 sky_c = throughput * pt_environment(dir) * weight;
+                pt_mixes(PT_CHANNEL_WORLD, sky_c);
                 // A sun is aimed at straight through any glass (`pt_shines`),
                 // so one that the glass bent the path into is counted already.
                 if ((bounce > 0u || !sight) && !sun_done && (as_aimed || last_pdf < 0.0)) {
@@ -2085,6 +2411,13 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                         let k = pt.suns[i];
                         if (k == PT_NONE) {
                             break;
+                        }
+                        if (PT_LINKS && !lights_this(k)) {
+                            continue;
+                        }
+                        // One the surface aimed at through what is in the way.
+                        if (last_pdf >= 0.0 && pt_aimed_alone(k)) {
+                            continue;
                         }
                         let disc = lights[k].direction;
                         let versine = pt_versine(disc.w);
@@ -2098,7 +2431,9 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                                 let p_sun = w[i] / max(w.x + w.y + w.z + w.w, 1e-20) / omega;
                                 sun_w = pt_power(last_pdf, p_sun);
                             }
-                            sky_c += throughput * (lights[k].amount.rgb / omega) * sun_w;
+                            let sun_c = throughput * (lights[k].amount.rgb / omega) * sun_w;
+                            sky_c += sun_c;
+                            pt_mixes(pt_channel(k), sun_c);
                         }
                     }
                 }
@@ -2152,15 +2487,31 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
         // Here and not among the surfaces below, which it is none of.
         let lamp = u32(pt_surfaces[m + 3u].x);
         if (lamp != 0u) {
-            if (entering && !leaving_below) {
-                let looked_at = sight && bounce == 0u;
+            let which_lamp = u32(pt_surfaces[m + 4u].y);
+            let looked_at = sight && bounce == 0u;
+            // Fog that had turned the path had looked at the panel itself; and
+            // it may not be meant for what the path comes from.
+            let not_for_this = PT_LINKS && which_lamp != 0u && !looked_at && !lights_this(which_lamp - 1u);
+            if (entering && !leaving_below && !(PT_FOG && lamps_done) && !not_for_this) {
+                var does = lamp;
+                if (PT_LINKS && which_lamp != 0u && !shadowed_by_all(which_lamp - 1u)) {
+                    does = does & ~FLAG_SHADOW;
+                }
                 var em = throughput * pt_surfaces[m + 2u].rgb
                     * pt_lamp_beam(pt_surfaces[m + 4u].x, abs(dot(geometric, dir)))
-                    * pt_lamp_gives(lamp, looked_at, last_pdf >= 0.0, unpack4x8unorm(diffused).rgb);
+                    * pt_lamp_gives(does, looked_at, last_pdf >= 0.0, unpack4x8unorm(diffused).rgb);
+                if (PT_PICTURES && which_lamp != 0u) {
+                    em *= pt_panel_shows(which_lamp - 1u, p);
+                }
                 if (last_pdf >= 0.0 && (!glassy || dot(dir, aimed_dir) > 0.99995)) {
                     em *= pt_power(last_pdf, pt_emitter_pdf(pt_surfaces[m + 2u].rgb, flown * flown, abs(dot(geometric, dir))));
                 }
                 radiance += em;
+                if (which_lamp != 0u) {
+                    pt_mixes(pt_channel(which_lamp - 1u), em);
+                } else {
+                    pt_mixes(PT_CHANNEL_GLOW, em);
+                }
                 if (first_lobe == 0u) {
                     emission_aov += em;
                 } else if (first_lobe == 1u) {
@@ -2308,6 +2659,7 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
             }
             let em = throughput * glow * weight;
             radiance += em;
+            pt_mixes(PT_CHANNEL_GLOW, em);
             if (first_lobe == 0u) {
                 emission_aov += em;
             } else if (first_lobe == 1u) {
@@ -2432,15 +2784,19 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
         if (PT_SHADOW_CATCHER && mat_shadow_catcher > 0.5 && bounce == 0u && sight && !emerging) {
             var unoccluded_lum = 0.0;
             var lit_lum = 0.0;
+            light_class = pt_class(hit.instance);
             let rel = p - pt.eye.xyz;
             for (var k = 0u; k < pt.light_count; k = k + 1u) {
                 let light = pt_light(k);
-                if ((light.flags & FLAG_GEOMETRY) != 0u) {
+                if ((light.flags & FLAG_GEOMETRY) != 0u || (PT_LINKS && !lights_this(k))) {
                     continue;
                 }
                 let to_light = direction_to(light, rel);
                 let facing = max(dot(to_light, n), 0.0);
-                let e = pt_luminance(illuminance_at(light, rel)) * facing;
+                var e = pt_luminance(illuminance_at(light, rel)) * facing;
+                if (PT_PICTURES && e > 0.0) {
+                    e *= pt_luminance(slide_lets(light, rel, 0.0));
+                }
                 if (e <= 0.0) {
                     continue;
                 }
@@ -2463,7 +2819,13 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                 }
                 unoccluded_lum += e;
                 if (casts_shadow(light)) {
+                    if (PT_LINKS) {
+                        pt_blockers = lights[k].links.y;
+                    }
                     lit_lum += e * pt_luminance(pt_shines(start, aim, reach, PT_NOWHERE, false));
+                    if (PT_LINKS) {
+                        pt_blockers = PT_EVERY_CLASS;
+                    }
                 } else {
                     lit_lum += e;
                 }
@@ -2488,13 +2850,12 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                 let bg = select(pt_environment(dir), backdrop_at(ndc.y), shading.backdrop.w > 0.0);
                 let sc_c = throughput * bg * shadow_factor;
                 radiance += sc_c;
+                pt_mixes(PT_CHANNEL_WORLD, sc_c);
                 diffuse_aov += sc_c;
             }
             break;
         }
 
-        // From here the surface chooses where the path goes, not the smoke.
-        sun_done = false;
         let transmission = select(0.0, mat_transmission, PT_GLASS && !emerging);
 
         // Glass, chosen as often as the surface is glass: uses exact unpolarized
@@ -2504,6 +2865,11 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
         if (transmission > 0.0 && pt_random() < transmission) {
             if (first_lobe == 0u) {
                 first_lobe = 2u;
+            }
+            // What a mirror seen by the eye shows of the lamps is its own
+            // share of them; a surface behind had aimed at them for itself.
+            if (PT_LINKS && last_pdf < 0.0 && !sun_done) {
+                light_class = pt_class(hit.instance);
             }
             // Unbiased hero-wavelength channel split on first dispersive glass hit.
             if (mat_dispersion > 1e-4 && hero_ch < 0) {
@@ -2606,6 +2972,10 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
             }
             continue;
         }
+        // From here the surface chooses where the path goes, not the smoke.
+        sun_done = false;
+        lamps_done = false;
+        light_class = pt_class(hit.instance);
         if (bounce == 1u && direct.x < 0.0) {
             direct = radiance;
         }
@@ -2670,6 +3040,9 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
             // that it has none: light from one direction.
             var lamp_point = vec3<f32>(0.0);
             var parallel = false;
+            // Which of the mixer's channels it is, and what is in its way.
+            var channel = PT_CHANNEL_WORLD;
+            var blockers = PT_EVERY_CLASS;
             if (way == 0u) {
                 if (pt.env.z == 0u) {
                     continue;
@@ -2691,6 +3064,11 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                 arrives = glow_at.e;
                 chance = glow_at.chance;
                 flags = glow_at.flags;
+                channel = PT_CHANNEL_GLOW;
+                if (glow_at.lamp != 0u) {
+                    channel = pt_channel(glow_at.lamp - 1u);
+                    blockers = lights[glow_at.lamp - 1u].links.y;
+                }
             } else if (way == 2u) {
                 // The flame, aimed at as a light of its own: without it a
                 // floor by a fire found the glow only when a bounce happened
@@ -2702,6 +3080,7 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                 aim = flame.l;
                 reach = flame.reach * 0.999;
                 arrives = flame.e;
+                channel = PT_CHANNEL_GLOW;
             } else {
                 let at = p - pt.eye.xyz;
                 var choice: PtLampChoice;
@@ -2721,7 +3100,12 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                 }
                 let light = pt_light(choice.k);
                 flags = light.flags;
+                channel = pt_channel(choice.k);
+                blockers = lights[choice.k].links.y;
                 arrives = illuminance_at(light, at) / choice.p;
+                if (PT_PICTURES) {
+                    arrives *= slide_lets(light, at, 0.0);
+                }
                 // Not at its middle: at a point on the disc it shows, which
                 // is what makes a shadow soft.
                 let to_light = direction_to(light, at);
@@ -2734,7 +3118,7 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                     if (spread > 0.0) {
                         let versine = pt_versine(spread);
                         aim = around * pt_on_sun(versine, on_disc);
-                        if (way == 3u && spread > 1e-4) {
+                        if (way == 3u && spread > 1e-4 && !pt_aimed_alone(choice.k)) {
                             chance = choice.p / max(2.0 * PI * versine, 1e-7);
                         }
                     }
@@ -2755,6 +3139,9 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
             }
             // How much of it gets here.
             var through = vec3<f32>(1.0);
+            if (PT_LINKS) {
+                pt_blockers = blockers;
+            }
             if ((flags & FLAG_SHADOW) != 0u) {
                 through = pt_shines(start, aim, reach, picked, way < 2u);
                 if (any(through > vec3<f32>(0.0))) {
@@ -2766,6 +3153,7 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
                     continue;
                 }
             }
+            through *= pt_fog_lets(start, aim, reach);
             let f = pt_toward(q, aim);
             var weight = 1.0;
             if (chance > 0.0 && !last) {
@@ -2775,6 +3163,7 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
             let dc = select(vec3<f32>(0.0), sc * f.diffuse, (flags & FLAG_DIFFUSE) != 0u);
             let sp = select(vec3<f32>(0.0), sc * f.specular, (flags & FLAG_SPECULAR) != 0u);
             radiance += dc + sp;
+            pt_mixes(channel, dc + sp);
             if (first_lobe == 0u) {
                 diffuse_aov += dc;
                 specular_aov += sp;
@@ -2783,6 +3172,9 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
             } else {
                 specular_aov += dc + sp;
             }
+        }
+        if (PT_LINKS) {
+            pt_blockers = PT_EVERY_CLASS;
         }
         if (last) {
             break;
@@ -2856,7 +3248,10 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
     // A sample that came to no number — a sliver of a triangle with no
     // normal to it, a chance that rounded to nothing — would stay in the sum
     // for good, and the pixel black. It counts as one that found no light.
+    // How much of what each lamp brought is kept, with the rest.
+    var kept = 1.0;
     if (pt_no_number(radiance)) {
+        kept = 0.0;
         radiance = vec3<f32>(0.0);
         direct = vec3<f32>(0.0);
         diffuse_aov = vec3<f32>(0.0);
@@ -2873,6 +3268,7 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
     let cap = 1e5;
     if (l > cap) {
         let s_cap = cap / l;
+        kept *= s_cap;
         radiance *= s_cap;
         diffuse_aov *= s_cap;
         specular_aov *= s_cap;
@@ -2906,9 +3302,23 @@ fn pt_main(@builtin(global_invocation_id) here: vec3<u32>) {
         let clamped = direct + came_by_bounces * (most / li);
         let ratio = clamp(pt_luminance(clamped) / max(pt_luminance(radiance), 1e-6), 0.0, 1.0);
         radiance = clamped;
+        kept *= ratio;
         diffuse_aov *= ratio;
         specular_aov *= ratio;
         emission_aov *= ratio;
+    }
+    if (PT_MIXER && pt.turn.y > 0u) {
+        let behind = pt.size.x * pt.size.y * PT_AUX_STRIDE + pixel * pt.turn.y;
+        for (var c = 0u; c < min(pt.turn.y, PT_CHANNELS); c = c + 1u) {
+            var light = vec3<f32>(0.0);
+            if (kept > 0.0) {
+                light = pt_mix[c] * kept;
+            }
+            if (pt.sample > 1u) {
+                light += pt_aux[behind + c].rgb;
+            }
+            pt_aux[behind + c] = vec4<f32>(light, 0.0);
+        }
     }
     let rl = pt_luminance(radiance);
     let sample = vec4<f32>(radiance, 1.0);

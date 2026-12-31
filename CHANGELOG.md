@@ -21,6 +21,25 @@ use; `scripts/release.sh` turns that section into the next release.
 - **Grain direction and size** for wood, brushed metal and the other patterns, part by part.
 - Replace a material everywhere, duplicate or delete it, select all that has it, and remove the unused ones.
 
+**Lighting**
+
+- **A Lights window** (Render ▸ Lights) with every lamp of the scene and the sky in one list: switch each off and on, see one alone, and set its brightness in lumens, its warmth and its colour.
+- **39 lamps as they are bought** (Add ▸ Light): bulbs, downlights, office panels, tubes, LED strips, street lamps, softboxes, theatre spots, the sun and the moon, each with its size, lumens and colour temperature.
+- **Ten light setups** in one click, such as Three Point, Rembrandt, Product and Car, round whatever is selected and as large as it is.
+- **Light a Room** hangs as many lamps as a room needs for the lux you ask for.
+- **Place a lamp by clicking** where its reflection, its light, its rim or its shadow is to be. It follows the pointer until you let go.
+- **Light linking**: a lamp can light some objects and leave others alone, and the same for its shadows.
+- **A light mixer beside a finished render**: make each lamp brighter, dimmer, another colour or alone, without rendering again, and put the mix on the scene when you like it. An OpenEXR has each lamp's light in a layer of its own.
+- **A map of lux** over a finished render, to see where a room is too dark.
+- **A sky worked out from the air** that goes with the sun, from noon to dusk, with haze and clouds, and **fog** in which beams of light show.
+- **Patterns and pictures in a spot's beam**: blinds, window panes, leaves and more, or an image of your own. A panel can show a picture too, as a screen does.
+- **White balance** on the camera, in kelvin, so that a room lit by warm bulbs need not come out orange. At 0 it goes by the light there is.
+
+### Changed
+
+- **Area lights look in the Rendered view as they do in a render**, with soft light and reflections in the shape of the panel. They were drawn as points before.
+- The sun of a place and time has the brightness and the colour the air leaves of it, and its sky goes from blue to red as it sets.
+
 ### Fixed
 
 - **Kreate can be closed while it renders.** The question whether to save was asked but not shown while the window still had a frame to draw, as it always has during a render, and everything stood still behind it. The same goes for the windows that open and save files. The window now goes at once, and the files a render has written are whole, a video too.

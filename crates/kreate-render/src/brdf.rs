@@ -337,7 +337,7 @@ pub fn visibility_stretched(
     0.5 / (v + l).max(1.175_494_4e-38)
 }
 
-fn distribution(noh: f32, alpha: f32) -> f32 {
+pub(crate) fn distribution(noh: f32, alpha: f32) -> f32 {
     let a2 = alpha * alpha;
     let d = noh * noh * (a2 - 1.0) + 1.0;
     // The division is by `d²`, which vanishes only if `a2` is zero — which
@@ -350,7 +350,7 @@ fn distribution(noh: f32, alpha: f32) -> f32 {
 ///
 /// Height-correlated rather than separable: the separable form is brighter at
 /// grazing angles by enough to show as a rim that is not there.
-fn visibility(nov: f32, nol: f32, alpha: f32) -> f32 {
+pub(crate) fn visibility(nov: f32, nol: f32, alpha: f32) -> f32 {
     let a2 = alpha * alpha;
     let v = nol * (nov * nov * (1.0 - a2) + a2).sqrt();
     let l = nov * (nol * nol * (1.0 - a2) + a2).sqrt();
@@ -1025,8 +1025,10 @@ pub fn library_source() -> &'static str {
 /// because the forward pass will already be carrying lights, materials and a
 /// camera, and a binding saved there is a binding not spent.
 /// Then the sheen's table and its averages, each entry `(E, 0)`: see
-/// [`SheenTable`].
-pub const DFG_ENTRIES: usize = 2 * (ALBEDO_LUT * ALBEDO_LUT + ALBEDO_LUT);
+/// [`SheenTable`]. Then the matrices area lights are integrated by, two
+/// entries to each: see [`crate::area`].
+pub const DFG_ENTRIES: usize =
+    2 * (ALBEDO_LUT * ALBEDO_LUT + ALBEDO_LUT) + 2 * crate::area::LTC_ENTRIES;
 
 /// The buffer the shader reads: the table, then the averages.
 ///
@@ -1046,6 +1048,7 @@ pub fn dfg_buffer(table: &AlbedoTable) -> Vec<f32> {
     for a in &sheen.average {
         out.extend([*a, 0.0]);
     }
+    out.extend(crate::area::table().as_flattened());
     debug_assert_eq!(out.len(), DFG_ENTRIES * 2);
     out
 }

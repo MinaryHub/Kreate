@@ -246,6 +246,7 @@ fn shoot_graph(
 /// Twelve stops down puts a sunlit grey card near one, which is where AgX
 /// wants it.
 const FRAMED: Display = Display {
+    white: [1.0; 3],
     view: kreate_math::ViewTransform::AgX,
     exposure: -12.0,
 };
@@ -1791,6 +1792,7 @@ fn exposure_moves_the_picture() {
         grey(),
         &[key_light(2_000.0)],
         Display {
+            white: [1.0; 3],
             view: kreate_math::ViewTransform::AgX,
             exposure: FRAMED.exposure + 2.0,
         },
@@ -2680,6 +2682,7 @@ fn traced_scene(
             indices: &m.indices,
             transform: *t,
             surface: 0,
+            light_class: 0,
             runs: &[],
             serial: 0,
         })
@@ -2704,6 +2707,7 @@ fn traced_scene(
             indices,
             transform: copy_at(i),
             surface: meshes[0].surface,
+            light_class: 0,
             runs: &[],
             serial: 0,
         });
@@ -3102,6 +3106,7 @@ fn the_preview_shows_a_glow_as_its_colour() {
         *emission = kreate_math::SceneRgb::new(500.0, 250.0, 50.0);
     }
     let display = Display {
+        white: [1.0; 3],
         view: kreate_math::ViewTransform::AgX,
         exposure: 0.0,
     };
@@ -4254,7 +4259,7 @@ fn a_renders_passes_read_back_with_depth_and_normals() {
     let _ = read_frame(&gpu, &mut viewport, &draws);
     let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
     let passes = viewport
-        .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+        .read_passes(&gpu.device, &gpu.queue, FRAMED, forward)
         .expect("passes read back");
     assert_eq!((passes.width, passes.height), (rw, rh));
     let centre = (rh / 2 * rw + rw / 2) as usize;
@@ -4389,6 +4394,7 @@ fn glowing_panel_patch_sided(
                 indices: &m.indices,
                 transform: *t,
                 surface: *surface,
+                light_class: 0,
                 runs: &[],
                 serial: 0,
             },
@@ -4424,7 +4430,7 @@ fn glowing_panel_patch_sided(
     }
     let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
     let passes = viewport
-        .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+        .read_passes(&gpu.device, &gpu.queue, FRAMED, forward)
         .expect("passes");
     // The pixel where the floor point lands.
     let vp = camera.view_projection(1.0);
@@ -4483,6 +4489,7 @@ fn traced_panel(gpu: &Gpu) -> (Viewport, kreate_render::GpuMesh) {
             indices: &cpu.indices,
             transform: glam::DAffine3::IDENTITY,
             surface: 0,
+            light_class: 0,
             runs: &[],
             serial: 0,
         }],
@@ -4546,7 +4553,7 @@ fn a_wide_sun_lights_smoke_as_much_as_a_point_of_one() {
         assert!(std::sync::Arc::strong_count(&smoke) > 1);
         let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
         let passes = viewport
-            .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+            .read_passes(&gpu.device, &gpu.queue, FRAMED, forward)
             .expect("passes");
         let (w, h) = (passes.width as usize, passes.height as usize);
         let mut sum = 0.0;
@@ -4710,6 +4717,7 @@ fn sky_patch(gpu: &Gpu, frames: u32, sky: &[u8], (w, h): (u32, u32)) -> Vec<f32>
         indices: &floor_cpu.indices,
         transform: glam::DAffine3::IDENTITY,
         surface: 0,
+        light_class: 0,
         runs: &[],
         serial: 0,
     }];
@@ -4740,7 +4748,7 @@ fn sky_patch(gpu: &Gpu, frames: u32, sky: &[u8], (w, h): (u32, u32)) -> Vec<f32>
     }
     let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
     let passes = viewport
-        .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+        .read_passes(&gpu.device, &gpu.queue, FRAMED, forward)
         .expect("passes");
     let (x, y) = (passes.width as i32 / 2, passes.height as i32 / 2);
     let mut values = Vec::new();
@@ -4898,6 +4906,7 @@ fn floor_shot(gpu: &Gpu, graph: &kreate_scene::shader::ShaderGraph, traced: bool
         indices: &floor_cpu.indices,
         transform: glam::DAffine3::IDENTITY,
         surface: 0,
+        light_class: 0,
         runs: &[],
         serial: 0,
     }];
@@ -5041,6 +5050,7 @@ fn pictured_strips(gpu: &Gpu) -> Vec<[f32; 4]> {
         indices: &strip.indices,
         transform: at(i),
         surface: i as u32,
+        light_class: 0,
         runs: &[],
         serial: 0,
     });
@@ -5558,6 +5568,7 @@ fn shot_physical_finishes() {
         viewport.set_display(
             &gpu.queue,
             Display {
+                white: [1.0; 3],
                 view: kreate_math::ViewTransform::AgX,
                 exposure: -0.6,
             },
@@ -5846,7 +5857,7 @@ fn gtao_does_not_darken_emissive_or_direct_lit_surfaces() {
         let _ = read_frame(&gpu, &mut viewport, &draws);
         let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
         let passes = viewport
-            .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+            .read_passes(&gpu.device, &gpu.queue, FRAMED, forward)
             .expect("passes");
         // Sample the floor right at the base of the wall (crease).
         let mid = ((SIZE / 2) * SIZE + (SIZE / 2)) as usize;
@@ -5915,7 +5926,7 @@ fn read_passes_returns_valid_normals_with_reflections_disabled() {
     let _ = read_frame(&gpu, &mut viewport, &draws);
     let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
     let passes = viewport
-        .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+        .read_passes(&gpu.device, &gpu.queue, FRAMED, forward)
         .expect("passes");
     let centre = ((SIZE / 2) * SIZE + (SIZE / 2)) as usize;
     let n = glam::Vec3::from(passes.normal[centre]);
@@ -5971,6 +5982,7 @@ fn path_trace_batch_matches_single_sample_and_exports_native_passes() {
             indices: &mesh_cpu.indices,
             transform: glam::DAffine3::IDENTITY,
             surface: 0,
+            light_class: 0,
             runs: &[],
             serial: 0,
         }];
@@ -6004,7 +6016,7 @@ fn path_trace_batch_matches_single_sample_and_exports_native_passes() {
         }
         let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
         let passes = viewport
-            .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+            .read_passes(&gpu.device, &gpu.queue, FRAMED, forward)
             .expect("passes");
         (viewport.path_trace_samples(), passes)
     };
@@ -6134,6 +6146,7 @@ fn phase2_shadow_catcher_composites_shadow_onto_backdrop_and_transparent_alpha()
                 indices: &floor_mesh.indices,
                 transform: glam::DAffine3::IDENTITY,
                 surface: 0,
+                light_class: 0,
                 runs: &[],
                 serial: 0,
             },
@@ -6145,6 +6158,7 @@ fn phase2_shadow_catcher_composites_shadow_onto_backdrop_and_transparent_alpha()
                 indices: &cube_mesh.indices,
                 transform: cube_xf,
                 surface: 1,
+                light_class: 0,
                 runs: &[],
                 serial: 0,
             },
@@ -6197,7 +6211,7 @@ fn phase2_shadow_catcher_composites_shadow_onto_backdrop_and_transparent_alpha()
         }
         let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
         viewport
-            .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+            .read_passes(&gpu.device, &gpu.queue, FRAMED, forward)
             .expect("passes")
             .combined
     };
@@ -6291,6 +6305,7 @@ fn phase2_bevel_node_rounds_sharp_cad_edge_normals() {
             indices: &mesh_cpu.indices,
             transform: glam::DAffine3::IDENTITY,
             surface: 0,
+            light_class: 0,
             runs: &[],
             serial: 0,
         }];
@@ -6320,7 +6335,7 @@ fn phase2_bevel_node_rounds_sharp_cad_edge_normals() {
         }
         let forward = (camera.pivot - camera.eye()).normalize().as_vec3();
         viewport
-            .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+            .read_passes(&gpu.device, &gpu.queue, FRAMED, forward)
             .expect("passes")
             .normal
     };
@@ -6365,6 +6380,7 @@ fn phase3_optics_pass_applies_vignette_dof_grading_and_anamorphic_bloom() {
         viewport.set_display(
             &gpu.queue,
             Display {
+                white: [1.0; 3],
                 view,
                 exposure: FRAMED.exposure,
             },
@@ -6478,6 +6494,7 @@ fn phase4_dispersion_mnee_caustics_lamp_ris_and_multi_aov_passes() {
             indices: &sphere_cpu.indices,
             transform: glam::DAffine3::from_translation(glam::DVec3::new(0.0, 0.0, 0.7)),
             surface: 0,
+            light_class: 0,
             runs: &[],
             serial: 0,
         },
@@ -6489,6 +6506,7 @@ fn phase4_dispersion_mnee_caustics_lamp_ris_and_multi_aov_passes() {
             indices: &floor_cpu.indices,
             transform: glam::DAffine3::IDENTITY,
             surface: 1,
+            light_class: 0,
             runs: &[],
             serial: 0,
         },
@@ -6550,7 +6568,7 @@ fn phase4_dispersion_mnee_caustics_lamp_ris_and_multi_aov_passes() {
     }
     let forward = (cam.pivot - cam.eye()).normalize().as_vec3();
     let passes = viewport
-        .read_passes(&gpu.device, &gpu.queue, FRAMED.exposure, forward)
+        .read_passes(&gpu.device, &gpu.queue, FRAMED, forward)
         .expect("read multi-AOV passes");
     let n = (TEST_SIZE * TEST_SIZE) as usize;
     assert_eq!(passes.diffuse.len(), n);

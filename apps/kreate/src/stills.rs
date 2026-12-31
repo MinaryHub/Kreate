@@ -23,7 +23,9 @@ use kreate_scene::{Document, ObjectId};
 use rayon::prelude::*;
 
 use crate::evaluate::{self, Evaluator};
+use crate::lamps::Lamps;
 use crate::materials::Materials;
+use crate::relight::Channel;
 use crate::scenelights::{self, Adapting, Metering, Studio};
 use crate::traced;
 
@@ -103,6 +105,8 @@ pub struct Shot<'a> {
     /// Whether the picture's passes are wanted: for a compositor, or to look
     /// at.
     pub passes: bool,
+    /// And each lamp's light apart in them, for the light mixer.
+    pub mix: bool,
     /// Set when nobody wants the picture any more, for the denoiser, which
     /// asks nobody.
     pub off: Option<&'a Arc<AtomicBool>>,
@@ -185,6 +189,20 @@ pub struct Passes {
     pub objects: Vec<String>,
     /// The materials', by [`RenderPasses::material_ids`], which do too.
     pub materials: Vec<String>,
+    /// Where the light of each of [`RenderPasses::lights`] is from.
+    pub channels: Vec<Channel>,
+    /// What each channel of the light in the layers is times: the exposure
+    /// and the white balance.
+    pub gain: [f32; 3],
+}
+
+/// How a shot is looked at.
+fn display_of(shot: &crate::scenelights::Shot, view: kreate_math::ViewTransform) -> Display {
+    Display {
+        view,
+        exposure: shot.exposure as f32,
+        white: shot.white,
+    }
 }
 
 /// How the noise is taken away.
@@ -328,6 +346,8 @@ struct Drawn {
     transform: glam::DAffine3,
     material: u32,
     slots: Vec<u32>,
+    /// Which lamps it is for: see [`Lamps::class_of`].
+    class: u32,
 }
 
 /// What the environment on the device was made from.
@@ -359,6 +379,8 @@ pub struct Stills {
     objects: Vec<ObjectId>,
     /// The same as meshes, where the device cannot trace.
     drawn: Vec<Drawn>,
+    /// Whose light goes to which of the mixer's channels.
+    channels: Vec<Channel>,
     camera: Camera,
     /// What the picture's exposure is worked out from.
     metering: Option<Metering>,
@@ -526,6 +548,7 @@ impl Stills {
             sky: None,
             objects: Vec::new(),
             drawn: Vec::new(),
+            channels: Vec::new(),
             camera: Camera::default(),
             metering: None,
             adapting: Adapting::default(),
@@ -706,6 +729,7 @@ impl Stills {
             false => shot.look.optics,
         };
         v.path_trace_bounces = shot.settings.bounces;
+        v.path_trace_mix = shot.passes && shot.mix;
         v.transparent_background = shot.settings.transparent_background;
         v.path_trace_noise_threshold = quiet_enough(shot.settings.samples);
     }
@@ -813,10 +837,8 @@ impl Stills {
             let seconds = shot.after.unwrap_or_default();
             self.adapting.to(f64::from(lux), seconds)
         });
-        let exposure = metering.shot(read).exposure as f32;
-        let view = shot.look.view;
-        self.viewport
-            .set_display(&self.gpu.queue, Display { view, exposure });
+        let display = display_of(&metering.shot(read), shot.look.view);
+        self.viewport.set_display(&self.gpu.queue, display);
         Ok(())
     }
 
@@ -943,7 +965,7 @@ impl Stills {
         if self.viewport.path_trace_denoise {
             part.color = self
                 .viewport
-                .read_light(device, queue, 0.0)?
+                .read_light(device, queue, Display::default())?
                 .into_par_iter()
                 .map(|[r, g, b, a]| match a > 1e-4 {
                     true => [r / a, g / a, b / a],
@@ -1025,17 +1047,22 @@ impl Stills {
         gathered: Option<Gathered>,
     ) -> Result<Option<Arc<Passes>>, String> {
         let (device, queue, v) = (&self.gpu.device, &self.gpu.queue, &self.viewport);
-        let exposure = v.display().exposure;
+        let display = v.display();
         let forward = self.camera.forward().as_vec3();
         let layers = match gathered {
             Some(all) => {
-                let light = v.read_light(device, queue, exposure)?;
-                RenderPasses::of_traced(all, light, exposure, forward)
+                let light = v.read_light(device, queue, display)?;
+                RenderPasses::of_traced(all, light, display, forward)
             }
-            None => v.read_passes(device, queue, exposure, forward)?,
+            None => v.read_passes(device, queue, display, forward)?,
         };
         let name = |id: &ObjectId| doc.object(*id).map(|o| o.name.clone());
         Ok(Some(Arc::new(Passes {
+            channels: match layers.lights.is_empty() {
+                true => Vec::new(),
+                false => self.channels.clone(),
+            },
+            gain: display.gain(),
             layers,
             objects: self
                 .objects
@@ -1145,13 +1172,17 @@ impl Stills {
         );
         let sky = match studio {
             true => Sky::Studio(shot.look.studio.clone()),
-            false => Sky::Scene(crate::environment::key_of(doc)),
+            false => Sky::Scene(crate::environment::key_of(
+                doc,
+                crate::environment::SKY_WIDTH,
+            )),
         };
         if self.sky.as_ref() != Some(&sky) {
             let picture = match &sky {
                 Sky::Studio(studio) => Some(studio.picture()?),
-                Sky::Scene(_) => crate::environment::background_image(doc)
-                    .map(|i| (i.width(), i.height(), crate::environment::pixels_of(i))),
+                Sky::Scene(key) => key
+                    .as_ref()
+                    .and_then(|key| crate::environment::picture_of(doc, key)),
             };
             match picture {
                 Some((width, height, pixels)) => {
@@ -1163,21 +1194,22 @@ impl Stills {
         }
         let (rotation, strength) = match &preview {
             Some(p) => (p.yaw, 1.0),
-            None => doc
-                .active_world()
-                .and_then(|id| doc.world(id))
-                .map_or((0.0, 1.0), |w| (w.rotation as f32, w.strength as f32)),
+            None => crate::environment::shape_of(doc),
         };
         v.set_world_shape(queue, rotation, strength);
 
         let materials = Materials::compile(doc);
-        let panels = scenelights::area_panels(doc);
+        let lamps = match &preview {
+            Some(p) => Lamps::of_preview(p),
+            None => Lamps::culled(doc, &Default::default(), camera.pivot),
+        };
         let scene = traced::Scene {
             doc,
             evaluated: &evaluated,
             materials: &materials,
-            panels: &panels,
+            lamps: &lamps,
         };
+        self.channels = lamps.mixer();
         let shown = scene.shown();
         self.objects = shown.iter().map(|(id, _, _)| *id).collect();
         if self.traced {
@@ -1212,24 +1244,20 @@ impl Stills {
                     transform: *transform,
                     material: materials.index_of(doc, *id),
                     slots: materials.slots_of(doc, *id),
+                    class: lamps.class_of(*id),
                 })
                 .collect();
         }
         self.materials = Some(materials);
 
-        let lights = match &preview {
-            Some(p) => p.lights.clone(),
-            None => scenelights::culled_lights(doc, camera.pivot),
-        };
-        v.set_lights(device, queue, camera.eye(), &lights);
+        let views = std::iter::once((&mut *v, camera.eye()));
+        lamps.hand_to(doc, views, device, queue);
         if expose {
             let time = kreate_math::SceneTime::new(doc.playback.frame, doc.playback.fps)
                 .unwrap_or_default();
             let metering =
                 Metering::of(doc, Some(lens), preview.as_ref(), time.rate(), camera.pivot);
-            let exposure = metering.shot(None).exposure as f32;
-            let view = shot.look.view;
-            v.set_display(queue, Display { view, exposure });
+            v.set_display(queue, display_of(&metering.shot(None), shot.look.view));
             self.metering = Some(metering);
         }
         let volumes = volumes_at(doc, doc.playback.frame);
@@ -1248,6 +1276,7 @@ impl Stills {
                 Draw::new(&d.mesh, d.transform)
                     .with_material(d.material)
                     .with_materials(&d.slots)
+                    .with_light_class(d.class)
             })
             .collect();
         self.viewport

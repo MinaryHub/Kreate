@@ -383,7 +383,12 @@ fn paint_star(ui: &Ui, middle: egui::Pos2, radius: f32, full: bool, color: Color
 
 /// A row of choices, one of them on: each with its name and its hint. The one
 /// that was clicked.
-fn choices(ui: &mut Ui, theme: &Theme, of: &[(String, String)], on: usize) -> Option<usize> {
+pub(super) fn choices(
+    ui: &mut Ui,
+    theme: &Theme,
+    of: &[(String, String)],
+    on: usize,
+) -> Option<usize> {
     let mut picked = None;
     egui::Frame::new()
         .fill(theme.sunken)

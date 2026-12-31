@@ -410,6 +410,7 @@ impl MaterialPreview {
         let display = kreate_render::display::Display {
             view,
             exposure: studio.exposure,
+            white: [1.0; 3],
         };
         let now = Drawn {
             of,

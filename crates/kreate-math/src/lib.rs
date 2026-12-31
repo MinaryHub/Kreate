@@ -39,7 +39,9 @@ pub use glam::{
 
 mod aabb;
 mod agx;
+pub mod atmosphere;
 mod axis;
+mod blackbody;
 mod bvh;
 mod color;
 mod plane;
@@ -54,6 +56,7 @@ pub use aabb::Aabb;
 /// at the crate root would read as a property of the working space.
 pub use agx::{DisplayTransform, ViewTransform, MAX_EV as AGX_MAX_EV, MIN_EV as AGX_MIN_EV};
 pub use axis::{Axis, AxisConvention, Handedness, UpAxis};
+pub use blackbody::{blackbody, kelvin_of, white_balance, DAYLIGHT, KELVIN};
 pub use bvh::{Bvh, Hit};
 pub use color::{linear_to_srgb, srgb_to_linear, DisplayRgb, SceneRgb, Srgb};
 pub use plane::Plane;

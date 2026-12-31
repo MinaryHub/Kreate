@@ -229,6 +229,11 @@ impl DisplayRgb {
 }
 
 impl SceneRgb {
+    /// How bright it is, as the eye has it: the working space's own weights.
+    pub fn luminance(self) -> f32 {
+        0.2126 * self.r + 0.7152 * self.g + 0.0722 * self.b
+    }
+
     /// A colour given as CIE xyY — a chromaticity and a luminance, the form a
     /// daylight model or a measured light gives — in the working space,
     /// linear Rec. 709 primaries with a D65 white. Negative channels (a

@@ -2230,11 +2230,37 @@ impl App {
                                         "affect_specular" => !l.affect_specular,
                                         "visible_to_camera" => !l.visible_to_camera,
                                         "spread" => p.spread < 3.1,
+                                        "temperature" => l.temperature.is_some(),
                                         _ => true,
                                     }
                             };
                             v["light"] =
                                 json!(setting("light.set_properties", p.to_map(), &applies));
+                            // What is on the lamp's box, and what other lines
+                            // than that one set.
+                            if let Some(lumens) = l.lumens() {
+                                v["light"]["lumens"] = json!(lumens.round());
+                            }
+                            if !l.group.is_empty() {
+                                v["light"]["group"] = json!(l.group);
+                            }
+                            if let Some(picture) = l.picture.and_then(|i| doc.image(i)) {
+                                v["light"]["picture"] = json!(picture.name);
+                            }
+                            for (key, reach) in [
+                                ("lights", &o.light_links.lit),
+                                ("shadows_of", &o.light_links.shadowed),
+                            ] {
+                                if reach.is_all() {
+                                    continue;
+                                }
+                                let named: Vec<&str> = (doc.objects())
+                                    .filter(|(_, o)| reach.objects.contains(&o.uid))
+                                    .map(|(_, o)| o.name.as_str())
+                                    .collect();
+                                let which = if reach.only { "only" } else { "all_but" };
+                                v["light"][key] = json!({ which: named });
+                            }
                         }
                     }
                     ObjectData::Camera(camera) => {
@@ -2246,6 +2272,7 @@ impl App {
                                 "f_stop": c.f_stop,
                                 "iso": c.iso,
                                 "exposure_compensation": c.exposure_compensation,
+                                "white_balance": c.white_balance,
                             });
                         }
                     }
@@ -2443,10 +2470,17 @@ impl App {
                     _ => None,
                 };
                 let mut v = json!(setting("world.set_properties", p, &|name| {
-                    name != "color" || image.is_none()
+                    name != "color" || (image.is_none() && w.sky().is_none())
                 }));
                 if let Some(image) = image {
                     v["image"] = json!(image);
+                }
+                use kreate_ops::ops::lighting::{fog_params_of, sky_params_of};
+                if let Some(sky) = sky_params_of(w) {
+                    v["sky"] = json!(setting("world.set_sky", sky.to_map(), &|_| true));
+                }
+                if let Some(fog) = fog_params_of(w) {
+                    v["fog"] = json!(setting("world.set_fog", fog.to_map(), &|_| true));
                 }
                 v
             }),

@@ -36,6 +36,10 @@ const TOLD_EVERY: Duration = Duration::from_millis(200);
 /// 4K one's are three quarters of a gigabyte.
 const LOOKED_AT: u64 = 9_500_000;
 
+/// And for each lamp's light to be kept apart in it, which is as much again
+/// for every one of them.
+const MIXED: u64 = 4_200_000;
+
 /// A camera's way once round something, with as many stops as there are
 /// pictures.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -331,7 +335,8 @@ fn take_all(
     let started = Instant::now();
     let numbers = what.numbers();
     let last = numbers.last().copied().flatten();
-    let small = u64::from(settings.width) * u64::from(settings.height) <= LOOKED_AT;
+    let pixels = u64::from(settings.width) * u64::from(settings.height);
+    let (small, mixable) = (pixels <= LOOKED_AT, pixels <= MIXED);
     let mut left = Left::default();
     let mut seen = false;
     // What the picture before was taken through, and which it was.
@@ -376,6 +381,8 @@ fn take_all(
             },
             passes: settings.format == OutputFormat::Exr
                 || passes && small && i + 1 == numbers.len(),
+            // Of one picture: a film's would be eight times as large.
+            mix: numbers.len() == 1 && mixable,
             off,
         };
         let mut going = |step: &Step, shown: &wgpu::Texture| {

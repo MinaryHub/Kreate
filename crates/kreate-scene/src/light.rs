@@ -260,6 +260,11 @@ pub struct Light {
     /// The interface converts at the colour picker, which is where every colour
     /// conversion belongs.
     pub color: SceneRgb,
+    /// The colour of its light as lamps are sold: the temperature in kelvin of
+    /// a body that glows that colour, 2700 being a warm bulb and 6500 daylight.
+    /// The tint goes over it, as a gel does. `None` is a light of the tint
+    /// alone.
+    pub temperature: Option<f64>,
     /// How much light, in the unit [`LightKind::intensity_unit`] names.
     pub intensity: f64,
     /// Stops on top of `intensity`. See the module docs on why there are two.
@@ -287,6 +292,13 @@ pub struct Light {
     /// at even steps from 0° to 180°. `None` is the same every way. A point
     /// or a spot points down its `-Z`, as a spot always has.
     pub profile: Option<LightProfile>,
+    /// A picture in its beam: what a spot throws, as a slide or a gobo does,
+    /// and what an area light's face shows, as a screen or the falloff of a
+    /// softbox does. The other kinds have no use for one.
+    pub picture: Option<ImageId>,
+    /// The lights it is mixed with after a render: see the light mixer. Empty
+    /// is a channel of its own.
+    pub group: String,
 }
 
 /// A luminaire's measured shape: see [`Light::profile`].
@@ -319,6 +331,63 @@ impl Default for Light {
             max_bounces: 8,
             action: None,
             profile: None,
+            temperature: None,
+            picture: None,
+            group: String::new(),
+        }
+    }
+}
+
+/// Which objects something of a light's gets to: its light, or its shadows.
+/// An object goes with the one it hangs from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reach {
+    /// Only `objects`; or, when not set, all but them.
+    pub only: bool,
+    pub objects: Vec<Uid>,
+}
+
+impl Reach {
+    /// Everything, which is what a real light gets to.
+    pub fn is_all(&self) -> bool {
+        !self.only && self.objects.is_empty()
+    }
+
+    /// Whether it gets to an object that is, or hangs from, any of `named`.
+    pub fn takes(&self, mut named: impl Iterator<Item = Uid>) -> bool {
+        self.is_all() || self.only == named.any(|uid| self.objects.contains(&uid))
+    }
+}
+
+/// What a light is told to leave alone: on the object, so that two lamps with
+/// one bulb can each light their own.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LightLinks {
+    /// What it lights.
+    pub lit: Reach,
+    /// What casts a shadow in its light.
+    pub shadowed: Reach,
+}
+
+impl LightLinks {
+    pub fn is_all(&self) -> bool {
+        self.lit.is_all() && self.shadowed.is_all()
+    }
+
+    /// The same in a document where an object of this one's is `there`; one
+    /// that is not is not named any more, and a light for nothing that came
+    /// along is for everything.
+    pub fn named(&self, there: impl Fn(Uid) -> Option<Uid>) -> Self {
+        let reach = |r: &Reach| {
+            let objects: Vec<Uid> = r.objects.iter().filter_map(|u| there(*u)).collect();
+            Reach {
+                only: r.only && !(objects.is_empty() && !r.objects.is_empty()),
+                objects,
+            }
+        };
+        Self {
+            lit: reach(&self.lit),
+            shadowed: reach(&self.shadowed),
         }
     }
 }
@@ -377,7 +446,99 @@ impl Light {
     /// is the step that turns a swatch into light, and it should happen in one
     /// place.
     pub fn tinted_intensity(&self) -> SceneRgb {
-        self.color.scaled(self.effective_intensity() as f32)
+        self.tint().scaled(self.effective_intensity() as f32)
+    }
+
+    /// The colour of its light: the tint over the colour of its temperature,
+    /// which is as bright as white is, so that a warmer lamp is not a dimmer
+    /// one.
+    pub fn tint(&self) -> SceneRgb {
+        let Some(kelvin) = self.temperature else {
+            return self.color;
+        };
+        let glow = kreate_math::blackbody(kelvin as f32);
+        SceneRgb::new(
+            self.color.r * glow.r,
+            self.color.g * glow.g,
+            self.color.b * glow.b,
+        )
+    }
+
+    /// How much light it gives off altogether, in lumens: what a lamp's box
+    /// says. `None` for the sun, which is lux where it lands.
+    ///
+    /// Of the light's strength, the tint left out: a gel is over the lamp.
+    pub fn lumens(&self) -> Option<f64> {
+        self.lumens_each().map(|l| l * self.effective_intensity())
+    }
+
+    /// Makes it give off `lumens` altogether, by its intensity: its stops stay
+    /// as they are. Whether there was anything to set.
+    pub fn set_lumens(&mut self, lumens: f64) -> bool {
+        let Some(each) = self.lumens_each().filter(|l| *l > 0.0) else {
+            return false;
+        };
+        self.intensity = lumens.max(0.0) / each / 2f64.powf(self.exposure);
+        true
+    }
+
+    /// The lumens for each unit of its intensity.
+    fn lumens_each(&self) -> Option<f64> {
+        use std::f64::consts::{PI, TAU};
+        // Round the axis, by the cosine from it: `at` is the intensity there.
+        let around = |from: f64, at: &dyn Fn(f64) -> f64| {
+            const STEPS: usize = 720;
+            let step = (1.0 - from) / STEPS as f64;
+            let sum: f64 = (0..STEPS).map(|i| at(from + (i as f64 + 0.5) * step)).sum();
+            TAU * sum * step
+        };
+        let shape = |c: f64| match &self.profile {
+            Some(p) if p.samples.len() >= 2 => {
+                let last = p.samples.len() - 1;
+                let x = c.clamp(-1.0, 1.0).acos() / PI * last as f64;
+                let i = (x as usize).min(last - 1);
+                let t = x - i as f64;
+                f64::from(p.samples[i]) * (1.0 - t) + f64::from(p.samples[i + 1]) * t
+            }
+            _ => 1.0,
+        };
+        match self.kind {
+            LightKind::Point { .. } => Some(match self.profile {
+                None => 2.0 * TAU,
+                Some(_) => around(-1.0, &shape),
+            }),
+            LightKind::Spot {
+                cone_angle, blend, ..
+            } => {
+                let half = (cone_angle * 0.5).clamp(0.0, PI);
+                let outer = half.cos();
+                let inner = (half * (1.0 - blend.clamp(0.0, 1.0))).cos();
+                // As the renderers have it: straight in the cosine over the
+                // part that fades.
+                let edge = |c: f64| match c >= inner {
+                    true => 1.0,
+                    false => (c - outer) / (inner - outer).max(1e-12),
+                };
+                Some(match self.profile {
+                    None => TAU * ((1.0 - inner) + (inner - outer) * 0.5),
+                    Some(_) => around(outer, &|c| edge(c) * shape(c)),
+                })
+            }
+            LightKind::Area { shape, spread } => {
+                // A face gives off by the cosine, which over the half it faces
+                // is a pi; a grid in front of it takes off what goes aside,
+                // more the further, until there is none at half the spread.
+                let half = (spread * 0.5).clamp(0.0, PI * 0.5);
+                let grid = if half >= PI * 0.5 - 1e-3 {
+                    0.0
+                } else {
+                    half.max(1e-3).tan().recip() * (half * 0.5 - (2.0 * half).sin() * 0.25)
+                };
+                let part = TAU * (half.sin().powi(2) * 0.5 - grid);
+                Some(shape.area_m2() * part.max(0.0))
+            }
+            LightKind::Sun { .. } => None,
+        }
     }
 
     /// Illuminance in lux at `distance` metres, for a light measured in
@@ -424,6 +585,100 @@ pub enum Background {
     Flat(SceneRgb),
     /// An equirectangular image.
     Image(ImageId),
+    /// The sky, worked out from the air and where the sun is.
+    Sky(Sky),
+}
+
+/// A sky: see [`kreate_math::atmosphere`]. The scene's first sun says where the
+/// sun stands and lights the scene with it; without one the sky has its own
+/// place for it, and lights the scene alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sky {
+    /// How high the sun is over the horizon, and which way round from north
+    /// (+Y) by east, in radians.
+    pub elevation: f64,
+    pub azimuth: f64,
+    /// How much haze there is, one being clear country air.
+    pub haze: f64,
+    /// How much ozone, one being the Earth's: it is what is blue at dusk.
+    pub ozone: f64,
+    /// How high up it is seen from, in metres.
+    pub altitude: f64,
+    /// What part of it has clouds, from none to one.
+    pub clouds: f64,
+    /// What the ground under it sends back.
+    pub ground: SceneRgb,
+}
+
+impl Default for Sky {
+    fn default() -> Self {
+        Self {
+            elevation: 40f64.to_radians(),
+            azimuth: 135f64.to_radians(),
+            haze: 1.0,
+            ozone: 1.0,
+            altitude: 0.0,
+            clouds: 0.0,
+            ground: SceneRgb::new(0.2, 0.19, 0.17),
+        }
+    }
+}
+
+impl Sky {
+    /// The way to its own sun.
+    pub fn toward(&self) -> kreate_math::DVec3 {
+        let (up, out) = self.elevation.sin_cos();
+        let (east, north) = self.azimuth.sin_cos();
+        kreate_math::DVec3::new(out * east, out * north, up)
+    }
+
+    pub fn air(&self) -> kreate_math::atmosphere::Air {
+        kreate_math::atmosphere::Air {
+            haze: self.haze as f32,
+            ozone: self.ozone as f32,
+            altitude: self.altitude as f32,
+            ground: self.ground.to_array(),
+            clouds: self.clouds as f32,
+        }
+    }
+}
+
+/// Fog, or the dust in a room's air: what makes a beam of light be seen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fog {
+    /// How far one sees in it, in metres: where a fiftieth is left of what is
+    /// behind, which is what a weather report calls the visibility.
+    pub visibility: f64,
+    /// How much higher it is a third as thick, in metres. Nought is as thick
+    /// everywhere.
+    pub height: f64,
+    /// The height it lies from: under it, it is as thick as there.
+    pub base: f64,
+    /// What part of the light it meets it sends on.
+    pub color: SceneRgb,
+    /// How far forward it scatters, from -0.9 to 0.9: mist about 0.8, even
+    /// dust nought.
+    pub ahead: f64,
+}
+
+impl Default for Fog {
+    fn default() -> Self {
+        Self {
+            visibility: 100.0,
+            height: 0.0,
+            base: 0.0,
+            color: SceneRgb::new(0.98, 0.98, 0.98),
+            ahead: 0.4,
+        }
+    }
+}
+
+impl Fog {
+    /// What part of the light a metre of it takes, where it is thickest.
+    pub fn thickness(&self) -> f64 {
+        // The natural logarithm of fifty.
+        3.912 / self.visibility.max(1e-3)
+    }
 }
 
 /// The world datablock: what light arrives from no object in particular.
@@ -447,6 +702,8 @@ pub struct World {
     /// Turning an HDRI is how anybody places a highlight, and it must not
     /// require re-exporting the image.
     pub rotation: f64,
+    /// What hangs in the air, if anything does.
+    pub fog: Option<Fog>,
 }
 
 impl Default for World {
@@ -460,6 +717,7 @@ impl Default for World {
             background: Background::Flat(SceneRgb::new(0.05, 0.05, 0.05)),
             strength: 1.0,
             rotation: 0.0,
+            fog: None,
         }
     }
 }
@@ -474,12 +732,28 @@ impl World {
 
     /// The background colour, with strength applied.
     ///
-    /// `None` when the background is an image, which needs sampling and is the
-    /// renderer's business.
+    /// `None` when the background is an image or a sky, which needs sampling
+    /// and is the renderer's business.
     pub fn flat_radiance(&self) -> Option<SceneRgb> {
         match self.background {
             Background::Flat(color) => Some(color.scaled(self.strength as f32)),
-            Background::Image(_) => None,
+            Background::Image(_) | Background::Sky(_) => None,
+        }
+    }
+
+    /// The image its background is, when it is one.
+    pub fn image(&self) -> Option<ImageId> {
+        match self.background {
+            Background::Image(image) => Some(image),
+            _ => None,
+        }
+    }
+
+    /// The sky its background is, when it is one.
+    pub fn sky(&self) -> Option<Sky> {
+        match self.background {
+            Background::Sky(sky) => Some(sky),
+            _ => None,
         }
     }
 }
@@ -842,6 +1116,124 @@ mod tests {
             assert!(kind.is_soft(), "{} starts hard", kind.id());
             assert!(kind.default_intensity() > 0.0, "{} starts dark", kind.id());
         }
+    }
+
+    /// What falls on a wide sphere about the light, added up by the renderers'
+    /// own way of saying how bright it is in a direction.
+    #[test]
+    fn a_lamp_gives_off_the_lumens_on_its_box() {
+        use std::f64::consts::PI;
+        // A 60 W bulb's 800 lumens are about 64 candela every way.
+        let mut bulb = Light::of_kind("Bulb", LightKind::BULB);
+        assert!(bulb.set_lumens(800.0));
+        assert!((bulb.intensity - 63.66).abs() < 0.01, "{}", bulb.intensity);
+        // In a spot the same light is on a smaller part, and brighter there.
+        let hard = |angle: f64, blend: f64| Light {
+            kind: LightKind::Spot {
+                radius: 0.0,
+                cone_angle: angle,
+                blend,
+            },
+            ..Light::new("Spot")
+        };
+        let mut spot = hard(PI, 0.0);
+        spot.set_lumens(800.0);
+        assert!((spot.intensity - 800.0 / (2.0 * PI)).abs() < 1e-9);
+        assert!(hard(1.0, 0.5).lumens() < hard(1.0, 0.0).lumens());
+        // Its stops stay as they are.
+        spot.exposure = 1.0;
+        spot.set_lumens(800.0);
+        assert!((spot.lumens().expect("a lamp") - 800.0).abs() < 1e-9);
+        assert!((spot.intensity - 400.0 / (2.0 * PI)).abs() < 1e-9);
+        // A square metre at a thousand nits is three thousand lumens, and a
+        // grid in front of it lets less by.
+        let panel = |spread: f64| Light {
+            kind: LightKind::Area {
+                shape: AreaShape::Rect {
+                    width: 1.0,
+                    height: 1.0,
+                },
+                spread,
+            },
+            ..Light::new("Panel")
+        };
+        let open = panel(PI).lumens().expect("a panel");
+        assert!((open - 1000.0 * PI).abs() < 1e-6, "{open}");
+        let half = 0.4f64;
+        let gridded = panel(half * 2.0).lumens().expect("a panel");
+        let steps = 20_000;
+        let summed: f64 = (0..steps)
+            .map(|i| {
+                let a = (i as f64 + 0.5) / steps as f64 * half;
+                let through = 1.0 - a.tan() / half.tan();
+                1000.0 * a.cos() * through * a.sin() * 2.0 * PI * half / steps as f64
+            })
+            .sum();
+        assert!((gridded / summed - 1.0).abs() < 1e-4, "{gridded} {summed}");
+        // A measured lamp's by its shape: all of it downward is half a ball.
+        let mut measured = Light::of_kind("Down", LightKind::BULB);
+        measured.profile = Some(LightProfile {
+            name: "down.ies".into(),
+            samples: (0..=180).map(|a| f32::from(a < 90)).collect(),
+        });
+        let given = measured.lumens().expect("a lamp") / measured.intensity;
+        assert!((given / (2.0 * PI) - 1.0).abs() < 0.01, "{given}");
+        assert!(!Light::sun("Sun").set_lumens(5.0), "a sun has none");
+    }
+
+    #[test]
+    fn a_warmer_lamp_is_redder_and_not_dimmer() {
+        let of = |kelvin: f64| Light {
+            temperature: Some(kelvin),
+            ..Light::new("Lamp")
+        };
+        let bright = |l: &Light| l.tinted_intensity().luminance();
+        let (warm, cold) = (of(2700.0), of(6500.0));
+        assert!((bright(&warm) / bright(&cold) - 1.0).abs() < 1e-3);
+        assert!(warm.tint().r > 2.0 * warm.tint().b, "{:?}", warm.tint());
+        let day = cold.tint();
+        assert!((day.r - day.b).abs() < 0.15, "{day:?}");
+        // A gel over it takes what it takes of white.
+        let gelled = Light {
+            color: SceneRgb::new(0.0, 0.0, 1.0),
+            ..warm.clone()
+        };
+        assert_eq!(gelled.tint().r, 0.0);
+        assert_eq!(gelled.tint().b, warm.tint().b);
+    }
+
+    #[test]
+    fn a_light_gets_to_what_it_is_told_to() {
+        let uid = Uid::from_raw;
+        let all = Reach::default();
+        assert!(all.is_all() && all.takes([uid(1)].into_iter()));
+        let but = Reach {
+            only: false,
+            objects: vec![uid(2)],
+        };
+        assert!(but.takes([uid(1)].into_iter()));
+        assert!(
+            !but.takes([uid(3), uid(2)].into_iter()),
+            "with what it hangs from"
+        );
+        let only = Reach { only: true, ..but };
+        assert!(only.takes([uid(3), uid(2)].into_iter()));
+        assert!(!only.takes([uid(1)].into_iter()));
+        // None at all is a thing to ask for too.
+        let none = Reach {
+            only: true,
+            objects: Vec::new(),
+        };
+        assert!(!none.is_all() && !none.takes([uid(1)].into_iter()));
+        // Pasted without what it was for, a lamp does not go dark.
+        let links = LightLinks {
+            lit: only,
+            shadowed: none.clone(),
+        };
+        let alone = links.named(|_| None);
+        assert!(alone.lit.is_all() && alone.shadowed == none);
+        let moved = links.named(|u| (u == uid(2)).then(|| uid(7)));
+        assert_eq!(moved.lit.objects, [uid(7)]);
     }
 
     #[test]

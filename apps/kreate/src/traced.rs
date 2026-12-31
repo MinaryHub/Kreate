@@ -15,8 +15,8 @@ use kreate_render::RenderMeshCpu;
 use kreate_scene::{Document, ObjectId};
 use rayon::prelude::*;
 
+use crate::lamps::Lamps;
 use crate::materials::Materials;
-use crate::scenelights::AreaPanel;
 
 /// What a traced scene is made of: the document's objects with their
 /// modifiers run, their compiled materials, and the area lights' panels.
@@ -25,7 +25,7 @@ pub struct Scene<'a> {
     pub doc: &'a Document,
     pub evaluated: &'a [(ObjectId, Arc<MeshData>)],
     pub materials: &'a Materials,
-    pub panels: &'a [AreaPanel],
+    pub lamps: &'a Lamps,
 }
 
 /// What a scene was, to tell whether it is the same one: first what the
@@ -167,8 +167,9 @@ impl<'a> Scene<'a> {
             }
             self.materials.index_of(self.doc, id).hash(&mut h);
             self.materials.slots_of(self.doc, id).hash(&mut h);
+            self.lamps.class_of(id).hash(&mut h);
         }
-        for p in self.panels {
+        for p in &self.lamps.panels {
             for v in p.radiance {
                 v.to_bits().hash(&mut h);
             }
@@ -179,7 +180,7 @@ impl<'a> Scene<'a> {
                 v.to_bits().hash(&mut h);
             }
             let l = &p.lamp;
-            (l.spread.to_bits(), l.seen).hash(&mut h);
+            (l.spread.to_bits(), l.seen, l.light).hash(&mut h);
             (l.cast_shadow, l.affect_diffuse, l.affect_specular).hash(&mut h);
         }
         let mut structure = h.clone();
@@ -193,7 +194,7 @@ impl<'a> Scene<'a> {
     /// The materials' surfaces and, after them, each area light as the
     /// glowing panel it is, with a surface of its own.
     fn with_panels(&self, mut surfaces: Vec<PtSurface>) -> Vec<PtSurface> {
-        surfaces.extend(self.panels.iter().map(|p| PtSurface {
+        surfaces.extend(self.lamps.panels.iter().map(|p| PtSurface {
             base_color: [0.0; 3],
             roughness: 1.0,
             emission: p.radiance,
@@ -241,12 +242,13 @@ impl<'a> Scene<'a> {
                     *transform,
                     self.materials.index_of(self.doc, *id),
                     self.materials.runs_of(self.doc, *id, &shape.submeshes),
+                    self.lamps.class_of(*id),
                 )
             })
             .collect();
         let mut meshes: Vec<PtMesh<'_>> = placed
             .iter()
-            .map(|(shape, transform, surface, runs)| PtMesh {
+            .map(|(shape, transform, surface, runs, class)| PtMesh {
                 positions: &shape.positions,
                 uvs: &shape.uvs,
                 normals: &shape.normals,
@@ -254,17 +256,18 @@ impl<'a> Scene<'a> {
                 indices: &shape.indices,
                 transform: *transform,
                 surface: *surface,
+                light_class: *class,
                 runs,
                 serial: shape.serial,
             })
             .collect();
-        let panel_uvs: Vec<Vec<[f32; 2]>> = self
-            .panels
+        let panels = &self.lamps.panels;
+        let panel_uvs: Vec<Vec<[f32; 2]>> = panels
             .iter()
             .map(|p| vec![[0.0; 2]; p.positions.len()])
             .collect();
         meshes.extend(
-            self.panels
+            panels
                 .iter()
                 .zip(&panel_uvs)
                 .enumerate()
@@ -276,6 +279,7 @@ impl<'a> Scene<'a> {
                     indices: &p.indices,
                     transform: p.transform,
                     surface: first_panel + i as u32,
+                    light_class: 0,
                     runs: &[],
                     // Four corners, made anew each time: read again sooner
                     // than kept.
@@ -312,11 +316,12 @@ mod tests {
         let evaluated = [(cube, Arc::new(kreate_mesh::primitives::cube(1.0)))];
         let other = [(cube, Arc::new(kreate_mesh::primitives::cube(2.0)))];
         let materials = Materials::compile(&doc);
+        let lamps = Lamps::default();
         let of = |evaluated| Scene {
             doc: &doc,
             evaluated,
             materials: &materials,
-            panels: &[],
+            lamps: &lamps,
         };
         let whole = of(&evaluated);
         let (bare, none) = whole.while_not_traced(None);

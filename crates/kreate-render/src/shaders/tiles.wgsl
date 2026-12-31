@@ -29,6 +29,9 @@ struct Light {
     // whole light's, and without it every light after the first was read
     // from the middle of another (see `lights.wgsl`).
     profile: array<vec4<f32>, 8>,
+    across: vec4<f32>,
+    along: vec4<f32>,
+    links: vec4<u32>,
 }
 
 struct TileParams {

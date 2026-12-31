@@ -38,6 +38,8 @@ pub struct Display {
     pub view: kreate_math::ViewTransform,
     /// Stops. The picture's exposure, not a light's.
     pub exposure: f32,
+    /// The camera's white balance: what each channel is times besides.
+    pub white: [f32; 3],
 }
 
 impl Default for Display {
@@ -45,6 +47,7 @@ impl Default for Display {
         Self {
             view: kreate_math::ViewTransform::default(),
             exposure: 0.0,
+            white: [1.0; 3],
         }
     }
 }
@@ -59,7 +62,13 @@ impl Display {
         kreate_math::DisplayTransform {
             view: self.view,
             exposure: self.exposure,
+            white: self.white,
         }
+    }
+
+    /// What the light in each channel is times on its way to the picture.
+    pub fn gain(&self) -> [f32; 3] {
+        self.white.map(|w| w * self.exposure.exp2())
     }
 }
 
@@ -71,6 +80,12 @@ struct Params {
     view: u32,
     count: u32,
     _pad: u32,
+    white: [f32; 4],
+}
+
+fn white_of(display: Display) -> [f32; 4] {
+    let [r, g, b] = display.white;
+    [r, g, b, 0.0]
 }
 
 /// The transform's number on the wire.
@@ -183,7 +198,7 @@ impl DisplayResolve {
     /// who had nothing to draw.
     ///
     /// The uniform buffer is created here rather than held, because it is
-    /// sixteen bytes once a frame and holding it would mean this type had a
+    /// a few bytes once a frame and holding it would mean this type had a
     /// lifetime and a queue.
     pub fn resolve(
         &self,
@@ -199,6 +214,7 @@ impl DisplayResolve {
             view: view_id(display.view),
             count,
             _pad: 0,
+            white: white_of(display),
         };
         let uniform = wgpu::util::DeviceExt::create_buffer_init(
             device,
@@ -427,17 +443,18 @@ impl ScreenResolve {
 
     /// The uniform this pass reads, as bytes.
     ///
-    /// Written by a caller that owns the buffer, so a frame costs a sixteen
-    /// byte write rather than an allocation.
-    pub fn params_of(display: Display) -> [u8; 16] {
+    /// Written by a caller that owns the buffer, so a frame costs a write of
+    /// a few bytes rather than an allocation.
+    pub fn params_of(display: Display) -> [u8; 32] {
         let params = Params {
             exposure: display.exposure,
             view: view_id(display.view),
             // Unused by the screen pass, which covers whatever it is given.
             count: 0,
             _pad: 0,
+            white: white_of(display),
         };
-        let mut out = [0u8; 16];
+        let mut out = [0u8; 32];
         out.copy_from_slice(bytemuck::bytes_of(&params));
         out
     }

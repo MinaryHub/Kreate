@@ -48,6 +48,7 @@ fn shoot(gpu: &Gpu, shading: ShadingMode, wireframe: bool) -> Vec<[u8; 4]> {
     viewport.set_display(
         &gpu.queue,
         kreate_render::display::Display {
+            white: [1.0; 3],
             view: kreate_math::ViewTransform::Standard,
             exposure: 0.0,
         },

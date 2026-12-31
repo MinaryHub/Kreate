@@ -1143,6 +1143,12 @@ pub const LIGHT_ANIMATABLE: &[AnimatableDesc] = &[
         components: 1,
         doc: "Brightness in stops, on top of the intensity.",
     },
+    AnimatableDesc {
+        name: "temperature",
+        kind: PropertyKind::Float,
+        components: 1,
+        doc: "The colour of its light, in kelvin.",
+    },
 ];
 
 /// The properties of a camera a curve can drive.
@@ -1170,6 +1176,12 @@ pub const CAMERA_ANIMATABLE: &[AnimatableDesc] = &[
         kind: PropertyKind::Float,
         components: 1,
         doc: "Brightness in stops, on top of what was metered.",
+    },
+    AnimatableDesc {
+        name: "white_balance",
+        kind: PropertyKind::Float,
+        components: 1,
+        doc: "The light that looks white, in kelvin.",
     },
     AnimatableDesc {
         name: "ortho_scale",
@@ -1217,6 +1229,7 @@ pub fn read_camera(c: &crate::camera::Camera, property: &str) -> Option<Vec<f64>
         "focus_distance" => c.focus_distance,
         "f_stop" => c.f_stop?,
         "exposure_compensation" => c.exposure_compensation,
+        "white_balance" => c.white_balance,
         "ortho_scale" => c.ortho_scale,
         "shift_x" => c.shift_x,
         "shift_y" => c.shift_y,
@@ -1237,6 +1250,7 @@ pub fn apply_to_camera(action: &Action, frame: f64, c: &mut crate::camera::Camer
             "focus_distance" => c.focus_distance = v.max(0.001),
             "f_stop" => c.f_stop = Some(v.max(0.1)),
             "exposure_compensation" => c.exposure_compensation = v,
+            "white_balance" => c.white_balance = v.max(0.0),
             "ortho_scale" => c.ortho_scale = v.max(0.001),
             "shift_x" => c.shift_x = v,
             "shift_y" => c.shift_y = v,
@@ -1287,6 +1301,7 @@ pub fn read_light(l: &crate::light::Light, property: &str) -> Option<Vec<f64>> {
         "color" => l.color.to_array().iter().map(|c| *c as f64).collect(),
         "intensity" => vec![l.intensity],
         "exposure" => vec![l.exposure],
+        "temperature" => vec![l.temperature?],
         _ => return None,
     })
 }
@@ -1304,6 +1319,7 @@ pub fn apply_to_light(action: &Action, frame: f64, l: &mut crate::light::Light) 
             // zero may undershoot, and a negative lamp darkens what it lights.
             ("intensity", 0) => l.intensity = v.max(0.0),
             ("exposure", 0) => l.exposure = v,
+            ("temperature", 0) => l.temperature = Some(v.clamp(1000.0, 20_000.0)),
             _ => {}
         }
     }

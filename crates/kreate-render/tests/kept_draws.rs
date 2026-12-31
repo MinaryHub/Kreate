@@ -48,6 +48,7 @@ fn viewport(gpu: &kreate_render::Gpu, shading: ShadingMode) -> Viewport {
     v.set_display(
         &gpu.queue,
         kreate_render::display::Display {
+            white: [1.0; 3],
             view: kreate_math::ViewTransform::AgX,
             exposure: 0.0,
         },
@@ -639,6 +640,7 @@ fn many_small_lamps_touch_as_darkly_as_a_large_one() {
     v.set_display(
         &gpu.queue,
         kreate_render::display::Display {
+            white: [1.0; 3],
             view: kreate_math::ViewTransform::Standard,
             exposure: 0.0,
         },

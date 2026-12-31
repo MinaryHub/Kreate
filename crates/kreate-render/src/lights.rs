@@ -8,18 +8,20 @@
 //! a snapshot and never reaches for the scene.
 //!
 //! So the four kinds an artist chooses between do not appear here. What appears
-//! is what the shading arithmetic actually branches on, which is two things:
+//! is what the shading arithmetic actually branches on, which is three things:
 //!
 //! - **Whether the brightness falls off with distance.** A point, a spot and an
 //!   area light are measured in candela and divide by distance squared; the sun
 //!   is measured in lux, is already an illuminance, and does not diverge.
 //! - **Whether a cone limits it.**
 //!
+//! - **Whether it is a surface.** An area light is a point at its axial candela
+//!   to whatever asks how much light there is, and to a shadow; what it lights
+//!   and what mirrors it is worked out over its face ([`Face`],
+//!   [`crate::area`]).
+//!
 //! That is not a copy of `LightKind` with the names changed. It is smaller on
-//! purpose: an area light reaches the viewport as a point at its axial candela
-//! with a radius, because that far-field approximation is what a raster pass
-//! can afford and the exact integral is the renderer's business. Its *shape*
-//! will matter when there is something that samples it.
+//! purpose.
 //!
 //! # The units are converted once, on the CPU
 //!
@@ -139,6 +141,60 @@ pub struct PlacedLight {
     /// [`PROFILE_SAMPLES`] even steps from 0° to 180°. `None` is the same in
     /// every direction.
     pub profile: Option<[f32; PROFILE_SAMPLES]>,
+    /// The surface it shines from, when it is a panel.
+    pub face: Option<Face>,
+    /// Which classes of object it lights, a bit for each: see [`crate::viewport::Draw::light_class`]
+    /// and [`crate::pathtrace::PtMesh::light_class`]. An object is of a class
+    /// with all that the same lamps leave alone, and nought is most of them.
+    pub lit: u32,
+    /// Which classes of object throw a shadow in its light.
+    pub shadowed: u32,
+    /// The picture in its beam.
+    pub picture: Option<Slide>,
+    /// Which of the mixer's channels its light goes to, counted from nought.
+    /// See [`crate::pathtrace::PathTracer::mixer`].
+    pub channel: u32,
+}
+
+/// Every class of object there can be: what a lamp that is told nothing lights.
+pub const EVERY_CLASS: u32 = u32::MAX;
+
+/// How many of them there can be.
+pub const CLASSES: u32 = 32;
+
+/// A picture in a lamp's beam: a slide before a spot, or what a panel shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slide {
+    /// Which of the pictures handed over: see
+    /// [`crate::viewport::Viewport::set_light_pictures`].
+    pub picture: u32,
+    /// The way its right side lies, in the world, as who stands behind the
+    /// lamp sees what it throws. A panel's lies along its own face.
+    pub right: glam::Vec3,
+}
+
+/// The surface a lamp that is a panel shines from: one side of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Face {
+    /// From its middle to the middles of two of its sides, in the world: for a
+    /// round one, two of its radii.
+    pub across: glam::Vec3,
+    pub along: glam::Vec3,
+    pub round: bool,
+    /// How wide it shines: see [`crate::pathtrace::PtPanel::spread`].
+    pub spread: f32,
+}
+
+impl Face {
+    /// Square metres of it.
+    pub fn area(&self) -> f32 {
+        let part = if self.round {
+            std::f32::consts::PI
+        } else {
+            4.0
+        };
+        self.across.cross(self.along).length() * part
+    }
 }
 
 /// How many samples a light's profile has: see [`PlacedLight::profile`].
@@ -215,6 +271,11 @@ impl Default for PlacedLight {
             range: None,
             traced_as_geometry: false,
             profile: None,
+            face: None,
+            lit: EVERY_CLASS,
+            shadowed: EVERY_CLASS,
+            picture: None,
+            channel: 0,
         }
     }
 }
@@ -228,11 +289,19 @@ pub const FLAG_SPECULAR: u32 = 4;
 /// The path tracer has the light as geometry. See
 /// [`PlacedLight::traced_as_geometry`].
 pub const FLAG_GEOMETRY: u32 = 8;
+/// It has a face to be worked out over: see [`PlacedLight::face`].
+pub const FLAG_FACE: u32 = 32;
+/// A picture is in its beam, or on its face.
+pub const FLAG_PICTURE: u32 = 64;
+/// It leaves some object alone, or has some throw no shadow. Said here too,
+/// where the shader looks for each light, so that one that is for everything
+/// — most are — costs no more to be read than that.
+pub const FLAG_LINKED: u32 = 128;
 
 /// One light, as the shader reads it.
 ///
-/// Sixty-four bytes and sixteen-byte aligned, which is what makes it a valid
-/// element of a storage array under every layout rule. A test asserts the size,
+/// Sixteen-byte aligned, which is what makes it a valid element of a storage
+/// array under every layout rule. A test asserts the size,
 /// because a layout that disagrees with the shader's is silent: every light
 /// after the first reads fields from its neighbour.
 #[repr(C)]
@@ -240,7 +309,9 @@ pub const FLAG_GEOMETRY: u32 = 8;
 pub struct GpuLight {
     /// xyz: eye-relative position in metres. w: source radius in metres.
     pub position: [f32; 4],
-    /// xyz: unit direction the light points. w: angular radius in radians.
+    /// xyz: unit direction the light points. w: a sun's angular radius in
+    /// radians; for a panel, how much less it gives off aside
+    /// ([`crate::pathtrace::PtPanel::narrowness`]).
     pub direction: [f32; 4],
     /// rgb: candela or lux, per [`GpuLight::falloff`]. w: one over the square
     /// of the range in metres, or zero for a light that never runs out.
@@ -259,7 +330,21 @@ pub struct GpuLight {
     /// The profile, four samples to a vector: see [`PlacedLight::profile`].
     /// Read only with `FLAG_PROFILE`.
     pub profile: [[f32; 4]; PROFILE_SAMPLES / 4],
+    /// xyz: a panel's [`Face::across`]. w: what it is, 1 a rectangle, 2 round,
+    /// and 0 no panel at all. A spot with a [`Slide`] has here the way that
+    /// lies, so long that a direction's part along it is a half at its edge.
+    pub across: [f32; 4],
+    /// xyz: its [`Face::along`], or the slide's way up. w: one over its square
+    /// metres.
+    pub along: [f32; 4],
+    /// x: [`PlacedLight::lit`]. y: [`PlacedLight::shadowed`]. z: which picture
+    /// is in its beam, counted from one. w: [`PlacedLight::channel`].
+    pub links: [u32; 4],
 }
+
+/// The widest cone a slide is thrown over whole, from its axis: wider, its
+/// middle is on all there is to see and its edge nowhere.
+const SLIDE_HALF: f32 = 1.48;
 
 impl GpuLight {
     /// Packs a light, rebasing its position onto `eye`.
@@ -313,13 +398,61 @@ impl GpuLight {
             }
         }
 
+        // One with no surface to speak of is the point in its middle.
+        let face = light.face.filter(|f| f.area() > 1e-9);
+        let (across, along, narrowness) = match face {
+            Some(f) => {
+                let kind = if f.round { 2.0 } else { 1.0 };
+                (
+                    f.across.extend(kind).to_array(),
+                    f.along.extend(1.0 / f.area()).to_array(),
+                    crate::pathtrace::PtPanel {
+                        spread: f.spread,
+                        ..Default::default()
+                    }
+                    .narrowness(),
+                )
+            }
+            None => match (light.picture, light.cone) {
+                (Some(slide), Some((angle, _))) => {
+                    let right = slide.right.reject_from_normalized(direction);
+                    let right = right
+                        .try_normalize()
+                        .unwrap_or_else(|| direction.any_orthonormal_vector());
+                    let long = 0.5 / (angle * 0.5).clamp(0.01, SLIDE_HALF).tan();
+                    let up = right.cross(direction);
+                    (
+                        (right * long).extend(0.0).to_array(),
+                        (up * long).extend(0.0).to_array(),
+                        0.0,
+                    )
+                }
+                _ => ([0.0; 4], [0.0; 4], 0.0),
+            },
+        };
+        // A bulb and a sun have no beam for one to be in.
+        let thrown = face.is_some() || light.cone.is_some();
+        let picture = light.picture.filter(|_| thrown);
+        if face.is_some() {
+            flags |= FLAG_FACE;
+        }
+        if picture.is_some() {
+            flags |= FLAG_PICTURE;
+        }
+        if light.lit != EVERY_CLASS || light.shadowed != EVERY_CLASS {
+            flags |= FLAG_LINKED;
+        }
+
         Self {
             position: [relative.x, relative.y, relative.z, light.radius.max(0.0)],
             direction: [
                 direction.x,
                 direction.y,
                 direction.z,
-                light.angular_radius.max(0.0),
+                match face {
+                    Some(_) => narrowness,
+                    None => light.angular_radius.max(0.0),
+                },
             ],
             amount: [
                 light.amount[0],
@@ -340,7 +473,22 @@ impl GpuLight {
             falloff: light.falloff.id(),
             flags,
             profile,
+            across,
+            along,
+            links: [
+                light.lit,
+                light.shadowed,
+                picture.map_or(0, |s| s.picture + 1),
+                light.channel,
+            ],
         }
+    }
+
+    /// Whether it is a panel, and not so small from `at` that it is a point:
+    /// the shader's `is_face` and `face_is_a_point`.
+    pub fn is_face_from(&self, at: glam::Vec3) -> bool {
+        let away = glam::Vec3::from_slice(&self.position[..3]) - at;
+        self.across[3] > 0.0 && self.along[3] * away.length_squared() <= 1e4
     }
 
     /// The illuminance this light delivers to a point, in lux per channel.
@@ -467,7 +615,7 @@ impl Lights {
     ///
     /// Returns how many were written. The buffer is not shrunk: a scene whose
     /// light count oscillates would otherwise reallocate every frame, and the
-    /// memory is sixty-four bytes a light.
+    /// memory is a few hundred bytes a light.
     pub fn upload(
         &mut self,
         device: &wgpu::Device,
@@ -756,11 +904,11 @@ mod tests {
         // reads its fields out of its neighbour, and the picture is merely
         // wrong rather than broken. Sixty-four bytes, sixteen-byte aligned, is
         // what makes it a valid storage-array element under every layout rule.
-        // Then the profile's eight vectors.
-        assert_eq!(std::mem::size_of::<GpuLight>(), 192);
+        // Then the profile's eight vectors, and a panel's two.
+        assert_eq!(std::mem::size_of::<GpuLight>(), 240);
         assert_eq!(std::mem::align_of::<GpuLight>(), 4);
         // And the shader's own declaration adds up to the same.
-        assert_eq!(16 + 16 + 16 + 8 + 4 + 4 + 8 * 16, 192);
+        assert_eq!(16 + 16 + 16 + 8 + 4 + 4 + 8 * 16 + 3 * 16, 240);
     }
 
     #[test]
@@ -1064,12 +1212,17 @@ mod tests {
 
     #[test]
     fn the_flag_bits_are_the_shaders_bits() {
-        // Three switches that would otherwise be one switch, or the wrong one.
+        // Switches that would otherwise be one switch, or the wrong one.
         let source = shader_source();
         for (name, bit) in [
             ("FLAG_SHADOW", FLAG_SHADOW),
             ("FLAG_DIFFUSE", FLAG_DIFFUSE),
             ("FLAG_SPECULAR", FLAG_SPECULAR),
+            ("FLAG_GEOMETRY", FLAG_GEOMETRY),
+            ("FLAG_PROFILE", FLAG_PROFILE),
+            ("FLAG_FACE", FLAG_FACE),
+            ("FLAG_PICTURE", FLAG_PICTURE),
+            ("FLAG_LINKED", FLAG_LINKED),
         ] {
             let declaration = format!("const {name}: u32 = {bit}u;");
             assert!(

@@ -496,6 +496,7 @@ mod tests {
             indices,
             transform,
             surface: 0,
+            light_class: 0,
             runs: &[],
             serial: 0,
         }
@@ -606,6 +607,7 @@ mod tests {
         let numbered = |serial, surface, transform| PtMesh {
             serial,
             surface,
+            light_class: 0,
             ..mesh(&CORNERS, &UP, &ONE, transform)
         };
         let moved = DAffine3::from_translation(DVec3::X);

@@ -446,6 +446,7 @@ fn a_worlds_background_finds_its_image_again() {
         background: kreate_scene::Background::Image(image),
         strength: 1.5,
         rotation: 0.25,
+        fog: None,
     });
     doc.set_active_world(Some(world));
 

@@ -1,4 +1,4 @@
-//! Generates repository screenshots (`screenshots/01..18.png`) and multi-frame
+//! Generates repository screenshots (`screenshots/01..20.png`) and multi-frame
 //! animation sequences (`target/gif-frames/{overview,gears,walk,wind,roofs,walls,sizes}/`)
 //! using the real application shell, operators, studio HDRI PBR/path-traced renderer,
 //! material preview orb, and overlays.
@@ -9,10 +9,10 @@
 //! With the precise kernel, as the application is shipped: without it a round
 //! part is a many-sided one, and measures a little less than it should.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use kreate::lamps::Lamps;
 use kreate::material_preview::MaterialPreview;
 use kreate::scenelights;
 use kreate_math::{DQuat, DVec3, Srgb, Vec3};
@@ -174,13 +174,15 @@ impl MediaRig {
                 );
             }
             // The scene's own sky.
-            None => match kreate::environment::background_image(doc) {
-                Some(sky) => self.viewport.set_environment(
+            None => match kreate::environment::key_of(doc, kreate::environment::SKY_WIDTH)
+                .and_then(|key| kreate::environment::picture_of(doc, &key))
+            {
+                Some((width, height, pixels)) => self.viewport.set_environment(
                     &self.gpu.device,
                     &self.gpu.queue,
-                    sky.width(),
-                    sky.height(),
-                    &kreate::environment::pixels_of(sky),
+                    width,
+                    height,
+                    &pixels,
                 ),
                 None => self
                     .viewport
@@ -402,6 +404,7 @@ impl MediaRig {
         let output = last_output.expect("egui passes ran");
 
         let materials = kreate::materials::Materials::compile(spec.doc);
+        let mut lamps = Lamps::default();
         if matches!(spec.shading, ShadingMode::Material | ShadingMode::Rendered) {
             let preview_room = spec.studio_preset;
             let use_preview_rig = spec.shading == ShadingMode::Material;
@@ -425,40 +428,27 @@ impl MediaRig {
                     .as_ref()
                     .map_or_else(|| scenelights::world_radiance(spec.doc), |p| p.world),
             );
+            // As the camera has it, where it is seen through one.
+            let own = light.as_ref();
+            let metering = scenelights::Metering::of(spec.doc, through, own, 24.0, camera.pivot);
+            let shown = metering.shot(None);
             self.viewport.set_display(
                 &self.gpu.queue,
                 kreate_render::display::Display {
                     view: kreate_math::ViewTransform::AgX,
-                    exposure: light.as_ref().map_or_else(
-                        || {
-                            // As the camera has it, where it is seen through one.
-                            let metering = scenelights::Metering::of(
-                                spec.doc,
-                                through,
-                                None,
-                                24.0,
-                                camera.pivot,
-                            );
-                            metering.shot(None).exposure as f32
-                        },
-                        |p| p.exposure,
-                    ),
+                    exposure: shown.exposure as f32,
+                    white: shown.white,
                 },
             );
-            let lights = light.as_ref().map_or_else(
-                || scenelights::placed_lights(spec.doc),
-                |p| p.lights.clone(),
-            );
-            self.viewport
-                .set_lights(&self.gpu.device, &self.gpu.queue, camera.eye(), &lights);
+            lamps = match &light {
+                Some(own) => Lamps::of_preview(own),
+                None => Lamps::of(spec.doc, &Default::default()),
+            };
+            let views = std::iter::once((&mut self.viewport, camera.eye()));
+            lamps.hand_to(spec.doc, views, &self.gpu.device, &self.gpu.queue);
 
             materials.hand_to(&mut [&mut self.viewport], &self.gpu.device, &self.gpu.queue);
-            let (w_rot, w_str) = spec
-                .doc
-                .active_world()
-                .and_then(|id| spec.doc.world(id))
-                .map(|w| (w.rotation as f32, w.strength as f32))
-                .unwrap_or((0.0, 1.0));
+            let (w_rot, w_str) = kreate::environment::shape_of(spec.doc);
             let (w_rot, w_str) = light.as_ref().map_or((w_rot, w_str), |p| (p.yaw, 1.0));
             self.viewport.set_world_shape(&self.gpu.queue, w_rot, w_str);
         }
@@ -518,73 +508,18 @@ impl MediaRig {
 
         // Upload full BVH & shader graph scene to the GPU compute path tracer when requested.
         if spec.path_trace && spec.shading == ShadingMode::Rendered {
-            let traced_materials = materials.for_tracer(spec.doc);
-            let surfaces = traced_materials.surfaces.clone();
-
-            type Shape = (
-                Vec<[f32; 3]>,
-                Vec<[f32; 2]>,
-                Vec<kreate_math::Vec3>,
-                Vec<u32>,
-                Vec<u32>,
-                Vec<kreate_render::mesh_gpu::Submesh>,
-            );
-            let mut shapes: HashMap<usize, Shape> = HashMap::new();
-            for (_, mesh) in &evaluated_meshes {
-                shapes.entry(Arc::as_ptr(mesh) as usize).or_insert_with(|| {
-                    let cpu = RenderMeshCpu::extract(mesh);
-                    (
-                        cpu.positions.iter().map(|p| p.0).collect(),
-                        cpu.uvs.clone(),
-                        cpu.normals
-                            .iter()
-                            .map(|n| kreate_render::mesh_gpu::oct_decode(*n))
-                            .collect(),
-                        cpu.indices,
-                        cpu.colors,
-                        cpu.submeshes,
-                    )
-                });
-            }
-            let placed: Vec<_> = evaluated_meshes
-                .iter()
-                .map(|(id, mesh)| {
-                    let key = Arc::as_ptr(mesh) as usize;
-                    let shape = &shapes[&key];
-                    (
-                        key,
-                        spec.doc.world_transform(*id),
-                        materials.index_of(spec.doc, *id),
-                        materials.runs_of(spec.doc, *id, &shape.5),
-                    )
-                })
-                .collect();
-            let pt_meshes: Vec<kreate_render::pathtrace::PtMesh<'_>> = placed
-                .iter()
-                .map(|(key, transform, surface, runs)| {
-                    let (positions, uvs, normals, indices, colors, _) = &shapes[key];
-                    kreate_render::pathtrace::PtMesh {
-                        positions,
-                        uvs,
-                        normals,
-                        colors,
-                        indices,
-                        transform: *transform,
-                        surface: *surface,
-                        runs,
-                        serial: 0,
-                    }
-                })
-                .collect();
-
             self.viewport.path_trace = true;
-            self.viewport.set_path_trace_scene(
+            let scene = kreate::traced::Scene {
+                doc: spec.doc,
+                evaluated: &evaluated_meshes,
+                materials: &materials,
+                lamps: &lamps,
+            };
+            scene.hand_to(
+                &mut Default::default(),
+                &mut [&mut self.viewport],
                 &self.gpu.device,
                 &self.gpu.queue,
-                &pt_meshes,
-                &surfaces,
-                &traced_materials.pictures,
-                &traced_materials.materials(),
             );
         } else {
             self.viewport.clear_path_trace(&self.gpu.device);
@@ -601,6 +536,7 @@ impl MediaRig {
                 Draw::new(m, spec.doc.world_transform(*id))
                     .with_material(*mat_idx)
                     .with_materials(slots)
+                    .with_light_class(lamps.class_of(*id))
                     .selected(show_selected)
                     .active(show_selected && spec.doc.selection.active == Some(*id))
                     .shape_only(spec.doc.object(*id).is_some_and(|o| {
@@ -651,7 +587,7 @@ impl MediaRig {
 
         // Accumulate temporal supersampling or path-traced samples cleanly.
         // The traced one is cleaned at the end, on a thread of its own.
-        let patience = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let patience = std::time::Instant::now() + std::time::Duration::from_secs(1800);
         loop {
             let mut vp_enc =
                 self.gpu
@@ -672,7 +608,9 @@ impl MediaRig {
             }
             assert!(
                 std::time::Instant::now() < patience,
-                "the picture never came to rest"
+                "the picture never came to rest: {} samples, traced: {}",
+                self.viewport.path_trace_samples(),
+                self.viewport.path_tracing()
             );
         }
 
@@ -1237,6 +1175,7 @@ fn build_rendered_scene(r: &OperatorRegistry) -> (Document, History, ObjectId) {
     }
 
     let world = doc.add_world(kreate_scene::World {
+        fog: None,
         name: "Dark Studio".into(),
         linkage: kreate_scene::document::Linkage::Local,
         uid: kreate_scene::Uid::NONE,
@@ -1863,8 +1802,13 @@ fn generate_screenshots_and_frames() {
     generate_design_gif_frames();
 }
 
+/// Where the pictures go: with `KREATE_SHOTS` set, to that folder, to look at
+/// one before it takes the other's place.
 fn shots_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../screenshots")
+    match std::env::var_os("KREATE_SHOTS") {
+        Some(there) => there.into(),
+        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../screenshots"),
+    }
 }
 
 #[test]
@@ -2830,6 +2774,30 @@ fn generate_designs() {
     };
     let path = shots_dir().join("18-standard-parts.png");
     hd.render_to_png(&parts, &path, |_| {});
+}
+
+/// 20-lighting.png: a living room at dusk, lit by lamps as they are bought, and
+/// the Lights window with all of them.
+#[test]
+#[ignore]
+fn generate_lighting() {
+    let mut hd = MediaRig::new(1920, 1080).expect("GPU adapter available");
+    let mut w = Written::new();
+    w.run(Mode::Object, include_str!("media/living_room.py"));
+    w.run(Mode::Object, include_str!("media/evening.py"));
+    w.choose(w.called("Picture Spot"));
+    let opened = History::new();
+    let room = ShotSpec {
+        history: &opened,
+        shading: ShadingMode::Rendered,
+        path_trace: true,
+        samples: 512,
+        studio_preset: None,
+        through: Some("Evening"),
+        ..shot(&w, "living_room.kreate")
+    };
+    let path = shots_dir().join("20-lighting.png");
+    hd.render_to_png(&room, &path, |state| state.lights.open = true);
 }
 
 /// 19-materials.png: a table radio, and what it is made of in the Materials

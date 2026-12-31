@@ -27,6 +27,7 @@
 //! cannot be a WGSL function parameter, so a library that needs a buffer must
 //! declare it — and leave groups 0 and 1 to the pass.
 
+use crate::area;
 use crate::brdf::{self, Surface};
 use crate::lights::GpuLight;
 
@@ -111,6 +112,25 @@ pub fn ambient_from(
     prefiltered: [f32; 3],
     coat_prefiltered: [f32; 3],
 ) -> [f32; 3] {
+    let w = ambient_weights(surface, nov);
+    std::array::from_fn(|c| {
+        irradiance[c] * w.scattered[c]
+            + prefiltered[c] * w.mirrored[c]
+            + coat_prefiltered[c] * w.varnish
+    })
+}
+
+/// What a surface makes of light from all round: a factor for the irradiance,
+/// one for what its mirror lobe sees and one for what its varnish's does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AmbientWeights {
+    pub scattered: [f32; 3],
+    pub mirrored: [f32; 3],
+    pub varnish: f32,
+}
+
+/// The one formula an environment and a panel both go through.
+pub fn ambient_weights(surface: &Surface, nov: f32) -> AmbientWeights {
     let roughness = surface.lobe_roughness();
     let share = brdf::specular_share(surface.f0(), nov, roughness);
     let albedo = surface.diffuse_albedo();
@@ -129,17 +149,58 @@ pub fn ambient_from(
     let sheen = surface.sheen_color.to_array();
     let sheen_e = brdf::sheen_table().lookup(nov, surface.sheen_roughness);
     let sheen_below = 1.0 - brdf::sheen_share(surface, nov);
-    let mut out = [0.0f32; 3];
-    for c in 0..3 {
+    let below = |c: usize| below * (1.0 - coat + coat_tint[c].clamp(0.0, 1.0) * coat);
+    AmbientWeights {
         // Irradiance over `π` is the radiance a Lambertian surface reflects.
-        let base = prefiltered[c] * share[c]
-            + albedo[c] * (1.0 - share[c]) * irradiance[c] / std::f32::consts::PI;
-        let sheened = base * sheen_below
-            + sheen[c].clamp(0.0, 1.0) * sheen_e * irradiance[c] / std::f32::consts::PI;
-        let tint = 1.0 * (1.0 - coat) + coat_tint[c].clamp(0.0, 1.0) * coat;
-        out[c] = sheened * below * tint + coat_prefiltered[c] * coat * coat_share;
+        scattered: std::array::from_fn(|c| {
+            let base = albedo[c] * (1.0 - share[c]) * sheen_below;
+            (base + sheen[c].clamp(0.0, 1.0) * sheen_e) * below(c) / std::f32::consts::PI
+        }),
+        mirrored: std::array::from_fn(|c| share[c] * sheen_below * below(c)),
+        varnish: coat * coat_share,
     }
-    out
+}
+
+/// What a panel does to a point: its light, by how much of what the surface
+/// scatters from and mirrors is the panel. See [`crate::area`].
+///
+/// A stretched highlight is taken for a round one here; the shader bends the
+/// normal it mirrors about, as it does for the environment.
+fn panel(point: &Point, light: &GpuLight) -> [f32; 3] {
+    let three = |v: [f32; 4]| glam::Vec3::new(v[0], v[1], v[2]);
+    let axis = three(light.direction);
+    let middle = three(light.position) - point.position;
+    // It shines from the one side.
+    if axis.dot(middle) >= 0.0 {
+        return [0.0; 3];
+    }
+    let (across, along) = (three(light.across), three(light.along));
+    let shown = light.along[3]
+        * crate::lights::window(middle.length_squared(), light.amount[3])
+        * area::beam_over(middle, across, along, axis, light.direction[3]);
+    let corners = area::outline(middle, across, along, light.across[3] > 1.5);
+    let (n, v) = (point.normal, point.view);
+    let surface = &point.surface;
+    let weights = ambient_weights(surface, n.dot(v).clamp(1e-4, 1.0));
+    let scattered = area::scatter_share(&corners, n, v) * std::f32::consts::PI;
+    let table = area::table();
+    let mirrored = |roughness| area::gloss_share(&table, &corners, n, v, roughness);
+    let gloss = mirrored(surface.lobe_roughness());
+    let varnish = if surface.coat > 0.0 {
+        weights.varnish * mirrored(surface.coat_roughness.clamp(brdf::MIN_ROUGHNESS, 1.0))
+    } else {
+        0.0
+    };
+    std::array::from_fn(|c| {
+        let mut out = 0.0;
+        if light.flags & crate::lights::FLAG_DIFFUSE != 0 {
+            out += weights.scattered[c] * scattered;
+        }
+        if light.flags & crate::lights::FLAG_SPECULAR != 0 {
+            out += weights.mirrored[c] * gloss + varnish;
+        }
+        out * light.amount[c] * shown
+    })
 }
 
 /// The light leaving `point` toward its viewer, in the working space.
@@ -151,6 +212,13 @@ pub fn shade(point: &Point, lights: &[GpuLight], world: [f32; 3]) -> [f32; 3] {
     // The world first, because it is the light that is always there.
     let mut total = ambient(&point.surface, point.normal, point.view, world);
     for light in lights {
+        if light.is_face_from(point.position) {
+            let brings = panel(point, light);
+            for c in 0..3 {
+                total[c] += brings[c];
+            }
+            continue;
+        }
         let to_light = direction_to(light, point.position);
         let illuminance = light.illuminance_at(point.position);
         let contribution = brdf::shade(
@@ -196,7 +264,18 @@ fn own_source() -> &'static str {
 
 const PROBE_MARKER: &str = "// --- the probe pass";
 
-/// The composed shader a drawing pass includes: three libraries, no entry
+/// The libraries this module's own text comes after, in order.
+fn libraries() -> String {
+    format!(
+        "{}\n{}\n{}\n{}",
+        crate::brdf::library_source(),
+        crate::lights::library_source(),
+        include_str!("shaders/area.wgsl"),
+        include_str!("shaders/fog.wgsl"),
+    )
+}
+
+/// The composed shader a drawing pass includes: five libraries, no entry
 /// points.
 ///
 /// Assembled rather than written out, because a copy of either library is the
@@ -210,12 +289,7 @@ pub fn shader_source() -> String {
         Some((library, _)) => library,
         None => panic!("the probe marker is gone from shading.wgsl"),
     };
-    format!(
-        "{}\n{}\n{}",
-        crate::brdf::library_source(),
-        crate::lights::library_source(),
-        own,
-    )
+    format!("{}\n{own}", libraries())
 }
 
 /// The rendered viewport's shader, **without a material**.
@@ -263,12 +337,7 @@ pub fn background_source() -> String {
 /// [`shader_source`] because the probe declares buffers in group 0 that a
 /// drawing pass wants for its camera.
 pub fn probe_source() -> String {
-    format!(
-        "{}\n{}\n{}",
-        crate::brdf::library_source(),
-        crate::lights::library_source(),
-        own_source(),
-    )
+    format!("{}\n{}", libraries(), own_source())
 }
 
 #[cfg(test)]
@@ -353,6 +422,84 @@ mod tests {
                         environment[0]
                     );
                 }
+            }
+        }
+    }
+
+    /// A panel in front of a point, by the points it is made of: what it does
+    /// to a surface, added up one by one.
+    #[test]
+    fn a_panel_does_what_the_lamps_over_its_face_would() {
+        use crate::lights::Face;
+        let point = |roughness: f32, metallic: f32, tilt: f32| {
+            Point::facing_the_eye(
+                glam::Vec3::new(0.0, 0.0, 2.0),
+                glam::Vec3::new(tilt.sin(), 0.0, -tilt.cos()),
+                Surface {
+                    base_color: SceneRgb::new(0.8, 0.8, 0.8),
+                    metallic,
+                    roughness,
+                    ..Default::default()
+                },
+            )
+        };
+        let direction = glam::Vec3::new(0.35, 0.0, 1.0).normalize();
+        let (x, y) = (glam::Vec3::Y, direction.cross(glam::Vec3::Y));
+        for spread in [std::f32::consts::PI, 1.8] {
+            let face = Face {
+                across: x * 0.5,
+                along: y * 0.3,
+                round: false,
+                spread,
+            };
+            let middle = glam::Vec3::new(-0.5, 0.1, 1.0);
+            let panel = PlacedLight {
+                position: middle.as_dvec3(),
+                direction,
+                amount: [500.0 * face.area(); 3],
+                face: Some(face),
+                ..PlacedLight::default()
+            };
+            const N: usize = 60;
+            // Each shines by the cosine, and through the grid.
+            let beam = crate::pathtrace::PtPanel {
+                spread,
+                ..Default::default()
+            };
+            let lamp = |i: usize, at: glam::Vec3| {
+                let u = ((i % N) as f32 + 0.5) / N as f32 * 2.0 - 1.0;
+                let v = ((i / N) as f32 + 0.5) / N as f32 * 2.0 - 1.0;
+                let from = middle + face.across * u + face.along * v;
+                let c = (at - from).normalize().dot(direction).max(0.0);
+                GpuLight::pack(
+                    &PlacedLight {
+                        position: from.as_dvec3(),
+                        amount: [500.0 * face.area() / (N * N) as f32 * c * beam.beam(c); 3],
+                        ..PlacedLight::default()
+                    },
+                    glam::DVec3::ZERO,
+                )
+            };
+            // The third sees it in the tail of its lobe, a fiftieth of what it
+            // would see of a panel in the middle of it: a cosine's tail is
+            // not GGX's, and there it is a little further off.
+            for (roughness, metallic, tilt, within) in [
+                (0.9, 0.0, 0.0, 0.1),
+                (0.9, 0.0, -0.9, 0.1),
+                (0.35, 1.0, 0.2, 0.17),
+                (0.2, 1.0, 0.25, 0.1),
+                (0.5, 0.0, 0.5, 0.1),
+            ] {
+                let p = point(roughness, metallic, tilt);
+                let packed = GpuLight::pack(&panel, glam::DVec3::ZERO);
+                assert!(packed.is_face_from(p.position));
+                let whole = shade(&p, &[packed], NO_WORLD)[0];
+                let lamps: Vec<GpuLight> = (0..N * N).map(|i| lamp(i, p.position)).collect();
+                let summed = shade(&p, &lamps, NO_WORLD)[0];
+                assert!(
+                    (whole / summed - 1.0).abs() < within,
+                    "{spread} {roughness} {metallic} {tilt}: {whole} against {summed}"
+                );
             }
         }
     }

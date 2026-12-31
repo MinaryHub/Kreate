@@ -856,6 +856,12 @@ fn property_widget_with_menu(
     (changed, action)
 }
 
+/// What a panel calls one of the things a parameter can be, for a menu that
+/// has them each as an entry.
+pub fn variant_name(catalog: &Catalog, op_id: &str, field: &str, variant: &str) -> String {
+    enum_variant_label(Some(catalog), op_id, field, variant)
+}
+
 fn enum_variant_label(
     catalog: Option<&Catalog>,
     op_id: &str,

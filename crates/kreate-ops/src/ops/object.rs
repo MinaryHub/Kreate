@@ -783,6 +783,11 @@ pub struct SetLightParams {
     /// back to a default would be unusable.
     #[param(min = 0.0, soft_max = 100_000.0)]
     pub intensity: f64,
+    /// The colour of its light as lamps are sold, in kelvin: 1900 a candle,
+    /// 2700 a warm bulb, 4000 an office, 5600 a flash, 6500 daylight. `color`
+    /// goes over it, as a gel does. Nought is a light of `color` alone.
+    #[param(min = 0.0, soft_max = 12_000.0, max = 20_000.0)]
+    pub temperature: f64,
     /// Stops on top of `intensity`.
     ///
     /// The dial an artist actually reaches for, and the one `UsdLux` keeps
@@ -841,6 +846,7 @@ impl Default for SetLightParams {
             kind: 0,
             color: [1.0, 1.0, 1.0],
             intensity: 1000.0,
+            temperature: 0.0,
             exposure: 0.0,
             radius: 0.1,
             angular_diameter: kreate_scene::LightKind::SUN_ANGULAR_DIAMETER,
@@ -1031,6 +1037,10 @@ impl Operator for SetLight {
         light.kind = kind;
         light.intensity = params.intensity.max(0.0);
         light.exposure = params.exposure;
+        light.temperature = (params.temperature > 0.0).then(|| {
+            let (least, most) = (kreate_math::KELVIN.start(), kreate_math::KELVIN.end());
+            params.temperature.clamp((*least).into(), (*most).into())
+        });
         light.color = kreate_math::Srgb::new(
             params.color[0] as f32,
             params.color[1] as f32,
@@ -1071,6 +1081,7 @@ pub fn light_params(light: &kreate_scene::Light) -> SetLightParams {
             [c.r as f64, c.g as f64, c.b as f64]
         },
         intensity: light.intensity,
+        temperature: light.temperature.unwrap_or(0.0),
         exposure: light.exposure,
         cast_shadow: light.cast_shadow,
         affect_diffuse: light.affect_diffuse,
@@ -1262,7 +1273,9 @@ pub fn world_params(world: &kreate_scene::World) -> SetWorldParams {
             }
             // An image has no one colour. White, so that a panel showing it does
             // not claim the picture is tinted.
-            kreate_scene::Background::Image(_) => [1.0, 1.0, 1.0],
+            kreate_scene::Background::Image(_) | kreate_scene::Background::Sky(_) => {
+                [1.0, 1.0, 1.0]
+            }
         },
         strength: world.strength,
         rotation: world.rotation,
@@ -1352,7 +1365,7 @@ pub fn world_image_params(world: &kreate_scene::World, doc: &Document) -> SetWor
                 .image_uid(id)
                 .map(|uid| uid.raw().to_string())
                 .unwrap_or_default(),
-            kreate_scene::Background::Flat(_) => String::new(),
+            _ => String::new(),
         },
     }
 }
@@ -2958,6 +2971,9 @@ pub struct SetCameraParams {
     /// The ±EV dial, in stops.
     #[param(soft_min = -5.0, soft_max = 5.0)]
     pub exposure_compensation: f64,
+    /// The light that looks white, in kelvin: 6500 leaves all as it is, 2700 is for a room lit by bulbs. 0 goes by the light at what the camera is aimed at.
+    #[param(min = 0.0, soft_max = 12_000.0)]
+    pub white_balance: f64,
 }
 
 impl Default for SetCameraParams {
@@ -3024,6 +3040,7 @@ impl Operator for SetCamera {
         camera.shutter = params.shutter.clamp(0.0, 1.0);
         camera.iso = params.iso.max(1.0);
         camera.exposure_compensation = params.exposure_compensation;
+        camera.white_balance = params.white_balance.max(0.0);
         Ok(OpResult::Finished)
     }
 }
@@ -3060,6 +3077,7 @@ pub fn camera_params(camera: &kreate_scene::Camera) -> SetCameraParams {
         shutter: camera.shutter,
         iso: camera.iso,
         exposure_compensation: camera.exposure_compensation,
+        white_balance: camera.white_balance,
     }
 }
 

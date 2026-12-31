@@ -46,5 +46,5 @@ kreate.ops.object.add_primitive(shape="cylinder", name="Lamp Foot", dimensions=(
 kreate.ops.object.add_lathe(name="Lamp Shade", points=[(20cm, 0), (13cm, 28cm), (12.6cm, 28cm), (19.6cm, 0)], segments=64, location=(2.35, 2.75, 1.38))
 kreate.ops.material.new(object="Lamp Shade", name="Linen", color="#F1E6D0", roughness=0.9)
 kreate.ops.object.add_camera(name="Shot", focal_length_mm=22, location=(2.35, -2.75, 1.45), look_at=(-0.55, 1.9, 1.05))
-kreate.ops.camera.set_properties(object="Shot", exposure_compensation=2.3, f_stop=0)
+kreate.ops.camera.set_properties(object="Shot", exposure_compensation=3, white_balance=5200, f_stop=0)
 kreate.ops.light.sun_position(latitude=37.57deg, longitude=126.98deg, month=3, day=21, hour=16)

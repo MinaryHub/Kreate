@@ -386,6 +386,16 @@ fn shading_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 },
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 12,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2Array,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     })
 }
@@ -467,6 +477,7 @@ impl Set {
         viewport.set_display(
             &gpu.queue,
             kreate_render::display::Display {
+                white: [1.0; 3],
                 view: kreate_math::ViewTransform::Standard,
                 exposure: 0.0,
             },

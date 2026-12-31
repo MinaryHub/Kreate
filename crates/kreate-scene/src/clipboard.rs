@@ -70,6 +70,9 @@ impl Document {
                         l.action = l
                             .action
                             .and_then(|a| self.copy_action(a, &mut out, &mut actions));
+                        l.picture = l
+                            .picture
+                            .and_then(|i| self.copy_image(i, &mut out, &mut images));
                         ObjectData::Light(out.add_light(l))
                     }
                     None => continue,
@@ -201,6 +204,9 @@ impl Document {
                         l.action = l
                             .action
                             .and_then(|a| other.copy_action(a, self, &mut actions));
+                        l.picture = l
+                            .picture
+                            .and_then(|i| other.copy_image(i, self, &mut images));
                         ObjectData::Light(self.add_light(l))
                     }
                     None => continue,
@@ -288,6 +294,9 @@ impl Document {
                 continue;
             };
             copy.skin = copy.skin.and_then(|u| uids.get(&u).copied());
+            if !copy.light_links.is_all() {
+                copy.light_links = copy.light_links.named(|u| uids.get(&u).copied());
+            }
             // A robot's rig keeps the joints that came with it.
             if let Some(crate::robot::RobotPart::Rig { joints }) = &mut copy.robot {
                 joints.retain_mut(|j| match uids.get(&j.joint) {
@@ -402,14 +411,7 @@ impl Document {
         let mut material = self.material(id).cloned().unwrap_or_default();
         // Every map, through the one image table: a file used as both the
         // colour and the roughness is one image in the result, as it was here.
-        let mut carry = |image: ImageId| -> Option<ImageId> {
-            if let Some(done) = images.get(&image) {
-                return Some(*done);
-            }
-            let copied = into.add_image(self.image(image)?.clone());
-            images.insert(image, copied);
-            Some(copied)
-        };
+        let mut carry = |image| self.copy_image(image, into, images);
         for map in crate::document::MaterialMap::ALL {
             let slot = material.map_mut(map);
             *slot = slot.and_then(&mut carry);
@@ -426,6 +428,21 @@ impl Document {
         let new_id = into.add_material(material);
         materials.insert(id, new_id);
         new_id
+    }
+
+    /// Copies one of this document's images into `into`, once.
+    fn copy_image(
+        &self,
+        id: ImageId,
+        into: &mut Document,
+        images: &mut HashMap<ImageId, ImageId>,
+    ) -> Option<ImageId> {
+        if let Some(done) = images.get(&id) {
+            return Some(*done);
+        }
+        let copied = into.add_image(self.image(id)?.clone());
+        images.insert(id, copied);
+        Some(copied)
     }
 
     /// Copies one of this document's actions into `into`, once.

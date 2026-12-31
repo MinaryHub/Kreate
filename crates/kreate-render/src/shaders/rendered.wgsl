@@ -44,6 +44,8 @@ struct RenderedObject {
     /// Eye-relative model matrix. See `camera::model_matrix_relative`.
     model: mat4x4<f32>,
     /// The inverse transpose of the linear part, by column, padded.
+    /// And the first's fourth number: which class of object it is, to the
+    /// lamps. See `light_class`.
     normal_col0: vec4<f32>,
     normal_col1: vec4<f32>,
     normal_col2: vec4<f32>,
@@ -183,6 +185,7 @@ fn fs_cut(in: VertexOut) {
 @fragment
 fn fs_rendered(in: VertexOut) -> RenderedOut {
     let view = toward_eye(in.world);
+    light_class = u32(object.normal_col0.w + 0.5);
 
     // Flipped toward the viewer rather than culled. A modeller routinely has
     // open and inconsistently wound geometry mid-edit, and a black backface is

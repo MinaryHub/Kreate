@@ -112,6 +112,38 @@ fn every_format_of_the_menus_is_one_the_tools_name() {
     }
 }
 
+/// Lamps off the shelf, whom they light and what is in the air are told too.
+#[test]
+fn the_scene_tells_of_its_lamps() {
+    let mut here = Here(app());
+    run(
+        &mut here,
+        r#"
+kreate.ops.object.add_primitive(name="Bottle", dimensions=(10cm, 10cm, 30cm))
+kreate.ops.object.add_primitive(name="Table", dimensions=(1, 1, 5cm), location=(0, 0, -20cm))
+kreate.ops.light.add_fixture(fixture="track_spot", name="Accent", location=(1, -1, 2), target=(0, 0, 0))
+kreate.ops.light.set_power(lights="Accent", lumens=900)
+kreate.ops.light.set_group(object="Accent", group="Accents")
+kreate.ops.light.set_pattern(object="Accent", pattern="leaves")
+kreate.ops.light.link(lights="Accent", objects="Bottle", what="light", reach="only")
+kreate.ops.light.link(lights="Accent", objects="Table", what="shadow", reach="all_but")
+kreate.ops.world.set_sky(elevation=20deg, azimuth=100deg, clouds=0.25)
+kreate.ops.world.set_fog(on=True, visibility=80)
+"#,
+    );
+    let scene = told(&mut here, "get_scene", json!({}));
+    let lamp = &named(&scene, "Accent")["light"];
+    assert_eq!(lamp["lumens"], 900, "{lamp}");
+    assert_eq!(lamp["group"], "Accents");
+    assert!(lamp["picture"].is_string(), "{lamp}");
+    assert_eq!(lamp["lights"], json!({ "only": ["Bottle"] }));
+    assert_eq!(lamp["shadows_of"], json!({ "all_but": ["Table"] }));
+    assert!(lamp["temperature"].as_f64().is_some_and(|k| k > 1000.0));
+    let world = &scene["world"];
+    assert_eq!(world["sky"]["clouds"], 0.25, "{world}");
+    assert_eq!(world["fog"]["visibility"], 80, "{world}");
+}
+
 /// What a script set, the scene tells under the names it was set by: so that
 /// it can be written back, and only what is not as it comes.
 #[test]

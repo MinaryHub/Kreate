@@ -90,8 +90,11 @@ pub const VERSION_MAJOR: u32 = 1;
 ///
 /// 7: looks (`ObjectRecord::looks`): how a part looks where that is not what
 /// it is made of; and what an engineer asks of a material, and how its grain
-/// lies (`MaterialRecord::engineering`, `MaterialRecord::grain`). An older
-/// reader keeps them in its `extra` maps and shows the stuff itself.
+/// lies (`MaterialRecord::engineering`, `MaterialRecord::grain`); a lamp's
+/// colour temperature, its picture, its channel in the mixer and what it is
+/// told to leave alone (`ObjectRecord::light_links`); a sky and fog
+/// (`WorldRecord::sky`, `WorldRecord::fog`). An older reader keeps them in its
+/// `extra` maps, shows the stuff itself, and has a colour for a sky.
 pub const VERSION_MINOR: u32 = 7;
 
 const MANIFEST: &str = "manifest.json";
@@ -455,6 +458,9 @@ pub struct ObjectRecord {
     /// How it looks where that is not what it is made of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub looks: Option<LooksRecord>,
+    /// Which objects its light and its shadows get to, when it is a light.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_links: Option<LightLinksRecord>,
     /// Index into [`SceneFile::actions`]: the action this object plays.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<usize>,
@@ -1379,6 +1385,9 @@ pub struct CameraRecord {
     /// The ±EV dial, in stops.
     #[serde(default)]
     pub exposure_compensation: f64,
+    /// The light that looks white, in kelvin; daylight, where it is not said.
+    #[serde(default = "daylight", skip_serializing_if = "is_daylight")]
+    pub white_balance: f64,
     #[serde(default)]
     pub shift_x: f64,
     #[serde(default)]
@@ -1403,6 +1412,15 @@ pub struct CameraRecord {
     pub action: Option<usize>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// What a camera that says nothing of its white is balanced for.
+fn daylight() -> f64 {
+    f64::from(kreate_math::DAYLIGHT)
+}
+
+fn is_daylight(kelvin: &f64) -> bool {
+    *kelvin == daylight()
 }
 
 /// What a camera from before the exposure existed is read as.
@@ -1485,6 +1503,15 @@ pub struct LightRecord {
     /// A measured luminaire's shape (an IES file's), when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileRecord>,
+    /// The colour of its light, in kelvin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// The identity of the picture in its beam or on its face.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_uid: Option<u64>,
+    /// Its channel in the light mixer.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -1495,7 +1522,7 @@ pub struct WorldRecord {
     pub name: String,
     #[serde(default)]
     pub uid: u64,
-    /// `flat` or `image`.
+    /// `flat`, `image` or `sky`.
     pub background: String,
     /// The flat colour, linear — and for an image background, what to fall back
     /// to.
@@ -1523,8 +1550,107 @@ pub struct WorldRecord {
     pub strength: f64,
     /// Radians about the up axis.
     pub rotation: f64,
+    /// The sky, for a background that is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky: Option<SkyRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fog: Option<FogRecord>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// See `kreate_scene::Sky`. What a file leaves out is as a clear sky has it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkyRecord {
+    /// Radians: over the horizon, and from north by east.
+    pub elevation: f64,
+    pub azimuth: f64,
+    pub haze: f64,
+    pub ozone: f64,
+    /// Metres.
+    pub altitude: f64,
+    pub clouds: f64,
+    pub ground: [f32; 3],
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for SkyRecord {
+    fn default() -> Self {
+        Self::of(&kreate_scene::Sky::default())
+    }
+}
+
+impl SkyRecord {
+    fn of(sky: &kreate_scene::Sky) -> Self {
+        Self {
+            elevation: sky.elevation,
+            azimuth: sky.azimuth,
+            haze: sky.haze,
+            ozone: sky.ozone,
+            altitude: sky.altitude,
+            clouds: sky.clouds,
+            ground: sky.ground.to_array(),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn sky(&self) -> kreate_scene::Sky {
+        let [r, g, b] = self.ground;
+        kreate_scene::Sky {
+            elevation: self.elevation,
+            azimuth: self.azimuth,
+            haze: self.haze,
+            ozone: self.ozone,
+            altitude: self.altitude,
+            clouds: self.clouds,
+            ground: kreate_math::SceneRgb::new(r, g, b),
+        }
+    }
+}
+
+/// See `kreate_scene::Fog`. Metres.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FogRecord {
+    pub visibility: f64,
+    pub height: f64,
+    pub base: f64,
+    pub color: [f32; 3],
+    pub ahead: f64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl Default for FogRecord {
+    fn default() -> Self {
+        Self::of(&kreate_scene::Fog::default())
+    }
+}
+
+impl FogRecord {
+    fn of(fog: &kreate_scene::Fog) -> Self {
+        Self {
+            visibility: fog.visibility,
+            height: fog.height,
+            base: fog.base,
+            color: fog.color.to_array(),
+            ahead: fog.ahead,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn fog(&self) -> kreate_scene::Fog {
+        let [r, g, b] = self.color;
+        kreate_scene::Fog {
+            visibility: self.visibility,
+            height: self.height,
+            base: self.base,
+            color: kreate_math::SceneRgb::new(r, g, b),
+            ahead: self.ahead,
+        }
+    }
 }
 
 /// A material datablock.
@@ -1619,6 +1745,44 @@ pub struct MaterialRecord {
     pub grain: Option<[f32; 4]>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// What a light is told to leave alone. See `kreate_scene::LightLinks`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LightLinksRecord {
+    /// The objects its light gets to; absent is all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lit: Option<ReachRecord>,
+    /// The objects that cast a shadow in it; absent is all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowed: Option<ReachRecord>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Only `objects`, by their identities; or all but them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReachRecord {
+    pub only: bool,
+    pub objects: Vec<u64>,
+}
+
+fn reach_record(reach: &kreate_scene::Reach) -> Option<ReachRecord> {
+    (!reach.is_all()).then(|| ReachRecord {
+        only: reach.only,
+        objects: reach.objects.iter().map(|u| u.raw()).collect(),
+    })
+}
+
+fn reach_from(record: &Option<ReachRecord>) -> kreate_scene::Reach {
+    record
+        .as_ref()
+        .map_or_else(Default::default, |r| kreate_scene::Reach {
+            only: r.only,
+            objects: (r.objects.iter())
+                .map(|u| kreate_scene::Uid::from_raw(*u))
+                .collect(),
+        })
 }
 
 /// How an object looks where that is not what it is made of. See
@@ -2046,7 +2210,7 @@ pub struct SceneFile {
 /// The kind's parameters are flattened into optional fields rather than a
 /// nested enum, so that a version-1 reader carries them through its `extra` map
 /// and a person can read the file. Which fields are meaningful follows `kind`.
-fn light_record(light: &kreate_scene::Light) -> LightRecord {
+fn light_record(light: &kreate_scene::Light, document: &Document) -> LightRecord {
     use kreate_scene::{AreaShape, LightKind};
 
     let mut record = LightRecord {
@@ -2073,6 +2237,11 @@ fn light_record(light: &kreate_scene::Light) -> LightRecord {
             name: p.name.clone(),
             samples: p.samples.clone(),
         }),
+        temperature: light.temperature,
+        picture_uid: (light.picture)
+            .and_then(|i| document.image_uid(i))
+            .map(|uid| uid.raw()),
+        group: light.group.clone(),
         action: None,
         extra: BTreeMap::new(),
     };
@@ -2113,7 +2282,7 @@ fn light_record(light: &kreate_scene::Light) -> LightRecord {
 /// version is worth opening with one lamp the wrong size, and is not worth
 /// refusing. The colour and the intensity survive either way, which is what
 /// the eye notices first.
-fn light_from_record(record: &LightRecord) -> kreate_scene::Light {
+fn light_from_record(record: &LightRecord, document: &Document) -> kreate_scene::Light {
     use kreate_scene::{AreaShape, LightKind};
 
     let kind = match record.kind.as_str() {
@@ -2172,6 +2341,10 @@ fn light_from_record(record: &LightRecord) -> kreate_scene::Light {
                 .take(4096)
                 .collect(),
         }),
+        temperature: record.temperature.filter(|k| k.is_finite()),
+        picture: (record.picture_uid)
+            .and_then(|raw| document.image_by_uid(kreate_scene::Uid::from_raw(raw))),
+        group: record.group.clone(),
     }
 }
 
@@ -2188,6 +2361,8 @@ fn world_record(world: &kreate_scene::World, document: &Document) -> WorldRecord
             kreate_math::SceneRgb::new(0.05, 0.05, 0.05),
             document.image_uid(id).map(|uid| uid.raw()),
         ),
+        // A blue for a reader that does not know of skies.
+        Background::Sky(_) => ("sky", kreate_math::SceneRgb::new(0.25, 0.45, 0.9), None),
     };
     WorldRecord {
         name: world.name.clone(),
@@ -2197,6 +2372,8 @@ fn world_record(world: &kreate_scene::World, document: &Document) -> WorldRecord
         image_uid,
         strength: world.strength,
         rotation: world.rotation,
+        sky: world.sky().as_ref().map(SkyRecord::of),
+        fog: world.fog.as_ref().map(FogRecord::of),
         extra: BTreeMap::new(),
     }
 }
@@ -2220,6 +2397,7 @@ fn world_from_record(record: &WorldRecord, document: &Document) -> kreate_scene:
             .and_then(|raw| document.image_by_uid(kreate_scene::Uid::from_raw(raw)))
             .map(Background::Image)
             .unwrap_or(Background::Flat(color)),
+        "sky" => Background::Sky(record.sky.clone().unwrap_or_default().sky()),
         _ => Background::Flat(color),
     };
     kreate_scene::World {
@@ -2229,6 +2407,7 @@ fn world_from_record(record: &WorldRecord, document: &Document) -> kreate_scene:
         background,
         strength: record.strength,
         rotation: record.rotation,
+        fog: record.fog.as_ref().map(FogRecord::fog),
     }
 }
 
@@ -2602,6 +2781,7 @@ pub fn write_to<W: Write + Seek>(
                 shutter: camera.shutter,
                 iso: camera.iso,
                 exposure_compensation: camera.exposure_compensation,
+                white_balance: camera.white_balance,
                 shift_x: camera.shift_x,
                 shift_y: camera.shift_y,
                 auto_exposure: camera.auto_exposure,
@@ -2887,7 +3067,7 @@ pub fn write_to<W: Write + Seek>(
         scene.lights = document
             .lights()
             .map(|(_, light)| {
-                let mut record = light_record(light);
+                let mut record = light_record(light, document);
                 record.action = light.action.and_then(|a| action_index.get(&a).copied());
                 record
             })
@@ -3106,6 +3286,11 @@ pub fn write_to<W: Write + Seek>(
                             slot: f.slot,
                         })
                         .collect(),
+                    extra: BTreeMap::new(),
+                }),
+                light_links: (!object.light_links.is_all()).then(|| LightLinksRecord {
+                    lit: reach_record(&object.light_links.lit),
+                    shadowed: reach_record(&object.light_links.shadowed),
                     extra: BTreeMap::new(),
                 }),
                 action: object.action.and_then(|a| action_index.get(&a).copied()),
@@ -3499,6 +3684,7 @@ fn read_as_written_inner<R: Read + Seek>(
             shutter: record.shutter,
             iso: record.iso,
             exposure_compensation: record.exposure_compensation,
+            white_balance: record.white_balance,
             shift_x: record.shift_x,
             shift_y: record.shift_y,
             // Once there are actions to find it among.
@@ -3767,7 +3953,7 @@ fn read_as_written_inner<R: Read + Seek>(
         .collect();
     let mut light_ids: Vec<kreate_scene::LightId> = Vec::with_capacity(scene.lights.len());
     for record in &scene.lights {
-        let mut light = light_from_record(record);
+        let mut light = light_from_record(record, &document);
         light.action = record.action.and_then(|i| action_ids.get(i).copied());
         light_ids.push(document.restore_light(light, kreate_scene::Uid::from_raw(record.uid)));
     }
@@ -4176,6 +4362,12 @@ fn read_as_written_inner<R: Read + Seek>(
                     slot: f.slot,
                 })
                 .collect();
+        }
+        if let Some(links) = &record.light_links {
+            object.light_links = kreate_scene::LightLinks {
+                lit: reach_from(&links.lit),
+                shadowed: reach_from(&links.shadowed),
+            };
         }
         object.modifiers = record.modifiers.iter().filter_map(modifier_from).collect();
         object.geometry_nodes = record.geometry_nodes.as_ref().and_then(geo_from_record);

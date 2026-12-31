@@ -148,6 +148,7 @@ fn shoot_mode(
     viewport.set_display(
         &gpu.queue,
         kreate_render::display::Display {
+            white: [1.0; 3],
             view: kreate_math::ViewTransform::AgX,
             exposure: light.as_ref().map_or_else(
                 || scenelights::shot_exposure(doc, 24.0, camera.pivot) as f32,
@@ -172,20 +173,12 @@ fn shoot_mode(
     // The environment, through the same two calls the frame loop makes. A
     // no-op for a flat world, which is most of the tests here — and present in
     // all of them so that "the frame loop does this" stays true of the harness.
-    if let Some(image) = kreate::environment::background_image(doc) {
-        viewport.set_environment(
-            &gpu.device,
-            &gpu.queue,
-            image.width(),
-            image.height(),
-            &kreate::environment::pixels_of(image),
-        );
+    let sky = kreate::environment::key_of(doc, 512);
+    let sky = sky.and_then(|key| kreate::environment::picture_of(doc, &key));
+    if let Some((width, height, pixels)) = sky {
+        viewport.set_environment(&gpu.device, &gpu.queue, width, height, &pixels);
     }
-    let (rotation, strength) = doc
-        .active_world()
-        .and_then(|id| doc.world(id))
-        .map(|w| (w.rotation as f32, w.strength as f32))
-        .unwrap_or((0.0, 1.0));
+    let (rotation, strength) = kreate::environment::shape_of(doc);
     viewport.set_world_shape(&gpu.queue, rotation, strength);
 
     // Through `world_transform`, like the frame loop: an object's own
@@ -295,6 +288,7 @@ fn shoot_mode(
                         indices,
                         transform: *transform,
                         surface: *surface,
+                        light_class: 0,
                         runs,
                         serial: 0,
                     }
@@ -427,6 +421,7 @@ fn shoot_path(gpu: &Gpu, doc: &Document, cameras: &[Camera]) -> Vec<[f32; 4]> {
     viewport.set_display(
         &gpu.queue,
         kreate_render::display::Display {
+            white: [1.0; 3],
             view: kreate_math::ViewTransform::AgX,
             exposure: scenelights::shot_exposure(doc, 24.0, camera.pivot) as f32,
         },
@@ -446,20 +441,12 @@ fn shoot_path(gpu: &Gpu, doc: &Document, cameras: &[Camera]) -> Vec<[f32; 4]> {
     // The environment, through the same two calls the frame loop makes. A
     // no-op for a flat world, which is most of the tests here — and present in
     // all of them so that "the frame loop does this" stays true of the harness.
-    if let Some(image) = kreate::environment::background_image(doc) {
-        viewport.set_environment(
-            &gpu.device,
-            &gpu.queue,
-            image.width(),
-            image.height(),
-            &kreate::environment::pixels_of(image),
-        );
+    let sky = kreate::environment::key_of(doc, 512);
+    let sky = sky.and_then(|key| kreate::environment::picture_of(doc, &key));
+    if let Some((width, height, pixels)) = sky {
+        viewport.set_environment(&gpu.device, &gpu.queue, width, height, &pixels);
     }
-    let (rotation, strength) = doc
-        .active_world()
-        .and_then(|id| doc.world(id))
-        .map(|w| (w.rotation as f32, w.strength as f32))
-        .unwrap_or((0.0, 1.0));
+    let (rotation, strength) = kreate::environment::shape_of(doc);
     viewport.set_world_shape(&gpu.queue, rotation, strength);
 
     // Through `world_transform`, like the frame loop: an object's own

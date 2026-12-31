@@ -294,8 +294,15 @@ pub fn resolve_source() -> &'static str {
     include_str!("shaders/pathtrace_resolve.wgsl")
 }
 
-/// Number of `vec4<f32>` entries stored per pixel in `pt_aux`.
+/// Number of `vec4<f32>` entries stored per pixel in `pt_aux`: the mixer's, a
+/// vec4 to a channel, are behind all of them. See [`PathTracer::channels`].
 pub const PT_AUX_STRIDE: usize = 6;
+
+/// The most channels the mixer keeps: what is round the scene, what glows in
+/// it, and the lamps' after those.
+pub const MIXER_CHANNELS: u32 = 8;
+/// How many of them are not lamps'.
+pub const MIXER_OTHERS: u32 = 2;
 
 /// How many samples a still view takes before it stops.
 pub const SAMPLES: u32 = 512;
@@ -315,6 +322,10 @@ pub struct PtMesh<'a> {
     pub indices: &'a [u32],
     pub transform: DAffine3,
     pub surface: u32,
+    /// Which class of object it is, below [`crate::lights::CLASSES`], for the
+    /// lamps that light some of them only: see
+    /// [`crate::lights::PlacedLight::lit`].
+    pub light_class: u32,
     /// Where the mesh changes surface, for one whose faces wear different
     /// materials: from each run's first index into `indices` on, that
     /// surface. Empty for one surface throughout; before the first run is
@@ -417,6 +428,9 @@ pub struct PtPanel {
     pub cast_shadow: bool,
     pub affect_diffuse: bool,
     pub affect_specular: bool,
+    /// Which of the lights handed over it is the panel of: what it shows, what
+    /// it lights and which of the mixer's channels it goes to are that one's.
+    pub light: Option<u32>,
 }
 
 impl Default for PtPanel {
@@ -427,6 +441,7 @@ impl Default for PtPanel {
             cast_shadow: true,
             affect_diffuse: true,
             affect_specular: true,
+            light: None,
         }
     }
 }
@@ -453,7 +468,7 @@ impl PtPanel {
 
     /// By how much its light has grown less where the way there is as far
     /// aside as it is ahead: the cotangent of the angle it ends at.
-    fn narrowness(&self) -> f32 {
+    pub fn narrowness(&self) -> f32 {
         let half = self.spread * 0.5;
         if half.is_nan() || half >= std::f32::consts::FRAC_PI_2 - 1e-3 {
             return 0.0;
@@ -591,7 +606,7 @@ struct Params {
     tile: [u32; 4],
     /// Which of the lights are suns: see [`crate::lights::Lights::suns`].
     suns: [u32; 4],
-    /// x: the first row traced.
+    /// x: the first row traced. y: the mixer's channels.
     turn: [u32; 4],
 }
 
@@ -717,10 +732,11 @@ fn pack_surface_data(
                         Some(panel) => panel.narrowness(),
                         None => s.dispersion.clamp(0.0, 1.0),
                     },
-                    if s.dispersion_abbe > 1.0 {
-                        s.dispersion_abbe.clamp(10.0, 100.0)
-                    } else {
-                        55.0
+                    match &s.panel {
+                        // Which of the lights it is, one past, so zero is none.
+                        Some(panel) => panel.light.map_or(0, |l| l + 1) as f32,
+                        None if s.dispersion_abbe > 1.0 => s.dispersion_abbe.clamp(10.0, 100.0),
+                        None => 55.0,
                     },
                     values as f32,
                     f32::from(u8::from(s.may_cut || s.alpha_clip > 0.0)),
@@ -799,6 +815,8 @@ pub struct PathTracer {
     /// normal, and the mean carried over from the frames before with how
     /// many frames it stands for. See [`HISTORY`].
     aux: wgpu::Buffer,
+    /// How many of the mixer's channels there is room for behind it.
+    aux_channels: u32,
     /// The last frame's sum and then its `aux`, copied when the view moves,
     /// and for how many pixels there is room.
     prev: wgpu::Buffer,
@@ -847,6 +865,17 @@ pub struct PathTracer {
     pub transparent_background: bool,
     /// Optional sub-region tile `[offset_x, offset_y, full_w, full_h]`.
     pub tile: Option<[u32; 4]>,
+    /// Some lamp does not light everything, or not everything throws a shadow
+    /// in its light.
+    pub links: bool,
+    /// Some lamp has a picture in its beam or on its panel.
+    pub pictures: bool,
+    /// There is fog.
+    pub fog: bool,
+    /// How many channels of a mixer to keep each pixel's light apart in, by
+    /// where it is from: [`MIXER_OTHERS`] and the lamps', up to
+    /// [`MIXER_CHANNELS`]. None for a picture nobody will mix.
+    pub channels: u32,
     /// A baked gas the paths travel through: group 1.
     volume: PtVolumeGpu,
     means: Means,
@@ -1304,6 +1333,7 @@ impl PathTracer {
             sum_pixels: 1,
             fb_generation: 0,
             aux,
+            aux_channels: 0,
             prev,
             prev_pixels: 1,
             carry: true,
@@ -1323,6 +1353,10 @@ impl PathTracer {
             ground: false,
             transparent_background: false,
             tile: None,
+            links: false,
+            pictures: false,
+            fog: false,
+            channels: 0,
             noise_threshold: 0.01,
             white: 1.0,
             max_bounces: 4,
@@ -1802,7 +1836,8 @@ impl PathTracer {
                     root: roots[p.run],
                     first: run.first_triangle,
                     mesh: p.mesh as u32 + 1,
-                    marks: marks[p.run],
+                    marks: marks[p.run]
+                        | ((meshes[p.mesh].light_class % crate::lights::CLASSES) << 8),
                 }
             })
             .collect();
@@ -1907,6 +1942,10 @@ impl PathTracer {
     fn with_surroundings(&self, asks: Uses) -> Uses {
         asks.with(Uses::SMOKE, self.volume.last.info[0] > 0)
             .with(Uses::FLOOR, self.ground)
+            .with(Uses::LINKS, self.links)
+            .with(Uses::PICTURES, self.pictures)
+            .with(Uses::FOG, self.fog)
+            .with(Uses::MIXER, self.channels > 0)
     }
 
     /// Sees to it that the shader is for the scene as it stands: a new one,
@@ -1950,6 +1989,7 @@ impl PathTracer {
         };
         self.sum = buffer("path trace sum", 32);
         self.aux = buffer("path trace aux", (PT_AUX_STRIDE * 16) as u64);
+        self.aux_channels = 0;
         self.prev = buffer("path trace previous", ((2 + PT_AUX_STRIDE) * 16) as u64);
         self.prev_pixels = 1;
         self.sum_pixels = 1;
@@ -2051,11 +2091,21 @@ impl PathTracer {
                 mapped_at_creation: false,
             })
         };
-        if pixels > self.sum_pixels || self.size != region {
-            if pixels > self.sum_pixels {
+        // The mixer's channels, where a device has the room for them.
+        let limits = device.limits();
+        let most = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        let channels = match self.channels.min(MIXER_CHANNELS) {
+            c if u64::from(pixels) * (PT_AUX_STRIDE as u64 + u64::from(c)) * 16 <= most => c,
+            _ => 0,
+        };
+        if pixels > self.sum_pixels || self.size != region || channels != self.aux_channels {
+            if pixels > self.sum_pixels || channels != self.aux_channels {
                 // Two vec4s a pixel for `pt_sum`, `PT_AUX_STRIDE` for `pt_aux`.
                 self.sum = buffer("path trace sum", 2);
-                self.aux = buffer("path trace aux", PT_AUX_STRIDE as u64);
+                self.aux = buffer("path trace aux", PT_AUX_STRIDE as u64 + u64::from(channels));
+                self.aux_channels = channels;
                 self.sum_pixels = pixels;
                 self.fb_generation = self.fb_generation.wrapping_add(1);
             }
@@ -2224,7 +2274,7 @@ impl PathTracer {
             ],
             tile: self.tile.unwrap_or([0, 0, region.0, region.1]),
             suns,
-            turn: [self.rows.0, 0, 0, 0],
+            turn: [self.rows.0, self.aux_channels, 0, 0],
         };
         if batch == 1 {
             queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&base));
@@ -2405,7 +2455,11 @@ impl PathTracer {
         }
         let bytes = |vec4s: usize| pixels as u64 * vec4s as u64 * 16;
         let sums = copied(device, queue, &self.sum, bytes(2))?;
-        let aux = copied(device, queue, &self.aux, bytes(PT_AUX_STRIDE))?;
+        let channels = match passes {
+            true => self.aux_channels as usize,
+            false => 0,
+        };
+        let aux = copied(device, queue, &self.aux, bytes(PT_AUX_STRIDE + channels))?;
         let (sums, aux) = (sums.slice(..), aux.slice(..));
         let (sums, aux) = (sums.get_mapped_range(), aux.get_mapped_range());
         let sums: &[[f32; 4]] = bytemuck::cast_slice(&sums);
@@ -2483,6 +2537,21 @@ impl PathTracer {
             material_ids: id(3),
             mesh_ids: id(4),
             first: every(more, |p| aux[p * PT_AUX_STRIDE]),
+            lights: (0..channels)
+                .map(|c| {
+                    let behind = pixels * PT_AUX_STRIDE + c;
+                    every(pixels, move |p| {
+                        let n = match transparent {
+                            true => hits(p),
+                            false => sums[p * 2][3].max(1.0),
+                        };
+                        match n > 1e-4 {
+                            true => over(aux[behind + p * channels], n),
+                            false => [0.0; 3],
+                        }
+                    })
+                })
+                .collect(),
         })
     }
 
@@ -2611,6 +2680,11 @@ pub struct Gathered {
     /// Where the first surface is, from the eye, and one; the last number is
     /// zero where there is none.
     pub first: Vec<[f32; 4]>,
+    /// The same light by where it is from, a channel after the other: what is
+    /// round the scene, what glows in it, and the lamps by their
+    /// [`crate::lights::PlacedLight::channel`]. Together they are `color`. None
+    /// where the mixer was not asked for: [`PathTracer::channels`].
+    pub lights: Vec<Vec<[f32; 3]>>,
 }
 
 impl Gathered {
@@ -2628,6 +2702,12 @@ impl Gathered {
         self.material_ids.extend(below.material_ids);
         self.mesh_ids.extend(below.mesh_ids);
         self.first.extend(below.first);
+        if self.lights.len() != below.lights.len() {
+            self.lights.clear();
+        }
+        for (here, below) in self.lights.iter_mut().zip(below.lights) {
+            here.extend(below);
+        }
     }
 }
 

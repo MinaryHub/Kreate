@@ -1605,7 +1605,7 @@ pub(crate) fn object_icon(ui: &Ui, kind: RowKind, rect: egui::Rect, visible: boo
 }
 
 /// The eye that says whether an object is shown, open or shut.
-fn eye_icon(ui: &Ui, rect: egui::Rect, open: bool, hovered: bool) {
+pub fn eye_icon(ui: &Ui, rect: egui::Rect, open: bool, hovered: bool) {
     let theme = crate::theme::from_ui(ui);
     let ink = match (open, hovered) {
         (true, _) => theme.text_dim,

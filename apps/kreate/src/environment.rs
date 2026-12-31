@@ -25,8 +25,10 @@
 //! state. What is missing comes out as nothing rather than as whatever was in
 //! memory — half a sky, which is better than a dialog.
 
+use kreate_math::atmosphere::{Air, Atmosphere, SUN_OUTSIDE};
+use kreate_math::glam::{Quat, Vec3};
 use kreate_scene::image::{Image, PixelFormat, TILE};
-use kreate_scene::Document;
+use kreate_scene::{Document, LightKind};
 
 /// Which environment the renderer is currently holding.
 ///
@@ -34,20 +36,42 @@ use kreate_scene::Document;
 /// faces and their mips to discover that nothing changed. The identity is in
 /// it, so picking a different sky rebuilds; so are the dimensions and how much
 /// of the image has arrived, so a sky that finishes loading rebuilds too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EnvironmentKey {
-    uid: u64,
-    width: u32,
-    height: u32,
-    resident: usize,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EnvironmentKey {
+    Image {
+        uid: u64,
+        width: u32,
+        height: u32,
+        resident: usize,
+    },
+    /// A sky, worked out: its air, the way to its sun as the picture has it,
+    /// and how many texels it is wide.
+    Sky { air: Air, sun: Vec3, width: u32 },
 }
 
-/// What the active world's background is, as a key.
+/// How many texels round a sky is worked out at, and while a hand is still on
+/// its dials.
+pub const SKY_WIDTH: u32 = 2048;
+pub const SKY_WIDTH_MOVING: u32 = 512;
+
+/// What the active world's background is, as a key, a sky being `sky_width`
+/// texels round.
 ///
 /// `None` is a flat world, which is most of them.
-pub fn key_of(doc: &Document) -> Option<EnvironmentKey> {
+pub fn key_of(doc: &Document, sky_width: u32) -> Option<EnvironmentKey> {
+    let world = doc.world(doc.active_world()?)?;
+    if let Some(sky) = world.sky() {
+        // The world is turned after it is painted, and the sun is where its
+        // lamp is whichever way that is.
+        let back = Quat::from_rotation_z(-world.rotation as f32);
+        return Some(EnvironmentKey::Sky {
+            air: sky.air(),
+            sun: back * toward_sun(doc)?,
+            width: sky_width,
+        });
+    }
     let image = background_image(doc)?;
-    Some(EnvironmentKey {
+    Some(EnvironmentKey::Image {
         uid: image.uid.raw(),
         width: image.width(),
         height: image.height(),
@@ -55,12 +79,96 @@ pub fn key_of(doc: &Document) -> Option<EnvironmentKey> {
     })
 }
 
+/// The key to go on to from the one `held`: while the scene is `moving`, a sky
+/// that has changed is worked out small, and one that has not is kept.
+pub fn key_after(
+    doc: &Document,
+    held: Option<EnvironmentKey>,
+    moving: bool,
+) -> Option<EnvironmentKey> {
+    use EnvironmentKey::Sky;
+    match (key_of(doc, SKY_WIDTH), held) {
+        (Some(Sky { air, sun, .. }), Some(Sky { air: a, sun: s, .. }))
+            if moving && (air, sun) == (a, s) =>
+        {
+            held
+        }
+        (Some(Sky { air, sun, .. }), _) if moving => Some(Sky {
+            air,
+            sun,
+            width: SKY_WIDTH_MOVING,
+        }),
+        (want, _) => want,
+    }
+}
+
+/// The picture that key stands for: its size and its texels, as
+/// [`kreate_render::viewport::Viewport::set_environment`] takes them.
+pub fn picture_of(doc: &Document, key: &EnvironmentKey) -> Option<(u32, u32, Vec<u8>)> {
+    match *key {
+        EnvironmentKey::Image { .. } => {
+            background_image(doc).map(|i| (i.width(), i.height(), pixels_of(i)))
+        }
+        EnvironmentKey::Sky { air, sun, width } => Some((
+            width,
+            width / 2,
+            kreate_render::sky::picture(air, sun, SUN_OUTSIDE, width),
+        )),
+    }
+}
+
+/// How far the active world is turned about up, and how many times brighter
+/// than its picture it is.
+pub fn shape_of(doc: &Document) -> (f32, f32) {
+    let Some(world) = doc.active_world().and_then(|id| doc.world(id)) else {
+        return (0.0, 1.0);
+    };
+    // A sky's picture is in thousands of nits, which half floats hold best.
+    let scale = if world.sky().is_some() { 1000.0 } else { 1.0 };
+    (world.rotation as f32, (world.strength * scale) as f32)
+}
+
+/// The way to the sun of the active world's sky: to the scene's first sun, or
+/// else to where the sky itself has it. `None` where there is no sky.
+pub fn toward_sun(doc: &Document) -> Option<Vec3> {
+    let sky = doc.world(doc.active_world()?)?.sky()?;
+    let lamp = doc
+        .lit_by()
+        .find(|(_, light, _)| matches!(light.kind, LightKind::Sun { .. }));
+    let toward = match lamp {
+        Some((_, _, at)) => at.matrix3.z_axis,
+        None => sky.toward(),
+    };
+    Some(toward.as_vec3().normalize_or(Vec3::Z))
+}
+
+/// How much light the active world's sky gives level ground, in lux: nothing
+/// where its background is not one.
+pub fn sky_lux(doc: &Document) -> [f32; 3] {
+    use std::sync::Mutex;
+    // The same air is asked about every frame, and takes working out.
+    static HELD: Mutex<Option<Atmosphere>> = Mutex::new(None);
+    let Some(world) = doc.active_world().and_then(|id| doc.world(id)) else {
+        return [0.0; 3];
+    };
+    let (Some(sky), Some(sun)) = (world.sky(), toward_sun(doc)) else {
+        return [0.0; 3];
+    };
+    let air = sky.air();
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if held.as_ref().is_none_or(|h| *h.air() != air) {
+        *held = Some(Atmosphere::new(air));
+    }
+    let lux = held.as_ref().map_or(Vec3::ZERO, |h| h.sky_lux(sun.z));
+    (lux * SUN_OUTSIDE * world.strength as f32).to_array()
+}
+
 /// The active world's background image, if it has one.
 pub fn background_image(doc: &Document) -> Option<&Image> {
     let world = doc.world(doc.active_world()?)?;
     match world.background {
         kreate_scene::Background::Image(id) => doc.image(id),
-        kreate_scene::Background::Flat(_) => None,
+        kreate_scene::Background::Flat(_) | kreate_scene::Background::Sky(_) => None,
     }
 }
 
@@ -271,21 +379,21 @@ mod tests {
         });
         doc.set_active_world(Some(world));
 
-        let first = key_of(&doc).expect("an image background");
-        assert_eq!(first, key_of(&doc).expect("still there"));
+        let first = key_of(&doc, SKY_WIDTH).expect("an image background");
+        assert_eq!(first, key_of(&doc, SKY_WIDTH).expect("still there"));
 
         // A tile arriving is a different sky.
         doc.image_mut(id)
             .expect("the image")
             .tile_mut(1, 0)
             .expect("in range");
-        assert_ne!(first, key_of(&doc).expect("still there"));
+        assert_ne!(first, key_of(&doc, SKY_WIDTH).expect("still there"));
 
         // And a flat world has no key at all, which is what turns the
         // environment back off.
         let flat = doc.add_world(kreate_scene::World::new("Grey"));
         doc.set_active_world(Some(flat));
-        assert_eq!(key_of(&doc), None);
+        assert_eq!(key_of(&doc, SKY_WIDTH), None);
     }
 
     #[test]
@@ -309,13 +417,73 @@ mod tests {
             ..kreate_scene::World::new("Sky")
         });
         doc.set_active_world(Some(world));
-        let with_a = key_of(&doc).expect("an image background");
+        let with_a = key_of(&doc, SKY_WIDTH).expect("an image background");
 
         doc.world_mut(world).expect("the world").background = kreate_scene::Background::Image(b);
-        let with_b = key_of(&doc).expect("an image background");
+        let with_b = key_of(&doc, SKY_WIDTH).expect("an image background");
         assert_ne!(
             with_a, with_b,
             "swapping the sky for another of the same size changed nothing"
         );
+    }
+
+    #[test]
+    fn a_sky_is_one_picture_until_its_sun_or_its_air_is_another() {
+        use kreate_math::DQuat;
+        use kreate_scene::document::{Object, ObjectData};
+        let mut doc = Document::new();
+        let sky = kreate_scene::Sky::default();
+        let world = doc.add_world(kreate_scene::World {
+            background: kreate_scene::Background::Sky(sky),
+            strength: 1.0,
+            ..kreate_scene::World::new("Sky")
+        });
+        doc.set_active_world(Some(world));
+        let sun_in = |doc: &Document| match key_of(doc, 64).expect("a sky") {
+            EnvironmentKey::Sky { sun, .. } => sun,
+            other => panic!("{other:?}"),
+        };
+        // Its own sun, with no lamp for one.
+        let own = sky.toward().as_vec3();
+        assert!((sun_in(&doc) - own).length() < 1e-6);
+        assert_eq!(key_of(&doc, 64), key_of(&doc, 64));
+        assert_ne!(key_of(&doc, 64), key_of(&doc, 128));
+        let lit = sky_lux(&doc);
+        assert!(lit[2] > lit[0] && lit[2] > 5_000.0, "{lit:?}");
+        // The scene's sun is where the sky has it, whichever way the world is
+        // turned.
+        let lamp = doc.add_light(kreate_scene::Light::sun("Sun"));
+        let mut o = Object::new("Sun", ObjectData::Light(lamp));
+        o.transform.rotation = DQuat::from_rotation_x(1.0);
+        doc.add_object(o);
+        let there = Vec3::new(0.0, -(1f32.sin()), 1f32.cos());
+        assert!((sun_in(&doc) - there).length() < 1e-6, "{}", sun_in(&doc));
+        doc.world_mut(world).expect("the world").rotation = 0.7;
+        let turned = Quat::from_rotation_z(shape_of(&doc).0) * sun_in(&doc);
+        assert!((turned - there).length() < 1e-6, "{turned}");
+
+        // Worked out small while it moves, and whole when it has stopped.
+        let whole = key_after(&doc, None, false);
+        assert_eq!(whole, key_of(&doc, SKY_WIDTH));
+        assert_eq!(key_after(&doc, whole, true), whole);
+        doc.world_mut(world).expect("the world").rotation = 0.0;
+        let small = key_after(&doc, whole, true);
+        assert_eq!(small, key_of(&doc, SKY_WIDTH_MOVING));
+        assert_eq!(key_after(&doc, small, true), small);
+        assert_ne!(key_after(&doc, small, false), small);
+
+        // Its picture is as bright as it says, to the renderer.
+        let (width, height, bytes) =
+            picture_of(&doc, &key_of(&doc, 64).expect("a sky")).expect("a picture");
+        assert_eq!((width, height, bytes.len()), (64, 32, 64 * 32 * 8));
+        let mut ground = 0.0;
+        for y in 0..16 {
+            let polar = (y as f32 + 0.5) / 32.0 * std::f32::consts::PI;
+            let part = polar.sin() * polar.cos() * std::f32::consts::PI.powi(2) / (32.0 * 32.0);
+            ground += (0..64).map(|x| at(&bytes, 64, x, y)[1]).sum::<f32>() * part;
+        }
+        ground *= shape_of(&doc).1;
+        let told = sky_lux(&doc)[1];
+        assert!((ground / told - 1.0).abs() < 0.12, "{ground} for {told}");
     }
 }

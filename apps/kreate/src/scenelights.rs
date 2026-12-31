@@ -278,17 +278,19 @@ impl Studio {
 }
 
 /// Whether the rendered view lights the scene with the studio: when it has
-/// no lamp and its sky is not a picture. A scene lit only by a flat grey
-/// sky is a scene with no light in it, and showing it so was a flat grey
-/// picture; a lamp, or a sky image, is the user choosing their own.
+/// no lamp and nothing but one colour behind it. A scene lit only by a flat
+/// grey sky is a scene with no light in it, and showing it so was a flat grey
+/// picture; a lamp, a sky or a picture of one is the user choosing their own.
 pub fn uses_studio(doc: &Document) -> bool {
-    doc.lit_by().next().is_none() && crate::environment::background_image(doc).is_none()
+    let sky = doc
+        .active_world()
+        .and_then(|id| doc.world(id)?.sky())
+        .is_some();
+    !sky && doc.lit_by().next().is_none() && crate::environment::background_image(doc).is_none()
 }
 
 pub fn placed_lights(doc: &Document) -> Vec<PlacedLight> {
-    doc.lit_by()
-        .map(|(_, light, world)| place(light, &world))
-        .collect()
+    crate::lamps::Lamps::of(doc, &Default::default()).lights
 }
 
 /// The world's radiance, or black.
@@ -323,6 +325,8 @@ pub fn shot_exposure(doc: &Document, rate: f64, subject: kreate_math::DVec3) -> 
 pub struct Shot {
     /// Stops, for the display transform.
     pub exposure: f64,
+    /// And what each channel is times besides, for what is white to look it.
+    pub white: [f32; 3],
     /// Whether the meter produced it, rather than the camera's dials.
     ///
     /// Both answers come from here together, because they are one decision: a
@@ -350,6 +354,7 @@ pub struct Metering {
     rate: f64,
     /// The exposure of the program's own light, where that lights the scene.
     studio: Option<f64>,
+    white: [f32; 3],
 }
 
 impl Metering {
@@ -373,6 +378,17 @@ impl Metering {
             .cloned()
             .unwrap_or_else(|| kreate_scene::Camera::new(""));
         let studio = preview.map(|p| f64::from(p.exposure));
+        let white = match camera.white_balance {
+            // The program's own light is white as it is.
+            _ if studio.is_some() => [1.0; 3],
+            kelvin if kelvin > 0.0 => kreate_math::white_balance(kelvin as f32),
+            // By the light at the subject, where there is any.
+            _ => {
+                let [r, g, b] = light_at(doc, subject).map(|c| c as f32);
+                let light = kreate_math::SceneRgb::new(r, g, b);
+                kreate_math::white_balance(kreate_math::kelvin_of(light))
+            }
+        };
         let at_subject = match studio {
             // What it is exposed for.
             Some(exposure) => Some(std::f64::consts::PI * (-exposure).exp2()),
@@ -389,6 +405,7 @@ impl Metering {
             at_subject,
             rate,
             studio,
+            white,
         }
     }
 
@@ -408,11 +425,13 @@ impl Metering {
             let lux = read.unwrap_or(std::f64::consts::PI);
             return Shot {
                 exposure: (std::f64::consts::PI / lux).log2(),
+                white: self.white,
                 metered: false,
             };
         }
         Shot {
             exposure: self.camera.metered_exposure(read, self.rate),
+            white: self.white,
             // The same condition `Camera::metered_exposure` applies, and the
             // reason it is spelled twice rather than returned from there: that
             // function is about a number, and this is about what to tell the
@@ -452,6 +471,11 @@ impl Adapting {
         now.exp2()
     }
 
+    /// What it is used to, whatever is in the picture now.
+    pub fn held(&self) -> Option<f64> {
+        self.now.map(f64::exp2)
+    }
+
     /// Whether it is not there yet: another picture is wanted, of the same.
     pub fn moving(&self) -> bool {
         self.moving
@@ -489,15 +513,21 @@ const CULL_FRACTION: f64 = 1.0 / 1000.0;
 /// metered at.
 pub fn culled_lights(doc: &Document, subject: kreate_math::DVec3) -> Vec<PlacedLight> {
     let mut lights = placed_lights(doc);
+    cull(doc, subject, &mut lights);
+    lights
+}
+
+/// Gives each of `lights` that distance.
+pub(crate) fn cull(doc: &Document, subject: kreate_math::DVec3, lights: &mut [PlacedLight]) {
     let Some(reading) = metered_illuminance(doc, subject) else {
         // Nothing lighting anything. There is no scene level to be a thousandth
         // of, and a range worked out from zero is not a number — so nothing is
         // culled, which costs a loop over a light list that is about to produce
         // a black picture anyway.
-        return lights;
+        return;
     };
     let cutoff = reading * CULL_FRACTION;
-    for light in &mut lights {
+    for light in lights {
         if light.range.is_some() {
             // Already decided — by an artist, when the datablock grows the
             // field, or by a caller that knows something this does not.
@@ -508,7 +538,6 @@ pub fn culled_lights(doc: &Document, subject: kreate_math::DVec3) -> Vec<PlacedL
         // falls to the cutoff.
         light.range = Some((brightest / cutoff.max(f64::MIN_POSITIVE)).sqrt() as f32);
     }
-    lights
 }
 
 /// What a light meter at `subject` would read, in lux.
@@ -529,19 +558,30 @@ pub fn culled_lights(doc: &Document, subject: kreate_math::DVec3) -> Vec<PlacedL
 /// walls change brightness as the camera turns. A spot reading at what the user
 /// is looking at is steady, and it is what a photographer does.
 pub fn metered_illuminance(doc: &Document, subject: kreate_math::DVec3) -> Option<f64> {
-    let mut total = 0.0f64;
+    let total = luminous(light_at(doc, subject));
+    (total > 0.0).then_some(total)
+}
+
+/// The same with its colour.
+fn light_at(doc: &Document, subject: kreate_math::DVec3) -> [f64; 3] {
+    let mut total = [0.0f64; 3];
+    let mut add = |light: [f32; 3], times: f64| {
+        for (sum, c) in total.iter_mut().zip(light) {
+            *sum += f64::from(c) * times;
+        }
+    };
     for placed in placed_lights(doc) {
         let packed = kreate_render::lights::GpuLight::pack(&placed, subject);
         // At the subject itself, which is the origin of the eye-relative space
         // the packing just put the light into.
         let lux = packed.illuminance_at(kreate_math::glam::Vec3::ZERO);
-        total += luminous(lux);
+        add(lux, 1.0);
     }
     // The world arrives as a radiance in every direction; what a meter facing
     // any of them reads from a full hemisphere is π times it.
-    let world = world_radiance(doc);
-    total += std::f64::consts::PI * luminous(world);
-    (total > 0.0).then_some(total)
+    add(world_radiance(doc), std::f64::consts::PI);
+    add(crate::environment::sky_lux(doc), 1.0);
+    total
 }
 
 /// One number from three channels, weighted the way brightness is seen.
@@ -549,8 +589,8 @@ pub fn metered_illuminance(doc: &Document, subject: kreate_math::DVec3) -> Optio
 /// Rec.709 luminance. A meter reads light, not colour, and summing the channels
 /// instead would make a blue lamp meter as bright as a green one of the same
 /// power — which is not what either of them looks like.
-fn luminous(rgb: [f32; 3]) -> f64 {
-    0.2126 * rgb[0] as f64 + 0.7152 * rgb[1] as f64 + 0.0722 * rgb[2] as f64
+fn luminous(rgb: [f64; 3]) -> f64 {
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
 }
 
 /// The panel an area light shines from, to the renderer. `None` for the others.
@@ -564,11 +604,13 @@ fn panel_of(light: &kreate_scene::Light) -> Option<kreate_render::pathtrace::PtP
         cast_shadow: light.cast_shadow,
         affect_diffuse: light.affect_diffuse,
         affect_specular: light.affect_specular,
+        light: None,
     })
 }
 
-/// One light, placed by the transform of the object carrying it.
-fn place(light: &kreate_scene::Light, world: &kreate_math::DAffine3) -> PlacedLight {
+/// One light, placed by the transform of the object carrying it. What it needs
+/// the others for — the pictures, what it lights — is [`crate::lamps`]'s.
+pub(crate) fn place(light: &kreate_scene::Light, world: &kreate_math::DAffine3) -> PlacedLight {
     // A light points down its object's -Z: glTF's convention and Blender's.
     // Transformed by the linear part, and left un-normalised because the packer
     // normalises — a non-uniform scale means this is not unit length, and doing
@@ -593,17 +635,25 @@ fn place(light: &kreate_scene::Light, world: &kreate_math::DAffine3) -> PlacedLi
     //
     // `Light::tinted_intensity` is the tint times the amount in the *kind's*
     // own unit, and for every kind but an area light that is the same number as
-    // this. An area light's nits become candela through its area, which is what
-    // `axial_candela` has already accounted for, so the multiplication happens
-    // here rather than there.
-    let amount = light.color.scaled(scale as f32).to_array();
+    // this. An area light's nits become candela through its area, as it stands in the
+    // world: a panel scaled to twice the size gives twice the light, as the
+    // path tracer has it.
+    let face = face_of(light, world);
+    let scale = match &face {
+        Some(face) => light.effective_intensity() * f64::from(face.area()),
+        None => scale,
+    };
+    let amount = light.tint().scaled(scale as f32).to_array();
 
     PlacedLight {
         falloff,
         position: world.translation,
         direction,
         amount,
-        radius: source_radius(light.kind),
+        radius: match &face {
+            Some(face) => (face.area() / std::f32::consts::PI).sqrt(),
+            None => source_radius(light.kind),
+        },
         angular_radius: match light.kind {
             // Radius, not diameter. The datablock stores the diameter because
             // that is what an almanac quotes; the shader wants the half-angle
@@ -630,7 +680,7 @@ fn place(light: &kreate_scene::Light, world: &kreate_math::DAffine3) -> PlacedLi
         // culls against it; when the datablock grows an artist-set distance, as
         // Blender's has, it arrives here instead.
         range: None,
-        // The path tracer draws a panel for it instead. See `area_panels`.
+        // The path tracer draws a panel for it instead. See `panel_at`.
         traced_as_geometry: matches!(light.kind, LightKind::Area { .. }),
         // A panel shines the way it faces: less aside, as less of it is seen
         // from there, and nothing behind. Taken for a bulb it lit the ceiling
@@ -649,7 +699,32 @@ fn place(light: &kreate_scene::Light, world: &kreate_math::DAffine3) -> PlacedLi
                 })
             })
         }),
+        face,
+        ..Default::default()
     }
+}
+
+/// The surface an area light shines from, where it stands. `None` for the
+/// others.
+fn face_of(
+    light: &kreate_scene::Light,
+    world: &kreate_math::DAffine3,
+) -> Option<kreate_render::lights::Face> {
+    use kreate_scene::AreaShape;
+    let LightKind::Area { shape, spread } = light.kind else {
+        return None;
+    };
+    let (wide, high, round) = match shape {
+        AreaShape::Rect { width, height } => (width * 0.5, height * 0.5, false),
+        AreaShape::Ellipse { width, height } => (width * 0.5, height * 0.5, true),
+        AreaShape::Disc { radius } => (radius, radius, true),
+    };
+    Some(kreate_render::lights::Face {
+        across: (world.matrix3.x_axis * wide).as_vec3(),
+        along: (world.matrix3.y_axis * high).as_vec3(),
+        round,
+        spread: spread as f32,
+    })
 }
 
 /// How a panel's light falls off about the way it faces, as a lamp's profile.
@@ -676,42 +751,41 @@ pub struct AreaPanel {
     pub lamp: kreate_render::pathtrace::PtPanel,
 }
 
-/// Every visible area light's panel.
+/// An area light's panel where it stands. `None` for the other kinds.
 ///
 /// What the path tracer lights an area light with: the surface it is, glowing
 /// from its front, aimed at as any glowing surface is — rather than the point
 /// in its middle that the rasterised view stands in for it.
-pub fn area_panels(doc: &Document) -> Vec<AreaPanel> {
+pub(crate) fn panel_at(
+    light: &kreate_scene::Light,
+    world: &kreate_math::DAffine3,
+) -> Option<AreaPanel> {
     use kreate_scene::AreaShape;
-    doc.lit_by()
-        .filter_map(|(_, light, world)| {
-            let LightKind::Area { shape, .. } = light.kind else {
-                return None;
-            };
-            let (positions, indices) = match shape {
-                AreaShape::Rect { width, height } => {
-                    let (x, y) = ((width * 0.5) as f32, (height * 0.5) as f32);
-                    (
-                        vec![[-x, -y, 0.0], [x, -y, 0.0], [x, y, 0.0], [-x, y, 0.0]],
-                        vec![0, 2, 1, 0, 3, 2],
-                    )
-                }
-                AreaShape::Disc { radius } => ellipse(radius as f32, radius as f32),
-                AreaShape::Ellipse { width, height } => {
-                    ellipse((width * 0.5) as f32, (height * 0.5) as f32)
-                }
-            };
-            let normals = vec![kreate_math::Vec3::NEG_Z; positions.len()];
-            Some(AreaPanel {
-                positions,
-                normals,
-                indices,
-                transform: world,
-                radiance: light.tinted_intensity().to_array(),
-                lamp: panel_of(light)?,
-            })
-        })
-        .collect()
+    let LightKind::Area { shape, .. } = light.kind else {
+        return None;
+    };
+    let (positions, indices) = match shape {
+        AreaShape::Rect { width, height } => {
+            let (x, y) = ((width * 0.5) as f32, (height * 0.5) as f32);
+            (
+                vec![[-x, -y, 0.0], [x, -y, 0.0], [x, y, 0.0], [-x, y, 0.0]],
+                vec![0, 2, 1, 0, 3, 2],
+            )
+        }
+        AreaShape::Disc { radius } => ellipse(radius as f32, radius as f32),
+        AreaShape::Ellipse { width, height } => {
+            ellipse((width * 0.5) as f32, (height * 0.5) as f32)
+        }
+    };
+    let normals = vec![kreate_math::Vec3::NEG_Z; positions.len()];
+    Some(AreaPanel {
+        positions,
+        normals,
+        indices,
+        transform: *world,
+        radiance: light.tinted_intensity().to_array(),
+        lamp: panel_of(light)?,
+    })
 }
 
 /// An ellipse of half-widths `a` and `b` as a fan of 32 triangles.
@@ -762,7 +836,7 @@ mod tests {
             placed.traced_as_geometry,
             "the lamp sampling would count it twice"
         );
-        let panels = area_panels(&doc);
+        let panels = crate::lamps::Lamps::of(&doc, &Default::default()).panels;
         assert_eq!(panels.len(), 1);
         let p = &panels[0];
         // Two by one, in its own plane, facing down its -Z.
@@ -930,6 +1004,38 @@ mod tests {
         // Who only wants the picture as it is to be does not wait.
         let lux = eye.to(4096.0, f64::INFINITY);
         assert!(!eye.moving() && lux > 4096.0 / 1.1, "{lux}");
+    }
+
+    #[test]
+    fn a_camera_told_of_its_lamps_sees_white_walls() {
+        let mut doc = Document::new();
+        let bulb = doc.add_light(kreate_scene::Light {
+            temperature: Some(2700.0),
+            ..kreate_scene::Light::of_kind("Bulb", LightKind::Point { radius: 0.03 })
+        });
+        let mut hung = Object::new("Bulb", ObjectData::Light(bulb));
+        hung.transform.translation.z = 2.0;
+        doc.add_object(hung);
+        let mut seen = |kelvin: f64, preview: Option<&Preview>| {
+            let camera = doc.add_camera(kreate_scene::Camera {
+                white_balance: kelvin,
+                ..kreate_scene::Camera::new("Shot")
+            });
+            let id = doc.add_object(Object::new("Shot", ObjectData::Camera(camera)));
+            let metering = Metering::of(&doc, Some(id), preview, 24.0, kreate_math::DVec3::ZERO);
+            metering.shot(None)
+        };
+        let as_it_is = seen(6500.0, None);
+        assert_eq!(as_it_is.white, [1.0; 3]);
+        let (told, by_itself) = (seen(2700.0, None), seen(0.0, None));
+        assert_eq!(told.exposure, as_it_is.exposure, "as bright as before");
+        assert!(told.white[0] < 0.7 && told.white[2] > 3.0, "{told:?}");
+        for (a, b) in told.white.iter().zip(by_itself.white) {
+            assert!((a / b - 1.0).abs() < 0.02, "{told:?} and {by_itself:?}");
+        }
+        // The studio's light is not the bulb's.
+        let studio = crate::scenelights::material_preview(kreate_math::DQuat::IDENTITY);
+        assert_eq!(seen(2700.0, Some(&studio)).white, [1.0; 3]);
     }
 
     #[test]
@@ -1177,7 +1283,7 @@ mod tests {
         assert!(!placed.affect_diffuse);
         assert!(placed.affect_specular);
         // And to the path tracer, on the panel it has for the lamp.
-        let lamp = area_panels(&doc)[0].lamp;
+        let lamp = crate::lamps::Lamps::of(&doc, &Default::default()).panels[0].lamp;
         assert!(!lamp.cast_shadow);
         assert!(!lamp.affect_diffuse);
         assert!(lamp.affect_specular);

@@ -183,6 +183,7 @@ fn golden_document() -> Document {
         background: kreate_scene::Background::Image(image),
         strength: 1.0,
         rotation: 0.0,
+        fog: None,
     });
     doc.set_active_world(Some(world));
     doc

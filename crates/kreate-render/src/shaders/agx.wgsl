@@ -93,6 +93,8 @@ struct Display {
     /// past the buffer.
     count: u32,
     _pad: u32,
+    /// The white balance: what each channel is times besides.
+    white: vec4<f32>,
 }
 
 fn row3(r0: vec3<f32>, r1: vec3<f32>, r2: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -173,7 +175,7 @@ fn aces2_filmic(color: vec3<f32>) -> vec3<f32> {
 }
 
 fn display_transform(color: vec3<f32>, params: Display) -> vec3<f32> {
-    let exposed = nonneg3(color * exp2(params.exposure));
+    let exposed = nonneg3(color * exp2(params.exposure) * params.white.rgb);
     var display = exposed;
     if params.view == VIEW_AGX {
         display = agx_look(exposed, 1.0, 1.0);

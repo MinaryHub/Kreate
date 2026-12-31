@@ -18,7 +18,8 @@ fn pt_trace(origin: vec3<f32>, dir: vec3<f32>, limit: f32, any: bool, meets: u32
     // An opaque triangle is met without a word here, the one to skip with the
     // rest: a glowing thing aimed at then stood in its own light.
     let flags = select(RAY_FLAG_NONE, RAY_FLAG_TERMINATE_ON_FIRST_HIT, any)
-        | select(RAY_FLAG_NONE, RAY_FLAG_FORCE_NO_OPAQUE, skip.x != PT_NONE);
+        | select(RAY_FLAG_NONE, RAY_FLAG_FORCE_NO_OPAQUE, skip.x != PT_NONE
+            || (PT_LINKS && any && pt_blockers != PT_EVERY_CLASS));
     var query: ray_query;
     rayQueryInitialize(&query, pt_scene, RayDesc(flags, meets, near, limit, origin, dir));
     while (rayQueryProceed(&query)) {

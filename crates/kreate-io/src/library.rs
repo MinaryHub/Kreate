@@ -298,10 +298,8 @@ impl Spare {
             .materials()
             .filter(|(id, _)| !materials.contains(id))
             .flat_map(|(_, m)| every_image(m))
-            .chain(document.worlds().filter_map(|(_, w)| match w.background {
-                kreate_scene::Background::Image(image) => Some(image),
-                _ => None,
-            }))
+            .chain(document.worlds().filter_map(|(_, w)| w.image()))
+            .chain(document.lights().filter_map(|(_, l)| l.picture))
             .collect();
         images.retain(|i| !reached.contains(i));
         Self { materials, images }
