@@ -91,43 +91,14 @@ fn flat_unit(v: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(v.xy / l, 0.0);
 }
 
-/// What the edges of an outline add up to so far, and which way it goes under
-/// the surface and comes up again.
-struct Rim {
-    sum: f32,
-    down: vec3<f32>,
-    up: vec3<f32>,
-    cut: bool,
-}
-
-/// One edge more, carried through `m`, as far as it is over the surface then:
-/// a step of `area::seen_share`.
-fn rim_edge(rim: ptr<function, Rim>, m: vec4<f32>, one: vec3<f32>, other: vec3<f32>) {
-    var start = ltc_carry(m, one);
-    var end = ltc_carry(m, other);
-    if start.z > 0.0 || end.z > 0.0 {
-        if start.z <= 0.0 || end.z <= 0.0 {
-            let on = start + (end - start) * (start.z / (start.z - end.z));
-            if start.z <= 0.0 {
-                start = vec3<f32>(on.xy, 0.0);
-                (*rim).up = flat_unit(on);
-            } else {
-                end = vec3<f32>(on.xy, 0.0);
-                (*rim).down = flat_unit(on);
-            }
-            (*rim).cut = true;
-        }
-        if dot(start, start) > 0.0 && dot(end, end) > 0.0 {
-            (*rim).sum += face_edge(normalize(start), normalize(end));
-        }
-    }
-}
-
 /// The share of a cosine lobe about Z that the panel fills once carried through
 /// `m`: `area::seen_share` of what `area::above` leaves of `area::outline`.
 ///
 /// Corner by corner, with none of them kept: a list of corners is what the
-/// older of DirectX's compilers cannot write to in a loop.
+/// older of DirectX's compilers cannot write to in a loop. And every edge there
+/// is by the one way through the loop, those that close the outline too: a
+/// shader has no calls, so what stands in it twice is there twice, and a device
+/// that is a program (Windows' own) did not get through a shader so long.
 fn face_share(f: Face, m: vec4<f32>) -> f32 {
     // Each corner is the last turned on by a quarter or an eighth: a square's,
     // or those of an octagon as large as the circle.
@@ -140,51 +111,67 @@ fn face_share(f: Face, m: vec4<f32>) -> f32 {
         turn = vec2<f32>(0.70710678, 0.70710678);
         count = 8u;
     }
-    var rim: Rim;
     // Where the outline goes under the surface itself, and comes up again.
     var leaves = vec3<f32>(0.0);
     var enters = vec3<f32>(0.0);
     var halved = false;
+    // The same of what it is once carried through `m`.
+    var down = vec3<f32>(0.0);
+    var up = vec3<f32>(0.0);
+    var cut = false;
+    var sum = 0.0;
     var a = f.middle + f.across * corner.x + f.along * corner.y;
-    for (var i = 0u; i < count; i = i + 1u) {
-        corner = vec2<f32>(
-            corner.x * turn.x - corner.y * turn.y,
-            corner.x * turn.y + corner.y * turn.x,
-        );
-        let b = f.middle + f.across * corner.x + f.along * corner.y;
-        if a.z > 0.0 || b.z > 0.0 {
-            var start = a;
-            var end = b;
-            if a.z <= 0.0 || b.z <= 0.0 {
-                let on = vec3<f32>((a + (b - a) * (a.z / (a.z - b.z))).xy, 0.0);
-                if a.z <= 0.0 {
-                    start = on;
-                    enters = on;
-                } else {
-                    end = on;
-                    leaves = on;
+    for (var i = 0u; i < count + 2u; i = i + 1u) {
+        var start = down;
+        var end = up;
+        var there = cut;
+        if i <= count {
+            if i < count {
+                corner = vec2<f32>(
+                    corner.x * turn.x - corner.y * turn.y,
+                    corner.x * turn.y + corner.y * turn.x,
+                );
+                let b = f.middle + f.across * corner.x + f.along * corner.y;
+                start = a;
+                end = b;
+                there = a.z > 0.0 || b.z > 0.0;
+                if there && (a.z <= 0.0 || b.z <= 0.0) {
+                    let on = vec3<f32>((a + (b - a) * (a.z / (a.z - b.z))).xy, 0.0);
+                    if a.z <= 0.0 {
+                        start = on;
+                        enters = on;
+                    } else {
+                        end = on;
+                        leaves = on;
+                    }
+                    halved = true;
                 }
-                halved = true;
+                a = b;
+            } else {
+                start = leaves;
+                end = enters;
+                there = halved;
             }
-            rim_edge(&rim, m, start, end);
+            start = ltc_carry(m, start);
+            end = ltc_carry(m, end);
+            there = there && (start.z > 0.0 || end.z > 0.0);
+            if there && (start.z <= 0.0 || end.z <= 0.0) {
+                let on = start + (end - start) * (start.z / (start.z - end.z));
+                if start.z <= 0.0 {
+                    start = vec3<f32>(on.xy, 0.0);
+                    up = flat_unit(on);
+                } else {
+                    end = vec3<f32>(on.xy, 0.0);
+                    down = flat_unit(on);
+                }
+                cut = true;
+            }
         }
-        a = b;
+        if there && dot(start, start) > 0.0 && dot(end, end) > 0.0 {
+            sum += face_edge(normalize(start), normalize(end));
+        }
     }
-    if halved {
-        rim_edge(&rim, m, leaves, enters);
-    }
-    if rim.cut {
-        rim.sum += face_edge(rim.down, rim.up);
-    }
-    return min(abs(rim.sum) * 0.15915494, 1.0);
-}
-
-/// The share of a mirror lobe the panel fills: `area::gloss_share`.
-fn face_gloss(f: Face, nov: f32, roughness: f32) -> f32 {
-    let m = ltc_at(nov, roughness);
-    // What of the fitted lobe is over the surface: `area::over_the_surface`.
-    let over = 0.5 + 0.5 * m.x * inverseSqrt(max(m.x * m.x + m.z * m.z, 1e-24));
-    return min(face_share(f, m) / over, 1.0);
+    return min(abs(sum) * 0.15915494, 1.0);
 }
 
 /// How much of a panel's own light comes from its face as seen from the point,
@@ -220,7 +207,8 @@ struct FaceSeen {
 }
 
 /// `normal` is the surface's, `bent` the one its reflection is about: see
-/// `reflection_normal`.
+/// `reflection_normal`. A lobe after another, by the one way through: see
+/// `face_share`.
 fn face_seen(
     f: Face,
     normal: vec3<f32>,
@@ -234,16 +222,32 @@ fn face_seen(
     let nov = clamp(dot(normal, view), 1e-4, 1.0);
     let x = face_frame(normal, view);
     let here = face_in(f, x, cross(normal, x), normal);
-    out.scattered = face_share(here, vec4<f32>(1.0, 0.0, 0.0, 1.0));
-    var lobe = here;
-    if any(bent != normal) {
-        let bx = face_frame(bent, view);
-        lobe = face_in(f, bx, cross(bent, bx), bent);
-    }
-    out.mirrored = face_gloss(lobe, nov, roughness);
     out.varnish = 0.0;
-    if coat > 0.0 {
-        out.varnish = face_gloss(here, nov, coat_roughness);
+    let lobes = select(2u, 3u, coat > 0.0);
+    for (var k = 0u; k < lobes; k = k + 1u) {
+        var seen_so = here;
+        // The cosine itself, for what is scattered.
+        var m = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+        var over = 1.0;
+        if k > 0u {
+            // A mirror lobe: `area::gloss_share`.
+            m = ltc_at(nov, select(coat_roughness, roughness, k == 1u));
+            // What of the fitted lobe is over the surface: see
+            // `area::over_the_surface`.
+            over = 0.5 + 0.5 * m.x * inverseSqrt(max(m.x * m.x + m.z * m.z, 1e-24));
+        }
+        if k == 1u && any(bent != normal) {
+            let bx = face_frame(bent, view);
+            seen_so = face_in(f, bx, cross(bent, bx), bent);
+        }
+        let share = min(face_share(seen_so, m) / over, 1.0);
+        if k == 0u {
+            out.scattered = share;
+        } else if k == 1u {
+            out.mirrored = share;
+        } else {
+            out.varnish = share;
+        }
     }
     return out;
 }

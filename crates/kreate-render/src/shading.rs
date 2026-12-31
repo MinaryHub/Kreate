@@ -852,13 +852,39 @@ mod tests {
         // reimplementing it.
         assert_eq!(source.matches("fn shade_point").count(), 1);
         assert!(
-            source.contains("shade_point(surface, in.world, normal, view, vec2<u32>(in.clip.xy))")
+            source.contains("shade_point(shaded, in.world, normal, view, vec2<u32>(in.clip.xy))")
         );
         // And no probe: those declare buffers a drawing pass does not bind.
         assert!(!source.contains("fn probe_shading"));
         // One material function, from the material, and the fragment calls it.
         assert_eq!(source.matches("fn material_sample").count(), 1);
         assert!(source.contains("material_sample(in.uv, uv_dx, uv_dy, geometry)"));
+    }
+
+    /// A shader has no calls: what is called from two places is there twice,
+    /// and twice again for each call of what calls it. With panels in the view
+    /// that made a shader with eighteen copies of an outline's edge, and Windows'
+    /// software device was at it for hours. So what is long is called from one
+    /// place, by a loop where there is more than one of it to do.
+    #[test]
+    fn what_is_long_stands_in_the_shader_once() {
+        let source = rendered_source_with(&a_material());
+        for long in [
+            "shade_point",
+            "face_brings",
+            "face_seen",
+            "face_share",
+            "face_edge",
+            "panel_shows",
+            "shadow_factor",
+            "shadow_sample_face",
+            "average_blocker",
+            "blocked_close_by",
+            "brdf_shade",
+        ] {
+            let there = source.matches(&format!("{long}(")).count();
+            assert_eq!(there, 2, "`{long}`: itself, and one call");
+        }
     }
 
     /// A plain grey material, compiled.

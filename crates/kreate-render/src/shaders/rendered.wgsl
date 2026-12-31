@@ -240,7 +240,30 @@ fn fs_rendered(in: VertexOut) -> RenderedOut {
     // is decides which lights this fragment sees.
     // What the surface emits, added to what it reflects: a glow is light the
     // surface makes, so no light, shadow or occlusion has a say in it.
-    var lit = shade_point(surface, in.world, normal, view, vec2<u32>(in.clip.xy)) + shown_glow(sample.emission);
+    //
+    // Glass is shaded a second time, as the clear mirror it is over what is
+    // behind it; and glass through and through is nothing else. By a loop, for
+    // the shader to have all of the lights in it once and not twice: it is the
+    // most of what there is to compile, and Windows' software device did not
+    // get through it twice.
+    var lit = vec3<f32>(0.0);
+    var mirrored = vec3<f32>(0.0);
+    let first = select(0u, 1u, sample.transmission >= 1.0);
+    let last = select(0u, 1u, sample.transmission > 0.0);
+    for (var pass_of = first; pass_of <= last; pass_of = pass_of + 1u) {
+        var shaded = surface;
+        if pass_of == 1u {
+            shaded.base_color = vec3<f32>(0.0);
+            shaded.metallic = 0.0;
+        }
+        let light = shade_point(shaded, in.world, normal, view, vec2<u32>(in.clip.xy));
+        if pass_of == 1u {
+            mirrored = light;
+        } else {
+            lit = light;
+        }
+    }
+    lit += shown_glow(sample.emission);
     // Both baked material occlusion and screen-space GTAO shade ONLY the light
     // from the surroundings — what the environment pours in from every side
     // and a crease cannot see — never direct lamps, specular highlights, or
@@ -253,7 +276,7 @@ fn fs_rendered(in: VertexOut) -> RenderedOut {
         lit -= (1.0 - occ) * environment_ambient(surface, normal, view);
     }
     if (sample.transmission > 0.0) {
-        lit = mix(lit, through_glass(surface, sample, in.world, normal, view, in.clip.xy), sample.transmission);
+        lit = mix(lit, through_glass(surface, sample, mirrored, in.world, normal, view, in.clip.xy), sample.transmission);
     }
     // Linear and unbounded. The display transform is a later pass.
     var out: RenderedOut;
@@ -272,7 +295,8 @@ fn fs_rendered(in: VertexOut) -> RenderedOut {
 }
 
 // What a transmissive surface shows: its reflection, which is a clear
-// dielectric's — no diffuse at all — and what is behind it, bent.
+// dielectric's — no diffuse at all, and handed over as `reflected` — and what
+// is behind it, bent.
 //
 // Screen-space refraction, the way EEVEE does it: the ray is bent at the
 // surface by the index of refraction, followed a short way on, and wherever
@@ -283,15 +307,12 @@ fn fs_rendered(in: VertexOut) -> RenderedOut {
 fn through_glass(
     surface: Surface,
     sample: MaterialSample,
+    reflected: vec3<f32>,
     world: vec3<f32>,
     normal: vec3<f32>,
     view: vec3<f32>,
     pixel: vec2<f32>,
 ) -> vec3<f32> {
-    var clear = surface;
-    clear.base_color = vec3<f32>(0.0);
-    clear.metallic = 0.0;
-    let reflected = shade_point(clear, world, normal, view, vec2<u32>(pixel));
     let region = vec2<f32>(shading.region);
     var at = pixel;
     let bent = refract(-view, normal, 1.0 / sample.ior);

@@ -524,12 +524,15 @@ fn shadow_factor(index: u32, position: vec3<f32>, normal: vec3<f32>, to_light: v
     } else if shadows[index].layers[0] < 0 {
         return 1.0;
     }
-    let primary = shadow_sample_face(index, face, position, normal, to_light);
-    if blend_next > 0.0 {
-        let next = shadow_sample_face(index, face + 1, position, normal, to_light);
-        return mix(primary, next, blend_next);
+    // Where one cascade goes over into the next, in both: one look after
+    // another, by the one way through (see `face_share`).
+    var lit = 0.0;
+    let looks = select(1, 2, blend_next > 0.0);
+    for (var k = 0; k < looks; k = k + 1) {
+        let share = select(1.0 - blend_next, blend_next, k == 1);
+        lit += share * shadow_sample_face(index, face + k, position, normal, to_light);
     }
-    return primary;
+    return lit;
 }
 
 /// Which way the light is, from `at`.
@@ -653,48 +656,46 @@ fn face_brings(
         surface_lobe_roughness(s), clamp(s.coat, 0.0, 1.0),
         clamp(s.coat_roughness, MIN_ROUGHNESS, 1.0),
     );
-    var shown: array<vec3<f32>, 3>;
-    shown[0] = vec3<f32>(1.0);
-    shown[1] = vec3<f32>(1.0);
-    shown[2] = vec3<f32>(1.0);
-    if (light.flags & FLAG_PICTURE) != 0u {
-        // Its picture, blurred: what is scattered takes in all of it but close
-        // up, and what is mirrored more of it the rougher the mirror.
-        let size = length(f.across) + length(f.along);
-        let off = max(-dot(f.middle, axis), 0.0);
-        shown[0] = panel_shows(light.index, -axis * off - f.middle, clamp(off / size + 0.15, 0.0, 1.0));
-        shown[1] = panel_mirrored(light.index, f, axis, reflect(-view, bent), surface_lobe_roughness(s), size);
-        if s.coat > 0.0 {
-            shown[2] = panel_mirrored(light.index, f, axis, reflect(-view, normal), s.coat_roughness, size);
-        }
-    }
+    let pictured = (light.flags & FLAG_PICTURE) != 0u;
+    let size = length(f.across) + length(f.along);
+    let off = max(-dot(f.middle, axis), 0.0);
+    // What is scattered, what is mirrored and what the varnish mirrors, one
+    // after another by the one way through: see `face_share`.
     var out = vec3<f32>(0.0);
-    if lights_diffuse(light) {
-        out += w.scattered * (PI_SHADING * seen.scattered) * shown[0];
-    }
-    if lights_specular(light) {
-        out += w.mirrored * seen.mirrored * shown[1] + (w.varnish * seen.varnish) * shown[2];
+    let lobes = select(2u, 3u, s.coat > 0.0);
+    for (var k = 0u; k < lobes; k = k + 1u) {
+        var brings = w.scattered * (PI_SHADING * seen.scattered);
+        if k == 1u {
+            brings = w.mirrored * seen.mirrored;
+        } else if k == 2u {
+            brings = vec3<f32>(w.varnish * seen.varnish);
+        }
+        if (k == 0u && !lights_diffuse(light)) || (k > 0u && !lights_specular(light)) {
+            continue;
+        }
+        if pictured {
+            // Its picture, blurred: what is scattered takes in all of it but
+            // close up, and what is mirrored more of it the rougher the mirror.
+            var at = -axis * off - f.middle;
+            var wide = off / size + 0.15;
+            if k > 0u {
+                let mirror = select(normal, bent, k == 1u);
+                let rough = select(s.coat_roughness, surface_lobe_roughness(s), k == 1u);
+                let dir = reflect(-view, mirror);
+                let ahead = -dot(dir, axis);
+                at = vec3<f32>(0.0);
+                wide = 1.0;
+                if ahead > 0.02 {
+                    let far = off / ahead;
+                    at = dir * far - f.middle;
+                    wide = rough * rough * 2.0 * far / max(size, 1e-6);
+                }
+            }
+            brings *= panel_shows(light.index, at, clamp(wide, 0.0, 1.0));
+        }
+        out += brings;
     }
     return out * radiance;
-}
-
-/// A panel's picture as a mirror so rough has it, looked for along `dir`.
-fn panel_mirrored(
-    i: u32,
-    f: Face,
-    axis: vec3<f32>,
-    dir: vec3<f32>,
-    roughness: f32,
-    size: f32,
-) -> vec3<f32> {
-    let ahead = -dot(dir, axis);
-    let off = max(-dot(f.middle, axis), 0.0);
-    if ahead <= 0.02 {
-        return panel_shows(i, vec3<f32>(0.0), 1.0);
-    }
-    let far = off / ahead;
-    let wide = roughness * roughness * 2.0 * far / max(size, 1e-6);
-    return panel_shows(i, dir * far - f.middle, clamp(wide, 0.0, 1.0));
 }
 
 /// How much of the arriving light the varnish takes, at its roughness; zero
@@ -875,64 +876,55 @@ fn shade_point(
         // The picture's depth does not say whose it is: what is told to throw
         // no shadow in this light would throw one close by.
         let marches = casts && close_by && (!linked || shadowed_by_all(i));
+        let facing = dot(normal, to_light);
+        // What it brings: of a panel what the surface makes of it already, of
+        // any other what arrives. Both are asked for their shadows below, in
+        // the one place there is for it (see `face_share`).
+        var brings = vec3<f32>(0.0);
         // A panel is worked out over its face: part of it can be over the
         // horizon when its middle is not, and a mirror shows its outline.
-        if is_face(light) && !face_is_a_point(light, position) {
+        let panel = is_face(light) && !face_is_a_point(light, position);
+        if panel {
             if !has_weights {
                 has_weights = true;
                 weights = ambient_weights(s, clamp(dot(normal, view), 1e-4, 1.0));
                 bent = reflection_normal(s, normal, view);
             }
-            var brings = face_brings(s, weights, bent, light, position, normal, view)
-                * fog_between(light, position, to_light);
-            if all(brings <= vec3<f32>(0.0)) {
-                continue;
+            brings = face_brings(s, weights, bent, light, position, normal, view);
+        } else if facing > 0.0 {
+            brings = illuminance_at(light, position);
+            if any(brings > vec3<f32>(0.0)) {
+                brings *= slide_lets(light, position, pixel_wide);
             }
-            if casts {
-                brings *= shadow_factor(i, position, normal, to_light);
-            }
-            let bright = luminance(brings);
-            whole += bright;
-            // Not toward a middle that is behind the surface or along it: the
-            // march would find the surface itself.
-            if marches && bright > UNSEEN_SHARE * whole && dot(normal, to_light) > 0.1
-                && blocked_close_by(march, to_light, i, bright / whole) {
-                continue;
-            }
-            total += brings;
-            continue;
         }
         // Behind the surface, out of its reach or outside its cone: nothing
         // comes of it, and that is known before its shadow is looked up,
         // which is most of the work.
-        if dot(normal, to_light) <= 0.0 {
+        if all(brings <= vec3<f32>(0.0)) {
             continue;
         }
-        var illuminance = illuminance_at(light, position);
-        if any(illuminance > vec3<f32>(0.0)) {
-            illuminance *= slide_lets(light, position, pixel_wide);
-            illuminance *= fog_between(light, position, to_light);
-        }
-        if all(illuminance <= vec3<f32>(0.0)) {
-            continue;
-        }
+        brings *= fog_between(light, position, to_light);
         if casts {
             let reaching = shadow_factor(i, position, normal, to_light);
             if reaching <= 0.0 {
                 continue;
             }
-            illuminance *= reaching;
+            brings *= reaching;
         }
-        let brings = brdf_shade(
-            seen,
-            to_light,
-            illuminance,
-            lights_diffuse(light),
-            lights_specular(light),
-        );
+        if !panel {
+            brings = brdf_shade(
+                seen,
+                to_light,
+                brings,
+                lights_diffuse(light),
+                lights_specular(light),
+            );
+        }
         let bright = luminance(brings);
         whole += bright;
-        if marches && bright > UNSEEN_SHARE * whole
+        // Not toward a panel's middle that is behind the surface or along it:
+        // the march would find the surface itself.
+        if marches && bright > UNSEEN_SHARE * whole && (!panel || facing > 0.1)
             && blocked_close_by(march, to_light, i, bright / whole) {
             continue;
         }
