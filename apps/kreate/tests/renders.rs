@@ -540,6 +540,36 @@ fn a_window_hears_of_its_render() {
     assert!(!folder.0.join("never.png").exists());
 }
 
+/// Kreate is closed while it renders: the render is given up there and then,
+/// and a video plays what it has.
+#[test]
+fn a_render_is_left_when_kreate_is_closed() {
+    let Some(turn) = gpu(true) else { return };
+    let folder = Folder::new();
+    let wake: kreate::renders::Wake = Arc::new(|| {});
+    let mut order = Order {
+        folder: folder.0.clone(),
+        ..order(&passing(), What::Frames(1, 10_000))
+    };
+    order.settings.format = OutputFormat::Mp4;
+    let film = order.settings.video_path(&folder.0);
+    let render = Render::start(turn.gpu.clone(), order, wake).expect("it starts");
+    loop {
+        match render.next().expect("it is not over") {
+            News::Going(progress) if progress.picture >= 3 => break,
+            News::Ended(ended) => panic!("it is over: {:?}", ended.outcome),
+            _ => {}
+        }
+    }
+    let began = std::time::Instant::now();
+    assert!(render.leave(Duration::from_secs(60)), "it never ended");
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(5), "it took {took:?}");
+    let film = std::fs::read(film).expect("a video");
+    // The index, which is written last.
+    assert!(film.windows(4).any(|w| w == b"moov"), "it does not play");
+}
+
 /// A device that cannot trace makes its pictures as the view draws them, a
 /// turntable's too.
 #[test]

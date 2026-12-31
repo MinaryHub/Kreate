@@ -431,7 +431,7 @@ impl App {
                     false => vec![under.object],
                 };
                 let many = self.doc.shown_slots(under.object).len() > 1;
-                Some(under.slot).filter(|_| many && parts.iter().all(has))
+                (many && parts.iter().all(has)).then_some(under.slot)
             }
         };
         let Some((material, name)) = self.material_text(stuff, !physical) else {

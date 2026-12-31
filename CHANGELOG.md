@@ -23,6 +23,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ### Fixed
 
+- **Kreate can be closed while it renders.** The question whether to save was asked but not shown while the window still had a frame to draw, as it always has during a render, and everything stood still behind it. The same goes for the windows that open and save files. The window now goes at once, and the files a render has written are whole, a video too.
+- Rendering a scene with nothing in it gives a picture of its background. It ended in an error.
 - A drawing sheet's views stay large when a section, a detail or schedules are on it too: they go wherever the paper has room, and a section beside the view it is cut from. A house with its schedules on one sheet came out at 1:1000 and partly off the paper; it comes out at 1:100 or 1:200.
 - **Metal in the Material Preview and the Rendered view shows what is around it without stripes.** A reflection now shows only what its ray really meets, and is smoothed on brushed metal, so it comes much nearer to the path-traced picture.
 - The floor grid no longer shows through a reference picture or film that stands before it.

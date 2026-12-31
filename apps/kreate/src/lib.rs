@@ -54,6 +54,7 @@ pub mod objaverse;
 pub mod ollama;
 pub mod onion;
 pub mod oplist;
+pub mod overlaid;
 pub mod pick;
 pub mod pictures;
 pub mod playback;

@@ -20,6 +20,10 @@ use std::time::Duration;
 /// not the window being worked in.
 const WORTH_CALLING: Duration = Duration::from_secs(10);
 
+/// How long a render that is given up has for its last file when Kreate is
+/// closed.
+const LAST_FILES: Duration = Duration::from_secs(10);
+
 /// A render under way.
 pub(super) struct Rendering {
     render: Render,
@@ -38,6 +42,14 @@ pub(super) struct Rendering {
 }
 
 impl Rendering {
+    /// Gives it up, for the window is closed: the files it has written are
+    /// whole, and a video plays what it has.
+    pub(super) fn leave(self) {
+        if !self.render.leave(LAST_FILES) {
+            tracing::warn!("closed without waiting for the render to end");
+        }
+    }
+
     /// The window is being used, and wants the device back soon.
     pub(super) fn touched(&self) {
         self.render.touched();

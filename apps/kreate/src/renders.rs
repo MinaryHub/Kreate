@@ -274,9 +274,12 @@ pub fn carry_out(
         // a large picture with its passes is a good part of a gigabyte.
         let (hand, pictures) = mpsc::sync_channel(0);
         let (written, files) = mpsc::channel();
+        let unwanted = off.cloned().unwrap_or_default();
         let writer = std::thread::Builder::new()
             .name("render files".into())
-            .spawn_scoped(threads, move || write_all(pictures, written, format, film));
+            .spawn_scoped(threads, move || {
+                write_all(&pictures, &written, format, film, &unwanted)
+            });
         let writer = match writer {
             Ok(writer) => writer,
             Err(e) => return Ended::failed(e.to_string()),
@@ -461,14 +464,22 @@ impl Film {
 }
 
 /// Writes pictures as they come: each to its own file, or all into the `film`.
+/// Once they are `unwanted` it waits for no more of them: the next may be long
+/// in coming, and what there is of a video is only a video when it is finished.
 fn write_all(
-    pictures: mpsc::Receiver<(PathBuf, Arc<Picture>)>,
-    written: mpsc::Sender<PathBuf>,
+    pictures: &mpsc::Receiver<(PathBuf, Arc<Picture>)>,
+    written: &mpsc::Sender<PathBuf>,
     format: OutputFormat,
     mut film: Option<Film>,
+    unwanted: &AtomicBool,
 ) -> Result<(), String> {
     let mut done = Ok(());
-    for (path, picture) in pictures {
+    loop {
+        let (path, picture) = match pictures.recv_timeout(Duration::from_millis(50)) {
+            Ok(next) => next,
+            Err(mpsc::RecvTimeoutError::Timeout) if !unwanted.load(Ordering::Relaxed) => continue,
+            Err(_) => break,
+        };
         done = match &mut film {
             Some(film) => film.push(&picture),
             None => save(&path, &picture, format).map(|()| {
@@ -618,6 +629,26 @@ impl Render {
     /// Has it go no further: what there is so far is the picture.
     pub fn stop(&self) {
         self.wishes.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Gives it up, and waits for it to end no longer than `patience`. Between
+    /// two pieces of a picture it ends at once; a scene that is being worked
+    /// out, or a simulation, is not to be interrupted, and the program that is
+    /// being closed goes without it. False when that is so.
+    pub fn leave(mut self, patience: Duration) -> bool {
+        self.wishes.off.store(true, Ordering::Relaxed);
+        let Some(thread) = self.thread.take() else {
+            return true;
+        };
+        let until = Instant::now() + patience;
+        while !thread.is_finished() {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = thread.join();
+        true
     }
 
     /// The window is being used, and wants the device back soon.

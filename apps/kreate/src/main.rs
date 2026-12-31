@@ -11313,9 +11313,13 @@ impl App {
             return;
         }
         self.quitting = true;
-        // A render is given up, the files it has written whole: a video plays
-        // what it has.
-        self.rendering = None;
+        // Gone from the screen at once: what is left to do needs no window.
+        if let Some(window) = &self.window {
+            window.set_visible(false);
+        }
+        if let Some(rendering) = self.rendering.take() {
+            rendering.leave();
+        }
         // Out of a shared session first, so the others see the leaving now
         // rather than when the connection times out.
         self.collab_leave_quietly();
@@ -20060,6 +20064,7 @@ impl ApplicationHandler for App {
 
     /// A connector request is waiting. See `kreate::bridge`.
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        let _handling = kreate::overlaid::Handling::begin();
         // A file Android's picker brought in: what asked for it, again.
         if kreate::android::file_waiting() {
             if let Some(command) = self.pending_pick.take() {
@@ -20132,6 +20137,7 @@ impl ApplicationHandler for App {
             // take to come up.
             .with_visible(false);
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        kreate::overlaid::watch(&window);
 
         let scale_factor = window.scale_factor();
         self.touches.set_scale_factor(scale_factor);
@@ -20358,6 +20364,7 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let _handling = kreate::overlaid::Handling::begin();
         let touched = matches!(
             event,
             WindowEvent::CursorMoved { .. }
@@ -21023,6 +21030,7 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let _handling = kreate::overlaid::Handling::begin();
         // While Android has suspended the activity there is no window surface
         // to present to: sleep on `Wait` so pending redraw/animation flags
         // never busy-spin the CPU at 100% in the background.

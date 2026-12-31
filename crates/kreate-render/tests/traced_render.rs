@@ -1814,3 +1814,14 @@ fn an_area_light_keeps_to_its_spread() {
         }
     });
 }
+
+/// A scene with nothing in it is a picture of the sky, and no error.
+#[test]
+fn an_empty_scene_is_a_picture_of_the_sky() {
+    let gpu = gpu_or_skip!();
+    both_ways(&gpu, |view, how| {
+        let got = shot(&gpu, view, &camera(), &[sun()], &[], &[]);
+        let sky = got.color.iter().all(|c| (c[2] / 450.0 - 1.0).abs() < 1e-3);
+        assert!(sky, "{how}: {:?}", got.color[0]);
+    });
+}

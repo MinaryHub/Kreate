@@ -114,9 +114,12 @@ pub(super) fn buffer<T: bytemuck::Pod>(
     data: &[T],
 ) -> wgpu::Buffer {
     let bytes: &[u8] = bytemuck::cast_slice(data);
+    // Of nothing, room for one all the same: a shader's array has at least
+    // that, and a scene with no mesh in it is one of the sky alone.
+    let none = vec![0; size_of::<T>().max(64).next_multiple_of(16)];
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(label),
-        contents: if bytes.is_empty() { &[0; 64] } else { bytes },
+        contents: if bytes.is_empty() { &none } else { bytes },
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     })
 }
