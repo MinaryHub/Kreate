@@ -10,6 +10,8 @@ use; `scripts/release.sh` turns that section into the next release.
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-31
+
 ### Added
 
 - **A Materials window** (Object ▸ Material, or Materials in the CAD and Architecture tools) with a picture of every material: what is in the design, a library to browse by kind or search, favourites, and materials of your own that are there in every file.
@@ -2388,7 +2390,8 @@ use; `scripts/release.sh` turns that section into the next release.
 The first version: the editor, its operators, the renderer, files and the
 Claude connector, before releases were numbered.
 
-[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.36.0...HEAD
+[Unreleased]: https://github.com/MinaryHub/Kreate/compare/v0.37.0...HEAD
+[0.37.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.37.0
 [0.36.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.36.0
 [0.35.1]: https://github.com/MinaryHub/Kreate/releases/tag/v0.35.1
 [0.35.0]: https://github.com/MinaryHub/Kreate/releases/tag/v0.35.0
